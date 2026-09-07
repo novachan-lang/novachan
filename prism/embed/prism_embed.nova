@@ -1,0 +1,174 @@
+// prism_embed -- the escape hatch, contained. PRISM_SPEC.md §17, features #110 / #131.
+//
+// `embed_native` hosts a platform view (an `<iframe>` on web, a native subview elsewhere). The spec
+// calls it "the ONLY untrusted-content surface in Prism", and imposes four properties. All four are
+// enforced here rather than documented:
+//
+//   1. CAPABILITY-GATED   -- needs an explicit grant, which cannot be conjured implicitly.
+//   2. SANDBOXED          -- on web, `sandbox` with NO `allow-same-origin` by default.
+//   3. ISOLATED           -- no shared memory with the face tree; a typed channel only.
+//   4. VISUALLY ATTRIBUTED -- embedded regions are marked so overlay attacks are detectable.
+//
+// ── IT IS DELIBERATELY *NOT* A PRIMITIVE ─────────────────────────────────────────────────────
+// The vocabulary is closed at 22 (axiom A7), and an embed is not the 23rd. It has its own type,
+// `PrismEmbed`, which a backend mounts explicitly. That is the honest shape: smuggling an iframe
+// through `Pane` plus a magic attribute would put untrusted content inside the ordinary node tree,
+// where every generic tree walk -- renderers, the a11y audit, the resource-bound counter -- would
+// treat it as trusted layout. The one untrusted surface in the system should be impossible to
+// reach by accident, and a separate type is what makes that true.
+//
+// ── ⛔ THE COMBINATION THIS MODULE REFUSES ───────────────────────────────────────────────────
+// `sandbox="allow-scripts allow-same-origin"` DEFEATS THE SANDBOX ENTIRELY. With both, the framed
+// document runs script AND is same-origin with its parent, so it can reach its own frame element
+// and simply delete the `sandbox` attribute, then reload itself unsandboxed. It is the best-known
+// footgun in the whole feature, and it looks like the two most reasonable capabilities to grant.
+// `prism_embed_sandbox_attr` therefore returns an ERROR for that pair -- it is not a warning and
+// not a comment, because a sandbox that can remove itself is not a sandbox and shipping one is
+// strictly worse than having no embed feature at all.
+//
+// PUBLIC API
+//   prism_embed_grant(reason)                  -> Result<PrismEmbedGrant>
+//   prism_embed_sealed()                       -> PrismEmbedCaps      nothing allowed
+//   prism_embed_allow_scripts / _forms / _popups / _same_origin / _top_nav (caps) -> PrismEmbedCaps
+//   prism_embed_sandbox_attr(caps)             -> Result<string>      the sandbox attribute value
+//   prism_embed_native(grant, url, title, caps) -> Result<PrismEmbed>
+//   prism_embed_url / _title / _sandbox / _caps (e)  accessors
+
+// ── The capability grant ──────────────────────────────────────────────────────────────────────
+// A value that must be constructed with a stated REASON. The reason is not decoration: §17 makes
+// the grant explicit precisely so that hosting untrusted content is a decision someone wrote down,
+// and an empty reason is refused so the type cannot be satisfied with a placeholder.
+type PrismEmbedGrant
+    peg_reason: string
+
+fn prism_embed_grant(reason: string) -> Result<PrismEmbedGrant>
+    if reason == ""
+        return err("prism_embed: a grant needs a stated reason -- hosting untrusted content is a decision that must be written down (PRISM_SPEC.md §17)")
+    ok(PrismEmbedGrant(reason))
+
+fn prism_embed_grant_reason(g: PrismEmbedGrant) -> string
+    g.peg_reason
+
+// ── Capabilities ──────────────────────────────────────────────────────────────────────────────
+// Every field defaults to FALSE and is opted into one call at a time. A bare `<iframe>` with no
+// sandbox attribute has FULL privileges, so "sealed" is the only safe starting point -- an
+// all-permissive default with an opt-out would mean forgetting to opt out ships an unsandboxed
+// frame.
+type PrismEmbedCaps
+    pec_scripts: int        // 0/1, never a bool -- see the note in widget/prism_notice
+    pec_forms: int
+    pec_popups: int
+    pec_same_origin: int
+    pec_top_nav: int
+
+fn prism_embed_sealed() -> PrismEmbedCaps
+    PrismEmbedCaps(0, 0, 0, 0, 0)
+
+fn prism_embed_allow_scripts(c: PrismEmbedCaps) -> PrismEmbedCaps
+    PrismEmbedCaps(1, c.pec_forms, c.pec_popups, c.pec_same_origin, c.pec_top_nav)
+
+fn prism_embed_allow_forms(c: PrismEmbedCaps) -> PrismEmbedCaps
+    PrismEmbedCaps(c.pec_scripts, 1, c.pec_popups, c.pec_same_origin, c.pec_top_nav)
+
+fn prism_embed_allow_popups(c: PrismEmbedCaps) -> PrismEmbedCaps
+    PrismEmbedCaps(c.pec_scripts, c.pec_forms, 1, c.pec_same_origin, c.pec_top_nav)
+
+// ⛔ Granting this alongside scripts is REFUSED at attribute-build time. See the header.
+fn prism_embed_allow_same_origin(c: PrismEmbedCaps) -> PrismEmbedCaps
+    PrismEmbedCaps(c.pec_scripts, c.pec_forms, c.pec_popups, 1, c.pec_top_nav)
+
+// ⛔ Lets the framed document navigate the WHOLE PAGE away -- the classic phishing move, since the
+// user sees the original URL right up until it changes. Opt-in only, and never for content you did
+// not author.
+fn prism_embed_allow_top_nav(c: PrismEmbedCaps) -> PrismEmbedCaps
+    PrismEmbedCaps(c.pec_scripts, c.pec_forms, c.pec_popups, c.pec_same_origin, 1)
+
+// The `sandbox` attribute value. An EMPTY string is the maximally-restrictive sandbox and is a
+// valid, meaningful attribute value -- it is NOT "no sandbox", which is the attribute being absent.
+// A backend must therefore always set the attribute, even when this returns "".
+fn prism_embed_sandbox_attr(c: PrismEmbedCaps) -> Result<string>
+    if c.pec_scripts == 1 and c.pec_same_origin == 1
+        return err("prism_embed: refusing allow-scripts together with allow-same-origin -- the framed document could reach its own frame element, delete the sandbox attribute and reload itself unsandboxed, so the pair defeats the sandbox entirely (PRISM_SPEC.md §17)")
+    let parts = []
+    if c.pec_scripts == 1
+        push(parts, "allow-scripts")
+    if c.pec_forms == 1
+        push(parts, "allow-forms")
+    if c.pec_popups == 1
+        push(parts, "allow-popups")
+    if c.pec_same_origin == 1
+        push(parts, "allow-same-origin")
+    if c.pec_top_nav == 1
+        push(parts, "allow-top-navigation")
+    ok(join(parts, " "))
+
+// ── The embed ─────────────────────────────────────────────────────────────────────────────────
+type PrismEmbed
+    pem_url: string
+    pem_title: string
+    pem_sandbox: string     // the resolved attribute value; "" means fully sealed
+    pem_caps: PrismEmbedCaps
+    pem_referrer: string    // referrerpolicy; always no-referrer -- see below
+    pem_permissions: string // Permissions-Policy `allow`; always the deny-all set
+
+// Only `https:` is accepted. `http:` would let a network attacker rewrite the framed document;
+// `javascript:` and `data:` inherit the embedder's context in some engines, which is exactly the
+// isolation §17 requires -- so they are refused rather than sandboxed-and-hoped-for. A relative
+// path is accepted: it is same-origin content the app itself serves.
+fn _embed_url_ok(url: string) -> bool
+    if starts_with(url, "https://")
+        return true
+    if starts_with(url, "/")
+        return true
+    false
+
+fn prism_embed_native(grant: PrismEmbedGrant, url: string, title: string, caps: PrismEmbedCaps) -> Result<PrismEmbed>
+    if prism_embed_grant_reason(grant) == ""
+        return err("prism_embed: invalid grant")
+    if not _embed_url_ok(url)
+        return err("prism_embed: refusing url '" + url + "' -- only https: or a same-origin absolute path may be embedded (http: is rewritable in transit; javascript: and data: can inherit the embedder's context, which breaks §17 isolation)")
+    // A title is REQUIRED, not optional. An <iframe> with no accessible name is announced as
+    // "frame" and nothing else, so a screen-reader user cannot tell what they have landed in --
+    // and this is the one region whose content PRISM cannot describe for them.
+    if title == ""
+        return err("prism_embed: a title is required -- an iframe with no accessible name is announced only as 'frame', and an embed is the one region Prism cannot describe on the author's behalf")
+    let sb = prism_embed_sandbox_attr(caps)
+    if is_err(sb)
+        return err(unwrap_err(sb))
+    // no-referrer unconditionally: the parent URL is the app's own, and handing it to foreign
+      // content leaks structure (and often identifiers) for no benefit the embed needs.
+    // The permissions list denies the high-risk device capabilities outright; an embed that
+    // genuinely needs a camera is a decision for a future explicit capability, not a default.
+    ok(PrismEmbed(url, title, unwrap(sb), caps, "no-referrer", "camera 'none'; microphone 'none'; geolocation 'none'; payment 'none'"))
+
+fn prism_embed_url(e: PrismEmbed) -> string
+    e.pem_url
+
+fn prism_embed_title(e: PrismEmbed) -> string
+    e.pem_title
+
+fn prism_embed_sandbox(e: PrismEmbed) -> string
+    e.pem_sandbox
+
+fn prism_embed_caps(e: PrismEmbed) -> PrismEmbedCaps
+    e.pem_caps
+
+fn prism_embed_referrer(e: PrismEmbed) -> string
+    e.pem_referrer
+
+fn prism_embed_permissions(e: PrismEmbed) -> string
+    e.pem_permissions
+
+// ── Visual attribution (§17's fourth property) ────────────────────────────────────────────────
+// The class a backend must put on the embedded region so it is visually distinguishable from the
+// app's own surface. This is not cosmetic: §17 requires embedded regions be marked so OVERLAY
+// ATTACKS are detectable -- untrusted content drawn to look like the host app's own UI. A named
+// constant rather than a literal at each backend keeps the three backends from marking it three
+// different ways, which would make the mark useless for both styling and auditing.
+fn prism_embed_region_class() -> string
+    "prism-embed prism-embed-untrusted"
+
+// The attribute a backend sets so an audit can FIND every embedded region in a live document
+// without knowing the app's structure.
+fn prism_embed_region_marker() -> string
+    "data-prism-embed"

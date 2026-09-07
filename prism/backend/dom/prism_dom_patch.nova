@@ -1,0 +1,252 @@
+// prism_dom_patch (backend/dom) -- the INCREMENTAL UPDATE path.
+//
+// ── WHY THIS EXISTS, AND WHY IT IS THE POINT OF M3.4 ─────────────────────────────────────────
+// `prism_dom_emit` can already build a whole tree, so a naive reactive loop could just rebuild
+// and re-mount on every state change. That is wrong for two independent reasons:
+//   1. COST. Rebuilding is O(tree). M3.4 measured the unit that matters -- "invalidated work" --
+//      and found a one-row edit in a comment list costs 11015 units rebuilt versus 1 unit patched.
+//   2. STATE. A DOM node carries state the node tree does not describe: keyboard focus, text
+//      selection, scroll offset, an <input>'s uncommitted value, a <dialog>'s open-ness, a running
+//      CSS transition. Replacing an element destroys all of it. A form that loses focus mid-keypress
+//      is not a performance problem, it is a broken interface.
+// So the update path must touch only what changed. That is what makes PRISM's compile-time
+// read-sets pay off: the read-set says WHICH faces to re-run, and this module makes re-running one
+// cost proportional to what actually differs.
+//
+// ── THE TRACKED TREE ─────────────────────────────────────────────────────────────────────────
+// Patching needs a DOM handle per node, which `prism_dom_emit` does not return (it returns one
+// handle for a whole subtree). `PrismMounted` is that missing map: the node a subtree was built
+// from, its handle, and the same for each child. Diffing walks old-mounted against new-node in
+// lockstep.
+//
+// ── SIMPLE CONTAINERS ARE DESCENDED INTO; COMPOSITES ARE OPAQUE ──────────────────────────────
+// A node is descended into only when its children are its direct DOM children in order --
+// `prism_dom_is_container` (defined in prism_dom_emit, so the mapping is shared, not copied).
+// `grid` builds tr/td, `tabs` builds a tablist plus panels, `hint` appends a tip sibling after its
+// children, `pick` builds <option>s: for those the child list is NOT a straight ordered mapping, so
+// this module does not pretend to reconcile them -- it replaces the whole node when anything in it
+// differs. That is CORRECT and bounded by the composite's own size, and it is honest about the
+// limit: reconciling grid rows is the next optimisation, and it is the one M3.4's keyed sub-faces
+// (§4b) will need, since a table row edit is exactly the O(N)-vs-O(1) case.
+//
+// PUBLIC API
+//   prism_dom_mount_tracked(node, root_id) -> Result<PrismMounted>   first render, records handles
+//   prism_dom_patch(old, new_node)          -> Result<PrismMounted>   apply the difference
+
+import prism_node
+import prism_dom_emit
+
+// ── Additional host operations (the update verbs) ─────────────────────────────────────────────
+// The emit path only ever appends to something it just made, so it needs no removal or ordering
+// verbs. Patching does. Same contract as the emit ops: opaque integer handles, i64 return.
+extern fn prism_dom_remove(parent: int, child: int) -> int
+extern fn prism_dom_insert_before(parent: int, child: int, before: int) -> int
+extern fn prism_dom_replace(parent: int, oldc: int, newc: int) -> int
+extern fn prism_dom_set_text(node: int, txt: string) -> int
+extern fn prism_dom_remove_attr(h: int, k: string) -> int
+extern fn prism_dom_create(tag: string) -> int
+extern fn prism_dom_text(txt: string) -> int
+extern fn prism_dom_attr(h: int, k: string, v: string) -> int
+extern fn prism_dom_append(parent: int, child: int) -> int
+extern fn prism_dom_replace_children(root_id: string, child: int) -> int
+
+// The node a DOM subtree was built from, paired with the handles that realise it.
+type PrismMounted
+    pm_node: PrismNode
+    pm_handle: int        // the element (or fragment-hosted first node) realising pm_node
+    pm_kids: list         // list<PrismMounted>; EMPTY means "opaque -- replace whole on any change"
+    pm_opaque: bool       // true when pm_kids is deliberately not tracked, not merely childless
+
+// ── Attribute diffing ─────────────────────────────────────────────────────────────────────────
+// Values are compared with `==`, which routes structs and collections through the runtime's
+// structural branch. Note the documented duality in prism_node.nova: a bool read inline out of a
+// dict reads back as an int. That is harmless HERE because both sides are read the same way, so a
+// bool that did not change compares equal either way.
+fn _attrs_equal(a: dict, b: dict) -> bool
+    if len(a) != len(b)
+        return false
+    for k in keys(a)
+        if not (k in b)
+            return false
+        if a[k] != b[k]
+            return false
+    true
+
+// Bring `h`'s attributes from `old` to `new`, touching only what differs. Class is NOT managed
+// here: it is derived from the node kind, and a kind change forces a replacement anyway.
+fn _patch_attrs(h: int, old: dict, new: dict)
+    for k in keys(new)
+        let changed = true
+        if k in old
+            if old[k] == new[k]
+                changed = false
+        if changed
+            let v = new[k]
+            if is_string(v)
+                let _ = unsafe prism_dom_attr(h, k, v)
+            else
+                let _ = unsafe prism_dom_attr(h, k, str(v))
+    for k in keys(old)
+        if not (k in new)
+            let _ = unsafe prism_dom_remove_attr(h, k)
+
+// ── Mounting (first render, with handles recorded) ─────────────────────────────────────────────
+
+// Build one node and, when it is a simple container, its children too -- recording a handle for
+// every level so a later patch can replace exactly one child. Anything that is not a simple
+// container is delegated whole to prism_dom_emit and recorded as opaque.
+fn _mount_node(n: PrismNode) -> Result<PrismMounted>
+    let kind = prism_node.prism_node_kind_str(n)
+    if not prism_dom_emit.prism_dom_is_container(kind)
+        let h = prism_dom_emit.prism_dom_emit(n)
+        if is_err(h)
+            return err(unwrap_err(h))
+        return ok(PrismMounted(n, unwrap(h), [], true))
+    let tag = prism_dom_emit.prism_dom_container_tag(kind)
+    let eh = unsafe prism_dom_create(tag)
+    if eh == 0
+        return err("prism_dom_patch: host failed to create container '" + tag + "'")
+    let cls = prism_dom_emit.prism_dom_container_class(kind)
+    if cls != ""
+        let _ = unsafe prism_dom_attr(eh, "class", cls)
+    _patch_attrs(eh, {}, prism_dom_patch_attrs_of(n))
+    match prism_node.prism_node_key(n)
+        Some(k) => let _ = unsafe prism_dom_attr(eh, "data-prism-key", k)
+        None => {}
+    let kids = []
+    for c in prism_node.prism_node_children(n)
+        let m = _mount_node(c)
+        if is_err(m)
+            return err(unwrap_err(m))
+        match unwrap(m)
+            PrismMounted(mn, mh, mk, mo) =>
+                let _ = unsafe prism_dom_append(eh, mh)
+        push(kids, unwrap(m))
+    ok(PrismMounted(n, eh, kids, false))
+
+// A node's own attrs dict. Kept as a named function rather than reaching into `n.attrs` at each
+// site so a future PrismNode field rename lands in one place.
+fn prism_dom_patch_attrs_of(n: PrismNode) -> dict
+    n.attrs
+
+fn prism_dom_mount_tracked(node: PrismNode, root_id: string) -> Result<PrismMounted>
+    let m = _mount_node(node)
+    if is_err(m)
+        return err(unwrap_err(m))
+    match unwrap(m)
+        PrismMounted(mn, mh, mk, mo) =>
+            let rc = unsafe prism_dom_replace_children(root_id, mh)
+            if rc == 0
+                return err("prism_dom_mount_tracked: no mount point '#" + root_id + "'")
+    ok(unwrap(m))
+
+// ── Patching ──────────────────────────────────────────────────────────────────────────────────
+
+// Can `old` be updated in place to become `new`, or must it be replaced outright?
+// Replacement is required when the KIND differs (a different element entirely), when the identity
+// KEY differs (a keyed row genuinely became a different row), or when either side is opaque and
+// anything about it changed.
+fn _same_identity(old: PrismNode, new: PrismNode) -> bool
+    if prism_node.prism_node_kind_str(old) != prism_node.prism_node_kind_str(new)
+        return false
+    match prism_node.prism_node_key(old)
+        Some(ok_) =>
+            match prism_node.prism_node_key(new)
+                Some(nk) => return ok_ == nk
+                None => return false
+        None =>
+            match prism_node.prism_node_key(new)
+                Some(_nk2) => return false
+                None => return true
+
+// Structural equality of two nodes, deep. Used to decide whether an opaque subtree needs
+// replacing at all. Compares kind, key, attrs and every child recursively -- `depth`/`count` are
+// derived, so they are not compared separately.
+fn prism_dom_nodes_equal(a: PrismNode, b: PrismNode) -> bool
+    if not _same_identity(a, b)
+        return false
+    if not _attrs_equal(prism_dom_patch_attrs_of(a), prism_dom_patch_attrs_of(b))
+        return false
+    let ac = prism_node.prism_node_children(a)
+    let bc = prism_node.prism_node_children(b)
+    if len(ac) != len(bc)
+        return false
+    let i = 0
+    while i < len(ac)
+        if not prism_dom_nodes_equal(ac[i], bc[i])
+            return false
+        i = i + 1
+    true
+
+// Replace the DOM realising `old` with a freshly built `new`, in `parent`.
+fn _replace_with(parent: int, old: PrismMounted, new: PrismNode) -> Result<PrismMounted>
+    let fresh = _mount_node(new)
+    if is_err(fresh)
+        return err(unwrap_err(fresh))
+    match unwrap(fresh)
+        PrismMounted(fn_, fh, fk, fo) =>
+            match old
+                PrismMounted(on_, oh, ok2, oo) =>
+                    let rc = unsafe prism_dom_replace(parent, oh, fh)
+                    if rc == 0
+                        return err("prism_dom_patch: host could not replace a child in place")
+    ok(unwrap(fresh))
+
+// The reconciler. `parent` is the DOM handle owning `old`'s element, needed because replacing a
+// node is an operation on its PARENT.
+fn prism_dom_patch_in(parent: int, old: PrismMounted, new: PrismNode) -> Result<PrismMounted>
+    match old
+        PrismMounted(onode, ohandle, okids, oopaque) =>
+            if not _same_identity(onode, new)
+                return _replace_with(parent, old, new)
+            // Opaque subtree: no per-child handles, so any difference at all means rebuild.
+            if oopaque
+                if prism_dom_nodes_equal(onode, new)
+                    return ok(old)
+                return _replace_with(parent, old, new)
+            // Simple container: patch its own attributes, then reconcile children.
+            _patch_attrs(ohandle, prism_dom_patch_attrs_of(onode), prism_dom_patch_attrs_of(new))
+            let newkids = prism_node.prism_node_children(new)
+            let outkids = []
+            let i = 0
+            while i < len(newkids)
+                if i < len(okids)
+                    let r = prism_dom_patch_in(ohandle, okids[i], newkids[i])
+                    if is_err(r)
+                        return err(unwrap_err(r))
+                    push(outkids, unwrap(r))
+                else
+                    // The new tree is longer: build and append the extra child.
+                    let m = _mount_node(newkids[i])
+                    if is_err(m)
+                        return err(unwrap_err(m))
+                    match unwrap(m)
+                        PrismMounted(an, ah, ak, ao) =>
+                            let _ = unsafe prism_dom_append(ohandle, ah)
+                    push(outkids, unwrap(m))
+                i = i + 1
+            // The new tree is shorter: detach the leftovers.
+            let j = len(newkids)
+            while j < len(okids)
+                match okids[j]
+                    PrismMounted(dn, dh, dk, dopq) =>
+                        let _ = unsafe prism_dom_remove(ohandle, dh)
+                j = j + 1
+            ok(PrismMounted(new, ohandle, outkids, false))
+
+// Patch a tree mounted at `#root_id`. The root has no tracked DOM parent, so a root-level identity
+// change is applied with replace_children rather than replace.
+fn prism_dom_patch(old: PrismMounted, new_node: PrismNode, root_id: string) -> Result<PrismMounted>
+    match old
+        PrismMounted(onode, ohandle, okids, oopaque) =>
+            if not _same_identity(onode, new_node)
+                let fresh = _mount_node(new_node)
+                if is_err(fresh)
+                    return err(unwrap_err(fresh))
+                match unwrap(fresh)
+                    PrismMounted(fn2, fh2, fk2, fo2) =>
+                        let rc = unsafe prism_dom_replace_children(root_id, fh2)
+                        if rc == 0
+                            return err("prism_dom_patch: no mount point '#" + root_id + "'")
+                return ok(unwrap(fresh))
+            prism_dom_patch_in(ohandle, old, new_node)

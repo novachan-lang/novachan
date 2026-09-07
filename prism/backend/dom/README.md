@@ -11,11 +11,11 @@ re-derived. If you change one, change the other.
 
 | Module | Status | Purpose |
 |---|---|---|
-| `prism_dom_emit.nova` | ✅ **all 22 primitives** | Vocabulary → real DOM elements (never a `div role="button"` shim — a real `<button>`) |
-| `prism_dom_host.js` | ✅ | Thin host shim — the ONLY JS in the whole project. Six ops. |
-| `prism_dom_patch.nova` | ⬜ | The incremental update path (consumes M3.4's read-sets) |
-| `prism_dom_a11y.nova` | ⬜ | Derived semantics — role/label/state from the widget type, not developer annotation |
-| `prism_dom_csp.nova` | ⬜ | CSP / security headers, no inline script (feature #113) |
+| `prism_dom_emit.nova` | ✅ **all 22 primitives** | Vocabulary → real DOM elements (never a `div role="button"` shim — a real `<button>`), plus `prism_dom_mount_embed` for §17's escape hatch |
+| `prism_dom_host.js` | ✅ | Thin host shim — the ONLY JS in the whole project. **14 ops.** |
+| `prism_dom_patch.nova` | ✅ | The incremental update path — tracked tree + keyed reconciliation |
+| `prism_dom_a11y.nova` | ✅ | `aria-describedby` wiring, modal focus management, live-region announcement |
+| ~~`prism_dom_csp.nova`~~ | ✅ **not needed** | `forge/forge_csp.nova` already existed; the real gap was that `csp_strict()` omitted `'wasm-unsafe-eval'`, so a browser refused to instantiate the module at all. Fixed there as `csp_strict_wasm()` rather than duplicated here. |
 
 ## Two properties worth knowing
 
@@ -35,16 +35,36 @@ instantiating and throws a named error listing anything unexpected.
 
 ## Verifying it
 
-`nova-compiler/test_programs/_prism_dom_run.js` implements just enough of the DOM for the six ops,
+`nova-compiler/test_programs/_prism_dom_run.js` implements just enough of the DOM for all fourteen ops,
 records what the module builds, and serialises the result — so the backend is testable as an ordinary
 CI gate with no browser and no jsdom.
 
-## ⛔ Known blocker (workaround in place)
+## ✅ The blocker that made this possible
 
-Under wasm, a struct that has passed through a `Result` comes back with its type-hash slot lost:
-`type_name()` degrades to the generic `"struct"` while the object itself is intact (fields read
-perfectly). Every PRISM constructor returns `Result<PrismNode>`, so `prism_node_new`'s child
-validation rejected every child and no node with children could be built in a browser.
-`prism_node.nova` currently accepts `"struct"` alongside `"PrismNode"` as a deliberate, documented
-trade — **revert that once the runtime bug is fixed.** Native is unaffected, and the emitted IR is
-identical between targets apart from stack-guard calls, so only execution reveals it.
+The DOM backend was initially dead in the browser: `type_name()` returned the generic `"struct"`
+for anything the compiler could not fold statically, so `prism_node_new` rejected every child and
+no node WITH children could be constructed. Root cause was not a value bug — dumping raw object
+headers out of wasm memory showed a "broken" and a "good" struct byte-identical. **Under wasm no
+program init ran at all:** the whole prologue lived in `@main`, and the wasm link (`--no-entry`,
+exporting only `nova_user_main`) never calls it, so the struct-name registry was empty. Fixed in
+the compiler (`ad980f52`) by factoring the prologue into `@nova_prog_init()` and having
+`nova_user_main` self-initialise. `prism_node_new` is strict again on every target.
+
+## Building a servable app
+
+`nova-compiler/test_programs/_prism_build_web.ps1 <app.nova> [handler,names]` emits
+`web_<app>/` with the wasm, the host, an EXTERNAL `boot.js`, and an `index.html` carrying its own
+strict CSP. The bootstrap is external on purpose: an inline `<script>` would need
+`'unsafe-inline'`, and the page enforcing its own policy means a future edit that inlines anything
+breaks visibly instead of quietly weakening the CSP.
+
+⛔ **An event handler MUST carry `@export`.** Ordinary NOVA functions are emitted `internal` so
+LLVM can inline them (worth 1.69x→1.00x elsewhere), and an internal symbol cannot be exported at
+all — so `prism_dom_on(h, "click", "my_handler")` finds nothing and fails silently at dispatch.
+Every handler name must also be passed to the build script so wasm-ld exports it.
+
+⛔ **Module-level state does not survive under wasm.** A module singleton is baked in `@nova_main`,
+reached via `main_dispatch` from `@main`, which the wasm entry never calls. Use the host's
+persistent cell (`extern fn nova_state_get() / nova_state_set(v)`). Separately, assigning to a
+*scalar* module `let` silently does nothing on every target — it is an inlined constant, and the
+missing compile error is the defect.

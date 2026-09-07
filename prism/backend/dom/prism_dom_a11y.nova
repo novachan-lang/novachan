@@ -1,0 +1,164 @@
+// prism_dom_a11y (backend/dom) -- the accessibility work that only the LIVE DOM can do.
+//
+// ── WHAT THIS MODULE IS *NOT* ────────────────────────────────────────────────────────────────
+// It is NOT "derive role/label/state from the widget type". That is already done, in two places
+// that both predate this module:
+//   * `prism_node_role` (core/prism_node.nova) maps every kind to its ARIA role;
+//   * `prism_dom_emit` already applies the derived per-kind semantics inline -- `aria-hidden` on
+//     gap and glyph, `aria-label` on entry/flag/range, `role` on grid/tabs/tooltip,
+//     `aria-selected` on tabs, `aria-modal` on an exclusive sheet.
+// And crucially, emit renders REAL ELEMENTS -- a `<button>`, not a `<div role="button">`. A real
+// element carries its role implicitly, so re-applying `role="button"` to a `<button>` would be
+// redundant at best and is explicitly discouraged (ARIA's own first rule: do not use ARIA where a
+// native element already says it). So this module deliberately does NOT touch roles.
+//
+// ── WHAT IS ACTUALLY MISSING, AND ONLY POSSIBLE HERE ─────────────────────────────────────────
+// Three things need a live document and therefore cannot be done by the string renderer:
+//
+//  1. `aria-describedby` WIRING for `hint`. prism_render_html's own comment says the tooltip text
+//     "is a sibling of the anchor, wired by aria-describedby at the runtime layer" -- i.e. left
+//     undone. It cannot be done in a string renderer, because relating two elements needs a unique
+//     ID, and inventing IDs in server-rendered markup risks colliding with the host page's.
+//     Without the wiring a screen reader reads the anchor and never announces the hint at all.
+//
+//  2. FOCUS MANAGEMENT for `sheet`. `prism_a11y_rule_modal_not_focusable` already LINTS for this,
+//     but nothing performs it. Opening a modal without moving focus into it leaves a keyboard or
+//     screen-reader user stranded outside a dialog they cannot reach; closing it without restoring
+//     focus dumps them at the top of the document.
+//
+//  3. LIVE-REGION ANNOUNCEMENT. A notice that appears after load is invisible to a screen reader
+//     unless it lands in a region marked `aria-live`. widget/prism_notice builds the queue and the
+//     policy; only the DOM layer can host the region.
+//
+// ── IDs ARE DERIVED FROM HANDLES, NOT FROM A COUNTER ─────────────────────────────────────────
+// Relating elements needs stable unique IDs. Rather than keep a module-level counter (mutable
+// module state, and this project has had real defects from module-level `let`), every ID is
+// derived from the host's DOM handle, which is an index into the host's node table and therefore
+// already unique per node for the life of the page. The `prism-` prefix keeps them out of the
+// host page's namespace.
+//
+// PUBLIC API
+//   prism_dom_a11y_wire_hint(anchor, tip)          -> Result<string>  aria-describedby, returns id
+//   prism_dom_a11y_focus(h)                        -> Result<int>
+//   prism_dom_a11y_enter_modal(sheet)              -> Result<int>   focus in, returns prior focus
+//   prism_dom_a11y_exit_modal(prior)               -> Result<int>   restore focus
+//   prism_dom_a11y_live_region(assertive)          -> Result<int>   create/attach the region
+//   prism_dom_a11y_announce(region, text)          -> Result<int>
+
+import prism_node
+
+// ── Host operations ───────────────────────────────────────────────────────────────────────────
+extern fn prism_dom_create(tag: string) -> int
+extern fn prism_dom_text(txt: string) -> int
+extern fn prism_dom_attr(h: int, k: string, v: string) -> int
+extern fn prism_dom_append(parent: int, child: int) -> int
+extern fn prism_dom_set_text(node: int, txt: string) -> int
+// New here: focus is a document-level action, and reading the focused element is what makes
+// restoring it possible.
+extern fn prism_dom_focus(h: int) -> int
+extern fn prism_dom_active_element() -> int
+extern fn prism_dom_body() -> int
+
+// A stable, page-unique id for a handle. Handles are indices into the host's node table, so two
+// live nodes never share one.
+fn prism_dom_a11y_id_for(prefix: string, h: int) -> string
+    "prism-" + prefix + "-" + str(h)
+
+// ── 1. hint wiring ────────────────────────────────────────────────────────────────────────────
+// Give the tip an id and point the anchor at it. Returns the id so a caller can assert on it.
+fn prism_dom_a11y_wire_hint(anchor: int, tip: int) -> Result<string>
+    if anchor == 0 or tip == 0
+        return err("prism_dom_a11y_wire_hint: anchor and tip must both be live handles")
+    let id = prism_dom_a11y_id_for("hint", tip)
+    let a = unsafe prism_dom_attr(tip, "id", id)
+    if a == 0
+        return err("prism_dom_a11y_wire_hint: could not set id on the tip element")
+    let b = unsafe prism_dom_attr(anchor, "aria-describedby", id)
+    if b == 0
+        return err("prism_dom_a11y_wire_hint: could not set aria-describedby on the anchor")
+    ok(id)
+
+// ── 2. focus management ───────────────────────────────────────────────────────────────────────
+
+fn prism_dom_a11y_focus(h: int) -> Result<int>
+    if h == 0
+        return err("prism_dom_a11y_focus: not a live handle")
+    let r = unsafe prism_dom_focus(h)
+    if r == 0
+        return err("prism_dom_a11y_focus: host could not focus that node (is it in the document?)")
+    ok(h)
+
+// Move focus into a modal and hand back the element that HAD focus, so the caller can restore it.
+// `tabindex="-1"` is set first: a <dialog> is not focusable by default, so focus() on it would be
+// a silent no-op -- the exact failure `prism_a11y_rule_modal_not_focusable` lints for. -1 makes it
+// programmatically focusable WITHOUT adding it to the tab order, which is what a container wants.
+fn prism_dom_a11y_enter_modal(sheet: int) -> Result<int>
+    if sheet == 0
+        return err("prism_dom_a11y_enter_modal: not a live handle")
+    let prior = unsafe prism_dom_active_element()
+    let t = unsafe prism_dom_attr(sheet, "tabindex", "-1")
+    if t == 0
+        return err("prism_dom_a11y_enter_modal: could not make the sheet focusable")
+    let f = prism_dom_a11y_focus(sheet)
+    if is_err(f)
+        return err(unwrap_err(f))
+    ok(prior)
+
+// Restore focus to whatever held it before the modal opened. A prior of 0 means nothing was
+// focused (focus was on the document body), which is not an error -- there is simply nothing to
+// restore, and forcing focus somewhere would be worse than leaving it.
+fn prism_dom_a11y_exit_modal(prior: int) -> Result<int>
+    if prior == 0
+        return ok(0)
+    prism_dom_a11y_focus(prior)
+
+// ── 3. live region ────────────────────────────────────────────────────────────────────────────
+
+// Create the announcement region and attach it to the document body. It is visually irrelevant
+// (no content of its own) but must NOT be display:none or aria-hidden, or assistive technology
+// ignores it -- a hidden live region is the classic way to make announcements silently vanish.
+//
+// `assertive` interrupts whatever the user is hearing; `polite` waits for a pause. Errors warrant
+// assertive, everything else does not -- the same distinction widget/prism_notice already makes
+// when it refuses to auto-dismiss an error.
+fn prism_dom_a11y_live_region(assertive: bool) -> Result<int>
+    let body = unsafe prism_dom_body()
+    if body == 0
+        return err("prism_dom_a11y_live_region: host has no document body")
+    let h = unsafe prism_dom_create("div")
+    if h == 0
+        return err("prism_dom_a11y_live_region: could not create the region element")
+    _ = unsafe prism_dom_attr(h, "class", "prism-live")
+    _ = unsafe prism_dom_attr(h, "role", "status")
+    if assertive
+        _ = unsafe prism_dom_attr(h, "aria-live", "assertive")
+    else
+        _ = unsafe prism_dom_attr(h, "aria-live", "polite")
+    // Announce additions only. "all" would re-read the whole region on every change, so a queue of
+    // five notices would read all five again each time one arrived.
+    _ = unsafe prism_dom_attr(h, "aria-atomic", "false")
+    _ = unsafe prism_dom_attr(h, "aria-relevant", "additions text")
+    let a = unsafe prism_dom_append(body, h)
+    if a == 0
+        return err("prism_dom_a11y_live_region: could not attach the region to the body")
+    ok(h)
+
+// Announce `text` by appending a fresh child. Appending rather than rewriting the region is
+// deliberate: assistive technology announces a MUTATION, so replacing identical text with itself
+// announces nothing, and two identical consecutive notices would be silently dropped.
+fn prism_dom_a11y_announce(region: int, text: string) -> Result<int>
+    if region == 0
+        return err("prism_dom_a11y_announce: not a live region handle")
+    if text == ""
+        return err("prism_dom_a11y_announce: refusing to announce empty text")
+    let line = unsafe prism_dom_create("div")
+    if line == 0
+        return err("prism_dom_a11y_announce: could not create the announcement line")
+    let t = unsafe prism_dom_text(text)
+    if t == 0
+        return err("prism_dom_a11y_announce: could not create the announcement text node")
+    _ = unsafe prism_dom_append(line, t)
+    let a = unsafe prism_dom_append(region, line)
+    if a == 0
+        return err("prism_dom_a11y_announce: could not append to the region")
+    ok(line)

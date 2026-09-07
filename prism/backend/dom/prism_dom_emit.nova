@@ -101,6 +101,45 @@ fn _emit_children(parent: int, n: PrismNode) -> Result<int>
         _add(parent, unwrap(r))
     ok(parent)
 
+// ── Shared with the update path ────────────────────────────────────────────────────────────────
+// prism_dom_patch needs to build a container element ITSELF (so it holds a handle per child and
+// can replace just one of them), while everything else it creates it delegates wholesale to
+// prism_dom_emit. These two functions exist so that the container mapping lives in ONE place --
+// duplicating even `stack -> div.prism-stack` across the emit and patch paths is how the two
+// silently drift apart, and a drift here is a hydration mismatch.
+//
+// A "simple container" is one whose children are its DIRECT DOM children in order, with nothing
+// interleaved. The composites -- grid (tr/td), tabs (tablist + panels), hint (children + a tip
+// sibling), pick (option elements) -- are deliberately NOT in this set: their children are not a
+// straight ordered mapping, so the update path treats them as opaque and replaces them wholesale.
+// Returns "" for any kind that is not a simple container.
+fn prism_dom_container_tag(kind: string) -> string
+    match kind
+        "stack" => "div"
+        "band" => "div"
+        "layer" => "div"
+        "mesh" => "div"
+        "flow" => "div"
+        "pane" => "div"
+        "each" => "#fragment"
+        "sheet" => "dialog"
+        _ => ""
+
+fn prism_dom_container_class(kind: string) -> string
+    match kind
+        "stack" => "prism-stack"
+        "band" => "prism-band"
+        "layer" => "prism-layer"
+        "mesh" => "prism-mesh"
+        "flow" => "prism-flow"
+        "pane" => "prism-pane"
+        "each" => ""
+        "sheet" => "prism-sheet"
+        _ => ""
+
+fn prism_dom_is_container(kind: string) -> bool
+    prism_dom_container_tag(kind) != ""
+
 // ── The renderer ──────────────────────────────────────────────────────────────────────────────
 // String dispatch with a LOUD default, mirroring prism_render_html: a 23rd primitive added to
 // PrismNodeKind without a case here fails with a named error instead of rendering nothing.
@@ -447,6 +486,36 @@ fn _emit_tabs(n: PrismNode) -> Result<int>
         _add(ph, unwrap(body))
         _add(h, ph)
         i += 1
+    ok(h)
+
+// ── The escape hatch (PRISM_SPEC.md §17) ──────────────────────────────────────────────────────
+// Realise a `PrismEmbed` as a sandboxed <iframe>. Deliberately takes PLAIN STRINGS rather than the
+// `PrismEmbed` type: `prism_embed` already resolved and validated every one of these (it refuses
+// allow-scripts+allow-same-origin, refuses a non-https/non-same-origin url, and requires a title),
+// so passing strings keeps the DOM backend from importing the embed type and re-deciding policy
+// that has already been decided. The backend's job here is only to install it.
+//
+// ⛔ `sandbox` IS ALWAYS SET, including when `sandbox_attr` is the empty string. An empty
+// `sandbox=""` is the MAXIMALLY RESTRICTIVE sandbox; the attribute being ABSENT means no sandbox at
+// all and full privileges. Those two look almost identical in code and are opposites in effect, so
+// this never conditionalises the call.
+fn prism_dom_mount_embed(url: string, title: string, sandbox_attr: string, referrer: string, permissions: string, region_class: string, region_marker: string) -> Result<int>
+    if title == ""
+        return err("prism_dom_mount_embed: refusing an embed with no title (see prism_embed's own check)")
+    let e = _el("iframe")
+    if is_err(e)
+        return err(unwrap_err(e))
+    let h = unwrap(e)
+    _set(h, "sandbox", sandbox_attr)          // ALWAYS, even when ""
+    _set(h, "src", url)
+    _set(h, "title", title)
+    _set(h, "referrerpolicy", referrer)
+    _set(h, "allow", permissions)
+    _set(h, "loading", "lazy")
+    // §17's fourth property: mark the region so an overlay attack on it is detectable, and so an
+    // audit can find every embedded region in a live document without knowing the app's structure.
+    _set(h, "class", region_class)
+    _set(h, region_marker, "1")
     ok(h)
 
 // ── Mount ─────────────────────────────────────────────────────────────────────────────────────

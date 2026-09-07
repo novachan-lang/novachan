@@ -1,38 +1,29 @@
 // prism_dom_host -- the thin host shim for PRISM's DOM backend.
 //
-// This is THE ONLY JAVASCRIPT IN THE PROJECT (prism/backend/dom/README.md), so it is deliberately
-// small enough to audit in one sitting. It implements exactly six operations. All UI logic --
-// which element a primitive maps to, which attributes it carries, how children nest -- lives in
-// prism_dom_emit.nova. Nothing here decides anything about the interface; it only executes.
+// This is THE ONLY JAVASCRIPT IN THE PROJECT (prism/backend/dom/README.md), so it stays small
+// enough to audit in one sitting. It implements fourteen operations and decides NOTHING: which
+// element a primitive maps to, which attributes it carries, how children nest, what a sandbox
+// permits -- all of that lives in NOVA (prism_dom_emit, prism_dom_patch, prism_dom_a11y,
+// prism_embed). This file only executes.
 //
 // ── ⛔ THIS HOST REFUSES TO FABRICATE IMPORTS ─────────────────────────────────────────────────
 // The earlier browser runtime wrapped its import table in
 //     new Proxy(dom, { get: (t,k) => k in t ? t[k] : (() => 0n) })
 // so ANY function the wasm module imported but the host did not model silently became "return 0".
-// That is the single most expensive failure mode on this project: a missing nova_rt_* becomes an
+// That is the most expensive failure mode on this project: a missing nova_rt_* becomes an
 // `--allow-undefined` import, the stub answers 0, and the program computes a WRONG ANSWER with no
-// link error, no trap and no failing test. It cost real debugging time when `i % 2` evaluated to 0
-// on wasm and Collatz silently halved its step count.
-// So: this host declares its surface, checks the module's imports against it BEFORE instantiating,
-// and throws a named error listing anything unexpected. A missing runtime function fails loudly at
-// startup instead of corrupting output at runtime.
+// link error, no trap and no failing test. It once made `i % 2` evaluate to 0 and halved a Collatz
+// step count. So this host declares its surface, checks the module's imports against it BEFORE
+// instantiating, and throws a named error listing anything unexpected.
 //
 // ── MARSHALLING (the sound subset) ────────────────────────────────────────────────────────────
 // Strings cross IN as pointers into wasm linear memory: a NOVA fat string handle IS a
-// NUL-terminated char* to its own bytes, so no copy or wrapper is involved. DOM nodes cross OUT as
-// opaque integer handles into the table below (0 = null). No heterogeneous value ever crosses.
-
-const OPS = [
-  "prism_dom_create",
-  "prism_dom_text",
-  "prism_dom_attr",
-  "prism_dom_append",
-  "prism_dom_replace_children",
-  "prism_dom_on",
-];
+// NUL-terminated char* to its own bytes (nova_runtime.c's nova_rt_cstr_of is the identity function
+// and says so), so no copy or wrapper is involved. DOM nodes cross OUT as opaque integer handles
+// into the table below; 0 is null and is never allocated. No heterogeneous value ever crosses.
 
 export async function mountPrism(wasmUrl, { onError } = {}) {
-  const nodes = [null];          // handle = index into this table; 0 is null and never allocated
+  const nodes = [null];          // handle = index into this table
   let inst = null;
   let memU8 = null;
 
@@ -53,8 +44,10 @@ export async function mountPrism(wasmUrl, { onError } = {}) {
 
   const keep = (node) => { nodes.push(node); return BigInt(nodes.length - 1); };
   const get = (h) => { const i = Number(h); return i > 0 && i < nodes.length ? nodes[i] : null; };
+  const el = (h) => { const n = get(h); return n && n.nodeType === 1 ? n : null; };
 
   const env = {
+    // ── create / content ──────────────────────────────────────────────────────────────────────
     // "#fragment" is a sentinel, not a tag: prism_dom_emit's `each` needs N siblings with NO
     // wrapper element. A real DocumentFragment is the only thing that delivers that -- appending
     // it moves the children in and the fragment itself vanishes.
@@ -67,16 +60,56 @@ export async function mountPrism(wasmUrl, { onError } = {}) {
     // createTextNode cannot produce an element regardless of its input, which is why the NOVA side
     // does no escaping: the injection class is structurally absent rather than defended against.
     prism_dom_text(txtPtr) { return keep(document.createTextNode(readCStr(txtPtr))); },
-    prism_dom_attr(h, kPtr, vPtr) {
+    // Update an existing TEXT node in place -- the minimal edit for a label whose text changed.
+    // Guarded to nodeType 3 on purpose: setting textContent on an ELEMENT would delete its
+    // children, so a stray call must be a no-op rather than a silent subtree wipe.
+    prism_dom_set_text(h, txtPtr) {
       const n = get(h);
-      if (!n || n.nodeType !== 1) return 0n;                  // only elements carry attributes
+      if (!n || n.nodeType !== 3) return 0n;
+      n.textContent = readCStr(txtPtr);
+      return 1n;
+    },
+
+    // ── attributes ────────────────────────────────────────────────────────────────────────────
+    prism_dom_attr(h, kPtr, vPtr) {
+      const n = el(h);
+      if (!n) return 0n;
       n.setAttribute(readCStr(kPtr), readCStr(vPtr));
       return 1n;
     },
+    prism_dom_remove_attr(h, kPtr) {
+      const n = el(h);
+      if (!n) return 0n;
+      n.removeAttribute(readCStr(kPtr));
+      return 1n;
+    },
+
+    // ── structure ─────────────────────────────────────────────────────────────────────────────
     prism_dom_append(ph, ch) {
       const p = get(ph), c = get(ch);
       if (!p || !c) return 0n;
       p.appendChild(c);
+      return 1n;
+    },
+    // before === 0 means "append" -- the standard insertBefore(node, null) behaviour, kept
+    // explicit so a caller need not special-case the end of a list.
+    prism_dom_insert_before(ph, ch, bh) {
+      const p = get(ph), c = get(ch);
+      if (!p || !c) return 0n;
+      const b = Number(bh) === 0 ? null : get(bh);
+      p.insertBefore(c, b);
+      return 1n;
+    },
+    prism_dom_remove(ph, ch) {
+      const p = get(ph), c = get(ch);
+      if (!p || !c || c.parentNode !== p) return 0n;
+      p.removeChild(c);
+      return 1n;
+    },
+    prism_dom_replace(ph, oldh, newh) {
+      const p = get(ph), o = get(oldh), n = get(newh);
+      if (!p || !o || !n || o.parentNode !== p) return 0n;
+      p.replaceChild(n, o);
       return 1n;
     },
     prism_dom_replace_children(idPtr, ch) {
@@ -86,15 +119,37 @@ export async function mountPrism(wasmUrl, { onError } = {}) {
       root.replaceChildren(c);
       return 1n;
     },
-    // An event handler is named by its wasm EXPORT NAME, so no function pointer crosses the
-    // boundary. The export is resolved at DISPATCH time, not now: the module is still being
-    // instantiated when emit runs, and a handler may be exported by a later build.
+
+    // ── focus (prism_dom_a11y) ────────────────────────────────────────────────────────────────
+    prism_dom_focus(h) {
+      const n = el(h);
+      if (!n || typeof n.focus !== "function") return 0n;
+      n.focus();
+      // Report whether focus actually LANDED. focus() on a non-focusable element is a silent
+      // no-op, which is exactly the modal-not-focusable failure prism_dom_a11y guards against --
+      // so the honest answer is what the DOM says afterwards, not that the call was made.
+      return document.activeElement === n ? 1n : 0n;
+    },
+    prism_dom_active_element() {
+      const a = document.activeElement;
+      // body is the resting place for "nothing focused"; report it as 0 so a11y's exit_modal
+      // treats it as "nothing to restore" rather than forcing focus onto the body.
+      if (!a || a === document.body) return 0n;
+      return keep(a);
+    },
+    prism_dom_body() { return document.body ? keep(document.body) : 0n; },
+
+    // ── events ────────────────────────────────────────────────────────────────────────────────
+    // A handler is named by its wasm EXPORT NAME, so no function pointer crosses the boundary.
+    // The export is resolved at DISPATCH time, not now: `inst` is still being assigned while the
+    // module instantiates and emit runs, and the closure below only reads it when the event
+    // actually fires.
     prism_dom_on(h, evtPtr, namePtr) {
       const n = get(h);
       if (!n) return 0n;
       const evt = readCStr(evtPtr), name = readCStr(namePtr);
       n.addEventListener(evt, () => {
-        const fn = inst.exports[name];
+        const fn = inst && inst.exports[name];
         if (typeof fn !== "function") {
           const e = new Error(`prism_dom_host: '${name}' is not an exported wasm function -- ` +
             `the handler named by this node was not exported at link time (add --export=${name})`);
@@ -125,6 +180,8 @@ export async function mountPrism(wasmUrl, { onError } = {}) {
   const instance = await WebAssembly.instantiate(mod, { env });
   inst = instance;
   refresh();
+
+
   instance.exports.nova_user_main();
   return instance;
 }
