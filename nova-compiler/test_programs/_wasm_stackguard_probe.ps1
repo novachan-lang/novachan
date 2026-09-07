@@ -24,7 +24,7 @@ function Build-Wasm($srcNova, $out) {
     (Get-Content "$out.ll") -replace 'thread_local global', 'global' | Set-Content "$out.2.ll"
     $args = "--target=wasm32-wasip1 -O2 -nostdlib -Wl,--no-entry -Wl,--allow-undefined " +
             "-Wl,--export=nova_user_main -Wl,--export=nova_rt_stack_overflowed -Wl,--export=memory " +
-            "-o $out.wasm $out.2.ll nova_runtime_wasm.c"
+            "-o $out.wasm $out.2.ll ../compiler/nova_runtime_wasm.c"
     Invoke-Timed -FilePath "$LLVM\clang.exe" -Arguments $args -TimeoutMs 180000 -WorkingDirectory $PSScriptRoot | Out-Null
     return (Test-Path "$out.wasm")
 }

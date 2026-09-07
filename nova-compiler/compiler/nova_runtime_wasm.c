@@ -438,6 +438,49 @@ int  isalnum(int c){ return isalpha(c) || (c>='0'&&c<='9'); }
 char* strdup(const char* s){ if(!s) return (char*)0; size_t n=strlen(s)+1; char* p=(char*)malloc(n); if(p) memcpy(p,s,n); return p; }
 double lgamma(double x){ (void)x; return 0.0; }   /* stats builtins: unreachable in a value-model program */
 double erf(double x){ (void)x; return 0.0; }
+/* fmod -- C99 exact floating-point remainder. Declared with the rest of libm above, but unlike
+   sqrt/fabs/floor/ceil/trunc (which clang lowers to native wasm instructions) there is NO wasm
+   instruction for fmod, so it stayed an UNRESOLVED IMPORT: `-Wl,--allow-undefined` turned it into
+   a host call that a stubbing harness answers with 0. That is the silent-wrong-answer failure this
+   whole gate exists to catch -- nova_rt_mod's double path reaches it, so `%` was affected.
+   (Found 2026-09-07 the moment the wasm gate was pointed at this canonical runtime instead of the
+   stale compute-only shim in test_programs\.)
+
+   NOT `x - trunc(x/y)*y`: that is inexact once |x|/|y| exceeds 2^53, because the quotient itself
+   cannot be represented. This is binary long division, which is EXACT -- every subtraction below
+   satisfies Sterbenz's lemma (a/2 < t <= a), so it introduces no rounding error at all, and every
+   `t *= 0.5` is a pure exponent decrement. */
+double fmod(double x, double y) {
+    union { double d; uint64_t u; } ux, uy, ur;
+    ux.d = x; uy.d = y;
+    const uint64_t INF = 0x7FF0000000000000ULL;
+    uint64_t ax = ux.u & 0x7FFFFFFFFFFFFFFFULL;   /* |x| as bits */
+    uint64_t ay = uy.u & 0x7FFFFFFFFFFFFFFFULL;   /* |y| as bits */
+
+    /* NaN operand, x infinite, or y zero -> NaN (C99 domain error). Magnitude bits strictly
+       greater than INF is precisely "NaN", so this one test covers both operands. */
+    if (ax > INF || ay > INF || ax == INF || ay == 0) { ur.u = 0x7FF8000000000000ULL; return ur.d; }
+    /* y infinite with x finite, or x zero: result is x itself (and keeps x's sign, incl. -0.0). */
+    if (ay == INF || ax == 0) return x;
+
+    union { uint64_t u; double d; } vx, vy;
+    vx.u = ax; vy.u = ay;
+    double a = vx.d, b = vy.d;                    /* work on magnitudes, reapply sign at the end */
+    if (a < b) return x;
+
+    /* Largest t = b*2^k with t <= a. If t*2 overflows to +inf the comparison is simply false, so
+       no overflow guard is needed. */
+    double t = b;
+    while (t * 2.0 <= a) t *= 2.0;
+    for (;;) {
+        if (a >= t) a -= t;                       /* exact (Sterbenz) */
+        if (t == b) break;
+        t *= 0.5;                                 /* exact: exponent decrement, never below b */
+    }
+    ur.d = a;
+    ur.u |= (ux.u & 0x8000000000000000ULL);       /* C99: result carries the sign of x */
+    return ur.d;
+}
 int    mprotect(void* a,size_t l,int p){ (void)a;(void)l;(void)p; return -1; }   /* no guard pages in wasm */
 char*  realpath(const char* p,char* out){ (void)p;(void)out; return (char*)0; }
 int    chmod(const char* p,mode_t m){ (void)p;(void)m; return -1; }

@@ -1,0 +1,464 @@
+// prism_dom_emit (backend/dom) -- the closed 22-primitive vocabulary -> REAL DOM elements.
+//
+// ── WHAT THIS IS, AND HOW IT DIFFERS FROM render/prism_render_html ────────────────────────────
+// `prism_render_html` produces a STRING, server-side, for Forge to send. This module produces
+// LIVE DOM NODES in a browser, by calling six host operations across the wasm import table. Both
+// consume the same `PrismNode` tree and MUST agree on tag, class and attribute choices -- a
+// server-rendered page and a client-rendered one that disagree is a hydration bug by construction.
+// Every mapping below is therefore mirrored from prism_render_html.nova deliberately, not
+// re-derived: stack->div.prism-stack, press-><button type=button>.prism-press, and so on.
+//
+// ── ⛔ NO ESCAPING HERE, AND THAT IS THE POINT ────────────────────────────────────────────────
+// The HTML renderer must call prism_html_escape_text on every piece of user text because it is
+// BUILDING MARKUP: unescaped text there is an injection. This module never builds markup. Text
+// reaches the document only through `prism_dom_text`, which the host implements with
+// `document.createTextNode` -- an API that cannot produce an element no matter what bytes it is
+// handed. The DOM path is therefore STRUCTURALLY immune to the injection class the HTML path has
+// to defend against with discipline. That is a real security property, not a convenience:
+// forgetting to escape here is not possible, because there is nothing to escape.
+//
+// ── THE HOST SURFACE IS SIX OPS, DELIBERATELY ─────────────────────────────────────────────────
+// A DOM node crosses as an opaque integer HANDLE into a host-side table (0 = null). Strings cross
+// as pointers into wasm linear memory: a NOVA fat string handle IS a NUL-terminated char* to its
+// bytes (nova_runtime.c's nova_rt_cstr_of is the identity function and says so), so no marshalling
+// layer is needed in either direction. Keeping the surface at six orthogonal ops means the host
+// shim stays small enough to audit in one sitting -- it is the only JS in the project.
+//
+// PUBLIC API
+//   prism_dom_emit(node)              -> Result<int>   build a detached subtree, return its handle
+//   prism_dom_mount(node, root_id)    -> Result<int>   clear #root_id and attach the tree to it
+
+import prism_node
+
+// ── Host operations (the channel to the browser peer process) ─────────────────────────────────
+// Every one returns i64: NOVA's extern ABI makes an `extern fn` return i64, and a void return
+// trips a wasm-ld signature mismatch that surfaces as a runtime trap rather than a link error.
+extern fn prism_dom_create(tag: string) -> int
+extern fn prism_dom_text(txt: string) -> int
+extern fn prism_dom_attr(h: int, k: string, v: string) -> int
+extern fn prism_dom_append(parent: int, child: int) -> int
+extern fn prism_dom_replace_children(root_id: string, child: int) -> int
+extern fn prism_dom_on(h: int, evt: string, export_name: string) -> int
+
+// ── Thin safe wrappers ────────────────────────────────────────────────────────────────────────
+// Extern calls need `unsafe` at every call site (C is outside NOVA's safety envelope). Confining
+// that to these five wrappers keeps the 22 mapping functions below readable and means the audit
+// surface for "what crosses to JS" is exactly this block.
+
+fn _el(tag: string) -> Result<int>
+    let h = unsafe prism_dom_create(tag)
+    if h == 0
+        return err("prism_dom_emit: host failed to create element '" + tag + "'")
+    ok(h)
+
+fn _text_node(txt: string) -> Result<int>
+    let h = unsafe prism_dom_text(txt)
+    if h == 0
+        return err("prism_dom_emit: host failed to create a text node")
+    ok(h)
+
+fn _set(h: int, k: string, v: string)
+    let _ = unsafe prism_dom_attr(h, k, v)
+
+fn _add(parent: int, child: int)
+    let _ = unsafe prism_dom_append(parent, child)
+
+// Attach `text` as a child text node. Used everywhere user text appears.
+fn _add_text(parent: int, txt: string) -> Result<int>
+    if txt == ""
+        return ok(parent)
+    let t = _text_node(txt)
+    if is_err(t)
+        return err(unwrap_err(t))
+    _add(parent, unwrap(t))
+    ok(parent)
+
+// The identity key, when the node carries one. Same data-* attribute the HTML renderer emits, so
+// a keyed row is recognisable by the same selector on both paths.
+fn _key(h: int, n: PrismNode)
+    match prism_node.prism_node_key(n)
+        Some(k) => _set(h, "data-prism-key", k)
+        None => {}
+
+// A plain container: element + class + key + all children emitted generically.
+fn _wrap(n: PrismNode, tag: string, cls: string) -> Result<int>
+    let e = _el(tag)
+    if is_err(e)
+        return err(unwrap_err(e))
+    let h = unwrap(e)
+    _set(h, "class", cls)
+    _key(h, n)
+    let kids = _emit_children(h, n)
+    if is_err(kids)
+        return err(unwrap_err(kids))
+    ok(h)
+
+fn _emit_children(parent: int, n: PrismNode) -> Result<int>
+    for c in prism_node.prism_node_children(n)
+        let r = prism_dom_emit(c)
+        if is_err(r)
+            return err(unwrap_err(r))
+        _add(parent, unwrap(r))
+    ok(parent)
+
+// ── The renderer ──────────────────────────────────────────────────────────────────────────────
+// String dispatch with a LOUD default, mirroring prism_render_html: a 23rd primitive added to
+// PrismNodeKind without a case here fails with a named error instead of rendering nothing.
+fn prism_dom_emit(n: PrismNode) -> Result<int>
+    match prism_node.prism_node_kind_str(n)
+        "stack" => _wrap(n, "div", "prism-stack")
+        "band" => _wrap(n, "div", "prism-band")
+        "layer" => _wrap(n, "div", "prism-layer")
+        "mesh" => _emit_mesh(n)
+        "flow" => _wrap(n, "div", "prism-flow")
+        "pane" => _wrap(n, "div", "prism-pane")
+        "gap" => _emit_gap(n)
+        "label" => _emit_label(n)
+        "art" => _emit_art(n)
+        "glyph" => _emit_glyph(n)
+        "draw" => _emit_draw(n)
+        "press" => _emit_press(n)
+        "entry" => _emit_entry(n)
+        "pick" => _emit_pick(n)
+        "flag" => _emit_flag(n)
+        "range" => _emit_range(n)
+        "link" => _emit_link(n)
+        "each" => _emit_each(n)
+        "grid" => _emit_grid(n)
+        "sheet" => _emit_sheet(n)
+        "hint" => _emit_hint(n)
+        "tabs" => _emit_tabs(n)
+        _ => err("prism_dom_emit: no DOM mapping for node kind '" + prism_node.prism_node_kind_str(n) + "' -- a primitive was added to PrismNodeKind without teaching the DOM backend about it")
+
+// ── Arrangement ───────────────────────────────────────────────────────────────────────────────
+
+fn _emit_mesh(n: PrismNode) -> Result<int>
+    let r = _wrap(n, "div", "prism-mesh")
+    if is_err(r)
+        return err(unwrap_err(r))
+    _set(unwrap(r), "data-cols", str(prism_node.prism_node_attr_int(n, "col_count", 1)))
+    ok(unwrap(r))
+
+// A spacer is not content, so it is hidden from assistive technology.
+fn _emit_gap(n: PrismNode) -> Result<int>
+    let e = _el("div")
+    if is_err(e)
+        return err(unwrap_err(e))
+    let h = unwrap(e)
+    _set(h, "aria-hidden", "true")
+    if prism_node.prism_node_attr_bool(n, "flexible", false)
+        _set(h, "class", "prism-gap prism-gap-flex")
+        return ok(h)
+    _set(h, "class", "prism-gap")
+    _set(h, "data-size", str(prism_node.prism_node_attr_int(n, "size", 0)))
+    ok(h)
+
+// ── Content ───────────────────────────────────────────────────────────────────────────────────
+
+fn _emit_label(n: PrismNode) -> Result<int>
+    let e = _el("span")
+    if is_err(e)
+        return err(unwrap_err(e))
+    let h = unwrap(e)
+    _set(h, "class", "prism-label")
+    _key(h, n)
+    _add_text(h, prism_node.prism_node_attr_str(n, "text", ""))
+
+// `alt` is always set, never omitted: an <img> with no alt is an accessibility defect, and the
+// empty string is the correct value for a decorative image.
+fn _emit_art(n: PrismNode) -> Result<int>
+    let e = _el("img")
+    if is_err(e)
+        return err(unwrap_err(e))
+    let h = unwrap(e)
+    _set(h, "class", "prism-art")
+    _set(h, "src", prism_node.prism_node_attr_str(n, "source", ""))
+    _set(h, "alt", prism_node.prism_node_attr_str(n, "alt", ""))
+    _key(h, n)
+    ok(h)
+
+fn _emit_glyph(n: PrismNode) -> Result<int>
+    let e = _el("span")
+    if is_err(e)
+        return err(unwrap_err(e))
+    let h = unwrap(e)
+    _set(h, "class", "prism-glyph")
+    _set(h, "data-icon", prism_node.prism_node_attr_str(n, "icon", ""))
+    _set(h, "aria-hidden", "true")
+    _key(h, n)
+    ok(h)
+
+// A placeholder element and no script: the paint callback is client-side by nature.
+fn _emit_draw(n: PrismNode) -> Result<int>
+    let e = _el("canvas")
+    if is_err(e)
+        return err(unwrap_err(e))
+    _set(unwrap(e), "class", "prism-draw")
+    _key(unwrap(e), n)
+    ok(unwrap(e))
+
+// ── Interaction ───────────────────────────────────────────────────────────────────────────────
+
+// `type="button"` explicitly: an untyped <button> inside a <form> defaults to submit, turning
+// every press into an accidental form submission.
+fn _emit_press(n: PrismNode) -> Result<int>
+    let e = _el("button")
+    if is_err(e)
+        return err(unwrap_err(e))
+    let h = unwrap(e)
+    _set(h, "class", "prism-press")
+    _set(h, "type", "button")
+    _key(h, n)
+    let t = _add_text(h, prism_node.prism_node_attr_str(n, "text", ""))
+    if is_err(t)
+        return err(unwrap_err(t))
+    // A press node may name a NOVA export to invoke on click. This is what makes the DOM backend
+    // INTERACTIVE rather than a one-shot paint: the handler is identified by export name, so no
+    // function pointer has to cross the boundary.
+    let action = prism_node.prism_node_attr_str(n, "on_press", "")
+    if action != ""
+        let _ = unsafe prism_dom_on(h, "click", action)
+    let kids = _emit_children(h, n)
+    if is_err(kids)
+        return err(unwrap_err(kids))
+    ok(h)
+
+fn _emit_entry(n: PrismNode) -> Result<int>
+    let prompt = prism_node.prism_node_attr_str(n, "prompt", "")
+    let kind = prism_node.prism_node_attr_str(n, "kind", "text")
+    let value = prism_node.prism_node_attr_str(n, "value", "")
+    if kind == "multiline"
+        let ta = _el("textarea")
+        if is_err(ta)
+            return err(unwrap_err(ta))
+        let th = unwrap(ta)
+        _set(th, "class", "prism-entry")
+        _set(th, "aria-label", prompt)
+        _key(th, n)
+        return _add_text(th, value)
+    let e = _el("input")
+    if is_err(e)
+        return err(unwrap_err(e))
+    let h = unwrap(e)
+    _set(h, "class", "prism-entry")
+    _set(h, "type", kind)
+    _set(h, "aria-label", prompt)
+    _set(h, "value", value)
+    _key(h, n)
+    let action = prism_node.prism_node_attr_str(n, "on_input", "")
+    if action != ""
+        let _ = unsafe prism_dom_on(h, "input", action)
+    ok(h)
+
+fn _emit_pick(n: PrismNode) -> Result<int>
+    let e = _el("select")
+    if is_err(e)
+        return err(unwrap_err(e))
+    let h = unwrap(e)
+    _set(h, "class", "prism-pick")
+    _key(h, n)
+    let selected = prism_node.prism_node_attr_str(n, "selected_value", "")
+    if prism_node.prism_node_has_attr(n, "options")
+        for o in n.attrs["options"]
+            let oe = _el("option")
+            if is_err(oe)
+                return err(unwrap_err(oe))
+            let oh = unwrap(oe)
+            _set(oh, "value", o.pick_value)
+            if o.pick_value == selected and selected != ""
+                _set(oh, "selected", "selected")
+            let ot = _add_text(oh, o.pick_label)
+            if is_err(ot)
+                return err(unwrap_err(ot))
+            _add(h, oh)
+    ok(h)
+
+fn _emit_flag(n: PrismNode) -> Result<int>
+    let e = _el("input")
+    if is_err(e)
+        return err(unwrap_err(e))
+    let h = unwrap(e)
+    _set(h, "class", "prism-flag")
+    _set(h, "type", "checkbox")
+    _set(h, "aria-label", prism_node.prism_node_attr_str(n, "label", ""))
+    if prism_node.prism_node_attr_bool(n, "state", false)
+        _set(h, "checked", "checked")
+    _key(h, n)
+    ok(h)
+
+fn _emit_range(n: PrismNode) -> Result<int>
+    let e = _el("input")
+    if is_err(e)
+        return err(unwrap_err(e))
+    let h = unwrap(e)
+    _set(h, "class", "prism-range")
+    _set(h, "type", "range")
+    _set(h, "min", str(prism_node.prism_node_attr_int(n, "min", 0)))
+    _set(h, "max", str(prism_node.prism_node_attr_int(n, "max", 100)))
+    _set(h, "step", str(prism_node.prism_node_attr_int(n, "step", 1)))
+    _set(h, "value", str(prism_node.prism_node_attr_int(n, "value", 0)))
+    _set(h, "aria-label", prism_node.prism_node_attr_str(n, "label", ""))
+    _key(h, n)
+    ok(h)
+
+// `rel` is added for EXTERNAL destinations only -- an in-app route cannot reach another origin,
+// so noopener there would be noise.
+fn _emit_link(n: PrismNode) -> Result<int>
+    let e = _el("a")
+    if is_err(e)
+        return err(unwrap_err(e))
+    let h = unwrap(e)
+    _set(h, "class", "prism-link")
+    _set(h, "href", prism_node.prism_node_attr_str(n, "href", ""))
+    if prism_node.prism_node_attr_str(n, "kind", "route") == "external"
+        _set(h, "rel", "noopener noreferrer")
+    _key(h, n)
+    _add_text(h, prism_node.prism_node_attr_str(n, "text", ""))
+
+// ── Structure ─────────────────────────────────────────────────────────────────────────────────
+
+// NO WRAPPER ELEMENT, matching the HTML renderer: a wrapper would break the parent's layout
+// contract (an `each` inside a `mesh` would become ONE grid cell holding N rows instead of N
+// cells). Safe because the identity key already rides on each ROW node, not on a container.
+//
+// The "#fragment" tag is a SENTINEL, not an element name: the host answers it with a real
+// `DocumentFragment`. That is what makes "no wrapper" true rather than aspirational -- appending a
+// fragment MOVES its children into the parent and the fragment itself disappears, so an `each`
+// contributes N siblings exactly as the HTML path's bare concatenation does. Returning a real
+// element here (say <prism-fragment>) would reintroduce the very wrapper this rule forbids.
+fn _emit_each(n: PrismNode) -> Result<int>
+    let f = _el("#fragment")
+    if is_err(f)
+        return err(unwrap_err(f))
+    let h = unwrap(f)
+    let kids = _emit_children(h, n)
+    if is_err(kids)
+        return err(unwrap_err(kids))
+    ok(h)
+
+// A grid's children are Band row nodes. Table semantics need <tr>/<td>, so this renders its own
+// descendants two levels down rather than recursing generically.
+fn _emit_grid(n: PrismNode) -> Result<int>
+    let t = _el("table")
+    if is_err(t)
+        return err(unwrap_err(t))
+    let th = unwrap(t)
+    _set(th, "class", "prism-grid")
+    _set(th, "role", "table")
+    _key(th, n)
+    let b = _el("tbody")
+    if is_err(b)
+        return err(unwrap_err(b))
+    let bh = unwrap(b)
+    _add(th, bh)
+    for row in prism_node.prism_node_children(n)
+        let tr = _el("tr")
+        if is_err(tr)
+            return err(unwrap_err(tr))
+        let rh = unwrap(tr)
+        _key(rh, row)
+        for cell in prism_node.prism_node_children(row)
+            let td = _el("td")
+            if is_err(td)
+                return err(unwrap_err(td))
+            let dh = unwrap(td)
+            let c = prism_dom_emit(cell)
+            if is_err(c)
+                return err(unwrap_err(c))
+            _add(dh, unwrap(c))
+            _add(rh, dh)
+        _add(bh, rh)
+    ok(th)
+
+fn _emit_sheet(n: PrismNode) -> Result<int>
+    let r = _wrap(n, "dialog", "prism-sheet")
+    if is_err(r)
+        return err(unwrap_err(r))
+    if prism_node.prism_node_attr_bool(n, "exclusive", false)
+        _set(unwrap(r), "aria-modal", "true")
+    ok(unwrap(r))
+
+// The tooltip text is a sibling of the anchor, wired by aria-describedby at the runtime layer.
+fn _emit_hint(n: PrismNode) -> Result<int>
+    let e = _el("span")
+    if is_err(e)
+        return err(unwrap_err(e))
+    let h = unwrap(e)
+    _set(h, "class", "prism-hint")
+    _key(h, n)
+    let kids = _emit_children(h, n)
+    if is_err(kids)
+        return err(unwrap_err(kids))
+    let tip = _el("span")
+    if is_err(tip)
+        return err(unwrap_err(tip))
+    let th = unwrap(tip)
+    _set(th, "class", "prism-hint-text")
+    _set(th, "role", "tooltip")
+    let tt = _add_text(th, prism_node.prism_node_attr_str(n, "text", ""))
+    if is_err(tt)
+        return err(unwrap_err(tt))
+    _add(h, th)
+    ok(h)
+
+fn _emit_tabs(n: PrismNode) -> Result<int>
+    let e = _el("div")
+    if is_err(e)
+        return err(unwrap_err(e))
+    let h = unwrap(e)
+    _set(h, "class", "prism-tabs")
+    _key(h, n)
+    let bar = _el("div")
+    if is_err(bar)
+        return err(unwrap_err(bar))
+    let bh = unwrap(bar)
+    _set(bh, "class", "prism-tablist")
+    _set(bh, "role", "tablist")
+    _add(h, bh)
+    let selected = prism_node.prism_node_attr_int(n, "selected", 0)
+    let i = 0
+    for panel in prism_node.prism_node_children(n)
+        let tab = _el("button")
+        if is_err(tab)
+            return err(unwrap_err(tab))
+        let tabh = unwrap(tab)
+        _set(tabh, "class", "prism-tab")
+        _set(tabh, "type", "button")
+        _set(tabh, "role", "tab")
+        if i == selected
+            _set(tabh, "aria-selected", "true")
+        else
+            _set(tabh, "aria-selected", "false")
+        let lt = _add_text(tabh, prism_node.prism_node_attr_str(panel, "tab_label", ""))
+        if is_err(lt)
+            return err(unwrap_err(lt))
+        _add(bh, tabh)
+        let pane = _el("div")
+        if is_err(pane)
+            return err(unwrap_err(pane))
+        let ph = unwrap(pane)
+        _set(ph, "class", "prism-tabpanel")
+        _set(ph, "role", "tabpanel")
+        if i != selected
+            _set(ph, "hidden", "hidden")
+        let body = prism_dom_emit(panel)
+        if is_err(body)
+            return err(unwrap_err(body))
+        _add(ph, unwrap(body))
+        _add(h, ph)
+        i += 1
+    ok(h)
+
+// ── Mount ─────────────────────────────────────────────────────────────────────────────────────
+// Builds the tree DETACHED, then hands the host one handle to install. Detached construction is
+// deliberate: attaching each node as it is created would force the browser to lay out and paint a
+// partially-built tree N times. One install = one layout.
+fn prism_dom_mount(node: PrismNode, root_id: string) -> Result<int>
+    let tree = prism_dom_emit(node)
+    if is_err(tree)
+        return err(unwrap_err(tree))
+    let h = unwrap(tree)
+    let rc = unsafe prism_dom_replace_children(root_id, h)
+    if rc == 0
+        return err("prism_dom_mount: host could not find mount point '#" + root_id + "'")
+    ok(h)

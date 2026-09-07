@@ -46,6 +46,35 @@ if ($cases.Count -eq 0) { Write-Host "  [wasm] case directory is EMPTY -- treati
 $failed = 0
 $ran    = 0
 
+# ── The wasm runtime, built ONCE (M0.3, 2026-09-07) ──────────────────────────────────────────
+# ⛔ WHY THIS BLOCK EXISTS: this gate used to link a bare `nova_runtime_wasm.c`, resolved relative
+# to test_programs\ -- which is a STALE 11KB compute-only shim from 2026-08-15 that does NOT
+# #include nova_runtime.c. The CANONICAL file is ..\compiler\nova_runtime_wasm.c: a freestanding
+# libc/POSIX shim that includes the REAL 34k-line runtime at its line 469. So every wasm test ever
+# run by this gate exercised a runtime with no strings, no lists and no allocator -- which is
+# exactly why all four cases here are pure-scalar, and why the docs still describe wasm as
+# "compute-only". Measured against the CANONICAL runtime instead, a program using strings, lists,
+# dicts, nested structs and recursion links with **ZERO unresolved imports** and returns the
+# correct value. The stale copy has been deleted; this path is now explicit so it cannot silently
+# resolve to a shadow copy again.
+#
+# Built once (~11s) rather than per case: the object is ~30MB and recompiling the whole runtime for
+# every case would dominate the gate's runtime. Same triple as the link below -- mixing wasm32 and
+# wasm32-wasip1 objects is not worth the risk.
+$wasmRt = Join-Path $here "_wasm_vm.o"
+$wasmRtSrc = Join-Path $here "..\compiler\nova_runtime_wasm.c"
+if (-not (Test-Path $wasmRtSrc)) { Write-Host "  FAIL [wasm] canonical runtime missing: $wasmRtSrc"; exit 1 }
+Remove-Item $wasmRt -Force -ErrorAction SilentlyContinue
+$rtb = Invoke-Timed -FilePath "$LLVM\clang.exe" `
+       -Arguments "--target=wasm32-wasip1 -ffreestanding -nostdlib -fno-builtin -O2 -c `"$wasmRtSrc`" -o `"$wasmRt`"" `
+       -TimeoutMs 600000 -WorkingDirectory $here
+if ($rtb.TimedOut -or -not (Test-Path $wasmRt)) {
+    Write-Host "  FAIL [wasm] canonical runtime did not compile for wasm32 (timedout=$($rtb.TimedOut) exit=$($rtb.ExitCode))"
+    Write-Host $rtb.StdErr
+    exit 1
+}
+Write-Host ("  [wasm] runtime built once: " + [int]((Get-Item $wasmRt).Length / 1MB) + " MB")
+
 foreach ($c in $cases) {
     $name = [System.IO.Path]::GetFileNameWithoutExtension($c.Name)
     $src  = Join-Path $here "$name.nova"
@@ -67,7 +96,7 @@ foreach ($c in $cases) {
     # wasm has no thread-local storage; demote (same step every other wasm probe here takes)
     (Get-Content (Join-Path $here "$name.w.ll")) -replace 'thread_local global', 'global' | Set-Content (Join-Path $here "$name.w2.ll")
     $wargs = "--target=wasm32-wasip1 -O2 -nostdlib -Wl,--no-entry -Wl,--allow-undefined " +
-             "-Wl,--export=nova_user_main -Wl,--export=memory -o $name.wasm $name.w2.ll nova_runtime_wasm.c"
+             "-Wl,--export=nova_user_main -Wl,--export=memory -o $name.wasm $name.w2.ll `"$wasmRt`""
     Invoke-Timed -FilePath "$LLVM\clang.exe" -Arguments $wargs -TimeoutMs 180000 -WorkingDirectory $here | Out-Null
     if (-not (Test-Path (Join-Path $here "$name.wasm"))) { Write-Host "  FAIL $name -- wasm link"; $failed++; continue }
 

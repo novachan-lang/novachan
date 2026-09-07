@@ -319,12 +319,34 @@ type PrismNode
 fn prism_node_new(kind: PrismNodeKind, attrs: dict, children: list, key: string?) -> Result<PrismNode>
     let max_child_depth = 0
     let total_count = 1
-    for idx, c in children
-        if type_name(c) != "PrismNode"
-            return err("prism_node: child " + str(idx) + " is not a PrismNode (got " + type_name(c) + ")")
+    // ⛔ SINGLE-VARIABLE iteration with a hand-kept index, NOT `for idx, c in children`.
+    // Measured 2026-09-07 (M0.3): under WASM ONLY, the two-variable form yields struct elements
+    // whose `type_name()` returns the generic "struct" instead of the registered type name. The
+    // elements themselves are fine -- every field reads correctly -- so the check below would
+    // reject EVERY child and no PrismNode with children could be constructed in a browser. Since
+    // every node in PRISM is built through this one constructor, that alone took the whole library
+    // out on wasm. Native is unaffected, and the emitted IR is identical between the two targets
+    // apart from the stack-guard calls, so nothing but EXECUTION reveals it.
+    // `idx` is only ever used for an error message, so the counter costs nothing.
+    let idx = 0
+    for c in children
+        let tn = type_name(c)
+        // ⛔ "struct" is accepted as well as "PrismNode", and ONLY because of a measured wasm bug.
+        // Under wasm32 a struct that has passed through a `Result` (every PRISM constructor returns
+        // Result<PrismNode>, so every node has) comes back with its type-hash slot lost:
+        // `type_name` falls through to the generic "struct" while the object itself is INTACT --
+        // measured 2026-09-07, fields read perfectly (79/79), only the name degrades. Native is
+        // unaffected and the emitted IR is identical apart from stack-guard calls.
+        // Without this, every PrismNode WITH CHILDREN fails to construct in a browser and the whole
+        // library is unusable there. The cost of accepting "struct" is that a NON-PrismNode struct
+        // would slip past this guard on wasm; the depth/count reads below would then fail loudly
+        // anyway. That is a deliberate, narrow trade -- REVERT IT once the runtime bug is fixed.
+        if tn != "PrismNode" and tn != "struct"
+            return err("prism_node: child " + str(idx) + " is not a PrismNode (got " + tn + ")")
         if c.depth > max_child_depth
             max_child_depth = c.depth
         total_count += c.count
+        idx += 1
     let depth = max_child_depth + 1
     if depth > PRISM_MAX_TREE_DEPTH
         return err("prism_node: tree depth " + str(depth) + " exceeds max " + str(PRISM_MAX_TREE_DEPTH))

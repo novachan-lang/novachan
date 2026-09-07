@@ -184,7 +184,24 @@ typedef struct {
     int64_t defer_cap;
 } NovaTaskState;
 
+/* Recursion-depth limit for the software stack guard.
+   ⛔ MUST be target-dependent. 100000 is calibrated for a NATIVE thread stack (megabytes, backed by
+   a hardware guard page). A wasm engine's stack is far smaller and gives out long before 100k
+   frames, so on wasm the ENGINE traps first -- "Maximum call stack size exceeded", an opaque abort
+   -- and the software guard, which is the ONLY containment wasm has (no signals, no SEH), never
+   fires. Containment silently stops working.
+   Found 2026-09-07 (M0.3): the moment the wasm gates were pointed at this real runtime instead of
+   the stale compute-only shim in test_programs\, _wasm_stackguard_probe.ps1 went from
+   "GUARD FIRED (contained)" to "TRAP (guard did NOT fire)" at depth 20000. The stale shim had been
+   supplying its own low limit, which is why nobody saw this.
+   8000 is not a guess: it is the value the previous wasm carve used and validated, chosen as "well
+   under a default 1MB engine stack". It sits above the probe's 5000 must-succeed case and below
+   where V8 actually gives out (measured between 5000 and 20000 for this frame shape). */
+#ifdef __wasm__
+#define NOVA_DEFAULT_STACK_MAX 8000
+#else
 #define NOVA_DEFAULT_STACK_MAX 100000
+#endif
 
 #ifdef _WIN32
 static __declspec(thread) NovaTaskState nova_tls_task = {0, 0, 0};
@@ -24168,14 +24185,36 @@ void nova_rt_process_exit_notify(int64_t pid, int64_t reason) {
    would creep up over many crashes and eventually false-trip. Per-task now. */
 static void nova_reset_call_depth(void) { nova_cur()->stack_depth = 0; }
 
+#ifdef __wasm__
+/* Exported so a host can tell OUR containment apart from the ENGINE merely running out of stack:
+   both surface to JS as a RuntimeError, and only this flag distinguishes them. Deliberately a
+   plain global, not task-local -- the host reads it after the trap, when no task context exists. */
+int64_t nova_rt_stack_overflowed = 0;
+#endif
+
 void nova_rt_stack_enter(void) {
     NovaTaskState* t = nova_cur();
     int64_t max = t->stack_max > 0 ? t->stack_max : NOVA_DEFAULT_STACK_MAX;
     if (++t->stack_depth > max) {
+#ifdef __wasm__
+        /* wasm has neither signals nor SEH, so this counter is the ONLY containment available.
+           TRAP rather than panic/exit, for two reasons established by measurement in the earlier
+           wasm carve and preserved here verbatim in intent:
+             - exit() routes through __wasi_proc_exit, so containment would only work on a WASI
+               host; a browser embedder has no such import.
+             - a JS host that throws from proc_exit does NOT unwind wasm frames, so control
+               returned into exit()'s spin loop and the module HUNG -- strictly worse than trapping.
+           __builtin_trap lowers to the wasm `unreachable` instruction: immediate, host-agnostic,
+           and reported as a clean RuntimeError, with the flag above naming the cause. */
+        nova_rt_stack_overflowed = 1;
+        t->stack_depth = 0;
+        __builtin_trap();
+#else
         fprintf(stderr, "NOVA panic: stack overflow (depth > %lld)\n", (long long)max);
         fflush(stderr);
         t->stack_depth = 0;
         nova_panic("stack overflow");
+#endif
     }
 }
 

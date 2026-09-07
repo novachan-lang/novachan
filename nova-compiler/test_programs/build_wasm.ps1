@@ -43,7 +43,13 @@ $clangArgs = @(
     "-Wl,--export=nova_user_main",
     "-o", $wasm,
     $wasmLl,
-    "nova_runtime_wasm.c"
+    # ⛔ MUST be the canonical ..\compiler copy, NOT a bare filename. This script does
+    # Set-Location $PSScriptRoot, so `nova_runtime_wasm.c` used to resolve to a STALE 11KB
+    # compute-only shim in test_programs\ that does NOT #include nova_runtime.c -- producing a
+    # wasm build with no strings, no lists and no allocator, where every missing nova_rt_* became
+    # an --allow-undefined import that silently returns 0. The canonical file includes the real
+    # 34k-line runtime; the stale copy was deleted 2026-09-07 (M0.3).
+    "..\compiler\nova_runtime_wasm.c"
 )
 & $ClangPath @clangArgs 2>$null
 if (-not (Test-Path $wasm)) {

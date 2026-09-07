@@ -12,7 +12,7 @@ if ($cr.ExitCode -ne 0) { Write-Host "compile failed"; Write-Host $cr.StdErr; ex
 (Get-Content "$prog.ll") -replace 'thread_local global', 'global' | Set-Content "${prog}_wasm.ll"
 
 # 3. clang -> .wasm (freestanding; link the compute-only wasm runtime stub)
-$clangArgs = "--target=wasm32-wasip1 -O2 -nostdlib -Wl,--no-entry -Wl,--allow-undefined -Wl,--export=nova_user_main -o $prog.wasm ${prog}_wasm.ll nova_runtime_wasm.c"
+$clangArgs = "--target=wasm32-wasip1 -O2 -nostdlib -Wl,--no-entry -Wl,--allow-undefined -Wl,--export=nova_user_main -o $prog.wasm ${prog}_wasm.ll ../compiler/nova_runtime_wasm.c"
 $lr = Invoke-Timed -FilePath $ClangPath -Arguments $clangArgs -TimeoutMs 90000
 if (!(Test-Path "$prog.wasm")) { Write-Host "wasm link failed"; Write-Host $lr.StdErr; exit 1 }
 Write-Host "built $prog.wasm ($((Get-Item "$prog.wasm").Length) bytes)"
