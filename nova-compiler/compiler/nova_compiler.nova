@@ -26299,6 +26299,24 @@ fn ire_emit_function(e: IrEmitter, func: IrFunction)
                                     dbgf_line = e.ire_fn_lines[name]
                                 ire_indent(e, dbgf_call + " = call i64 @nova_rt_dbg_push_frame(i64 " + dbgf_npi + ", i64 " + dbgf_fpi + ", i64 " + str(dbgf_line) + ", i64 0)")
                                 e.ire_dbg_instr_last_line = 0
+                        // wasm links with -Wl,--no-entry -Wl,--export=nova_user_main, so the
+                        // C @main entry emitted below (whose init prologue is now factored
+                        // into nova_prog_init) is NEVER called there -- string-literal
+                        // relocation, struct-name/face-readset/fn-registry RTTI registration
+                        // and coverage pre-registration all silently never ran, which is why
+                        // type_name() degraded to the generic "struct" under wasm. Self-init
+                        // here instead, guarded so it runs exactly once: the flag is set
+                        // BEFORE nova_prog_init runs (a re-entrant call can't loop), and under
+                        // native this is a cheap already-set load+compare since @main already
+                        // ran it first. Scoped to nova_user_main's own entry block only --
+                        // every other function, and every other block of this one, is
+                        // untouched.
+                        // One unconditional call -- nova_prog_init guards ITSELF (see its emission
+                        // in compile_ir_core_named). Guarding here instead would leave the native
+                        // path double-initialising, because @main calls it too and neither call
+                        // site would know about the other.
+                        if name == "nova_user_main" and label == "entry"
+                            ire_indent(e, "call void @nova_prog_init()")
                         for inst in insts
                             ire_emit_inst(e, inst)
                         // Track 8 W8: drop slots that are dead at block exit.
@@ -29330,12 +29348,36 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     let _entry_name = "main"
     if _has_c_export
         _entry_name = "__nova_export_init"
-    // Emit main entry point (renamed away from `main` in @export library mode)
-    ire_line(e, "define i32 @" + _entry_name + "(i32 %argc, ptr %argv) nounwind uwtable \{")
+    // nova_prog_init: the init prologue factored out of the entry point below so it can
+    // ALSO be reached from @nova_user_main's own entry (see the guard in ire_emit_function,
+    // "wasm links with -Wl,--no-entry ..."). Under wasm (-Wl,--no-entry --export=nova_user_main)
+    // the entry point below is NEVER called by the host -- string-literal relocation, RTTI
+    // struct-name/face-readset/fn-registry registration, and coverage pre-registration all
+    // silently never ran. nova_rt_init_args stays OUT of here and in the entry point below --
+    // it needs argc/argv, which wasm has no source for.
+    ire_line(e, "@.nova_prog_inited = internal global i64 0, align 8")
+    ire_line(e, "")
+    ire_line(e, "define internal void @nova_prog_init() nounwind uwtable \{")
     ire_line(e, "entry:")
-    ire_indent(e, "%argc64 = sext i32 %argc to i64")
-    ire_indent(e, "%argv64 = ptrtoint ptr %argv to i64")
-    ire_indent(e, "call void @nova_rt_init_args(i64 %argc64, i64 %argv64)")
+    // ⛔ THE ONCE-GUARD LIVES HERE, not at the call sites. There are TWO callers -- the C entry
+    // point below (native) and @nova_user_main's own entry (wasm, where the entry point below is
+    // never called) -- and on native BOTH run: @main calls this, then main_dispatch reaches
+    // nova_user_main, which calls it again. Guarding at one call site therefore does NOT prevent a
+    // second init.
+    // That matters because nova_rt_lit_reloc_all is NOT idempotent: it heap-allocates a fresh copy
+    // of EVERY string literal and overwrites the module slot to point at it. A second pass copies
+    // the copy and abandons the first, which is a permanent leak of one full set of literals --
+    // and an invisible one, since each copy is marked immortal (rc |= 0x3FFFFFFF) so leak
+    // checking never reports it. Every gate passed with the bug present; only reading the emitted
+    // @main proved it.
+    // One guard, inside the callee, makes the function idempotent for any number of callers.
+    ire_indent(e, "%pi = load i64, ptr @.nova_prog_inited, align 8")
+    ire_indent(e, "%pi0 = icmp eq i64 %pi, 0")
+    ire_indent(e, "br i1 %pi0, label %pi.run, label %pi.skip")
+    ire_line(e, "pi.skip:")
+    ire_indent(e, "ret void")
+    ire_line(e, "pi.run:")
+    ire_indent(e, "store i64 1, ptr @.nova_prog_inited, align 8")
     ire_indent(e, "call void @nova_rt_strlit_strict()")
     // See the cg backend: relocate before any literal is read. Both backends must agree.
     ire_indent(e, "call void @nova_rt_lit_reloc_all(ptr @.nova_strtab)")
@@ -29471,6 +29513,16 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
             cri = cri + 1
     if e.ire_dbg_instr_enabled == 1
         ire_indent(e, "%dbgen = call i64 @nova_rt_dbg_enable()")
+    ire_indent(e, "ret void")
+    ire_line(e, "}")
+    ire_line(e, "")
+    // Emit main entry point (renamed away from `main` in @export library mode)
+    ire_line(e, "define i32 @" + _entry_name + "(i32 %argc, ptr %argv) nounwind uwtable \{")
+    ire_line(e, "entry:")
+    ire_indent(e, "%argc64 = sext i32 %argc to i64")
+    ire_indent(e, "%argv64 = ptrtoint ptr %argv to i64")
+    ire_indent(e, "call void @nova_rt_init_args(i64 %argc64, i64 %argv64)")
+    ire_indent(e, "call void @nova_prog_init()")
     ire_indent(e, "call void @nova_rt_main_dispatch(i64 ptrtoint (ptr @nova_main to i64))")
     ire_indent(e, "call void @nova_rt_wait_all()")
     ire_indent(e, "call void @nova_rt_cleanup()")

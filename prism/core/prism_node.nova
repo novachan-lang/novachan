@@ -319,30 +319,21 @@ type PrismNode
 fn prism_node_new(kind: PrismNodeKind, attrs: dict, children: list, key: string?) -> Result<PrismNode>
     let max_child_depth = 0
     let total_count = 1
-    // ⛔ SINGLE-VARIABLE iteration with a hand-kept index, NOT `for idx, c in children`.
-    // Measured 2026-09-07 (M0.3): under WASM ONLY, the two-variable form yields struct elements
-    // whose `type_name()` returns the generic "struct" instead of the registered type name. The
-    // elements themselves are fine -- every field reads correctly -- so the check below would
-    // reject EVERY child and no PrismNode with children could be constructed in a browser. Since
-    // every node in PRISM is built through this one constructor, that alone took the whole library
-    // out on wasm. Native is unaffected, and the emitted IR is identical between the two targets
-    // apart from the stack-guard calls, so nothing but EXECUTION reveals it.
-    // `idx` is only ever used for an error message, so the counter costs nothing.
+    // Single-variable iteration with a hand-kept index. `for idx, c in children` also works now
+    // that the wasm init bug is fixed (it was one of the paths where `type_name` could not be
+    // folded and hit the empty registry), but this form stays: `idx` is only ever used for an
+    // error message, so the counter costs nothing, and it sidesteps the separate NATIVE defect
+    // where two-variable iteration over a struct list can corrupt fields.
     let idx = 0
     for c in children
-        let tn = type_name(c)
-        // ⛔ "struct" is accepted as well as "PrismNode", and ONLY because of a measured wasm bug.
-        // Under wasm32 a struct that has passed through a `Result` (every PRISM constructor returns
-        // Result<PrismNode>, so every node has) comes back with its type-hash slot lost:
-        // `type_name` falls through to the generic "struct" while the object itself is INTACT --
-        // measured 2026-09-07, fields read perfectly (79/79), only the name degrades. Native is
-        // unaffected and the emitted IR is identical apart from stack-guard calls.
-        // Without this, every PrismNode WITH CHILDREN fails to construct in a browser and the whole
-        // library is unusable there. The cost of accepting "struct" is that a NON-PrismNode struct
-        // would slip past this guard on wasm; the depth/count reads below would then fail loudly
-        // anyway. That is a deliberate, narrow trade -- REVERT IT once the runtime bug is fixed.
-        if tn != "PrismNode" and tn != "struct"
-            return err("prism_node: child " + str(idx) + " is not a PrismNode (got " + tn + ")")
+        // Strict again as of 2026-09-07. This briefly accepted the generic "struct" too, as a
+        // workaround for wasm returning it for every child: the whole init prologue lived in
+        // `@main`, which `-Wl,--no-entry` never calls, so the struct-name registry was empty and
+        // `type_name` degraded whenever the compiler could not fold it. Fixed at the source --
+        // the prologue is now `@nova_prog_init()` and `nova_user_main` self-initialises -- so the
+        // guard no longer has to be loosened on any target.
+        if type_name(c) != "PrismNode"
+            return err("prism_node: child " + str(idx) + " is not a PrismNode (got " + type_name(c) + ")")
         if c.depth > max_child_depth
             max_child_depth = c.depth
         total_count += c.count

@@ -38,16 +38,26 @@ if (Test-Path "_sgnative.ll") {
 } else { Write-Host "  FAIL native compile"; $fail++ }
 
 # 2 + 3. under and over the limit, run for real
+# The two cases used to be written to ONE filename (_sgcase.nova) with DIFFERENT contents, with
+# the incremental cache left ENABLED. That made this gate intermittently report
+# "FAIL wasm build (depth N)" -- for a DIFFERENT N on different runs -- because the cache decided
+# the source was unchanged between two rapid writes, skipped the compile, and left no .ll for
+# Test-Path to find. A failure that MOVES between runs is a harness flake, not a code defect (this
+# one was briefly mistaken for a compiler regression, 2026-09-07). Fixed twice over: a distinct
+# filename per case so the cache key cannot collide at all, and NOVA_NO_CACHE=1 so a stale
+# artifact can never stand in for a real compile either.
+$env:NOVA_NO_CACHE = "1"
 foreach ($case in @(@{d=5000; want='RETURNED'}, @{d=20000; want='GUARD FIRED'})) {
-    (Get-Content "wasm_stackguard_test.nova") -replace 'deep\(100000\)', "deep($($case.d))" | Set-Content "_sgcase.nova"
-    if (-not (Build-Wasm "_sgcase.nova" "_sgcase")) { Write-Host "  FAIL wasm build (depth $($case.d))"; $fail++; continue }
-    $r = Invoke-Timed -FilePath "node" -Arguments "_wsg_run.js _sgcase.wasm" -TimeoutMs 60000 -WorkingDirectory $PSScriptRoot
+    $stem = "_sgcase$($case.d)"
+    (Get-Content "wasm_stackguard_test.nova") -replace 'deep\(100000\)', "deep($($case.d))" | Set-Content "$stem.nova"
+    if (-not (Build-Wasm "$stem.nova" $stem)) { Write-Host "  FAIL wasm build (depth $($case.d))"; $fail++; continue }
+    $r = Invoke-Timed -FilePath "node" -Arguments "_wsg_run.js $stem.wasm" -TimeoutMs 60000 -WorkingDirectory $PSScriptRoot
     $out = "$($r.StdOut)".Trim()
     if ($out -like "*$($case.want)*") { Write-Host "  PASS depth $($case.d): $out" }
     else { Write-Host "  FAIL depth $($case.d): expected '$($case.want)', got '$out'"; $fail++ }
 }
 
-Remove-Item "_sgcase.nova","_sgcase.ll","_sgcase.2.ll","_sgcase.wasm","_sgnative.ll" -Force -ErrorAction SilentlyContinue
+Remove-Item "_sgcase5000.nova","_sgcase5000.ll","_sgcase5000.2.ll","_sgcase5000.wasm","_sgcase20000.nova","_sgcase20000.ll","_sgcase20000.2.ll","_sgcase20000.wasm","_sgnative.ll" -Force -ErrorAction SilentlyContinue
 if ($fail -gt 0) { Write-Host "WASM STACK-GUARD GATE: $fail FAILED"; exit 1 }
 Write-Host "WASM STACK-GUARD GATE: ALL PASS"
 exit 0

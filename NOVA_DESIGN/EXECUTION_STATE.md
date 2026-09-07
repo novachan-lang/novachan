@@ -1325,6 +1325,73 @@ timedout=False` on this host gets checked for a stray process before being read 
 
 ⏸ **SESSION PAUSED 2026-09-06 — read [`RESUME_HERE.md`](RESUME_HERE.md) FIRST.** Everything committed is gated green; working tree clean. Next step (§3 read-set emission) was started and its partial, UNVERIFIED work is saved as `NOVA_DESIGN/WIP_readset_emission.patch` — deliberately NOT committed, since it never passed reconverge and its determinism (the hard part) is unproven.
 
+**✅ 2026-09-07 — M0.3: THE RUNTIME SPLIT WAS ALREADY DONE. DOM BACKEND IS LIVE. THREE WASM BUGS FIXED.**
+
+⭐ **The 6–10 week "runtime split" (T11/M0.3) did not need doing.**
+`nova-compiler/compiler/nova_runtime_wasm.c` is a freestanding libc/POSIX shim that
+**`#include`s the real 34,659-line `nova_runtime.c` at its line 469** — one runtime, no
+duplication, compiles clean for `wasm32` in ~11s. The reason nobody knew: there were TWO files of
+that name, and every wasm gate resolved the bare filename relative to `test_programs\`, where a
+**stale 11KB compute-only copy** shadowed it. That is why the docs said "wasm is a compute-only
+shim with no strings and no allocator", why all four `_wasm_exec_cases` were pure-scalar, and why
+M0.1's exit criterion was recorded "unreachable until M0.3". **The docs accurately described the
+WRONG FILE.** Stale copy deleted; every script repointed at `../compiler/`.
+Measured against the canonical runtime: a program using strings, lists, dicts, nested structs and
+recursion links with **ZERO unresolved imports** and returns the right answer (`wx_heap`, now a
+permanent gate case).
+
+**✅ DOM BACKEND LIVE** — `prism/backend/dom/` (was empty; commit `032d6c12`).
+`prism_dom_emit.nova` renders all **22 primitives** to real DOM via six host ops;
+`prism_dom_host.js` is the only JS in the project and **checks the module's imports** instead of
+the old runtime's `Proxy` that answered any unmodelled import with `() => 0n` (the mechanism that
+once made `i % 2` evaluate to 0). `_prism_dom_run.js` is a fake-DOM verifier, so the backend is
+gateable with no browser.
+**VERIFIED: for the same `PrismNode` tree, `prism_dom_emit` and `prism_render_html` produce
+IDENTICAL markup** (byte-for-byte after normalising attribute order) — server-rendered and
+client-rendered interfaces cannot disagree. Click events wire back into NOVA by export name;
+`each` emits N siblings with no wrapper via a real `DocumentFragment`. The DOM path is also
+**structurally immune to injection**: it never builds markup, so there is nothing to escape.
+
+**Three bugs, none findable by compiling** — all three surfaced the moment the gates tested the
+real runtime, and every one produces a wrong ANSWER rather than an error:
+1. **`fmod` was an unresolved import.** clang lowers `sqrt`/`fabs`/`floor` to wasm instructions but
+   there is none for `fmod`, so float `%` became an `--allow-undefined` host call answered with 0.
+   Implemented as exact binary long division — NOT `x - trunc(x/y)*y`, which breaks once
+   `|x|/|y| > 2^53`. Gated by `wx_fmod` (`1e18 % 7 == 1.0` exactly).
+2. **Stack-overflow containment was silently dead.** `NOVA_DEFAULT_STACK_MAX` 100000 is sized for a
+   native megabyte stack with hardware guard pages; the wasm engine's stack dies first, so the
+   software guard — the ONLY containment wasm has — never fired. Now 8000 under `__wasm__` plus an
+   exported `nova_rt_stack_overflowed` flag so a host can tell our containment from the engine
+   simply running out.
+3. ⭐ **⛔ WASM RAN NO PROGRAM INIT AT ALL.** The whole prologue lived in `@main`, and the wasm link
+   (`--no-entry`, exporting only `nova_user_main`) never calls it — so string-literal relocation,
+   struct-name RTTI registration, the `call_by_name` registry **and M3.4's own face-readset
+   registration** all silently never ran. Visible symptom: `type_name()` degraded to the generic
+   `"struct"` whenever the compiler could not fold it, which made `prism_node_new` reject every
+   child and **took the entire PRISM library out in the browser**. Fixed: the prologue is now
+   `@nova_prog_init()` and `nova_user_main` self-initialises — no host cooperation, so it works in
+   any embedder.
+
+⛔ **Two review findings worth keeping** (neither caught by any gate):
+* The first cut of the init fix guarded at the CALL SITE, so native ran init **twice** — and
+  `nova_rt_lit_reloc_all` is NOT idempotent (it heap-copies every literal and overwrites the slot),
+  leaking one full set of literals *invisibly*, since each copy is marked immortal
+  (`rc |= 0x3FFFFFFF`) and leak checking ignores it. **Every gate passed with the bug present**;
+  only reading the emitted `@main` found it. The guard now lives INSIDE the callee.
+* `_wasm_stackguard_probe.ps1` wrote both its test cases to ONE filename with different contents and
+  never set `NOVA_NO_CACHE`, so the cache intermittently skipped the compile and the gate reported
+  "FAIL wasm build (depth N)" for a DIFFERENT N each run. **A failure that MOVES between runs is a
+  harness flake, not a defect** — it was briefly mistaken for a regression from the compiler change.
+
+Also recorded: reconverge cannot gate a feature the compiler does not use itself
+(`grep -c '^@face'` = 0) — such features need a DOUBLE-COMPILE gate, now enforced in
+`_readset_gate.ps1`. And a wasm-only change guarded entirely by `#ifdef __wasm__` does **not** need
+the 45-minute native regression: the native `#else` path is byte-identical, which is why that
+reconverge returned the same hash. Right-size the gate to the blast radius.
+
+▶ **NEXT:** click round-trip in a real browser (`prism_dom_host.js` end to end), then
+`prism_dom_patch.nova` — the incremental update path that finally consumes M3.4's read-sets.
+
 **✅ 2026-09-07 — M3.4 §3 READ-SET EMISSION LANDED (§18) + TWO ABI DEFECTS FOUND IN REVIEW AND FIXED (§19).**
 Each `@face`'s read-set is now folded to a multi-word bitmask at compile time and emitted as
 `nova_rt_register_face_readset_meta/_word` calls into a runtime registry — the data reactivity will
