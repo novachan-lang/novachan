@@ -1325,6 +1325,56 @@ timedout=False` on this host gets checked for a stray process before being read 
 
 ⏸ **SESSION PAUSED 2026-09-06 — read [`RESUME_HERE.md`](RESUME_HERE.md) FIRST.** Everything committed is gated green; working tree clean. Next step (§3 read-set emission) was started and its partial, UNVERIFIED work is saved as `NOVA_DESIGN/WIP_readset_emission.patch` — deliberately NOT committed, since it never passed reconverge and its determinism (the hard part) is unproven.
 
+**✅ 2026-09-07 — M3.4 §3 READ-SET EMISSION LANDED (§18) + TWO ABI DEFECTS FOUND IN REVIEW AND FIXED (§19).**
+Each `@face`'s read-set is now folded to a multi-word bitmask at compile time and emitted as
+`nova_rt_register_face_readset_meta/_word` calls into a runtime registry — the data reactivity will
+consume. **Review before commit found two defects, both measured, not hypothesised:**
+
+* **§19.2 the metadata was not self-describing.** A mask's bit *j* only means something relative to a
+  specific type's `leaf_paths_of` enumeration, and the emitted call recorded **no state type** — so
+  §4b could not have interpreted its own input. Fixed by keying every group by
+  **(face_id, state_type_hash)**.
+* **§19.3 a second struct param's reads were invisible.** `_check_one_face` allows *at least one*
+  struct param; `build_face_readsets` used only the **first** — so `fn render(state, theme)` dropped
+  every `theme.*` read ⇒ a theme change never re-renders the face. Same failure class E1321 exists to
+  prevent, re-entering through a parameter. **74 real functions** in `prism/` have that shape
+  (`prism_con_prefs(theme, density)` first). Fixed by emitting **one group per struct parameter**.
+
+⛔ **§19.1 — RECONVERGE IS BLIND TO THIS ENTIRE FEATURE, and that generalises.** `nova_compiler.nova`
+contains **zero** `@face` annotations, and `build_face_readsets` early-returns `{}` for a face-less
+program, so self-compilation never enters the emission path — the byte-identical fixpoint passes
+**trivially**. I had explicitly (and wrongly) concluded it proved the leaf→bit ordering was
+deterministic. **Any feature the compiler does not use itself needs a DOUBLE-COMPILE gate, not
+reconverge** — now enforced in `_readset_gate.ps1` (compile a face-bearing probe twice, require
+identical `.ll`, plus a vacuity guard so a `return {}` regression cannot pass on two identical
+*empty* outputs). Recorded as memory `reference_reconverge_blind_to_unused_features`.
+
+**Full RED-tier arc, every step verified directly (both implementing agents died on session-limit
+before running a single gate, and neither had rebuilt — `gen3_test.exe` was 18 minutes older than
+the source it supposedly validated):** gen4 rebuilt · self-test all KATs incl. the new
+two-struct-param case · **negative control: the pre-fix binary emits 1 group, the new one emits 2**
+(masks `2` and `10`, hand-verified) · double-compile byte-identical · reconverge byte-identical
+(`FABF25ADE4A1D7A9…`) · full regression **BOTH modes 3592 PASS / 0 FAIL / 0 SKIP**.
+A CI perf line flagged `float_array_sum +60%`; a controlled interleaved A/B on an idle host measured
+**+1.8%** (within a ~20% host spread) — **measurement pollution from concurrent analysis, not a
+regression.** Never accept "informational" on a perf number; A/B it.
+
+**§20 INVALIDATION IS DESIGNED AND MEASURED** (`PRISM_M3_4_REACTIVITY_DESIGN.md` §20, now §1–§20):
+compile-time write-sets **rejected on measurement** (only 13.4% of 97 real reducers qualify — and
+they optimise changeset computation, ~13k compares/sec, the wrong target); the pointer-equality diff
+short-circuit is **unsound in general** (NOVA permits `x.f = v` via `field_set`) though PRISM uses
+mutation **0 times**, so it needs a compile-time guard rather than an assumption; and §20.7 is closed
+— static read-sets are runtime-exact for **95.4%** of face/param pairs with over-invalidation at
+**3.3%** (6.7% worst case), i.e. Solid-class precision at zero runtime bookkeeping.
+
+▶ **NEXT: M0.3** (owner directive 2026-09-07 — M3.4 §4b deferred; full re-render is acceptable until
+then, it is React-parity behaviour and §4b is the optimisation that beats it). Verified scope:
+runtime is **34,659 lines / 1,522 `nova_rt_*`**, but `nova_runtime_wasm.c` defines **ZERO** of them
+(488 lines, one `nova_rt_` mention, in a comment) and the wasm link uses **`--allow-undefined`** —
+so a wasm build today compiles, links, and runs with the entire runtime missing, every call silently
+returning 0. **Compile-success is zero evidence for wasm work.** Plan and landmines in
+[`RESUME_HERE.md`](RESUME_HERE.md).
+
 **✅ 2026-09-06 — M3.4 FOUNDATION COMPLETE: read-set analysis + `@face` both landed, RED-tier gated.**
 Three compiler commits (`fcf47864`, `b2fb2d8c`, `f6765c12`), ~900 lines, each with reconverge
 byte-identical + full regression BOTH memory modes (3592 PASS / 0 FAIL).

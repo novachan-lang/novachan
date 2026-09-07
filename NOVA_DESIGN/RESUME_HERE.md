@@ -1,101 +1,115 @@
-# ▶ RESUME HERE — session paused 2026-09-06
+# ▶ RESUME HERE — paused 2026-09-07 (night). Tomorrow: **M0.3, start to finish.**
 
-Everything committed is **gated green**. The working tree is clean. Nothing is broken.
+## The one decision to make first (owner asked to start M0.3 "completely")
 
----
-
-## Where we are in one line
-
-**M3.4's foundation is complete and landed.** The compiler can compute a face's read-set and can
-identify/validate a face. **Nothing consumes either yet** — that is the next step, and it was
-just started.
+**Vertical slice, or full runtime split in roadmap order?** My recommendation is the **vertical
+slice** — see §M0.3 SCOPE below for the numbers that justify it. If no answer is given, take the
+vertical slice; it is reversible and it proves the SPA claim fastest.
 
 ---
 
-## ✅ Landed and gated (all RED-tier: reconverge byte-identical + 3592 tests, both memory modes)
+## Where the current work stands (M3.4 §19 — read-set ABI)
 
-| commit | what |
+**Uncommitted but VERIFIED green**, 478 lines across `nova_compiler.nova` (+404) and
+`nova_runtime.c` (+75). Backed up to `NOVA_DESIGN/WIP_s19_readset_abi.patch` (538 lines) in case
+the tree is clobbered.
+
+| gate | result |
 |---|---|
-| `fcf47864` | **`readset_of`** — given a function + struct param, the leaf fields it reads, transitively through callees, sliced through reconstructors |
-| `b2fb2d8c` | **Control-flow coverage** — KAT 6→12 cases (`if` / `while` / `for` / `match`). Algorithm untouched; these verified a claim the code made about itself |
-| `f6765c12` | **`@face`** — marks a face, enforces its contract at compile time: **E1320** (needs a struct param), **E1321** (must not read mutable module state), **E1322** (must not return its own state type = a reducer) |
-| `3974a2a1` | **Concurrency guard** — CI/reconverge refuse to start while another NOVA run is active |
+| gen4 build from current source | clean |
+| self-test (all KATs, incl. new §19.4 two-struct-param) | **PASS** |
+| **negative control** (pre-fix binary vs new) | old emits **1** group, new emits **2** — bug reproduced AND fixed |
+| **double-compile determinism** (§19.1's gate) | byte-identical, both probes |
+| reconverge | **byte-identical** `FABF25ADE4A1D7A9…` |
+| 14 CI sub-gates incl. wasm32 type-check | all PASS |
+| Full regression **NORMAL** | **3592 PASS / 0 FAIL / 0 SKIP** (1615s) |
+| Full regression **FULLRC** | **3592 PASS / 0 FAIL / 0 SKIP** (1384.5s) — finished after the pause |
+| CI overall | `=== NOVA CI: ALL GREEN (reconverged + perf-native + regression both modes) ===`, `REAL_EXIT=0` |
 
-Verify at any time (takes seconds):
+**So the entire RED-tier arc is COMPLETE and green.** The 3 `SUSPECT` entries (`move_tiny_test`,
+`wasm_stackguard_test`, `_kat_null_absence`) are byte-identical to the pre-change baseline — no new
+ones. The commit is blocked on exactly ONE thing: the perf A/B below. Tomorrow's step 1 is that A/B,
+not re-running any gate.
 
-```
-cd nova-compiler/test_programs && ./gen3_test.exe self-test
-```
+### ⛔ The ONE open question blocking the commit
 
-Expected:
-```
-readset_of: ALL 12 KAT CASES PASSED
-@face contract: ALL KAT CASES PASSED
-NOVA Self-Hosting Compiler: ALL TESTS PASSED
-```
+`float_array_sum` perf: **129ms → 207ms (+60%)**, min-of-3 `[207, 210, 226]` so it is consistent,
+not a single outlier. History for the same commit tag shows **98ms** on the pre-fix binary at 21:09
+and **207ms** post-fix. The tracker calls it "informational" — **do not accept that label**, 60% is
+GATE 4/5 territory.
 
----
+Two live hypotheses, not yet separated:
+1. **Real.** `g_face_readset[4096]` grew from 24B to 32B per entry = **96KB → 128KB of BSS**. A
+   face-less program never touches it, but shifting global layout can change cache-set conflicts,
+   and `float_array_sum` is a tight float loop — exactly that workload.
+2. **Measurement pollution.** Greps and Python analysis were running alongside that CI (my fault);
+   the same run reported `NOISY-HOST` on `dict_set_100k`, and this bench has a **440ms** outlier in
+   its own history.
 
-## ▶ THE NEXT STEP (was in progress when paused)
-
-**§3's runtime bridge: emit each `@face`'s read-set into the generated program.**
-
-Spec is written and ready in `PRISM_M3_4_REACTIVITY_DESIGN.md` **§18**. Two findings there matter:
-
-1. **The precedent is exact — no new mechanism needed.** `@redact` already folds a bitmap at
-   compile time (`nova_compiler.nova:26628`) and emits
-   `call void @nova_rt_register_struct_redact(i64 hash, i64 mask)` (`:29364`), consumed by
-   `nova_runtime.c:22296`. Read-set emission follows this pattern exactly.
-
-2. ⛔ **A single 64-bit mask is NOT enough.** `PrismConState` has **134 reachable leaves** — and it
-   is the acceptance target (§16.1). Use a **multi-word mask** (array of `i64`, word = leaf/64,
-   bit = leaf%64). That keeps §3's performance argument (register-level AND, not a graph walk).
-
-3. ⛔ **Determinism is load-bearing.** The leaf→bit order must come from **declared field order in
-   a fixed traversal**, never dict/hash iteration — otherwise emitted IR varies per compile and
-   **reconverge breaks**. This is the **first change that alters emitted output**, so reconverge
-   will genuinely test it rather than pass trivially.
-
-### Partial work from the interrupted attempt
-
-Saved as **`NOVA_DESIGN/WIP_readset_emission.patch`** (308 lines: 249 compiler + 60 runtime).
-It was **unverified and ungated**, so it was NOT committed — the tree was restored to the last
-gated state instead.
-
-**Treat that patch as a reference sketch, not a starting point.** Re-read it against §18 before
-reusing; it never passed reconverge, so its determinism (the hard part) is unproven. Apply with
-`git apply NOVA_DESIGN/WIP_readset_emission.patch` only after reading it.
-
-### After this slice
-
-§4b keyed invalidation → §9.6 Tier-1 aggregates (`count`/`sum`) → then **M0.3** (runtime split for
-the browser, which is what makes PRISM an actual SPA framework).
+**Settle it with a controlled A/B on an IDLE host** — time the bench against the pre-fix and
+post-fix runtimes back to back. Pre-fix compiler is preserved at
+`<scratchpad>/gen3_PREFIX_firstparam.exe`.
+If real, the fix is easy: `NOVA_MAX_FACE_READSETS = 4096` is an arbitrary cap (real programs have
+tens of faces, not thousands) — shrink it, or heap-allocate the table on first use so a face-less
+program carries **zero** BSS. Then commit.
 
 ---
 
-## ⛔ Three environment landmines — all real, all cost hours. Read before debugging any failure.
+## M0.3 SCOPE — verified today, not taken from the roadmap
 
-**When a gate fails, ask "is it testing what I think it is?" BEFORE "what did I break?"**
-All three of tonight's failures were a gate reporting something true about the **wrong artifact**.
+| fact | value |
+|---|---|
+| `nova_runtime.c` | **34,659 lines**, **1,522** `nova_rt_*` functions |
+| lines touching sockets / pthreads / fopen / SSL / epoll / dlopen | **~481** (rough indicator — the OS surface is a small minority) |
+| `nova_runtime_wasm.c` (compiler/) | 488 lines, essentially all no-op stubs — **wasm cannot even print today** |
+| `prism/backend/dom/` | **empty** — no browser renderer exists at all |
+| roadmap estimate | 6–10 weeks, RED tier |
 
-1. **`exit=-1 timedout=False` on a step that runs fine by hand** = a concurrent or orphaned NOVA
-   run. `_proc_util.ps1` rewrites `$NOVA_HOME/lib` and `/std` on *every* dot-source, so two
-   concurrent runs corrupt each other's inputs. **Now guarded** — if CI refuses to start, that is
-   the guard working. Do **not** set `NOVA_ALLOW_CONCURRENT=1`.
-2. **A gate can fail *reproducibly* and still be testing the wrong compiler.** `_move_gate.ps1` and
-   `_farray_perf_gate.ps1` silently prefer `_gen4.exe` if present. A **stale committed copy**
-   (1.49 MB, predating the `move` feature) made the move gate test a compiler that rejects `move`
-   outright. Refreshed for now, but the `Test-Path`-then-prefer pattern is still a live hazard.
-3. **Never trust a wrapped exit code.** `cmd | tee log` or `cmd; echo done` reports the *last*
-   command's status. Redirect (`> log 2>&1`) and append the real code into the **same** file
-   (`echo "REAL_EXIT=$?" >> log`).
+**The reframe that matters:** the great majority of the runtime is pure computation (allocator,
+strings, lists, dicts, refcounting, math) that is already wasm-portable. Sockets/epoll/OpenSSL do
+**not** need porting for a browser — they need **excluding**. That is a much smaller job than
+"split 34k lines."
+
+### Recommended path — thinnest end-to-end slice first
+
+1. **wasm core runtime** — allocator + strings + lists + dicts + refcounting: enough to build a
+   PRISM node tree in wasm.
+2. **DOM bridge** (`prism/backend/dom/`) — apply a node tree to real DOM.
+3. **Event plumbing** — DOM event → NOVA handler → new state → re-render.
+
+That yields a **real reactive page in a real browser**, which proves or kills the SPA claim. Widen
+the runtime afterwards. Note: full re-render is acceptable at this stage (React-parity behaviour);
+M3.4 §4b invalidation is what later makes it *faster* than React — it is an optimisation, not a
+prerequisite.
+
+### ⛔ M0.3's first action — a known landmine
+
+There are **TWO** `nova_runtime_wasm.c` files:
+- `nova-compiler/compiler/nova_runtime_wasm.c` — 31,379 bytes, Aug 31 ← **canonical**
+- `nova-compiler/test_programs/nova_runtime_wasm.c` — 11,011 bytes, Aug 15 ← **stale shadow**
+
+This is the documented stale-runtime-copy bug class that has already cost this project real time.
+**Delete the stale one before writing any wasm code**, or you will debug a file nothing compiles.
+
+Also relevant: a missing `nova_rt_*` under wasm **silently returns 0** rather than failing to link
+(see the `wasm_allow_undefined_silent_zero` memory). Every stub ported must be verified to actually
+run, not merely to link.
 
 ---
 
-## Project state
+## Design state (no action needed — done)
 
-- **PRISM library: complete** — 131 modules, 130 KATs, all green in one clean run.
-- **Server-rendered UI works today** (HTML + CSS-as-typed-values + Forge APIs, no npm/build step).
-- **Not yet an SPA** — needs the reactivity wiring above, then M0.3 for the browser.
-- Docs: `PRISM_STATUS.md` (per-task), `EXECUTION_STATE.md` (**the file to read first each
-  session**), `PRISM_M3_4_REACTIVITY_DESIGN.md` (§1–§18, the active design).
+`PRISM_M3_4_REACTIVITY_DESIGN.md` is now §1–§20 (1620 lines). §19 records the two ABI defects found
+in review; **§20 designs invalidation and is complete and measured**:
+- static write-sets **rejected on measurement** (13.4% of 97 real reducers qualify — and it
+  optimises changeset computation, which is ~13k compares/sec, i.e. the wrong target)
+- pointer-equality diff short-circuit is **unsound in general** (NOVA permits `x.f = v` via
+  `field_set`); PRISM uses it **0 times**, so it needs a compile-time guard, not an assumption
+- §20.7 closed: static read-sets are runtime-exact for **95.4%** of face/param pairs;
+  over-invalidation **3.3%** (6.7% worst case)
+
+## Standing constraints (unchanged)
+
+`site/` off limits · don't touch `README.md` (another session) · max 2 agents · name specific files
+in `git add`, never `-A` · check `.git/index.lock` if git hangs · Sonnet writes code, Opus designs
+and reviews · kill-on-timeout on every binary run.

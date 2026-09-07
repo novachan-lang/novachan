@@ -11862,9 +11862,16 @@ type IrBuilder
     // they carry no such promise, and specializing them is what makes unannotated struct params
     // lower to fmul instead of nova_rt_mul.
     ir_any_params: dict
+    // PRISM M3.4 §18/§19: "<fn_name>#<param_type>" -> FaceReadsetInfo(face_name, state_type_hash,
+    // leaf_count, words) for every struct-typed parameter of every `@face` function (§19.4: one
+    // GROUP per parameter, not one entry per face -- a face with two struct params gets two
+    // entries here), computed ONCE by build_face_readsets (~34990 area) right after this builder
+    // is created. Consumed only by the @main registration-call emission (mirrors ir_sredact's own
+    // build-then-register-at-@main shape) -- empty dict for every program with no `@face` usage.
+    ir_face_readsets: dict
 
 fn new_ir_builder() -> IrBuilder
-    IrBuilder([], 0, [], "entry", {}, [], {}, 0, [], {}, {}, {}, {}, "", "", [], 0, {}, {}, [], {}, {}, {}, {}, [], {}, {}, 0, {}, {}, {}, {}, {}, {}, [], {}, {}, "", "", {}, {}, {}, [], {}, {}, {}, {}, {}, {}, {})
+    IrBuilder([], 0, [], "entry", {}, [], {}, 0, [], {}, {}, {}, {}, "", "", [], 0, {}, {}, [], {}, {}, {}, {}, [], {}, {}, 0, {}, {}, {}, {}, {}, {}, [], {}, {}, "", "", {}, {}, {}, [], {}, {}, {}, {}, {}, {}, {}, {})
 
 // When `match r { Ok(s) => s.field }` runs and `r` was bound `let r: Result<Struct> = ...`, the Ok
 // payload IS that struct -- but the binding defaulted to `any`, so a FLOAT field read via str()/arith
@@ -26480,6 +26487,12 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     let b = new_ir_builder()
     b.ir_filename = filename
     b.ir_fn_param_stypes = ti_state.ti_fn_param_types
+    // PRISM M3.4 §18: fold every @face function's read-set into a runtime-registrable
+    // multi-word bitmask now (build_face_readsets is a self-contained pass over `stmts`, same
+    // shape as check_face_annotations's own build_readset_tables call during parse_program) --
+    // the @main emission pass below reads b.ir_face_readsets to emit the registration calls.
+    // Zero cost for every program with no @face usage (fast-path guard inside).
+    b.ir_face_readsets = build_face_readsets(stmts)
     let resolved_target = resolve_target(target)
     let e = new_ir_emitter(filename, resolved_target)
     // NOVA_COV=1 environment toggle: when set, the IR emitter injects
@@ -26978,6 +26991,13 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     ire_line(e, "declare void @nova_rt_register_struct_name(i64, i64) nounwind")
     ire_line(e, "declare void @nova_rt_register_struct_meta(i64, i64, i64) nounwind")
     ire_line(e, "declare void @nova_rt_register_struct_field(i64, i64, i64, i64) nounwind")
+    // PRISM M3.4 §18/§19: face read-set registry (readset_of + build_face_readsets folded these
+    // at compile time; nothing consumes them yet -- see the emission site below for the call
+    // shape). §19.4 widened both signatures: 2nd arg is now state_type_hash, so a face's group is
+    // keyed by (face_id, state_type_hash), not face_id alone -- see FaceReadsetInfo / the
+    // emission site's doc comment for why.
+    ire_line(e, "declare void @nova_rt_register_face_readset_meta(i64, i64, i64, i64) nounwind")
+    ire_line(e, "declare void @nova_rt_register_face_readset_word(i64, i64, i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_field_names(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_field_types(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_field_get(i64, i64) nounwind")
@@ -29387,6 +29407,35 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                             _fi = _fi + 1
                             fld_i = fld_i + 1
             sreg_i = sreg_i + 1
+    // PRISM M3.4 §18/§19: register each @face's read-set for the runtime to hold (§3's "the
+    // runtime learns a face's read-set" bridge). Same idempotent meta-call-then-per-index-calls
+    // shape as the struct-meta/struct-field registration above. §19.4: a face may now have MORE
+    // THAN ONE group (one per struct-typed parameter, build_face_readsets), so the registration
+    // key widens from face_id alone to the PAIR (face_id, state_type_hash) -- face_id is still
+    // type_name_hash(face_name) (the SAME hash function used for struct-name hashing, ~11754)
+    // since a face is a FUNCTION, not a type; state_type_hash is type_name_hash(param_type),
+    // carried on FaceReadsetInfo itself (§19.2 -- this is the field that was MISSING before §19,
+    // making a mask's bit numbering uninterpretable by any consumer). Iterates
+    // b.ir_face_readsets (now keyed "<name>#<ptype>", not by name alone) in whatever order
+    // build_face_readsets inserted its entries -- deterministic because that insertion order is
+    // itself derived from a single top-to-bottom walk of the parsed program's statement list, and
+    // within a function from declared PARAMETER order, never from hash order (load-bearing for
+    // reconverge: see build_face_readsets's own doc comment; §19.1: reconverge alone cannot
+    // prove this determinism since nova_compiler.nova itself has zero @face functions, so the
+    // real gate is the double-compile-and-hash-the-.ll check, test_programs/_readset_gate.ps1).
+    // readset_of only computes a face's DEPENDENCIES -- nothing yet consumes this data at
+    // runtime (invalidation is a later slice, §3/§4b); this only makes it reachable.
+    if len(keys(b.ir_face_readsets)) > 0
+        ire_line(e, "  ; FACE-READSET: register @face read-sets (PRISM M3.4 §18/§19 bridge)")
+        for _frkey in keys(b.ir_face_readsets)
+            match b.ir_face_readsets[_frkey]
+                FaceReadsetInfo(_frname, _frtypehash, _frleaf_count, _frwords) =>
+                    let _frid = type_name_hash(_frname)
+                    ire_indent(e, "call void @nova_rt_register_face_readset_meta(i64 " + fmt_i64_decimal(_frid) + ", i64 " + fmt_i64_decimal(_frtypehash) + ", i64 " + str(_frleaf_count) + ", i64 " + str(len(_frwords)) + ")")
+                    let _frwi = 0
+                    for _frw in _frwords
+                        ire_indent(e, "call void @nova_rt_register_face_readset_word(i64 " + fmt_i64_decimal(_frid) + ", i64 " + fmt_i64_decimal(_frtypehash) + ", i64 " + str(_frwi) + ", i64 " + fmt_i64_decimal(_frw) + ")")
+                        _frwi = _frwi + 1
     // P4 distributed: register every user function by name so call_by_name /
     // remote_spawn can resolve it at runtime. Emitted ONLY when the program uses
     // them (e.ire_uses_byname) — otherwise zero cost and no address-taking that
@@ -34875,6 +34924,195 @@ fn readset_of(fn_name: string, param_name: string, param_type: string, ctx: Read
     ctx.memo[memo_key] = result
     result
 
+// ── §18 bridge: fold a face's read-set into a runtime-registrable multi-word bitmask ──
+//
+// PRISM_M3_4_REACTIVITY_DESIGN.md §18: readset_of computes WHICH leaf paths a face reads; this
+// section turns that into WHERE each leaf lives in a fixed bit numbering, and folds a face's
+// read-set into that numbering. §3's whole performance argument ("intersection is a bitmask
+// AND, not a graph walk") requires the numbering to be STABLE across compilations of the SAME
+// source -- so it is derived from each struct's DECLARED field order (tables.sdefs, itself
+// built by a plain top-to-bottom sweep of the parsed program, build_readset_tables ~34592),
+// never from dict iteration. A single uint64 (the shape @redact's ir_sredact/redact_mask uses,
+// ~26628 / nova_runtime.c:22296) is NOT enough: §18 measured PrismConState at 134 reachable
+// leaves, so the mask here is a WORD ARRAY (index = leaf/64, bit = leaf%64), matching §18's own
+// recommendation over an interned-path-set id (which would lose the "one instruction" property).
+
+// §19.4: one FaceReadsetInfo is now one GROUP -- a face with N struct-typed parameters
+// produces N groups, keyed in the result dict by "<face_name>#<param_type>" (build_face_readsets
+// below), never by face_name alone. `face_name` is carried on the value (not re-parsed out of
+// the composite key) because the emission site needs the PLAIN name to compute face_id =
+// type_name_hash(face_name) -- a face is a function, not a type, per §18 -- and re-splitting a
+// string on "#" to recover it would be one more place a bug could hide for zero benefit.
+type FaceReadsetInfo
+    face_name: string    // the @face function's name (unchanged meaning from §18's face_id input)
+    state_type_hash: int // §19.2/§19.4: type_name_hash(param_type) for THIS group's struct
+                         // parameter -- the (face_id, state_type_hash) pair a changeset consumer
+                         // intersects by and the runtime dedupes registration by. Was ABSENT
+                         // before §19: a mask's bit numbering is meaningless without knowing
+                         // which struct type it is relative to.
+    leaf_count: int     // total reachable leaves of THIS group's struct type (informational only
+                         // for now -- nothing consumes it yet; a future changeset/invalidation
+                         // slice sizes a changeset bitmask against this SAME numbering)
+    words: list           // list<int> -- word i covers leaves [64*i, 64*i+64); bit j of word i
+                          // is set iff leaf (64*i+j) is a key of this group's (possibly unioned,
+                          // see build_face_readsets) read-set
+
+// Enumerate ALL reachable leaf paths of `type_name` (a struct or enum-variant name), in a FIXED
+// depth-first order determined SOLELY by each struct's DECLARED field order -- the numbering
+// leaf-index-to-bit assignment is built on. Mirrors readset_of's own "leaf vs struct field" rule
+// exactly (§15.2 point 4, rs_walk_expr ~34799): a field whose declared type is itself a known
+// struct is expanded IN PLACE (so a face's dotted read-set paths, e.g. "inventory.gold", always
+// resolve to a path this same enumeration also produces); any other declared type terminates the
+// path there as a leaf.
+//
+// `visiting` tracks types on the CURRENT path only (removed via `del` on the way back out, not
+// "ever seen") -- so two sibling fields of the SAME struct type (two Address fields on one
+// Order, say) both expand fully and independently. A type re-entered while still an ancestor of
+// itself (a cyclic struct graph, which could never be a finite-size value anyway) is treated as
+// a leaf instead of recursing forever -- defensive robustness, not a real program shape this
+// corpus contains.
+fn leaf_paths_of(type_name: string, tables: ReadsetTables, prefix: string, visiting: dict, out: list)
+    if not contains(tables.sdefs, type_name) or contains(visiting, type_name)
+        if prefix != ""
+            push(out, prefix)
+        return
+    let fields = tables.sdefs[type_name]
+    if len(fields) == 0
+        if prefix != ""
+            push(out, prefix)
+        return
+    visiting[type_name] = 1
+    for p in fields
+        match p
+            Param(pname, ptype, pdefault) =>
+                let path = pname
+                if prefix != ""
+                    path = prefix + "." + pname
+                leaf_paths_of(ptype, tables, path, visiting, out)
+    del(visiting, type_name)
+
+// Fold a face's read-set (leaf-path -> 1, from readset_of) into a multi-word bitmask over
+// `leaves` (the FULL declared-order leaf enumeration from leaf_paths_of): bit j of word i is set
+// iff leaves[64*i + j] is a key of `readset`. Word count = ceil(len(leaves) / 64) -- NEVER
+// silently truncated to one word the way `ir_sredact`'s single uint64 is (that cap is fine for
+// @redact's real-world field counts; it is NOT fine for a 134-leaf state type). `1 << 63` is
+// exact in NOVA (verified: shifts 1..63 all produce the correct two's-complement bit pattern --
+// only a shift COUNT of 64 is broken), so a word genuinely covers all 64 bits, not 63.
+fn fold_readset_mask(readset: dict, leaves: list) -> list
+    let word_count = (len(leaves) + 63) / 64
+    let words = []
+    let wi = 0
+    while wi < word_count
+        push(words, 0)
+        wi = wi + 1
+    let i = 0
+    for leaf in leaves
+        if contains(readset, leaf)
+            let word_idx = i / 64
+            let bit = i % 64
+            words[word_idx] = words[word_idx] + (1 << bit)
+        i = i + 1
+    words
+
+// Does `annotations` (a Stmt's annotation list) carry `@face`? Factored out because
+// build_face_readsets needs the same test twice (a whole-program fast-path scan, then a
+// per-function check) -- mirrors check_face_annotations's own two-pass shape (~34912).
+fn _has_face_annotation(annotations: list) -> bool
+    for a in annotations
+        match a
+            Expr(at, av, an2, ac, af, al) =>
+                if at == "ann" and av == "face"
+                    return true
+    false
+
+// The other half of §18's bridge: for every `@face` function in the fully-desugared program,
+// compute its read-set (readset_of) and fold it (fold_readset_mask) into a multi-word bitmask
+// over its state parameter's full leaf enumeration (leaf_paths_of) -- exactly the data a
+// `nova_rt_register_face_readset_*` call needs. Called once per compilation from
+// compile_ir_core_named, stashed on IrBuilder (b.ir_face_readsets) for the @main emission pass
+// to register at runtime, following the nova_rt_register_struct_redact call-emission pattern
+// (~29364).
+//
+// By the time this runs (post parse_program), every @face function has ALREADY passed
+// check_face_annotations's rules 1-3 -- a violation is a fatal parse_errors exit(1) long before
+// compile_ir_core_named even builds an IrBuilder -- so "at least one struct-typed parameter" is
+// guaranteed for any program that reached codegen. The `contains(tables.sdefs, ptype)` test
+// below is what does that filtering; this function makes no assumption that its caller always
+// went through that gate (e.g. a KAT may call it directly against a hand-built fixture), so a
+// face with ZERO struct params (only reachable that way) simply yields zero groups, not a crash.
+//
+// "The state parameters" = EVERY parameter (in declared order) whose type is a known struct --
+// §19.3 found 74 real functions with the `f(state: S, theme: T) -> Node` two-struct-param shape,
+// and silently registering only the first meant a `theme` change never invalidated the face. Each
+// struct-typed parameter gets its OWN group, keyed by (face_id, state_type_hash) so a changeset
+// consumer can tell which struct type a mask's bits are relative to (§19.2 -- the type was
+// previously absent from the emitted metadata entirely, making the mask uninterpretable).
+//
+// If the SAME struct type appears as two different parameters of one face (e.g. two `Address`
+// params), that is two params but ONE type hash -- registering two groups under the same
+// (face_id, state_type_hash) key would just make the runtime's idempotence dedupe (keyed by that
+// same pair, §19.4) silently DROP one at registration time, arbitrarily, which is worse than
+// deciding it here. So instead: UNION the two params' read-sets into one group before folding.
+// The union happens on the raw read-set DICTS (`type_reads[ptype]`, leaf-path keys), never on
+// folded words -- fold_readset_mask/word accumulation uses `+`, which is only sound while every
+// leaf bit is set at most once; folding two already-folded words together with `+` could double
+// a shared bit into a wrong (non-power-of-two-per-bit) value, where unioning dict keys first
+// cannot, since `dict[k] = 1` for an already-present key is idempotent.
+fn build_face_readsets(stmts: list) -> dict
+    let any_face = false
+    for s in stmts
+        match s
+            Stmt(tag, name, expr, body, params, else_body, annotations, sline) =>
+                if tag == "fn" and _has_face_annotation(annotations)
+                    any_face = true
+    if not any_face
+        return {}
+    let tables = build_readset_tables(stmts)
+    let ctx = ReadsetCtx(tables, {})
+    let result = {}
+    // `seen` still guards the WHOLE function (unchanged from §18) -- it exists to skip
+    // reprocessing if the same fn Stmt somehow appears twice in `stmts`, not to dedupe groups;
+    // group-level dedupe (one entry per (name,ptype) pair, §19.4) is achieved below by
+    // `type_reads`/`type_order`, which union every param of a repeated type into a single group
+    // BEFORE it is ever written to `result` -- so the (name,ptype) pair is written at most once
+    // regardless of how many params share that type.
+    let seen = {}
+    for s in stmts
+        match s
+            Stmt(tag, name, ret_expr, body, params, else_body, annotations, sline) =>
+                if tag == "fn" and not ends_with(name, "__ens_impl") and not ends_with(name, "__memo_impl") and _has_face_annotation(annotations) and not contains(seen, name)
+                    seen[name] = 1
+                    // One merged raw read-set dict per DISTINCT struct-typed parameter type,
+                    // insertion-ordered by each type's FIRST occurrence among the declared
+                    // params (NovaDict preserves insertion order and an in-place update of an
+                    // existing key does not move it -- load-bearing for determinism, matching
+                    // this whole file's "insertion order from a linear walk, never hash order"
+                    // rule, see the doc comment on the emission site below).
+                    let type_reads = {}
+                    let type_order = []
+                    for p in params
+                        match p
+                            Param(pname, ptype, pdefault) =>
+                                if contains(tables.sdefs, ptype)
+                                    if not contains(type_reads, ptype)
+                                        type_reads[ptype] = {}
+                                        push(type_order, ptype)
+                                    // Union this param's read-set keys into the group's merged
+                                    // dict. Deliberately copies KEYS rather than reusing `rs`
+                                    // itself as the group's dict: `rs` is `ctx.memo`'s own entry
+                                    // for (name,pname) -- mutating it in place would corrupt the
+                                    // memo cache for anything else that might look up that exact
+                                    // (fn_name,param_name) pair later.
+                                    let rs = readset_of(name, pname, ptype, ctx)
+                                    for k in keys(rs)
+                                        type_reads[ptype][k] = 1
+                    for ptype in type_order
+                        let leaves = []
+                        leaf_paths_of(ptype, tables, "", {}, leaves)
+                        let words = fold_readset_mask(type_reads[ptype], leaves)
+                        result[name + "#" + ptype] = FaceReadsetInfo(name, type_name_hash(ptype), len(leaves), words)
+    result
+
 // KAT helpers: exact-set equality and a debug-friendly dump, used only by run_self_test.
 fn _rs_set_eq(result: dict, expected: list) -> bool
     if len(result) != len(expected)
@@ -35241,6 +35479,170 @@ fn run_self_test()
     assert(not contains(_face_all_pe, "unannotated_like_a_violation"), "@face KAT case D (negative): an UNANNOTATED fn must never be checked, even though it would violate rules 1 and 2 if @face were applied: " + _face_all_pe)
 
     print("@face contract: ALL KAT CASES PASSED")
+
+    // ── §18 bridge KAT (PRISM M3.4 step 2, PRISM_M3_4_REACTIVITY_DESIGN.md §18) ──
+    // Reuses the readset_of KAT's GameState/Inventory fixture (rs_tables, rs1, rs2, rs5 above):
+    // GameState declares 12 fields, one of which (`inventory: Inventory`) is itself a 2-field
+    // struct, so its full leaf enumeration is 13 leaves with the nested pair expanded IN PLACE
+    // of the `inventory` field (indices 10-11, between `stamina` at 9 and `untouched` at 12) --
+    // exactly the "declared order, struct expanded in place" contract leaf_paths_of promises.
+    let frm_leaves = []
+    leaf_paths_of("GameState", rs_tables, "", {}, frm_leaves)
+    let frm_expected_leaves = ["hp", "mana", "level", "xp", "score", "combo", "lives", "shield", "speed", "stamina", "inventory.gold", "inventory.gems", "untouched"]
+    assert(len(frm_leaves) == len(frm_expected_leaves), "leaf_paths_of: expected " + str(len(frm_expected_leaves)) + " leaves, got " + str(len(frm_leaves)) + ": " + join(frm_leaves, ","))
+    let frm_li = 0
+    while frm_li < len(frm_expected_leaves)
+        assert(frm_leaves[frm_li] == frm_expected_leaves[frm_li], "leaf_paths_of: leaf " + str(frm_li) + " expected '" + frm_expected_leaves[frm_li] + "', got '" + frm_leaves[frm_li] + "' (declared-order determinism is load-bearing for reconverge -- see leaf_paths_of's own doc comment)")
+        frm_li = frm_li + 1
+
+    // Fold case1_direct's read-set ({hp}, index 0) and case2_nested's ({inventory.gold}, index
+    // 10) and case5_slice's ({stamina}, index 9) against this SAME 13-leaf enumeration -- single
+    // word (13 < 64), asserted by EXACT value so a stray bit anywhere else in the word would
+    // fail this, not just "bit N is set".
+    let frm_w1 = fold_readset_mask(rs1, frm_leaves)
+    assert(len(frm_w1) == 1 and frm_w1[0] == (1 << 0), "fold_readset_mask: case1_direct ({hp}) expected word0 == 1<<0, got " + str(len(frm_w1)) + " word(s), word0=" + str(frm_w1[0]))
+    let frm_w2 = fold_readset_mask(rs2, frm_leaves)
+    assert(len(frm_w2) == 1 and frm_w2[0] == (1 << 10), "fold_readset_mask: case2_nested ({inventory.gold}) expected word0 == 1<<10, got word0=" + str(frm_w2[0]))
+    let frm_w5 = fold_readset_mask(rs5, frm_leaves)
+    assert(len(frm_w5) == 1 and frm_w5[0] == (1 << 9), "fold_readset_mask: case5_slice ({stamina}) expected word0 == 1<<9, got word0=" + str(frm_w5[0]))
+
+    print("leaf_paths_of / fold_readset_mask (small state, <64 leaves): ALL KAT CASES PASSED")
+
+    // ── The >64-leaf case -- §18's whole reason for existing. PrismConState measured at 134
+    // reachable leaves (§18); a single uint64 (@redact's ir_sredact shape) cannot represent
+    // that. Synthesized here (134 flat int fields, generated by a loop rather than hand-typed)
+    // rather than importing real PRISM source, so the KAT has no dependency on prism/ and stays
+    // a pure compiler-internal fixture, matching every other KAT in this function.
+    let frm_big_fields = ""
+    let frm_fi = 0
+    while frm_fi < 134
+        frm_big_fields = frm_big_fields + "    bf" + str(frm_fi) + ": int\n"
+        frm_fi = frm_fi + 1
+    // The @face function reads 4 fields spanning THREE words: bf0 (word0 bit0), bf63 (word0
+    // bit63 -- the last bit of word0), bf64 (word1 bit0 -- the first bit past the 64-bit
+    // boundary), bf133 (word2 bit5 -- the last leaf, since 134 leaves needs ceil(134/64)=3
+    // words). If a word boundary were off by one anywhere, one of these four would land in the
+    // wrong word or the wrong bit, and the exact-word asserts below would catch it.
+    let frm_big_src = "type BigState\n" + frm_big_fields + "\n@face\nfn big_face(s: BigState) -> int\n    return s.bf0 + s.bf63 + s.bf64 + s.bf133\n"
+    let frm_big_tokens = tokenize(frm_big_src)
+    let frm_big_pe = []
+    let frm_big_stmts = parse_program(frm_big_tokens, frm_big_pe)
+    assert(len(frm_big_pe) == 0, "§18 big-state KAT fixture failed to parse/validate (" + str(len(frm_big_pe)) + " error(s)): " + join(frm_big_pe, ";"))
+
+    let frm_big_tables = build_readset_tables(frm_big_stmts)
+    let frm_big_leaves = []
+    leaf_paths_of("BigState", frm_big_tables, "", {}, frm_big_leaves)
+    assert(len(frm_big_leaves) == 134, "leaf_paths_of: BigState expected 134 leaves, got " + str(len(frm_big_leaves)))
+    assert(frm_big_leaves[0] == "bf0" and frm_big_leaves[63] == "bf63" and frm_big_leaves[64] == "bf64" and frm_big_leaves[133] == "bf133", "leaf_paths_of: BigState leaf index<->name mismatch at a word boundary (0, 63, 64, or 133)")
+
+    // §19.4: result is now keyed "<face_name>#<param_type>", not by face_name alone.
+    let frm_big_result = build_face_readsets(frm_big_stmts)
+    assert(contains(frm_big_result, "big_face#BigState"), "build_face_readsets: 'big_face#BigState' missing from result")
+    match frm_big_result["big_face#BigState"]
+        FaceReadsetInfo(frm_big_name, frm_big_typehash, frm_big_leaf_count, frm_big_words) =>
+            assert(frm_big_name == "big_face", "build_face_readsets: big_face group face_name expected 'big_face', got '" + frm_big_name + "'")
+            assert(frm_big_typehash == type_name_hash("BigState"), "build_face_readsets: big_face state_type_hash expected type_name_hash('BigState') == " + str(type_name_hash("BigState")) + ", got " + str(frm_big_typehash))
+            assert(frm_big_leaf_count == 134, "build_face_readsets: big_face leaf_count expected 134, got " + str(frm_big_leaf_count))
+            assert(len(frm_big_words) == 3, "build_face_readsets: big_face expected 3 words (ceil(134/64)), got " + str(len(frm_big_words)))
+            let frm_exp_w0 = (1 << 0) + (1 << 63)
+            let frm_exp_w1 = (1 << 0)
+            let frm_exp_w2 = (1 << 5)
+            assert(frm_big_words[0] == frm_exp_w0, "build_face_readsets: big_face word0 expected (bf0,bf63) == " + str(frm_exp_w0) + ", got " + str(frm_big_words[0]))
+            assert(frm_big_words[1] == frm_exp_w1, "build_face_readsets: big_face word1 expected (bf64) == " + str(frm_exp_w1) + ", got " + str(frm_big_words[1]))
+            assert(frm_big_words[2] == frm_exp_w2, "build_face_readsets: big_face word2 expected (bf133) == " + str(frm_exp_w2) + ", got " + str(frm_big_words[2]))
+
+    print("§18 bridge (>64-leaf multi-word mask, PrismConState-scale): ALL KAT CASES PASSED")
+
+    // ── The degenerate case: a face that reads NOTHING from its state parameter. §3's whole
+    // invalidation scheme is "intersection with the changeset" -- an all-zero mask is the sound,
+    // well-defined answer for a face that ignores its state entirely (e.g. one that only renders
+    // from a non-state parameter, like `flag` below), not an error case or a special "no entry"
+    // sentinel. This exercises the one path NO case above touches: every prior fixture reads AT
+    // LEAST one field, so fold_readset_mask's "no bit ever gets set" branch has never actually
+    // run. A bug that special-cased an empty read-set (e.g. skipping word allocation, or emitting
+    // leaf_count/word_count inconsistent with an all-zero words list) would slip past every
+    // other KAT here and only surface as a runtime under-registration for a real face shaped
+    // like this one.
+    let frm_empty_src = "type EmptyState\n    x: int\n    y: int\n\n@face\nfn face_reads_nothing(s: EmptyState, flag: bool) -> int\n    if flag\n        return 1\n    return 0\n"
+    let frm_empty_tokens = tokenize(frm_empty_src)
+    let frm_empty_pe = []
+    let frm_empty_stmts = parse_program(frm_empty_tokens, frm_empty_pe)
+    assert(len(frm_empty_pe) == 0, "§18 empty-mask KAT fixture failed to parse/validate (" + str(len(frm_empty_pe)) + " error(s)): " + join(frm_empty_pe, ";"))
+
+    let frm_empty_result = build_face_readsets(frm_empty_stmts)
+    assert(contains(frm_empty_result, "face_reads_nothing#EmptyState"), "build_face_readsets: 'face_reads_nothing#EmptyState' missing from result")
+    match frm_empty_result["face_reads_nothing#EmptyState"]
+        FaceReadsetInfo(frm_empty_name, frm_empty_typehash, frm_empty_leaf_count, frm_empty_words) =>
+            assert(frm_empty_name == "face_reads_nothing", "build_face_readsets: face_reads_nothing group face_name expected 'face_reads_nothing', got '" + frm_empty_name + "'")
+            assert(frm_empty_typehash == type_name_hash("EmptyState"), "build_face_readsets: face_reads_nothing state_type_hash expected type_name_hash('EmptyState') == " + str(type_name_hash("EmptyState")) + ", got " + str(frm_empty_typehash))
+            assert(frm_empty_leaf_count == 2, "build_face_readsets: face_reads_nothing leaf_count expected 2 (EmptyState has 2 fields), got " + str(frm_empty_leaf_count))
+            assert(len(frm_empty_words) == 1, "build_face_readsets: face_reads_nothing expected 1 word (ceil(2/64)), got " + str(len(frm_empty_words)))
+            assert(frm_empty_words[0] == 0, "build_face_readsets: face_reads_nothing (reads NOTHING from its state param -- the state parameter is entirely unread) expected word0 == 0, got " + str(frm_empty_words[0]))
+    // `flag: bool` is not a known struct type, so this face must yield EXACTLY one group (not a
+    // second, phantom group for a non-struct parameter) -- proves the `contains(tables.sdefs,
+    // ptype)` filter in build_face_readsets actually excludes non-struct params rather than
+    // merely not crashing on them.
+    let frm_empty_group_count = 0
+    for _frek in keys(frm_empty_result)
+        if starts_with(_frek, "face_reads_nothing#")
+            frm_empty_group_count = frm_empty_group_count + 1
+    assert(frm_empty_group_count == 1, "build_face_readsets: face_reads_nothing expected exactly 1 group (bool param must not produce a group), got " + str(frm_empty_group_count))
+
+    print("§18 bridge (empty read-set, degenerate case): ALL KAT CASES PASSED")
+
+    // ── §19.4 KAT: TWO struct-typed parameters on one @face -- the exact shape §19.3 found 74
+    // real occurrences of (prism_con_prefs(theme, density) being the first). Before this fix,
+    // `build_face_readsets` selected only the FIRST struct param ("first struct param wins") and
+    // `theme`'s reads were silently absent from the read-set -- a theme change would never
+    // invalidate the face. This asserts BOTH groups exist, keyed by their OWN type, with the
+    // SECOND param's bits actually set -- a test that only checked the first param (like the
+    // bug it is meant to catch) would pass vacuously and prove nothing.
+    //
+    // TwoState (3 leaves: hp=0, mana=1, combo=2) and TwoTheme (4 leaves: accent=0, dark=1,
+    // spacing=2, radius=3) are DISJOINT types so there is no shared-type-union case here (that
+    // is covered by the two-Address-params reasoning in build_face_readsets's own doc comment;
+    // both params below already have distinct types so no union path is exercised by this KAT).
+    // two_param_face reads state.mana (bit 1 of TwoState) and theme.dark + theme.radius (bits 1
+    // and 3 of TwoTheme).
+    let frm_two_src = "type TwoState\n    hp: int\n    mana: int\n    combo: int\n\ntype TwoTheme\n    accent: int\n    dark: int\n    spacing: int\n    radius: int\n\n@face\nfn two_param_face(state: TwoState, theme: TwoTheme) -> int\n    return state.mana + theme.dark + theme.radius\n"
+    let frm_two_tokens = tokenize(frm_two_src)
+    let frm_two_pe = []
+    let frm_two_stmts = parse_program(frm_two_tokens, frm_two_pe)
+    assert(len(frm_two_pe) == 0, "§19.4 two-struct-param KAT fixture failed to parse/validate (" + str(len(frm_two_pe)) + " error(s)): " + join(frm_two_pe, ";"))
+
+    let frm_two_result = build_face_readsets(frm_two_stmts)
+    assert(len(keys(frm_two_result)) == 2, "build_face_readsets: two_param_face expected EXACTLY 2 groups (one per struct param), got " + str(len(keys(frm_two_result))) + ": " + _rs_keys_str(frm_two_result))
+    assert(contains(frm_two_result, "two_param_face#TwoState"), "build_face_readsets: 'two_param_face#TwoState' missing from result -- FIRST struct param's group")
+    assert(contains(frm_two_result, "two_param_face#TwoTheme"), "build_face_readsets: 'two_param_face#TwoTheme' missing from result -- THIS is §19.3's bug: the SECOND struct param's group must not be silently dropped")
+
+    // First group: state:TwoState. mana is leaf index 1 -> word0 bit1 == 1<<1 == 2.
+    match frm_two_result["two_param_face#TwoState"]
+        FaceReadsetInfo(frm_two_s_name, frm_two_s_typehash, frm_two_s_leaf_count, frm_two_s_words) =>
+            assert(frm_two_s_name == "two_param_face", "build_face_readsets: two_param_face TwoState group face_name expected 'two_param_face', got '" + frm_two_s_name + "'")
+            assert(frm_two_s_typehash == type_name_hash("TwoState"), "build_face_readsets: two_param_face TwoState group state_type_hash expected type_name_hash('TwoState') == " + str(type_name_hash("TwoState")) + ", got " + str(frm_two_s_typehash))
+            assert(frm_two_s_leaf_count == 3, "build_face_readsets: TwoState leaf_count expected 3 (hp,mana,combo), got " + str(frm_two_s_leaf_count))
+            assert(len(frm_two_s_words) == 1, "build_face_readsets: TwoState expected 1 word (ceil(3/64)), got " + str(len(frm_two_s_words)))
+            let frm_two_s_exp = (1 << 1)
+            assert(frm_two_s_words[0] == frm_two_s_exp, "build_face_readsets: TwoState word0 expected (mana, bit1) == " + str(frm_two_s_exp) + ", got " + str(frm_two_s_words[0]))
+
+    // Second group: theme:TwoTheme. dark is leaf index 1, radius is leaf index 3 -> word0
+    // (1<<1)+(1<<3) == 2+8 == 10. This is the bit pattern §19.3 proved was NEVER emitted before
+    // this fix (the whole group was absent, not merely zeroed).
+    match frm_two_result["two_param_face#TwoTheme"]
+        FaceReadsetInfo(frm_two_t_name, frm_two_t_typehash, frm_two_t_leaf_count, frm_two_t_words) =>
+            assert(frm_two_t_name == "two_param_face", "build_face_readsets: two_param_face TwoTheme group face_name expected 'two_param_face', got '" + frm_two_t_name + "'")
+            assert(frm_two_t_typehash == type_name_hash("TwoTheme"), "build_face_readsets: two_param_face TwoTheme group state_type_hash expected type_name_hash('TwoTheme') == " + str(type_name_hash("TwoTheme")) + ", got " + str(frm_two_t_typehash))
+            assert(frm_two_t_leaf_count == 4, "build_face_readsets: TwoTheme leaf_count expected 4 (accent,dark,spacing,radius), got " + str(frm_two_t_leaf_count))
+            assert(len(frm_two_t_words) == 1, "build_face_readsets: TwoTheme expected 1 word (ceil(4/64)), got " + str(len(frm_two_t_words)))
+            let frm_two_t_exp = (1 << 1) + (1 << 3)
+            assert(frm_two_t_words[0] == frm_two_t_exp, "build_face_readsets: TwoTheme word0 expected (dark bit1 | radius bit3) == " + str(frm_two_t_exp) + ", got " + str(frm_two_t_words[0]))
+
+    // The two groups' state_type_hash must themselves differ (distinct types), and neither may
+    // collide with face_id's own hash space assumption -- a consumer holding a TwoTheme value
+    // must never be able to match the TwoState group by accident.
+    assert(type_name_hash("TwoState") != type_name_hash("TwoTheme"), "build_face_readsets: TwoState and TwoTheme must hash to DIFFERENT state_type_hash values (test fixture invariant, not a general hash-collision proof)")
+
+    print("§19.4 bridge (two-struct-param face, both groups present and correctly keyed): ALL KAT CASES PASSED")
 
     print("NOVA Self-Hosting Compiler: ALL TESTS PASSED")
 

@@ -1378,3 +1378,242 @@ concern; it is true today, on the only realistic app in the corpus.
 single-word mask would mean rewriting both the emission and the runtime side, and would likely be
 found by `PrismConState` failing in a way that looks like an analysis bug rather than a
 representation limit.
+
+---
+
+## §19 — ⛔ THE EMITTED METADATA WAS NOT SELF-DESCRIBING (found in review of §18's slice, 2026-09-06)
+
+§18's read-set emission was implemented, reconverged byte-identical, and hand-verified correct on a
+nested-struct probe (`EpWrap`: 5 leaves, `ep_render_tag` → mask 16, `ep_render_inner` → mask 3 —
+declared-field-order depth-first numbering, exactly right). Review before commit found **two gaps
+that share one fix**, and one incorrect belief about what had been proven.
+
+### 19.1 What reconverge did NOT prove
+
+`nova_compiler.nova` contains **zero `@face` annotations** (`grep -c '^@face'` = 0), and
+`build_face_readsets` returns `{}` immediately when a program has no face. So the compiler's
+self-compilation **never executes the emission path** — the byte-identical fixpoint passed
+*trivially* with respect to this change, exactly as the three prior analysis-only commits did.
+
+⛔ **Reconverge cannot be the determinism gate for face emission.** The gate must be:
+compile a face-bearing program **twice** and compare the `.ll` hashes. Any future slice whose
+output is only reachable from a `@face` program inherits this blind spot.
+
+### 19.2 Gap 1 — the mask's index space is type-relative, and the type was not recorded
+
+Emitted: `nova_rt_register_face_readset_meta(face_id, leaf_count, word_count)` + per-word calls.
+Stored: `{face_id, leaf_count, word_count, words}`. **No state type anywhere.**
+
+Bit *j* only means anything relative to `leaf_paths_of(T)` for a specific `T`. §4b's contract is
+"a state update produces the set of changed leaf paths; invalidation re-runs the faces whose
+read-sets intersect it" — a consumer holding a changeset over `PrismConState` **cannot determine
+whether face F's bit 3 indexes `PrismConState` or some other struct.** The data is unusable by its
+own next consumer. Caught now it is one extra `i64`; caught after commit it is a breaking ABI
+change across compiler *and* runtime.
+
+### 19.3 Gap 2 — a second struct param's reads are invisible (74 real functions)
+
+`_check_one_face` rule 1 requires **at least one** struct param. `build_face_readsets` selects the
+**first** (`if sp_type == "" and contains(tables.sdefs, ptype)`) and ignores the rest. So
+`fn render(state: AppState, theme: Theme) -> Node` is legal, and **every read of `theme.*` is
+absent from the read-set** ⇒ a theme change never invalidates the face ⇒ it never re-renders.
+
+This is the *same* correctness failure mode E1321 exists to prevent for mutable module state,
+re-entering through a parameter instead of a global. Measured incidence of the two-struct-param
+shape in the live corpus: **74 functions** — the first being
+`prism_con_prefs(theme: PrismConTheme, density: PrismConDensity)`, i.e. the theme case itself.
+Rejecting the shape (a new E1323) was considered and **rejected**: `(state, ctx)` and
+`(state, theme)` are legitimate, common UI shapes, and M1.7 already found `PrismCanvasCtx` passed
+alongside state. Forbidding it would make `@face` unusable on the real corpus.
+
+### 19.4 The fix (one change closes both)
+
+Key each read-set group by **(face_id, state_type_hash)** and emit **one group per struct
+parameter** rather than one per face:
+
+```
+nova_rt_register_face_readset_meta(i64 face_id, i64 state_type_hash, i64 leaf_count, i64 word_count)
+nova_rt_register_face_readset_word(i64 face_id, i64 state_type_hash, i64 word_idx, i64 word_bits)
+```
+
+- **Self-describing.** A changeset over `T` intersects only groups whose `state_type_hash` is
+  `type_name_hash(T)` — the same DJB2 the struct-name registry already uses, so a consumer that
+  has a `T` value can find its groups without new machinery.
+- **Multi-param becomes correct rather than silent.** `theme.*` reads land in the `Theme` group.
+- **Dedupe key widens** from `face_id` to the pair; the runtime's idempotence check must compare
+  both, or a face's second param overwrites its first.
+- **Ordering stays structural:** params in declared order, leaves in declared order. Determinism
+  argument is unchanged — but must now be proven by 19.1's double-compile, not by reconverge.
+
+---
+
+## §20 — THE INVALIDATION MECHANISM (M3.4 §4b) — design complete, measured
+
+
+### 20.1 The cost model — establish WHAT to optimize before choosing a mechanism
+
+Two costs, three orders of magnitude apart:
+
+| cost | magnitude | when |
+|---|---|---|
+| computing the changeset | O(leaves) scalar compares — **134** for `PrismConState` | per state update (user interaction, ~10²/sec) |
+| **re-running a face** | builds a whole `PrismNode` tree — M1.7's "invalidated work" unit, up to **11015** for `edit_comment_text` | per invalidated face |
+
+~13k compares/sec is **nothing**. The expensive thing is re-running faces, which is exactly what
+the compile-time read-sets let us skip.
+
+⇒ **Optimize face re-runs. Do not optimize changeset computation.**
+
+### Rejected: compile-time write-sets
+
+`ReconInfo.ctor_args` (`nova_compiler.nova:34607`) already records a reconstructor's positional
+constructor arguments, so for a reducer `g(p: T, …) -> T` with body `T(p.f0, p.f1, x, p.f3)` the
+**write-set** is derivable statically: argument *i* is either literally `p.f_i` (unchanged) or
+something else (written). Invalidation edges would then be fully static —
+`readset(F) ∩ writeset(G) ≠ ∅` — with zero runtime diffing.
+
+**Measured and rejected.** Of 97 reducer-shaped functions `g(p:T,…)->T` in `prism/`, only **13
+(13.4%)** satisfy `detect_reconstructor`'s admissibility test (single-statement body that is a
+positional ctor call of the return type); 71 have multi-statement bodies and 13 call a
+constructor *wrapper function* (e.g. `_prism_con_with_viewer` → `prism_con_state(state.con_workspace,
+v, …)`) rather than the raw type name. Widening the test would lift coverage — but it is
+**optimizing the cost that does not matter** (20.1). Kept as a possible future fast path; not on
+the critical path.
+
+*This is the second time in M3.4 that an elegant static mechanism lost to measurement (cf.
+§CRITERION's four criterion revisions). Establish the cost model before designing the optimization.*
+
+### 20.2 Changeset production — runtime structural diff
+
+`diff(old: T, new: T) -> changeset`, a multi-word bitmask over `leaf_paths_of(T)` using **the
+identical leaf numbering the compiler emitted** for read-sets (declared-field-order depth-first,
+`nova_compiler.nova:34948`). Same numbering is the whole point: it makes §20.4 a word-wise AND
+rather than a path-string comparison.
+
+### 20.3 The structural-sharing short-circuit — and its soundness condition
+
+Reducers rebuild only the parts that change, so an unchanged nested struct field is the **same
+pointer** in old and new. Pointer equality therefore proves a whole subtree unchanged, making the
+diff **O(changed)** rather than O(leaves) — the same property that makes React's `===` check and
+Clojure's persistent structures cheap.
+
+⛔ **This is only sound if `T` is never mutated in place.** NOVA *permits* mutation: `x.f = v`
+lowers to a `field_set` instruction (`nova_compiler.nova:14956`, whose own comment covers
+`arr[i].f = x`). A mutation leaves the pointer identical while the contents change ⇒
+**under-invalidation ⇒ permanently stale UI**, the worst failure class in a reactive system.
+
+Measured: in-place struct field assignment appears **0 times** in `prism/*/*.nova` — the corpus is
+purely functional. So the fast path applies to 100% of the real corpus, but it must be **guarded,
+not assumed**: a library written in the permitted mutating style would silently stop re-rendering.
+
+**Guard (compile-time, per state type):** does any `field_set` in the program target a value whose
+type is `T` or reachable from `T`? If **no** → mark `T` pointer-diffable. If **yes** → fall back to
+the full leaf-wise diff for `T`. The developer writes functional reducers and gets O(changed)
+invalidation; if they mutate, the compiler quietly takes the correct slower path.
+
+**The analysis must be conservative in exactly one direction.** `pointer-equal ⇒ unchanged` must
+never be wrong (under-invalidation = stale UI = correctness bug). `pointer-different ⇒
+maybe-changed` merely over-invalidates (an extra render = wasted work, still correct). So when the
+analysis cannot prove mutation-freedom, it must assume mutation.
+
+### 20.4 The intersection
+
+Face F re-runs iff, for some word *i*: `changeset.words[i] & readset.words[i] != 0`, where both
+masks are indexed over the same leaf numbering for the same `state_type_hash`. Cost:
+`ceil(L/64)` AND-plus-branch — **3 words** for `PrismConState`'s 134 leaves. Register-level, as §3
+promised.
+
+§19.4's per-parameter groups are what make this correct for the 74 real two-struct-param functions:
+a changeset over `Theme` intersects the face's `Theme` group, not its `AppState` group.
+
+### 20.5 Keyed sub-faces — the actual §4b deliverable
+
+A face over `list<T>` has a read-set over `T`'s leaves, but the mask cannot say *which element*
+changed. Unkeyed, any single element's change intersects the read-set and invalidates the entire
+list ⇒ **O(N) re-render for a 1-element edit**. That is M1.7's headline measurement:
+`edit_comment_text` costs **11015 units unkeyed → 1 unit keyed**.
+
+So the changeset for a collection must be `(key → leaf mask)`, not a single mask, and the key must
+be **stable caller-supplied identity** — the reason `nn_id: string` was added to `PrismNotice`
+(`prism/widget/prism_notice.nova:55`, "Never empty").
+
+⛔ A key must be **stable and identifying**. An earlier draft of this policy proposed keying a
+notice queue by `nn_auto` — a 0/1 flag — which would collapse every auto-dismissing notice into one
+key. Withdrawn. A boolean, a positional index, and any value the reducer itself rewrites are all
+disqualified.
+
+### 20.6 Where this stands against the alternatives
+
+| system | dependency tracking | per-read cost | precision |
+|---|---|---|---|
+| React | none — re-renders the subtree, diffs the **output** VDOM | 0 | work ∝ output size |
+| SolidJS / Svelte 5 | runtime signal subscriptions | subscription bookkeeping on **every read** | exact, incl. conditional reads |
+| Vue | runtime proxies | proxy trap per access | exact |
+| **NOVA** | **compile-time read-sets** | **0** | union over all control-flow paths |
+
+NOVA's win: dependencies are known before the program runs, so there is **no subscription
+bookkeeping, no proxy, and no dependency graph to maintain at runtime** — invalidation is a 3-word
+AND.
+
+⚠ **Where NOVA loses, stated plainly:** a static read-set is the **union over all control-flow
+paths** (`rs_walk_stmt` walks both `if` branches — verified by the KAT cases "if-both-branches" /
+"if-one-branch"). A signal system tracks what a read *actually* did on this run. So a face with
+`if show_details { read a.b.c }` carries `a.b.c` in its read-set even on renders where
+`show_details` was false ⇒ **over-invalidation NOVA cannot avoid and Solid can**. The cost is
+bounded by construction (extra renders, never stale ones), but it is a real loss, not a tie.
+
+### 20.7 What would prove this design wrong — MEASURED
+
+The falsifier: if over-invalidation from union-over-branches costs more than a runtime-tracked
+system's per-read bookkeeping saves, §20.6's tradeoff goes the wrong way.
+
+**Bounded by measurement** (`NOVA_DESIGN/tools/m34_conditional_reads.py`, over `prism/*/*.nova`).
+For each face, every read of its state param is classified UNCONDITIONAL (executes on every call,
+at the function's base indentation) or CONDITIONAL (lexically inside `if`/`else`/`while`/`for`/a
+`match` arm). Reads reachable *only* conditionally are exactly what a signal system can exclude and
+a static read-set cannot:
+
+| | |
+|---|---|
+| faces analysed (reducers excluded) | **391** |
+| distinct field reads | **489** |
+| reachable ONLY conditionally | **18 — 3.7%** ← upper bound on over-invalidation |
+| faces with zero conditional-only reads | **384 — 98.2%** ← static *is* runtime-precise |
+
+So for **98.2% of real faces the static read-set equals what a runtime tracker would compute**, and
+the theoretical loss is capped at 3.7% of reads — against which NOVA saves *all* subscription
+bookkeeping. It is an upper bound twice over: a conditional read still usually executes when its
+branch is taken. Worst offenders are small predicate helpers (`prism_ev_describe` 5/7,
+`prism_ev_same` 5/8) — a `match` over an event type where each arm touches different fields, i.e.
+cheap faces where an extra re-run costs almost nothing.
+
+### Closed transitively — the direct bound was not the whole story, and it held anyway
+
+The measurement above counts only DIRECT `p.field` reads, so a *delegated* read behind a conditional
+(`if x { helper(p) }`, where the whole of `helper`'s read-set is conditional) was invisible to it.
+Since M1.7 found direct-only counting undercounts read-sets by **34%** once callees are followed,
+that bound could not be trusted as final. `NOVA_DESIGN/tools/m34_conditional_transitive.py` closes
+it by reusing `m17_readset.py`'s own delegation fixed point and running it **twice** — once over all
+edges (the static read-set), once over **unconditional edges only, seeded with unconditional direct
+reads** (what always executes). The difference is precisely what a signal tracker can exclude:
+
+| variant | face/param pairs | leaves | conditional-only | static == runtime-exact |
+|---|---|---|---|---|
+| loops treated as executing | 936 | 1904 | **63 — 3.3%** | **893 — 95.4%** |
+| loops counted as conditional (worst case) | 936 | 1904 | **128 — 6.7%** | 865 — 92.4% |
+
+A `for`/`while` body runs whenever its collection is non-empty — the normal case for a UI list, and
+a signal system would register those reads too — so counting loops as conditional *overstates* the
+loss. Both are reported; the honest figure is the first, with 6.7% as the pessimistic ceiling.
+
+**The two measurements are independent and agree in magnitude** (3.7% direct over 391 faces; 3.3%
+transitive over 936 face/param pairs — the transitive population is larger because it covers every
+struct param, not just the first). So §20.6's conceded loss is real but small: **~3%, at most ~7%**,
+against which NOVA eliminates *all* per-read subscription bookkeeping. §20.7 is closed; the
+tradeoff is favourable and now rests on measurement rather than assertion.
+
+Residual imprecision, stated: both tools classify conditionality **lexically** (indentation +
+`if`/`match` keywords), not by real path feasibility, and neither weights a branch by how often it
+is actually taken. A read inside a branch taken 99% of the time counts identically to one taken 1%
+of the time. Frequency weighting would need a running system, which is what §4b builds — so it is
+the right thing to re-measure once invalidation exists, not before.
