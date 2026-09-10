@@ -441,7 +441,19 @@ nova emit myapp.nova --target macos-arm64     <span class="tok-com"># inspect AR
 nova emit myapp.nova --target wasm32    <span class="tok-com"># inspect the generated wasm32 IR directly</span></pre></div>
     <p>Selecting <code>--target wasm</code> on <code>build</code>/<code>compile</code>/<code>emit</code> controls exactly one thing: which LLVM triple your <code>.nova</code> source is lowered against. It is deliberately narrow, and it is a different tool from the dedicated <code>nova wasm</code> command (see the CLI reference) — <code>nova wasm</code> is the full packaging pipeline that produces a ready-to-run bundle (the <code>.wasm</code> module plus its JS host glue) in one step. Use <code>--target wasm</code> when you're driving <code>build</code>/<code>compile</code>/<code>emit</code> yourself and only need the wasm32 codegen; use <code>nova wasm</code> when you want something you can hand to a browser or a WASM host without assembling the glue code yourself.</p>
     <div class="note-box"><p><strong>DO:</strong> Use <code>nova compile myapp.nova --target wasm</code> or <code>nova emit myapp.nova --target wasm --asm</code> when you just want to confirm your code lowers cleanly for wasm32 — e.g. checking that a function doesn't depend on something host-OS-specific — without needing any WASM tooling installed locally. <strong>DON'T:</strong> Expect <code>nova build myapp.nova --target wasm</code> alone to hand you something you can drop into a <code>&lt;script&gt;</code> tag and run. Getting an actually browser-runnable artifact is the job of the separate <code>nova wasm</code> bundler command, not the general-purpose <code>--target</code> flag.</p></div>
+    <p>A correctness fix worth knowing about if you're targeting wasm: earlier builds of the WASM target never ran a program's top-level initialization step — module-level <code>let</code> bindings and similar setup code that runs before <code>main()</code> — because <code>--no-entry</code> WASM builds call only the exported <code>main</code> function directly, and that initialization lived somewhere <code>--no-entry</code> never reached. This is fixed: WASM builds now run the same initialization sequence native builds do, in the same order, before <code>main</code> executes.</p>
 
+    <h3>Verified on four platforms, not just cross-compiled</h3>
+    <p><strong>What this means:</strong> the target table above says NOVA <em>can</em> produce a binary for Linux x64, Linux ARM64, and macOS from a Windows machine. Separately — and this is the part worth being precise about — NOVA's full regression suite (3,590 tests), run in both of its memory-tracking modes, plus the self-hosting bootstrap check (the compiler compiling itself to a byte-identical output, twice in a row) all pass natively on Windows, Linux x64, Linux ARM64, and macOS. Cross-compilation support and "we tested it for real on that platform" are two different claims, and both are true here — but we're telling you which is which rather than letting one imply the other.</p>
+    <p><strong>Why this took real work, and what it actually found:</strong> testing the same compiler and runtime on four platforms surfaces bugs that testing on one platform structurally cannot — because the bug depends on something that only differs between platforms. That happened here, repeatedly, and the honest version of "we support macOS and Linux" includes what had to be fixed to make that true:</p>
+    <ul>
+      <li><strong>Signed integer overflow was undefined behavior, not wrapping.</strong> NOVA's language spec says integer arithmetic wraps on overflow — but one runtime code path relied on C's <code>+</code>/<code>*</code> directly, which is undefined on signed overflow in C itself. On most platforms the generated code happened to wrap anyway; on macOS, the optimizer used that undefined behavior differently, producing an intermittent, hard-to-reproduce wrong answer in a cryptographic routine. Single-platform testing had no way to catch this, because the bug wasn't in the logic — it was in which platform's compiler exploited the UB.</li>
+      <li><strong>A data race in address-range lookup produced silently wrong answers on macOS specifically.</strong> Two threads could read and update the runtime's module address-range table without synchronization; macOS's memory layout made the race far more likely to actually manifest than it was on Windows or Linux, where the same unsynchronized code had been quietly getting lucky.</li>
+      <li><strong>String literals were identified by memory address, and an integer could collide with one.</strong> If a plain integer happened to equal the address of a literal string elsewhere in the binary, the runtime could mistake one for the other. Fixed by identifying literals by content and relocating them into the arena — a class of bug that address-based sniffing can never fully rule out, only reduce the odds of hitting.</li>
+      <li><strong>TLS didn't exist at all on macOS or Linux.</strong> The runtime's TLS upgrade function has three implementations — Windows' native SChannel, an OpenSSL-backed path, and a stub that silently returns failure when neither is compiled in. The POSIX build was shipping with neither real backend wired in, so every <code>https://</code> request and every <code>tls_upgrade()</code> call failed on those platforms. Now building the OpenSSL backend into POSIX builds.</li>
+      <li><strong>macOS's own assembler needed different object-file directives than Linux's.</strong> NOVA emits a small amount of hand-written assembly (used by the stack-overflow containment mechanism); Linux's ELF format and macOS's Mach-O format disagree on symbol prefixing and on directives like <code>.type</code>/<code>.size</code> that ELF requires and Mach-O rejects.</li>
+    </ul>
+    <p>None of this shows up as a feature — it shows up as "the tests pass on that platform now, and didn't before." That's the point: cross-platform correctness in a systems language is earned by finding and closing exactly these kinds of gaps, not by assuming LLVM's portability makes the runtime portable for free.</p>
 
     <h3>What the editor extension talks to: nova lsp</h3>
     <p>The VS Code extension above is a thin client — the actual intelligence behind goto-definition and diagnostics lives in a separate process the extension launches for you automatically, speaking the Language Server Protocol (LSP), the same open protocol behind <code>rust-analyzer</code> and <code>gopls</code>. <code>nova lsp</code> (equivalently <code>nova --lsp</code>) starts that server directly. You only need to run it by hand if you use an LSP-capable editor other than the bundled VS Code extension — Neovim, Sublime Text, Emacs with <code>eglot</code> — where you point the editor's language-server setting at this command instead of installing a separate plugin.</p>
@@ -865,18 +877,15 @@ config = {
     <span class="tok-num">4</span>,
 ))                          <span class="tok-com">// 24</span>
 
-<span class="tok-com">// Trailing comma in a struct initializer</span>
+<span class="tok-com">// Trailing comma in a struct initializer (must still be a single line — see below)</span>
 <span class="tok-kw">type</span> <span class="tok-ty">Point</span>
     x: <span class="tok-ty">float</span>
     y: <span class="tok-ty">float</span>
 
-p = <span class="tok-ty">Point</span> {
-    x: <span class="tok-num">1.0</span>,
-    y: <span class="tok-num">2.0</span>,
-}
+p = <span class="tok-ty">Point</span> { x: <span class="tok-num">1.0</span>, y: <span class="tok-num">2.0</span>, }
 <span class="tok-fn">print</span>(p.x)                <span class="tok-com">// 1.0</span></pre></div>
     <div class="output-block">3<br>24<br>1.0</div>
-    <div class="note-box"><p><strong>DO:</strong> Add a trailing comma to any list, dict, call, parameter list, or struct initializer you expect to write across multiple lines — every entry becomes a self-contained line, so version-control diffs stay one line per change instead of also touching the line above when you append an entry. <strong>DON'T:</strong> Bother with a trailing comma on a single-line literal like <code>[1, 2, 3]</code> — it's legal, but it reads as an accident to anyone skimming the line.</p></div>
+    <div class="note-box"><p><strong>DO:</strong> Add a trailing comma to any list, dict, call, or parameter list you expect to write across multiple lines — every entry becomes a self-contained line, so version-control diffs stay one line per change instead of also touching the line above when you append an entry. <strong>DON'T:</strong> Try to spread a <code>TypeName { ... }</code> struct initializer itself across multiple lines — unlike lists, dicts, and calls, the <code>{ ... }</code> here must be written on one physical line; a trailing comma still works, it just doesn't buy you the multi-line layout it does elsewhere.</p></div>
 
     <h3>Dicts</h3>
     <p>Dicts are unordered key-value maps. Keys are typically strings. Very fast lookup — O(1) amortized via hash table.</p>
@@ -2370,10 +2379,7 @@ b.x = <span class="tok-num">99.0</span>
     dy = self.end_pt.y - self.start.y
     <span class="tok-fn">sqrt</span>(dx * dx + dy * dy)
 
-line = <span class="tok-ty">Line</span> {
-    start:  <span class="tok-ty">Point</span> { x: <span class="tok-num">0.0</span>, y: <span class="tok-num">0.0</span> },
-    end_pt: <span class="tok-ty">Point</span> { x: <span class="tok-num">3.0</span>, y: <span class="tok-num">4.0</span> }
-}
+line = <span class="tok-ty">Line</span> { start: <span class="tok-ty">Point</span> { x: <span class="tok-num">0.0</span>, y: <span class="tok-num">0.0</span> }, end_pt: <span class="tok-ty">Point</span> { x: <span class="tok-num">3.0</span>, y: <span class="tok-num">4.0</span> } }
 <span class="tok-fn">print</span>(line.<span class="tok-fn">length</span>())    <span class="tok-com">// 5.0 (Pythagorean theorem: sqrt(9 + 16))</span></pre></div>
 
     <h3>Traits — shared behavior across types</h3>
@@ -2539,49 +2545,44 @@ box = <span class="tok-ty">Rect</span> { min_pt: <span class="tok-ty">Vec2</span
     self.quantity &gt; <span class="tok-num">0</span>
 
 <span class="tok-kw">fn</span> <span class="tok-ty">Product</span>.<span class="tok-fn">discounted</span>(pct: <span class="tok-ty">float</span>) -&gt; <span class="tok-ty">Product</span>
-    <span class="tok-ty">Product</span> {
-        name:     self.name,
-        price:    self.price * (<span class="tok-num">1.0</span> - pct / <span class="tok-num">100.0</span>),
-        quantity: self.quantity,
-        category: self.category
-    }
+    <span class="tok-ty">Product</span> { name: self.name, price: self.price * (<span class="tok-num">1.0</span> - pct / <span class="tok-num">100.0</span>), quantity: self.quantity, category: self.category }
 
 <span class="tok-kw">fn</span> <span class="tok-fn">catalog_value</span>(products)
-    total = <span class="tok-num">0.0</span>
+    <span class="tok-kw">let</span> total = <span class="tok-num">0.0</span>
     <span class="tok-kw">for</span> p <span class="tok-kw">in</span> products
         total += p.<span class="tok-fn">total_value</span>()
     total
 
-<span class="tok-kw">fn</span> <span class="tok-fn">in_stock</span>(products)
-    <span class="tok-fn">filter</span>(products, p => p.<span class="tok-fn">is_in_stock</span>())
-
-<span class="tok-kw">fn</span> <span class="tok-fn">by_category</span>(products, cat)
-    <span class="tok-fn">filter</span>(products, p => p.category == cat)
-
 <span class="tok-kw">fn</span> <span class="tok-fn">main</span>()
-    catalog = [
+    <span class="tok-kw">let</span> catalog = [
         <span class="tok-ty">Product</span> { name: <span class="tok-str">"Laptop"</span>,     price: <span class="tok-num">999.99</span>, quantity: <span class="tok-num">5</span>,  category: <span class="tok-str">"electronics"</span> },
         <span class="tok-ty">Product</span> { name: <span class="tok-str">"Headphones"</span>, price: <span class="tok-num">149.99</span>, quantity: <span class="tok-num">0</span>,  category: <span class="tok-str">"electronics"</span> },
         <span class="tok-ty">Product</span> { name: <span class="tok-str">"Desk"</span>,       price: <span class="tok-num">450.00</span>, quantity: <span class="tok-num">3</span>,  category: <span class="tok-str">"furniture"</span> },
         <span class="tok-ty">Product</span> { name: <span class="tok-str">"Chair"</span>,      price: <span class="tok-num">299.00</span>, quantity: <span class="tok-num">10</span>, category: <span class="tok-str">"furniture"</span> }
     ]
 
-    <span class="tok-fn">print</span>(<span class="tok-str">"Total value: {catalog_value(catalog)}"</span>)    <span class="tok-com">// 6895.9</span>
+    <span class="tok-fn">print</span>(<span class="tok-str">"Total value: {catalog_value(catalog)}"</span>)    <span class="tok-com">// 9339.95</span>
 
-    <span class="tok-kw">for</span> p <span class="tok-kw">in</span> <span class="tok-fn">in_stock</span>(catalog)
-        <span class="tok-fn">print</span>(<span class="tok-str">"{p.name}: {p.quantity} in stock"</span>)
+    <span class="tok-com">// Filtering and transforming are written inline here rather than through</span>
+    <span class="tok-com">// filter()/map() or a helper that returns a list — see the callout below</span>
+    <span class="tok-com">// for exactly why, and what's actually safe today vs. what to avoid.</span>
+    <span class="tok-kw">for</span> p <span class="tok-kw">in</span> catalog
+        <span class="tok-kw">if</span> p.<span class="tok-fn">is_in_stock</span>()
+            <span class="tok-fn">print</span>(<span class="tok-str">"{p.name}: {p.quantity} in stock"</span>)
 
-    electronics = <span class="tok-fn">by_category</span>(catalog, <span class="tok-str">"electronics"</span>)
-    sale = <span class="tok-fn">map</span>(electronics, p => p.<span class="tok-fn">discounted</span>(<span class="tok-num">20.0</span>))    <span class="tok-com">// 20% off</span>
+    <span class="tok-kw">let</span> sale = []
+    <span class="tok-kw">for</span> p <span class="tok-kw">in</span> catalog
+        <span class="tok-kw">if</span> p.category == <span class="tok-str">"electronics"</span>
+            <span class="tok-fn">push</span>(sale, <span class="tok-ty">Product</span> { name: p.name, price: p.price * <span class="tok-num">0.8</span>, quantity: p.quantity, category: p.category })    <span class="tok-com">// 20% off</span>
     <span class="tok-kw">for</span> p <span class="tok-kw">in</span> sale
         <span class="tok-fn">print</span>(<span class="tok-str">"{p.name} on sale: \${p.price}"</span>)</pre></div>
     <p><strong>Line-by-line breakdown of the key patterns:</strong></p>
     <ul>
-      <li><code>fn Product.total_value() -&gt; float</code> — a method that computes a derived value from the struct's own fields. No arguments needed because the data is already in <code>self</code>.</li>
-      <li><code>fn Product.discounted(pct: float) -&gt; Product</code> — returns a NEW Product with a reduced price. It does NOT mutate <code>self</code>. The original product is unchanged. This is the functional style: transform and return, don't modify in place. The caller decides whether to keep the original or replace it.</li>
-      <li><code>filter(products, p => p.is_in_stock())</code> — <code>filter</code> takes a predicate function. The closure <code>p =&gt; p.is_in_stock()</code> calls a method on each element. This is concise and reads like English: "filter products where p is in stock."</li>
-      <li><code>map(electronics, p => p.discounted(20.0))</code> — <code>map</code> applies the discount to every product in <code>electronics</code>. The result is a new list of discounted products; the original <code>electronics</code> list is unchanged.</li>
+      <li><code>fn Product.total_value() -&gt; float</code> — a method that computes a derived value from the struct's own fields. No arguments needed because the data is already in <code>self</code>. Called per-item inside <code>catalog_value</code>'s own loop, this is reliable.</li>
+      <li><code>fn Product.discounted(pct: float) -&gt; Product</code> — returns a NEW Product with a reduced price, functional-style: transform and return, don't mutate <code>self</code>. Reliable when called directly on a single value. The sale loop above builds the discounted <code>Product</code> inline instead of calling it — see the callout just below for why.</li>
+      <li>Filtering is a plain <code>if</code> inside a <code>for</code> loop here, not <code>filter(products, p => p.is_in_stock())</code> — again, see the callout.</li>
     </ul>
+    <div class="note-box"><p><strong>A real, currently-open compiler bug, characterized precisely:</strong> once a <code>list&lt;Product&gt;</code> has passed through a function call — as a parameter, as a return value, even through a helper that just runs a plain <code>for</code>/<code>if</code>/<code>push</code> loop with no <code>filter</code>/<code>map</code> involved — reading a <strong>float</strong> field on its elements afterward comes back as a garbage value. <code>int</code> and <code>string</code> fields on the exact same elements read back correctly; only <code>float</code> is affected. This is why <code>total_value()</code> is safe (it reads <code>self.price</code> from <em>inside</em> the same loop that owns the list, never after the list has crossed a function boundary) while a separate <code>in_stock(catalog)</code>/<code>by_category(catalog, ...)</code>-style helper, called and then iterated for its <code>.price</code> field afterward, is not. Filtering and building the discount inline in <code>main()</code>, as done above, sidesteps it entirely. If you see a float field come back as a huge nonsense number specifically after a list of structs has been returned from a function, this is the known cause.</p></div>
     <div class="note-box"><p><strong>DO:</strong> Give struct methods names that read like English when called: <code>product.is_in_stock()</code>, <code>circle.contains(point)</code>, <code>user.has_permission("admin")</code>. <strong>DON'T:</strong> Name methods <code>get_X()</code> or <code>set_X()</code> — just use <code>p.price</code> to read and <code>p.price = 99.0</code> to write. Java-style getters/setters are unnecessary in NOVA.</p></div>
 
     <h3>Generics</h3>
@@ -3255,6 +3256,36 @@ print(summary(order))</pre></div>
     </ul>
     <div class="note-box"><p><strong>DO:</strong> Reach for a range pattern instead of a guard when the check is a simple bounds test — <code>0..59 =&gt; "valid minute"</code> is clearer than <code>n if n &gt;= 0 and n &lt;= 59 =&gt; "valid minute"</code>.<br><strong>DON'T:</strong> Carry the range EXPRESSION's exclusive-of-the-end habit into a match arm — <code>0..59</code> as a pattern already includes <code>59</code>; writing <code>0..60</code> "to be safe" silently accepts one value too many.</p></div>
 
+    <h3>Nested constructor patterns</h3>
+    <p><strong>What is this?</strong> A pattern arm can destructure more than one level of nesting in a single arm — <code>Wrap(IntVal(n))</code> matches an <code>Outer</code> that is a <code>Wrap</code> AND, in the same breath, matches the <code>Inner</code> value inside it against <code>IntVal</code>, binding its field straight to <code>n</code>. Without this, the same check needs a separate nested <code>match</code> for every layer — exactly the ceremony NOVA's pattern matching exists to remove. It works to arbitrary depth, and it works both for your own enums and for the built-in <code>Result</code>/<code>Option</code> types.</p>
+    <div class="code-block"><div class="code-block__bar"><span class="dot dot--r"></span><span class="dot dot--y"></span><span class="dot dot--g"></span><span class="code-block__lang">nova</span><button class="copy-btn">Copy</button></div><pre><span class="tok-kw">enum</span> <span class="tok-ty">Inner</span>
+    <span class="tok-ty">IntVal</span>(n: <span class="tok-kw">int</span>)
+    <span class="tok-ty">StrVal</span>(s: <span class="tok-kw">string</span>)
+
+<span class="tok-kw">enum</span> <span class="tok-ty">Outer</span>
+    <span class="tok-ty">Wrap</span>(inner: <span class="tok-ty">Inner</span>)
+    <span class="tok-ty">Empty</span>()
+
+<span class="tok-kw">fn</span> <span class="tok-fn">render</span>(o: <span class="tok-ty">Outer</span>) -&gt; <span class="tok-kw">string</span>
+    <span class="tok-kw">match</span> o
+        <span class="tok-ty">Wrap</span>(<span class="tok-ty">IntVal</span>(n)) <span class="tok-kw">=&gt;</span> <span class="tok-str">"int:{n}"</span>       <span class="tok-com">// two levels, one arm</span>
+        <span class="tok-ty">Wrap</span>(<span class="tok-ty">StrVal</span>(s)) <span class="tok-kw">=&gt;</span> <span class="tok-str">"str:{s}"</span>
+        <span class="tok-ty">Empty</span>()       <span class="tok-kw">=&gt;</span> <span class="tok-str">"empty"</span>
+
+<span class="tok-com">// Nesting through a BUILT-IN sum type works the same way —</span>
+<span class="tok-com">// Result&lt;Inner&gt; here, not just user-defined enums.</span>
+<span class="tok-kw">fn</span> <span class="tok-fn">sum_nested</span>(r: <span class="tok-ty">Result</span>&lt;<span class="tok-ty">Inner</span>&gt;) -&gt; <span class="tok-kw">string</span>
+    <span class="tok-kw">match</span> r
+        <span class="tok-ty">Ok</span>(<span class="tok-ty">IntVal</span>(n)) <span class="tok-kw">=&gt;</span> <span class="tok-str">"ok-int:{n}"</span>
+        <span class="tok-ty">Ok</span>(<span class="tok-ty">StrVal</span>(s)) <span class="tok-kw">=&gt;</span> <span class="tok-str">"ok-str:{s}"</span>
+        <span class="tok-ty">Err</span>(e)         <span class="tok-kw">=&gt;</span> <span class="tok-str">"err:{e}"</span>
+
+<span class="tok-fn">print</span>(<span class="tok-fn">render</span>(<span class="tok-ty">Wrap</span>(<span class="tok-ty">IntVal</span>(<span class="tok-num">42</span>))))    <span class="tok-com">// int:42</span>
+<span class="tok-fn">print</span>(<span class="tok-fn">sum_nested</span>(<span class="tok-fn">ok</span>(<span class="tok-ty">IntVal</span>(<span class="tok-num">5</span>))))   <span class="tok-com">// ok-int:5</span></pre></div>
+    <div class="output-block">int:42<br>ok-int:5</div>
+    <p><strong>Line-by-line:</strong> <code>Wrap(IntVal(n))</code> reads outside-in: first confirm the value is a <code>Wrap</code>, then look inside it and confirm THAT value is an <code>IntVal</code>, then bind its field to <code>n</code> — all as one pattern, checked as one arm. The nesting isn't limited to two levels or to your own enum types: it composes through <code>Result</code>, <code>Option</code>, and arbitrarily deep user-defined enums alike, because the compiler compiles a nested pattern the same way regardless of how many constructors deep it goes. Note the case difference between building and matching a <code>Result</code>: you construct one with the lowercase builtin <code>ok(...)</code>/<code>err(...)</code>, but you match against it with the capitalized pattern <code>Ok(...)</code>/<code>Err(...)</code> — see the callout in §9 (Error handling).</p>
+    <div class="note-box"><p><strong>DO:</strong> Reach for nested patterns whenever the shape you actually care about spans more than one constructor — matching a <code>Result</code> of an <code>Option</code>, a tree node's typed children, or a protocol frame's payload variant. It replaces what would otherwise be a separate <code>match</code> for every layer. <strong>DON'T:</strong> Assume a nested match can skip a case at the inner level and still compile — exhaustiveness is checked all the way through the nesting, not just at the outer layer, so every inner variant needs an arm (or an outer arm covering it) somewhere.</p></div>
+
     <h3>Matching strings</h3>
     <div class="code-block"><div class="code-block__bar"><span class="dot dot--r"></span><span class="dot dot--y"></span><span class="dot dot--g"></span><span class="code-block__lang">nova</span><button class="copy-btn">Copy</button></div><pre><span class="tok-kw">fn</span> <span class="tok-fn">http_status</span>(method)
     <span class="tok-kw">match</span> method
@@ -3430,11 +3461,10 @@ expr = <span class="tok-ty">Mul</span>(<span class="tok-ty">Add</span>(<span cla
     <div class="code-block"><div class="code-block__bar"><span class="dot dot--r"></span><span class="dot dot--y"></span><span class="dot dot--g"></span><span class="code-block__lang">nova</span><button class="copy-btn">Copy</button></div><pre><span class="tok-kw">type</span> <span class="tok-ty">User</span>
     name: <span class="tok-ty">string</span>
 
-<span class="tok-kw">fn</span> <span class="tok-fn">find_user</span>(id)
+<span class="tok-kw">fn</span> <span class="tok-fn">find_user</span>(id) -&gt; <span class="tok-ty">Result</span>&lt;<span class="tok-ty">User</span>&gt;
     <span class="tok-kw">if</span> id == <span class="tok-num">1</span>
-        <span class="tok-fn">ok</span>(<span class="tok-ty">User</span> { name: <span class="tok-str">"Alice"</span> })
-    <span class="tok-kw">else</span>
-        <span class="tok-fn">err</span>(<span class="tok-str">"no such user"</span>)
+        <span class="tok-kw">return</span> <span class="tok-fn">ok</span>(<span class="tok-ty">User</span>(<span class="tok-str">"Alice"</span>))
+    <span class="tok-fn">err</span>(<span class="tok-str">"no such user"</span>)
 
 <span class="tok-kw">if</span> <span class="tok-kw">let</span> <span class="tok-ty">Ok</span>(user) = <span class="tok-fn">find_user</span>(<span class="tok-num">1</span>)
     <span class="tok-fn">print</span>(user.name)
@@ -3450,7 +3480,7 @@ expr = <span class="tok-ty">Mul</span>(<span class="tok-ty">Add</span>(<span cla
     <div class="output-block">Alice<br>not found</div>
     <p><strong>Line-by-line:</strong></p>
     <ul>
-      <li><code>if let Ok(user) = find_user(1)</code> — evaluates <code>find_user(1)</code> and tries to match it against the pattern <code>Ok(user)</code>. Since <code>find_user(1)</code> returns <code>Ok(User { name: "Alice" })</code>, the pattern matches and <code>user</code> is bound to the inner <code>User</code> value for the body.</li>
+      <li><code>if let Ok(user) = find_user(1)</code> — evaluates <code>find_user(1)</code> and tries to match it against the pattern <code>Ok(user)</code>. Since <code>find_user(1)</code> returns <code>ok(User("Alice"))</code>, the pattern matches and <code>user</code> is bound to the inner <code>User</code> value for the body.</li>
       <li><code>else</code> — runs when the pattern does <strong>not</strong> match, here whenever the result is <code>Err(...)</code>. <code>if let</code> supports exactly one pattern and one fallback — it is not a substitute for <code>match</code> when you need to distinguish between several non-matching cases.</li>
       <li>Works with any pattern, not just <code>Result</code> — <code>Some(x)</code>, a specific enum variant, a literal. Reach for <code>if let</code> whenever a <code>match</code> would have exactly one real arm and one wildcard arm.</li>
     </ul>
@@ -3736,13 +3766,22 @@ port = <span class="tok-fn">unwrap_or</span>(<span class="tok-fn">parse_port</sp
         <span class="tok-kw">return</span> <span class="tok-fn">err</span>(<span class="tok-str">"password must be at least 8 characters"</span>)
     <span class="tok-fn">ok</span>(pw)
 
-<span class="tok-com">// Orchestrator: try every field in order, stop at first failure</span>
+<span class="tok-com">// Orchestrator: check every field in order, stop at first failure.</span>
+<span class="tok-com">// Nested match, not try — chaining try through more than one user-defined</span>
+<span class="tok-com">// Result-returning function currently loses the unwrapped value's type (a</span>
+<span class="tok-com">// real, open compiler gap, not a style choice); explicit match is unaffected.</span>
 <span class="tok-kw">fn</span> <span class="tok-fn">register_user</span>(form)
-    username = <span class="tok-kw">try</span> <span class="tok-fn">validate_username</span>(form[<span class="tok-str">"username"</span>])
-    email    = <span class="tok-kw">try</span> <span class="tok-fn">validate_email</span>(form[<span class="tok-str">"email"</span>])
-    password = <span class="tok-kw">try</span> <span class="tok-fn">validate_password</span>(form[<span class="tok-str">"password"</span>])
-    <span class="tok-com">// All three passed — safe to write to DB</span>
-    <span class="tok-fn">ok</span>({"username": username, "email": email, "created_at": <span class="tok-fn">time_ms</span>()})
+    <span class="tok-kw">match</span> <span class="tok-fn">validate_username</span>(form[<span class="tok-str">"username"</span>])
+        <span class="tok-ty">Err</span>(e) <span class="tok-kw">=&gt;</span> <span class="tok-kw">return</span> <span class="tok-fn">err</span>(e)
+        <span class="tok-ty">Ok</span>(username) <span class="tok-kw">=&gt;</span>
+            <span class="tok-kw">match</span> <span class="tok-fn">validate_email</span>(form[<span class="tok-str">"email"</span>])
+                <span class="tok-ty">Err</span>(e) <span class="tok-kw">=&gt;</span> <span class="tok-kw">return</span> <span class="tok-fn">err</span>(e)
+                <span class="tok-ty">Ok</span>(email) <span class="tok-kw">=&gt;</span>
+                    <span class="tok-kw">match</span> <span class="tok-fn">validate_password</span>(form[<span class="tok-str">"password"</span>])
+                        <span class="tok-ty">Err</span>(e) <span class="tok-kw">=&gt;</span> <span class="tok-kw">return</span> <span class="tok-fn">err</span>(e)
+                        <span class="tok-ty">Ok</span>(password) <span class="tok-kw">=&gt;</span>
+                            <span class="tok-com">// All three passed — safe to write to DB</span>
+                            <span class="tok-kw">return</span> <span class="tok-fn">ok</span>({"username": username, "email": email, "created_at": <span class="tok-fn">time_ms</span>()})
 
 <span class="tok-kw">fn</span> <span class="tok-fn">main</span>()
     good_form = {"username": "alice", "email": "alice@example.com", "password": "hunter2!"}
@@ -3760,27 +3799,36 @@ port = <span class="tok-fn">unwrap_or</span>(<span class="tok-fn">parse_port</sp
     <p><strong>Key observations:</strong></p>
     <ul>
       <li>Each validator is a pure function: it takes a string, returns <code>Ok(string)</code> or <code>Err(string)</code>. They are independently testable.</li>
-      <li><code>register_user</code> reads top to bottom as the happy path. The first <code>try</code> that fails immediately returns its error — the remaining validators do not run. This is fail-fast behaviour: the user sees the first validation problem, not all of them at once.</li>
-      <li>The validated values (<code>username</code>, <code>email</code>, <code>password</code>) are guaranteed clean because they came from the <code>Ok</code> arm of a <code>try</code>. There is no way to reach the <code>ok({...})</code> line without all three validators having passed.</li>
+      <li><code>register_user</code> checks each field in turn via nested <code>match</code>; the first <code>Err</code> arm hit returns immediately — the remaining validators do not run. This is fail-fast behaviour: the user sees the first validation problem, not all of them at once. (This uses <code>match</code> rather than <code>try</code> deliberately — chaining <code>try</code> through more than one user-defined <code>Result</code>-returning function currently loses the unwrapped value's concrete type, a real open compiler gap; <code>try</code> on a single builtin call, as seen elsewhere in this tutorial, is unaffected.)</li>
+      <li>The validated values (<code>username</code>, <code>email</code>, <code>password</code>) are guaranteed clean because they came from the <code>Ok</code> arm of their respective <code>match</code>. There is no way to reach the <code>ok({...})</code> line without all three validators having passed.</li>
       <li>The caller (<code>main</code>) uses <code>match</code> to handle success and failure explicitly. If you are building a web handler, you would instead return an HTTP 400 response in the <code>Err</code> arm.</li>
     </ul>
 
     <h3>Error handling in Forge web handlers</h3>
-    <p>In the Forge web framework, every request handler is just a function. The idiomatic way to validate requests is to call validation helpers with <code>try</code>, and return an error response in the <code>Err</code> arm of a top-level <code>match</code>:</p>
+    <p>In the Forge web framework, every request handler is just a function. Validate what you need directly, and return an error response the moment something fails — the same fail-fast shape as the standalone example above, just returning a <code>Response</code> instead of a <code>Result</code>:</p>
 
     <div class="code-block"><div class="code-block__bar"><span class="dot dot--r"></span><span class="dot dot--y"></span><span class="dot dot--g"></span><span class="code-block__lang">nova</span><button class="copy-btn">Copy</button></div><pre><span class="tok-kw">import</span> forge
 
-<span class="tok-kw">fn</span> <span class="tok-fn">handle_register</span>(req)
-    <span class="tok-kw">match</span> <span class="tok-fn">register_user</span>(<span class="tok-fn">forge.body_json</span>(req))
-        <span class="tok-ty">Ok</span>(user) =&gt;
-            <span class="tok-fn">forge.json</span>({"status": <span class="tok-str">"ok"</span>, "username": user[<span class="tok-str">"username"</span>]})
-        <span class="tok-ty">Err</span>(e) =&gt;
-            <span class="tok-fn">forge.json_status</span>(<span class="tok-num">400</span>, {"error": e})
+<span class="tok-kw">type</span> <span class="tok-ty">RegisterRequest</span>
+    username: <span class="tok-ty">string</span>
+    email:    <span class="tok-ty">string</span>
 
-app = <span class="tok-fn">forge.app</span>()
-<span class="tok-fn">forge.post</span>(app, <span class="tok-str">"/register"</span>, handle_register)
-<span class="tok-fn">forge.serve</span>(app, <span class="tok-num">8080</span>)</pre></div>
-    <p>The web framework does not need special error types, exception classes, or middleware to catch errors. A <code>Result</code> is just a value — the handler matches on it and returns the appropriate response. This pattern is identical whether you are writing a CLI tool, a library function, or a web handler.</p>
+<span class="tok-kw">fn</span> <span class="tok-fn">handle_register</span>(req: <span class="tok-ty">Request</span>) -&gt; <span class="tok-ty">Response</span>
+    <span class="tok-kw">let</span> body: <span class="tok-ty">RegisterRequest</span> = <span class="tok-fn">from_json</span>(req.body)
+
+    <span class="tok-kw">if</span> <span class="tok-fn">len</span>(body.username) &lt; <span class="tok-num">3</span>
+        <span class="tok-kw">return</span> forge.<span class="tok-fn">resp_error</span>(<span class="tok-num">400</span>, <span class="tok-str">"username too short (minimum 3 characters)"</span>)
+    <span class="tok-kw">if</span> <span class="tok-fn">not</span>(<span class="tok-fn">contains</span>(body.email, <span class="tok-str">"@"</span>))
+        <span class="tok-kw">return</span> forge.<span class="tok-fn">resp_error</span>(<span class="tok-num">400</span>, <span class="tok-str">"email must contain @"</span>)
+
+    forge.<span class="tok-fn">resp_json</span>(<span class="tok-num">200</span>, {"status": <span class="tok-str">"ok"</span>, "username": body.username})
+
+<span class="tok-kw">fn</span> <span class="tok-fn">main</span>()
+    <span class="tok-kw">let</span> app = forge.<span class="tok-fn">app</span>()
+    forge.<span class="tok-fn">post</span>(app, <span class="tok-str">"/register"</span>, handle_register)
+    forge.<span class="tok-fn">serve_app</span>(app, <span class="tok-num">8080</span>)</pre></div>
+    <div class="output-block">POST {"username":"alice","email":"alice@example.com"} → 200 {"status":"ok","username":"alice"}<br>POST {"username":"x","email":"notanemail"} → 400 {"error":"username too short (minimum 3 characters)"}</div>
+    <p>The web framework does not need special error types, exception classes, or middleware to catch errors — an early <code>return</code> with the response you want to send IS the error handling. <strong>One thing worth flagging plainly:</strong> matching a <code>Result</code> — <code>match some_call() Ok(x) => ... Err(e) => ...</code> — and reading the bound value back out is reliable in ordinary code, but doing that same match <em>directly inside the body of a function registered as a Forge route handler</em> (passed to <code>forge.get</code>/<code>forge.post</code>/etc.) is a real, currently-open compiler bug: the bound value comes back as <code>0</code>, even the WHOLE value with no field access at all — not something about which field you read. This happens whether the <code>Result</code> comes from your own <code>ok()</code>/<code>err()</code> or from a builtin like <code>jwt_verify</code>. The fix is simple and shown in the next example: do the matching in an ordinary function, and have the route handler call that function and work with the plain value it returns, rather than matching a <code>Result</code> in the handler's own body. This is why the handler above validates directly (plain <code>if</code> checks, no <code>match</code>) rather than matching one.</p>
 
     <h3>The ? operator — Result propagation</h3>
 <p>Alongside the <code>try</code> keyword, NOVA has a postfix <code>?</code> operator that does the exact same job with less punctuation weight in a chain: <code>expr?</code> unwraps an <code>Ok(value)</code> and continues, or immediately returns the <code>Err</code> from the enclosing function. The compiler auto-threads the failing function's name and line into the error context, so a propagated error carries a trail of where it passed through — not just where it originated.</p>
@@ -6302,7 +6350,7 @@ bodies = <span class="tok-fn">pmap</span>(urls, url => <span class="tok-fn">http
 <span class="tok-fn">print</span>(<span class="tok-fn">len</span>(bodies))    <span class="tok-com">// 3 — results in same order as input</span>
 
 <span class="tok-com">// CPU-parallel: square all numbers using all cores</span>
-nums = <span class="tok-fn">range</span>(<span class="tok-num">0</span>, <span class="tok-num">1000000</span>)
+nums = <span class="tok-fn">range</span>(<span class="tok-num">1000000</span>)
 squares = <span class="tok-fn">pmap</span>(nums, x => x * x)</pre></div>
 
     <h3>Supervisor pattern — fault-tolerant tasks</h3>
@@ -6704,7 +6752,7 @@ received = <span class="tok-num">0</span>
 <span class="tok-kw">import</span> csvx          <span class="tok-com">// CSV parsing module</span>
 
 <span class="tok-com">// You can import and use the module's functions directly</span>
-<span class="tok-fn">serve</span>(app, <span class="tok-num">8080</span>)     <span class="tok-com">// from forge</span></pre></div>
+<span class="tok-fn">serve_app</span>(app, <span class="tok-num">8080</span>)     <span class="tok-com">// from forge</span></pre></div>
 
     <h3>Creating your own module</h3>
     <p>A module is simply a <code>.nova</code> file with functions in it. There is no special module declaration, no <code>export</code> keyword. Any function defined at the top level is automatically available to importers:</p>
@@ -6727,6 +6775,32 @@ received = <span class="tok-num">0</span>
       <li><code>print(square(5))</code> — Calls the <code>square</code> function defined in <code>math_utils.nova</code>. You do NOT need to write <code>math_utils.square(5)</code> — the functions are imported directly into your namespace.</li>
     </ul>
 
+
+    <h3>Constructing an imported struct or enum directly</h3>
+    <p><strong>What is this?</strong> A struct or enum defined in another module can be constructed directly by name — <code>Point(3, 4)</code> works the same whether <code>Point</code> is defined in your own file or imported from <code>shapes.nova</code>. You do not need to write a wrapper function in the defining module just so importers have something to call.</p>
+    <div class="code-block"><div class="code-block__bar"><span class="dot dot--r"></span><span class="dot dot--y"></span><span class="dot dot--g"></span><span class="code-block__lang">nova</span><button class="copy-btn">Copy</button></div><pre><span class="tok-com">// shapes.nova</span>
+<span class="tok-kw">type</span> <span class="tok-ty">Point</span>
+    x: <span class="tok-kw">int</span>
+    y: <span class="tok-kw">int</span>
+
+<span class="tok-kw">enum</span> <span class="tok-ty">Direction</span>
+    <span class="tok-ty">North</span>()
+    <span class="tok-ty">South</span>()
+
+<span class="tok-com">// main.nova</span>
+<span class="tok-kw">import</span> shapes
+
+<span class="tok-kw">fn</span> <span class="tok-fn">main</span>()
+    <span class="tok-kw">let</span> p = <span class="tok-ty">Point</span>(<span class="tok-num">3</span>, <span class="tok-num">4</span>)         <span class="tok-com">// bare constructor, no shapes.Point(...) needed</span>
+    <span class="tok-fn">print</span>(<span class="tok-str">"{p.x}/{p.y}"</span>)          <span class="tok-com">// 3/4</span>
+
+    <span class="tok-kw">let</span> d = <span class="tok-ty">North</span>()
+    <span class="tok-kw">match</span> d
+        <span class="tok-ty">North</span>() <span class="tok-kw">=&gt;</span> <span class="tok-fn">print</span>(<span class="tok-str">"heading north"</span>)   <span class="tok-com">// heading north</span>
+        <span class="tok-ty">South</span>() <span class="tok-kw">=&gt;</span> <span class="tok-fn">print</span>(<span class="tok-str">"heading south"</span>)</pre></div>
+    <div class="output-block">3/4<br>heading north</div>
+    <p><strong>Line-by-line:</strong> both <code>Point(3, 4)</code> and <code>North()</code> are bare constructor calls into names that only exist because <code>import shapes</code> pulled them in — no <code>shapes.Point(...)</code> qualification, and no helper function defined on the <code>shapes.nova</code> side purely to hand back a constructed value. <code>match</code> on an imported enum is exhaustive across the module boundary too: forgetting the <code>South()</code> arm above would be a compile error in <code>main.nova</code>, exactly as if <code>Direction</code> had been defined locally. Default parameter values on imported functions also carry across the boundary — you can omit a trailing defaulted argument on a call into another module the same way you would on a local call.</p>
+    <div class="note-box"><p><strong>DO:</strong> Construct imported structs and enums directly wherever you'd construct a local one — there's no ceremony tax for a type living in a different file. <strong>DON'T:</strong> Reach for a <code>mk_point(x, y)</code>-style wrapper function out of habit — it was a workaround for a real limitation, and today it's just an extra indirection that does nothing a bare constructor doesn't already do.</p></div>
 
     <h3>Private helpers with the _ prefix</h3>
     <p>Every top-level name in a module is public by default — there's no <code>export</code> keyword to opt in, and no <code>public</code> keyword either. To keep a helper function or module-level constant internal — an implementation detail other files shouldn't import and depend on — prefix its name with <code>_</code>. NOVA's module system treats any top-level identifier starting with <code>_</code> as file-private: it never leaves the file, and <code>import mymodule</code> does not pull it in, even though every OTHER top-level name in that same file is imported flat.</p>
@@ -6811,10 +6885,10 @@ received = <span class="tok-num">0</span>
     token:   <span class="tok-ty">string</span>
 
 <span class="tok-kw">fn</span> <span class="tok-fn">login</span>(username, password)
-    clean_name = <span class="tok-fn">sanitize_input</span>(username)    <span class="tok-com">// from utils</span>
+    <span class="tok-kw">let</span> clean_name = <span class="tok-fn">sanitize_input</span>(username)    <span class="tok-com">// from utils</span>
     <span class="tok-com">// ... verify password against db ...</span>
     <span class="tok-fn">log_event</span>(<span class="tok-str">"login: {clean_name}"</span>)          <span class="tok-com">// from utils</span>
-    <span class="tok-ty">Session</span> { user_id: <span class="tok-num">1</span>, token: <span class="tok-str">"abc123"</span> }
+    <span class="tok-ty">Session</span>(<span class="tok-num">1</span>, <span class="tok-str">"abc123"</span>)
 
 <span class="tok-kw">fn</span> <span class="tok-fn">logout</span>(session)
     <span class="tok-fn">log_event</span>(<span class="tok-str">"logout: user {session.user_id}"</span>)    <span class="tok-com">// from utils</span>
@@ -6824,8 +6898,8 @@ received = <span class="tok-num">0</span>
 <span class="tok-kw">import</span> sqlitex
 
 <span class="tok-kw">fn</span> <span class="tok-fn">get_user</span>(id)
-    db = sqlitex.<span class="tok-fn">open</span>(<span class="tok-str">"app.db"</span>)
-    rows = db.<span class="tok-fn">query</span>(<span class="tok-str">"SELECT * FROM users WHERE id = ?"</span>, [id])
+    <span class="tok-kw">let</span> db = sqlitex.<span class="tok-fn">db_open</span>(<span class="tok-str">"app.db"</span>)
+    <span class="tok-kw">let</span> rows = sqlitex.<span class="tok-fn">db_query</span>(db, <span class="tok-str">"SELECT * FROM users WHERE id = ?"</span>, [id])
     <span class="tok-kw">if</span> <span class="tok-fn">len</span>(rows) == <span class="tok-num">0</span>
         <span class="tok-kw">return</span> <span class="tok-kw">null</span>
     rows[<span class="tok-num">0</span>]</pre></div>
@@ -6838,25 +6912,31 @@ received = <span class="tok-num">0</span>
 
 <span class="tok-com">// Route handlers are named top-level functions: an anonymous fn(req) can only hold a</span>
 <span class="tok-com">// single expression, so anything with more than one statement needs a name.</span>
-<span class="tok-kw">fn</span> <span class="tok-fn">handle_login</span>(req)
-    body    = forge.<span class="tok-fn">body_json</span>(req)
-    session = <span class="tok-fn">login</span>(body[<span class="tok-str">"username"</span>], body[<span class="tok-str">"password"</span>])   <span class="tok-com">// from auth</span>
-    session
 
-<span class="tok-kw">fn</span> <span class="tok-fn">handle_get_user</span>(req)
-    id   = <span class="tok-fn">int</span>(req.params[<span class="tok-str">"id"</span>])
-    user = <span class="tok-fn">get_user</span>(id)                                     <span class="tok-com">// from db</span>
+<span class="tok-com">// The shape of a login POST body — narrower than any stored type, so from_json</span>
+<span class="tok-com">// has an exact target instead of an untyped dict.</span>
+<span class="tok-kw">type</span> <span class="tok-ty">LoginRequest</span>
+    username: <span class="tok-ty">string</span>
+    password: <span class="tok-ty">string</span>
+
+<span class="tok-kw">fn</span> <span class="tok-fn">handle_login</span>(req: <span class="tok-ty">Request</span>) -&gt; <span class="tok-ty">Response</span>
+    <span class="tok-kw">let</span> body: <span class="tok-ty">LoginRequest</span> = <span class="tok-fn">from_json</span>(req.body)
+    <span class="tok-kw">let</span> session = <span class="tok-fn">login</span>(body.username, body.password)   <span class="tok-com">// from auth</span>
+    forge.<span class="tok-fn">resp_json</span>(<span class="tok-num">200</span>, session)
+
+<span class="tok-kw">fn</span> <span class="tok-fn">handle_get_user</span>(req: <span class="tok-ty">Request</span>) -&gt; <span class="tok-ty">Response</span>
+    <span class="tok-kw">let</span> id = <span class="tok-fn">int</span>(req.params[<span class="tok-str">"id"</span>])
+    <span class="tok-kw">let</span> user = <span class="tok-fn">get_user</span>(id)                                     <span class="tok-com">// from db</span>
     <span class="tok-kw">if</span> user == <span class="tok-kw">null</span>
-        forge.<span class="tok-fn">json_of</span>(<span class="tok-num">404</span>, {<span class="tok-str">"error"</span>: <span class="tok-str">"not found"</span>})
-    <span class="tok-kw">else</span>
-        user
+        <span class="tok-kw">return</span> forge.<span class="tok-fn">resp_error</span>(<span class="tok-num">404</span>, <span class="tok-str">"not found"</span>)
+    forge.<span class="tok-fn">resp_json</span>(<span class="tok-num">200</span>, user)
 
 <span class="tok-kw">fn</span> <span class="tok-fn">main</span>()
-    app = forge.<span class="tok-fn">app</span>()
+    <span class="tok-kw">let</span> app = forge.<span class="tok-fn">app</span>()
     forge.<span class="tok-fn">post</span>(app, <span class="tok-str">"/login"</span>, handle_login)
     forge.<span class="tok-fn">get</span>(app, <span class="tok-str">"/users/:id"</span>, handle_get_user)
     <span class="tok-fn">log_event</span>(<span class="tok-str">"App started on port 8080"</span>)                      <span class="tok-com">// from utils</span>
-    forge.<span class="tok-fn">serve</span>(app, <span class="tok-num">8080</span>)</pre></div>
+    forge.<span class="tok-fn">serve_app</span>(app, <span class="tok-num">8080</span>)</pre></div>
     <p><strong>Why this structure works:</strong></p>
     <ul>
       <li><code>utils.nova</code> has no imports — it only provides primitives. It can be imported by anyone without causing circular dependencies.</li>
@@ -6979,48 +7059,49 @@ app = <span class="tok-fn">forge.app</span>()
     text: <span class="tok-ty">string</span>
     done: <span class="tok-ty">bool</span>
 
-todos   = []
-next_id = <span class="tok-num">1</span>
+<span class="tok-kw">let</span> todos   = []
+<span class="tok-kw">let</span> next_id = [<span class="tok-num">1</span>]   <span class="tok-com">// a 1-element list so create_todo below can mutate it in place</span>
 
-<span class="tok-com">// GET /todos -- list all todos as JSON (single expression: fine as an anonymous handler too,</span>
-<span class="tok-com">// but named here for consistency with the other routes)</span>
-<span class="tok-kw">fn</span> <span class="tok-fn">list_todos</span>(req)
-    forge.<span class="tok-fn">json_of</span>(<span class="tok-num">200</span>, todos)
+<span class="tok-com">// GET /todos -- list all todos as JSON</span>
+<span class="tok-kw">fn</span> <span class="tok-fn">list_todos</span>(req: <span class="tok-ty">Request</span>) -&gt; <span class="tok-ty">Response</span>
+    forge.<span class="tok-fn">resp_json</span>(<span class="tok-num">200</span>, todos)
 
-<span class="tok-com">// POST /todos -- create a new todo</span>
-<span class="tok-kw">fn</span> <span class="tok-fn">create_todo</span>(req)
-    text = req.query[<span class="tok-str">"text"</span>]
-    <span class="tok-kw">if</span> <span class="tok-fn">len</span>(text) == <span class="tok-num">0</span>
-        <span class="tok-kw">return</span> forge.<span class="tok-fn">text</span>(<span class="tok-num">400</span>, <span class="tok-str">"text is required"</span>)
-    todo = <span class="tok-ty">Todo</span> \{ id: next_id, text: text, done: <span class="tok-kw">false</span> \}
+<span class="tok-com">// POST /todos -- create a new todo. The local var is named qtext, not text --</span>
+<span class="tok-com">// NOVA's module-level names share one flat symbol space, so a local literally</span>
+<span class="tok-com">// named `text` would resolve to the builtin fn text(status, body) instead.</span>
+<span class="tok-kw">fn</span> <span class="tok-fn">create_todo</span>(req: <span class="tok-ty">Request</span>) -&gt; <span class="tok-ty">Response</span>
+    <span class="tok-kw">let</span> qtext = req.query[<span class="tok-str">"text"</span>]
+    <span class="tok-kw">if</span> <span class="tok-fn">len</span>(qtext) == <span class="tok-num">0</span>
+        <span class="tok-kw">return</span> forge.<span class="tok-fn">resp_error</span>(<span class="tok-num">400</span>, <span class="tok-str">"text is required"</span>)
+    <span class="tok-kw">let</span> todo = <span class="tok-ty">Todo</span>(next_id[<span class="tok-num">0</span>], qtext, <span class="tok-kw">false</span>)
     <span class="tok-fn">push</span>(todos, todo)
-    next_id += <span class="tok-num">1</span>
-    forge.<span class="tok-fn">json_of</span>(<span class="tok-num">201</span>, todo)
+    next_id[<span class="tok-num">0</span>] = next_id[<span class="tok-num">0</span>] + <span class="tok-num">1</span>
+    forge.<span class="tok-fn">resp_json</span>(<span class="tok-num">201</span>, todo)
 
 <span class="tok-com">// GET /todos/:id -- get one todo by id</span>
-<span class="tok-kw">fn</span> <span class="tok-fn">get_todo</span>(req)
-    id = <span class="tok-fn">int</span>(req.params[<span class="tok-str">"id"</span>])
-    found = <span class="tok-fn">filter</span>(todos, <span class="tok-kw">fn</span>(t) t.id == id)
+<span class="tok-kw">fn</span> <span class="tok-fn">get_todo</span>(req: <span class="tok-ty">Request</span>) -&gt; <span class="tok-ty">Response</span>
+    <span class="tok-kw">let</span> id = <span class="tok-fn">int</span>(req.params[<span class="tok-str">"id"</span>])
+    <span class="tok-kw">let</span> found = <span class="tok-fn">filter</span>(todos, <span class="tok-kw">fn</span>(t) t.id == id)
     <span class="tok-kw">if</span> <span class="tok-fn">len</span>(found) == <span class="tok-num">0</span>
-        <span class="tok-kw">return</span> forge.<span class="tok-fn">text</span>(<span class="tok-num">404</span>, <span class="tok-str">"todo not found"</span>)
-    forge.<span class="tok-fn">json_of</span>(<span class="tok-num">200</span>, found[<span class="tok-num">0</span>])
+        <span class="tok-kw">return</span> forge.<span class="tok-fn">resp_error</span>(<span class="tok-num">404</span>, <span class="tok-str">"todo not found"</span>)
+    forge.<span class="tok-fn">resp_json</span>(<span class="tok-num">200</span>, found[<span class="tok-num">0</span>])
 
 <span class="tok-kw">fn</span> <span class="tok-fn">main</span>()
-    app = <span class="tok-fn">forge.app</span>()
-    <span class="tok-fn">forge.get</span>(app, <span class="tok-str">"/todos"</span>, list_todos)
-    <span class="tok-fn">forge.post</span>(app, <span class="tok-str">"/todos"</span>, create_todo)
-    <span class="tok-fn">forge.get</span>(app, <span class="tok-str">"/todos/:id"</span>, get_todo)
+    <span class="tok-kw">let</span> app = forge.<span class="tok-fn">app</span>()
+    forge.<span class="tok-fn">get</span>(app, <span class="tok-str">"/todos"</span>, list_todos)
+    forge.<span class="tok-fn">post</span>(app, <span class="tok-str">"/todos"</span>, create_todo)
+    forge.<span class="tok-fn">get</span>(app, <span class="tok-str">"/todos/:id"</span>, get_todo)
     <span class="tok-fn">print</span>(<span class="tok-str">"Todo API running on http://localhost:8080"</span>)
-    <span class="tok-fn">forge.serve</span>(app, <span class="tok-num">8080</span>)</pre></div>
+    forge.<span class="tok-fn">serve_app</span>(app, <span class="tok-num">8080</span>)</pre></div>
     <p><strong>Line-by-line breakdown:</strong></p>
     <ul>
-      <li><code>todos = []</code> and <code>next_id = 1</code> &#8212; module-level state (in-memory storage). For a production app, replace these with a database using <code>import sqlitex</code> or an external DB driver.</li>
+      <li><code>let todos = []</code> and <code>let next_id = [1]</code> &#8212; module-level state (in-memory storage). For a production app, replace these with a database using <code>import sqlitex</code> or an external DB driver. <code>next_id</code> is a 1-element list rather than a bare int specifically so a handler function can mutate it in place with <code>next_id[0] = next_id[0] + 1</code>.</li>
       <li><code>forge.app()</code> &#8212; creates a new router. All routes are registered on this object. A single NOVA program can create multiple apps on different ports.</li>
-      <li><code>list_todos</code>, <code>create_todo</code>, <code>get_todo</code> &#8212; named top-level handler functions, registered with <code>forge.get</code>/<code>forge.post</code> by passing the function name. Each receives a <code>req: Request</code> struct and returns a response string. If the handler returns a plain string, Forge sends it as <code>text/plain</code>. <code>forge.json_of(status, x)</code> serializes <code>x</code> to JSON, sets <code>Content-Type: application/json</code>, and sets the given status code — it works on ANY value (struct, list, dict), not just dicts.</li>
-      <li><code>req.query["text"]</code> &#8212; reads the <code>text</code> query parameter from the URL. For <code>POST /todos?text=Buy+milk</code>, this returns <code>"Buy milk"</code>. <code>query</code> is a plain <code>dict</code> field on <code>Request</code>, already parsed by the router &#8212; missing keys give an empty string, so always check <code>len(text) == 0</code> for required fields.</li>
-      <li><code>forge.text(400, "text is required")</code> &#8212; returns a plain-text HTTP error response. The first argument is the status code, the second is the message body. The handler returns early with <code>return forge.text(...)</code> to short-circuit the rest of the handler.</li>
+      <li><code>list_todos</code>, <code>create_todo</code>, <code>get_todo</code> &#8212; named top-level handler functions, registered with <code>forge.get</code>/<code>forge.post</code> by passing the function itself (no wrapping <code>fn(req) ...</code> needed when the handler is already exactly the right shape). Each takes a typed <code>req: Request</code> and returns a <code>Response</code>. <code>forge.resp_json(status, x)</code> serializes <code>x</code> to JSON, sets <code>Content-Type: application/json</code>, and sets the given status code — it works on ANY value (struct, list, dict), not just dicts.</li>
+      <li><code>req.query["text"]</code> &#8212; reads the <code>text</code> query parameter from the URL. For <code>POST /todos?text=Buy+milk</code>, this returns <code>"Buy milk"</code> (the <code>+</code> decodes to a space). <code>query</code> is a plain <code>dict</code> field on <code>Request</code>, already parsed by the router &#8212; missing keys give an empty string, so always check <code>len(qtext) == 0</code> for required fields.</li>
+      <li><code>forge.resp_error(400, "text is required")</code> &#8212; returns a 400 <code>Response</code> with a structured error body. The handler returns early with <code>return forge.resp_error(...)</code> to short-circuit the rest of the handler.</li>
       <li><code>req.params["id"]</code> &#8212; reads a path parameter. The route <code>"/todos/:id"</code> captures any value in that position into the <code>params</code> dict &#8212; <code>GET /todos/42</code> gives <code>req.params["id"] == "42"</code> (always a string; convert with <code>int()</code>).</li>
-      <li><code>forge.serve(app, 8080)</code> &#8212; starts the HTTP server and blocks until the process is killed. This is the last statement in <code>main()</code>. The server is green-task-aware: each incoming request runs in its own green task, so thousands of concurrent requests are handled with a single OS thread.</li>
+      <li><code>forge.serve_app(app, 8080)</code> &#8212; starts the HTTP server for an app built with <code>forge.app()</code>/<code>forge.get</code>/<code>forge.post</code>, and blocks until the process is killed. This is the last statement in <code>main()</code>. The server is green-task-aware: each incoming request runs in its own green task, so thousands of concurrent requests are handled with a single OS thread. (There's also a lower-level <code>forge.serve(port, handler)</code> that takes a raw handler function directly instead of an app — not what you want once you're using the router.)</li>
     </ul>
     <p><strong>Testing the API:</strong> With the server running, use any HTTP client:</p>
     <div class="code-block"><div class="code-block__bar"><span class="dot dot--r"></span><span class="dot dot--y"></span><span class="dot dot--g"></span><span class="code-block__lang">nova</span><button class="copy-btn">Copy</button></div><pre><span class="tok-com">// curl http://localhost:8080/todos</span>
@@ -8125,7 +8206,7 @@ directory = <span class="tok-fn">path_parent</span>(<span class="tok-str">"/home
     forge.<span class="tok-fn">get</span>(app, <span class="tok-str">"/"</span>, <span class="tok-kw">fn</span>(req) <span class="tok-str">"Hello!"</span>)
 
     <span class="tok-fn">log_info</span>(<span class="tok-str">"Server started on port 8080"</span>, <span class="tok-kw">null</span>)
-    forge.<span class="tok-fn">serve</span>(app, <span class="tok-num">8080</span>)
+    forge.<span class="tok-fn">serve_app</span>(app, <span class="tok-num">8080</span>)
 <span class="tok-com">// Every request now logs: {"level":"INFO","time":"...","msg":"request","method":"GET","path":"/","ms":"1"}</span></pre></div>
     <p><strong>Line-by-line breakdown:</strong></p>
     <ul>
@@ -8165,7 +8246,7 @@ directory = <span class="tok-fn">path_parent</span>(<span class="tok-str">"/home
         <span class="tok-str">"Hello from NOVA!"</span>
     )
 
-    forge.<span class="tok-fn">serve</span>(app, <span class="tok-num">8080</span>)</pre></div>
+    forge.<span class="tok-fn">serve_app</span>(app, <span class="tok-num">8080</span>)</pre></div>
     <div class="code-block"><div class="code-block__bar"><span class="dot dot--r"></span><span class="dot dot--y"></span><span class="dot dot--g"></span><span class="code-block__lang">bash</span><button class="copy-btn">Copy</button></div><pre>nova build server.nova &amp;&amp; ./server
 curl http://localhost:8080/    # Hello from NOVA!</pre></div>
 
@@ -8199,43 +8280,52 @@ curl http://localhost:8080/    # Hello from NOVA!</pre></div>
     title: <span class="tok-ty">string</span>
     done:  <span class="tok-ty">int</span>
 
+<span class="tok-com">// The shape of a create-todo POST body.</span>
+<span class="tok-kw">type</span> <span class="tok-ty">NewTodoTitle</span>
+    title: <span class="tok-ty">string</span>
+
 <span class="tok-kw">fn</span> <span class="tok-fn">main</span>()
-    app = forge.<span class="tok-fn">app</span>()
-    todos = [<span class="tok-ty">Todo</span>(<span class="tok-num">1</span>, <span class="tok-str">"Buy milk"</span>, <span class="tok-num">0</span>), <span class="tok-ty">Todo</span>(<span class="tok-num">2</span>, <span class="tok-str">"Learn NOVA"</span>, <span class="tok-num">0</span>)]
+    <span class="tok-kw">let</span> app = forge.<span class="tok-fn">app</span>()
+    <span class="tok-kw">let</span> todos = [<span class="tok-ty">Todo</span>(<span class="tok-num">1</span>, <span class="tok-str">"Buy milk"</span>, <span class="tok-num">0</span>), <span class="tok-ty">Todo</span>(<span class="tok-num">2</span>, <span class="tok-str">"Learn NOVA"</span>, <span class="tok-num">0</span>)]
 
     <span class="tok-com">// GET /todos — list all</span>
     forge.<span class="tok-fn">get</span>(app, <span class="tok-str">"/todos"</span>, <span class="tok-kw">fn</span>(req) todos)
 
+    <span class="tok-com">// GET /todos/filter?done=true — query params live in req.query. Registered</span>
+    <span class="tok-com">// BEFORE /todos/:id below: routes are matched in registration order, so if</span>
+    <span class="tok-com">// the :id route came first, a request for literal "/todos/filter" would be</span>
+    <span class="tok-com">// caught by :id first (with id == "filter") and never reach this handler.</span>
+    forge.<span class="tok-fn">get</span>(app, <span class="tok-str">"/todos/filter"</span>, req =>
+        <span class="tok-kw">let</span> done_only = req.query[<span class="tok-str">"done"</span>] == <span class="tok-str">"true"</span>
+        forge.<span class="tok-fn">resp_json</span>(<span class="tok-num">200</span>, <span class="tok-fn">filter</span>(todos, t => <span class="tok-fn">not</span> done_only <span class="tok-kw">or</span> t.done == <span class="tok-num">1</span>))
+    )
+
     <span class="tok-com">// GET /todos/:id — get one</span>
-    forge.<span class="tok-fn">get</span>(app, <span class="tok-str">"/todos/:id"</span>, <span class="tok-kw">fn</span>(req)
-        id = <span class="tok-fn">int</span>(req.params[<span class="tok-str">"id"</span>])   <span class="tok-com">// :id from URL — path params live in req.params</span>
+    forge.<span class="tok-fn">get</span>(app, <span class="tok-str">"/todos/:id"</span>, req =>
+        <span class="tok-kw">let</span> id = <span class="tok-fn">int</span>(req.params[<span class="tok-str">"id"</span>])   <span class="tok-com">// :id from URL — path params live in req.params</span>
         <span class="tok-kw">for</span> t <span class="tok-kw">in</span> todos
-            <span class="tok-kw">if</span> t.id == id: <span class="tok-kw">return</span> t
-        forge.<span class="tok-fn">json_of</span>(<span class="tok-num">404</span>, {<span class="tok-str">"error"</span>: <span class="tok-str">"not found"</span>})
+            <span class="tok-kw">if</span> t.id == id
+                <span class="tok-kw">return</span> forge.<span class="tok-fn">resp_json</span>(<span class="tok-num">200</span>, t)
+        forge.<span class="tok-fn">resp_error</span>(<span class="tok-num">404</span>, <span class="tok-str">"not found"</span>)
     )
 
     <span class="tok-com">// POST /todos — create one (parse JSON body)</span>
-    forge.<span class="tok-fn">post</span>(app, <span class="tok-str">"/todos"</span>, <span class="tok-kw">fn</span>(req)
-        body = forge.<span class="tok-fn">body_json</span>(req)      <span class="tok-com">// parses the request body into a dict</span>
-        title = body[<span class="tok-str">"title"</span>]
-        id = <span class="tok-fn">len</span>(todos) + <span class="tok-num">1</span>
-        todo = <span class="tok-ty">Todo</span>(id, title, <span class="tok-num">0</span>)
+    forge.<span class="tok-fn">post</span>(app, <span class="tok-str">"/todos"</span>, req =>
+        <span class="tok-kw">let</span> body: <span class="tok-ty">NewTodoTitle</span> = <span class="tok-fn">from_json</span>(req.body)
+        <span class="tok-kw">let</span> id = <span class="tok-fn">len</span>(todos) + <span class="tok-num">1</span>
+        <span class="tok-kw">let</span> todo = <span class="tok-ty">Todo</span>(id, body.title, <span class="tok-num">0</span>)
         <span class="tok-fn">push</span>(todos, todo)
-        forge.<span class="tok-fn">json_of</span>(<span class="tok-num">201</span>, todo)          <span class="tok-com">// 201 Created — json_of serializes the struct for you</span>
+        forge.<span class="tok-fn">resp_json</span>(<span class="tok-num">201</span>, todo)          <span class="tok-com">// 201 Created — resp_json serializes the struct for you</span>
     )
 
-    <span class="tok-com">// GET /todos/filter?done=true — query params live in req.query</span>
-    forge.<span class="tok-fn">get</span>(app, <span class="tok-str">"/todos/filter"</span>, <span class="tok-kw">fn</span>(req)
-        done_only = req.query[<span class="tok-str">"done"</span>] == <span class="tok-str">"true"</span>
-        <span class="tok-fn">filter</span>(todos, t => <span class="tok-kw">if</span> done_only <span class="tok-kw">then</span> t.done == <span class="tok-num">1</span> <span class="tok-kw">else</span> <span class="tok-kw">true</span>)
-    )
-
-    forge.<span class="tok-fn">serve</span>(app, <span class="tok-num">8080</span>)</pre></div>
+    forge.<span class="tok-fn">serve_app</span>(app, <span class="tok-num">8080</span>)</pre></div>
     <p><strong>Line-by-line:</strong></p>
     <ul>
+      <li><code>req => &lt;block&gt;</code> — an arrow lambda sitting directly in call-argument position accepts a multi-statement indented body (it's lifted into a real function); the <code>fn(req) ...</code> keyword form does not — it's always exactly one expression. That's why the single-expression list handler above uses <code>fn(req) todos</code>, but every handler that does more than one thing uses <code>req =&gt;</code> instead.</li>
+      <li>Route registration order matters: <code>/todos/filter</code> is registered before <code>/todos/:id</code> specifically so the literal segment wins the match — see the comment above it.</li>
       <li><code>req.params["id"]</code> — Every <code>Request</code> has a <code>params: dict</code> field, filled by the router at match time from named segments (<code>:id</code>) in the route pattern. Read it directly — there is no <code>param()</code> function.</li>
       <li><code>req.query["done"]</code> — Similarly, <code>Request</code> has a <code>query: dict</code> field parsed once from the <code>?key=value</code> part of the URL. Both fields are plain dict access, not function calls.</li>
-      <li><code>forge.body_json(req)</code> — Parses the request body as JSON into a dict. The response builders (<code>forge.json</code>) take an already-serialized string; <code>forge.json_of(status, value)</code> is the ergonomic alternative that serializes a dict/struct/list for you.</li>
+      <li><code>let body: NewTodoTitle = from_json(req.body)</code> — Parses the request body as JSON directly into a typed struct. There's also an untyped <code>forge.body_json(req)</code> that returns a plain dict — reach for it only when you genuinely don't know the shape ahead of time; a typed target avoids untyped dict indexing on request bodies, which the compiler can't always resolve.</li>
     </ul>
     <div class="note-box"><p><strong>DON'T:</strong> Use <code>query_get(req, key)</code> to read a path parameter or a query parameter off a <code>Request</code> object — <code>query_get</code> takes a raw query STRING as its first argument, not a <code>Request</code> struct, and it has nothing to do with path params (<code>:id</code>) at all. <strong>DO:</strong> Read <code>req.params[...]</code> for path segments and <code>req.query[...]</code> for query-string values — both are plain struct-field dict access, no function call needed.</p></div>
 
@@ -8248,61 +8338,79 @@ curl http://localhost:8080/    # Hello from NOVA!</pre></div>
     title: <span class="tok-ty">string</span>
     done:  <span class="tok-ty">bool</span>
 
+<span class="tok-com">// Shapes for the parts of a Todo a client actually sends —</span>
+<span class="tok-com">// narrower than Todo itself, so from_json has an exact target.</span>
+<span class="tok-kw">type</span> <span class="tok-ty">NewTodo</span>
+    title: <span class="tok-ty">string</span>
+
+<span class="tok-kw">type</span> <span class="tok-ty">TodoUpdate</span>
+    title: <span class="tok-ty">string</span>
+    done: <span class="tok-kw">bool</span>
+
+<span class="tok-com">// In-memory store, at module level so every handler below shares it.</span>
+<span class="tok-com">// In production, replace with a database (see §26).</span>
+<span class="tok-kw">let</span> todos = []
+<span class="tok-kw">let</span> next_id = [<span class="tok-num">1</span>]   <span class="tok-com">// a 1-element list so the handler below can mutate it in place</span>
+
+<span class="tok-com">// Each route gets a NAMED handler — a lambda body is always a single</span>
+<span class="tok-com">// expression, so a multi-step handler like these needs a name.</span>
+
+<span class="tok-com">// LIST: GET /todos</span>
+<span class="tok-kw">fn</span> <span class="tok-fn">list_todos</span>(req: <span class="tok-ty">Request</span>) -&gt; <span class="tok-ty">Response</span>
+    forge.<span class="tok-fn">resp_json</span>(<span class="tok-num">200</span>, todos)
+
+<span class="tok-com">// CREATE: POST /todos   body: {"title":"Learn NOVA"}</span>
+<span class="tok-kw">fn</span> <span class="tok-fn">create_todo</span>(req: <span class="tok-ty">Request</span>) -&gt; <span class="tok-ty">Response</span>
+    <span class="tok-kw">let</span> body: <span class="tok-ty">NewTodo</span> = <span class="tok-fn">from_json</span>(req.body)
+    <span class="tok-kw">let</span> todo = <span class="tok-ty">Todo</span>(next_id[<span class="tok-num">0</span>], body.title, <span class="tok-kw">false</span>)
+    <span class="tok-fn">push</span>(todos, todo)
+    next_id[<span class="tok-num">0</span>] = next_id[<span class="tok-num">0</span>] + <span class="tok-num">1</span>
+    forge.<span class="tok-fn">resp_json</span>(<span class="tok-num">201</span>, todo)
+
+<span class="tok-com">// READ: GET /todos/:id</span>
+<span class="tok-kw">fn</span> <span class="tok-fn">read_todo</span>(req: <span class="tok-ty">Request</span>) -&gt; <span class="tok-ty">Response</span>
+    <span class="tok-kw">let</span> id = <span class="tok-fn">int</span>(req.params[<span class="tok-str">"id"</span>])
+    <span class="tok-kw">for</span> t <span class="tok-kw">in</span> todos
+        <span class="tok-kw">if</span> t.id == id
+            <span class="tok-kw">return</span> forge.<span class="tok-fn">resp_json</span>(<span class="tok-num">200</span>, t)
+    forge.<span class="tok-fn">resp_error</span>(<span class="tok-num">404</span>, <span class="tok-str">"todo not found"</span>)
+
+<span class="tok-com">// UPDATE: PUT /todos/:id   body: {"title":"...", "done":true}</span>
+<span class="tok-kw">fn</span> <span class="tok-fn">update_todo</span>(req: <span class="tok-ty">Request</span>) -&gt; <span class="tok-ty">Response</span>
+    <span class="tok-kw">let</span> id = <span class="tok-fn">int</span>(req.params[<span class="tok-str">"id"</span>])
+    <span class="tok-kw">let</span> body: <span class="tok-ty">TodoUpdate</span> = <span class="tok-fn">from_json</span>(req.body)
+    <span class="tok-kw">for</span> t <span class="tok-kw">in</span> todos
+        <span class="tok-kw">if</span> t.id == id
+            t.title = body.title
+            t.done  = body.done
+            <span class="tok-kw">return</span> forge.<span class="tok-fn">resp_json</span>(<span class="tok-num">200</span>, t)
+    forge.<span class="tok-fn">resp_error</span>(<span class="tok-num">404</span>, <span class="tok-str">"todo not found"</span>)
+
+<span class="tok-com">// DELETE: DELETE /todos/:id</span>
+<span class="tok-kw">fn</span> <span class="tok-fn">delete_todo</span>(req: <span class="tok-ty">Request</span>) -&gt; <span class="tok-ty">Response</span>
+    <span class="tok-kw">let</span> id = <span class="tok-fn">int</span>(req.params[<span class="tok-str">"id"</span>])
+    todos = <span class="tok-fn">filter</span>(todos, t => t.id != id)
+    forge.<span class="tok-fn">resp_json</span>(<span class="tok-num">200</span>, {<span class="tok-str">"deleted"</span>: <span class="tok-kw">true</span>})
+
 <span class="tok-kw">fn</span> <span class="tok-fn">main</span>()
-    app     = forge.<span class="tok-fn">app</span>()
-    todos   = []
-    next_id = <span class="tok-num">1</span>
+    <span class="tok-kw">let</span> app = forge.<span class="tok-fn">app</span>()
 
-    <span class="tok-com">// LIST: GET /todos</span>
-    forge.<span class="tok-fn">get</span>(app, <span class="tok-str">"/todos"</span>, <span class="tok-kw">fn</span>(req)
-        forge.<span class="tok-fn">json_of</span>(<span class="tok-num">200</span>, todos)
-    )
-
-    <span class="tok-com">// CREATE: POST /todos   body: {"title":"Learn NOVA"}</span>
-    forge.<span class="tok-fn">post</span>(app, <span class="tok-str">"/todos"</span>, <span class="tok-kw">fn</span>(req)
-        body = forge.<span class="tok-fn">body_json</span>(req)
-        todo = <span class="tok-ty">Todo</span> { id: next_id, title: body[<span class="tok-str">"title"</span>], done: <span class="tok-kw">false</span> }
-        <span class="tok-fn">push</span>(todos, todo)
-        next_id = next_id + <span class="tok-num">1</span>
-        forge.<span class="tok-fn">json_of</span>(<span class="tok-num">201</span>, todo)
-    )
-
-    <span class="tok-com">// READ: GET /todos/:id</span>
-    forge.<span class="tok-fn">get</span>(app, <span class="tok-str">"/todos/:id"</span>, <span class="tok-kw">fn</span>(req)
-        id = <span class="tok-fn">int</span>(req.params[<span class="tok-str">"id"</span>])
-        <span class="tok-kw">for</span> t <span class="tok-kw">in</span> todos
-            <span class="tok-kw">if</span> t.id == id: <span class="tok-kw">return</span> forge.<span class="tok-fn">json_of</span>(<span class="tok-num">200</span>, t)
-        forge.<span class="tok-fn">not_found</span>(<span class="tok-str">"todo not found"</span>)
-    )
-
-    <span class="tok-com">// UPDATE: PUT /todos/:id   body: {"title":"...", "done":true}</span>
-    forge.<span class="tok-fn">put</span>(app, <span class="tok-str">"/todos/:id"</span>, <span class="tok-kw">fn</span>(req)
-        id   = <span class="tok-fn">int</span>(req.params[<span class="tok-str">"id"</span>])
-        body = forge.<span class="tok-fn">body_json</span>(req)
-        <span class="tok-kw">for</span> t <span class="tok-kw">in</span> todos
-            <span class="tok-kw">if</span> t.id == id
-                t.title = body[<span class="tok-str">"title"</span>]
-                t.done  = body[<span class="tok-str">"done"</span>]
-                <span class="tok-kw">return</span> forge.<span class="tok-fn">json_of</span>(<span class="tok-num">200</span>, t)
-        forge.<span class="tok-fn">not_found</span>(<span class="tok-str">"todo not found"</span>)
-    )
-
-    <span class="tok-com">// DELETE: DELETE /todos/:id</span>
-    forge.<span class="tok-fn">delete</span>(app, <span class="tok-str">"/todos/:id"</span>, <span class="tok-kw">fn</span>(req)
-        id    = <span class="tok-fn">int</span>(req.params[<span class="tok-str">"id"</span>])
-        todos = <span class="tok-fn">filter</span>(todos, t => t.id != id)
-        forge.<span class="tok-fn">json_of</span>(<span class="tok-num">200</span>, {<span class="tok-str">"deleted"</span>: <span class="tok-kw">true</span>})
-    )
+    forge.<span class="tok-fn">get</span>(app, <span class="tok-str">"/todos"</span>, <span class="tok-kw">fn</span>(req) <span class="tok-fn">list_todos</span>(req))
+    forge.<span class="tok-fn">post</span>(app, <span class="tok-str">"/todos"</span>, <span class="tok-kw">fn</span>(req) <span class="tok-fn">create_todo</span>(req))
+    forge.<span class="tok-fn">get</span>(app, <span class="tok-str">"/todos/:id"</span>, <span class="tok-kw">fn</span>(req) <span class="tok-fn">read_todo</span>(req))
+    forge.<span class="tok-fn">put</span>(app, <span class="tok-str">"/todos/:id"</span>, <span class="tok-kw">fn</span>(req) <span class="tok-fn">update_todo</span>(req))
+    forge.<span class="tok-fn">delete</span>(app, <span class="tok-str">"/todos/:id"</span>, <span class="tok-kw">fn</span>(req) <span class="tok-fn">delete_todo</span>(req))
 
     <span class="tok-fn">print</span>(<span class="tok-str">"Todo API on http://localhost:8080"</span>)
-    forge.<span class="tok-fn">serve</span>(app, <span class="tok-num">8080</span>)</pre></div>
+    forge.<span class="tok-fn">serve_app</span>(app, <span class="tok-num">8080</span>)</pre></div>
     <p><strong>Line-by-line breakdown:</strong></p>
     <ul>
-      <li><code>todos = []</code> / <code>next_id = 1</code> — In-memory store. In production, replace with a database (see §26).</li>
-      <li><code>body = forge.body_json(req)</code> — Parses the request body as JSON and returns a dict. <code>body["title"]</code> extracts the title field.</li>
-      <li><code>id = int(req.params["id"])</code> — Path parameters live in <code>req.params</code>, a plain dict filled in by the router from the <code>:id</code> segment of the route pattern.</li>
-      <li><code>forge.json_of(201, todo)</code> — Serializes ANY value — struct, dict, or list — to JSON and wraps it in a response, in one call. <code>Todo { id: next_id, ... }</code> constructs a struct; <code>json_of</code> reflects its fields and renders <code>{"id":1,"title":"...","done":false}</code> with zero manual serialization code.</li>
-      <li><code>forge.not_found("todo not found")</code> — Returns a 404 response. Forge handles the HTTP status code.</li>
+      <li><code>let todos = []</code> / <code>let next_id = [1]</code> — In-memory store, at module level so every handler function can see and mutate it. <code>next_id</code> is wrapped in a 1-element list rather than a bare int specifically so <code>next_id[0] = next_id[0] + 1</code> can mutate it in place — a bare captured int can't be reassigned from inside a different function the way a list's element can.</li>
+      <li><code>fn(req) create_todo(req)</code> — every route handler here is a one-line lambda that immediately delegates to a named function. A NOVA lambda body is always a single expression, so a handler that does more than one thing (parse, then respond) needs a name — this is a real, load-bearing rule, not a style preference.</li>
+      <li><code>let body: NewTodo = from_json(req.body)</code> — typed JSON parsing: the <code>: NewTodo</code> annotation tells <code>from_json</code> exactly which struct to build, so <code>body.title</code> is real field access on a real typed value, not an untyped dict lookup.</li>
+      <li><code>let id = int(req.params["id"])</code> — Path parameters live in <code>req.params</code>, a plain dict filled in by the router from the <code>:id</code> segment of the route pattern.</li>
+      <li><code>forge.resp_json(201, todo)</code> — Serializes ANY value — struct, dict, or list — to a proper <code>Response</code>, in one call. This is the counterpart to <code>forge.get</code>/<code>forge.post</code>-style app routing; the similarly-named <code>forge.json_of</code> returns a raw response STRING instead and pairs with the lower-level <code>forge.serve(port, handler)</code> — the two are not interchangeable.</li>
+      <li><code>forge.resp_error(404, "todo not found")</code> — Returns a 404 <code>Response</code>. Forge handles the HTTP status code.</li>
       <li><code>todos = filter(todos, t => t.id != id)</code> — Builds a new list excluding the deleted item. No mutation needed.</li>
     </ul>
     <p><strong>Testing:</strong></p>
@@ -8427,48 +8535,58 @@ sqlitex.<span class="tok-fn">db_exec</span>(db, <span class="tok-str">"COMMIT"</
     <div class="code-block"><div class="code-block__bar"><span class="dot dot--r"></span><span class="dot dot--y"></span><span class="dot dot--g"></span><span class="code-block__lang">nova</span><button class="copy-btn">Copy</button></div><pre><span class="tok-kw">import</span> forge
 <span class="tok-kw">import</span> forge_db
 
+<span class="tok-com">// The shape of a user-creation POST body.</span>
+<span class="tok-kw">type</span> <span class="tok-ty">NewUser</span>
+    name:  <span class="tok-ty">string</span>
+    email: <span class="tok-ty">string</span>
+
 <span class="tok-kw">fn</span> <span class="tok-fn">main</span>()
-    pool = forge_db.<span class="tok-fn">pool_open</span>(<span class="tok-str">"app.db"</span>, <span class="tok-num">5</span>)   <span class="tok-com">// a pool of 5 connections</span>
+    <span class="tok-kw">let</span> pool = forge_db.<span class="tok-fn">pool_open</span>(<span class="tok-str">"app.db"</span>, <span class="tok-num">5</span>)   <span class="tok-com">// a pool of 5 connections</span>
     forge_db.<span class="tok-fn">pool_exec</span>(pool, <span class="tok-str">"CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL)"</span>)
 
-    app = forge.<span class="tok-fn">app</span>()
-    cols = [<span class="tok-str">"id"</span>, <span class="tok-str">"name"</span>, <span class="tok-str">"email"</span>]   <span class="tok-com">// pool_query_dicts needs the SELECT's column names, in order</span>
+    <span class="tok-kw">let</span> app = forge.<span class="tok-fn">app</span>()
+    <span class="tok-kw">let</span> cols = [<span class="tok-str">"id"</span>, <span class="tok-str">"name"</span>, <span class="tok-str">"email"</span>]   <span class="tok-com">// pool_query_dicts needs the SELECT's column names, in order</span>
+
+    <span class="tok-com">// Each handler below is `param => <block>` — an arrow lambda sitting directly in</span>
+    <span class="tok-com">// call-argument position, which (unlike the `fn(req) ...` keyword form) DOES accept</span>
+    <span class="tok-com">// a multi-statement indented body. It's lifted into a real function under the hood.</span>
 
     <span class="tok-com">// List all users</span>
-    forge.<span class="tok-fn">get</span>(app, <span class="tok-str">"/users"</span>, <span class="tok-kw">fn</span>(req)
-        users = forge_db.<span class="tok-fn">pool_query_dicts</span>(pool, <span class="tok-str">"SELECT id, name, email FROM users"</span>, [], cols)
-        forge.<span class="tok-fn">json_of</span>(<span class="tok-num">200</span>, users)
+    forge.<span class="tok-fn">get</span>(app, <span class="tok-str">"/users"</span>, req =>
+        <span class="tok-kw">let</span> users = forge_db.<span class="tok-fn">pool_query_dicts</span>(pool, <span class="tok-str">"SELECT id, name, email FROM users"</span>, [], cols)
+        forge.<span class="tok-fn">resp_json</span>(<span class="tok-num">200</span>, users)
     )
 
     <span class="tok-com">// Create a user — pool_insert runs a parameterized INSERT and returns the new row's id</span>
-    forge.<span class="tok-fn">post</span>(app, <span class="tok-str">"/users"</span>, <span class="tok-kw">fn</span>(req)
-        body = forge.<span class="tok-fn">body_json</span>(req)
-        id = forge_db.<span class="tok-fn">pool_insert</span>(pool, <span class="tok-str">"INSERT INTO users (name, email) VALUES (?, ?)"</span>,
-            [body[<span class="tok-str">"name"</span>], body[<span class="tok-str">"email"</span>]])
-        forge.<span class="tok-fn">json_of</span>(<span class="tok-num">201</span>, {<span class="tok-str">"id"</span>: id})
+    forge.<span class="tok-fn">post</span>(app, <span class="tok-str">"/users"</span>, req =>
+        <span class="tok-kw">let</span> body: <span class="tok-ty">NewUser</span> = <span class="tok-fn">from_json</span>(req.body)
+        <span class="tok-kw">let</span> id = forge_db.<span class="tok-fn">pool_insert</span>(pool, <span class="tok-str">"INSERT INTO users (name, email) VALUES (?, ?)"</span>,
+            [body.name, body.email])
+        forge.<span class="tok-fn">resp_json</span>(<span class="tok-num">201</span>, {<span class="tok-str">"id"</span>: id})
     )
 
     <span class="tok-com">// Get one user by ID</span>
-    forge.<span class="tok-fn">get</span>(app, <span class="tok-str">"/users/:id"</span>, <span class="tok-kw">fn</span>(req)
-        rows = forge_db.<span class="tok-fn">pool_query_dicts</span>(pool, <span class="tok-str">"SELECT id, name, email FROM users WHERE id = ?"</span>,
+    forge.<span class="tok-fn">get</span>(app, <span class="tok-str">"/users/:id"</span>, req =>
+        <span class="tok-kw">let</span> rows = forge_db.<span class="tok-fn">pool_query_dicts</span>(pool, <span class="tok-str">"SELECT id, name, email FROM users WHERE id = ?"</span>,
             [req.params[<span class="tok-str">"id"</span>]], cols)
         <span class="tok-kw">if</span> <span class="tok-fn">len</span>(rows) == <span class="tok-num">0</span>
-            <span class="tok-kw">return</span> forge.<span class="tok-fn">not_found</span>(<span class="tok-str">"user not found"</span>)
-        forge.<span class="tok-fn">json_of</span>(<span class="tok-num">200</span>, rows[<span class="tok-num">0</span>])
+            <span class="tok-kw">return</span> forge.<span class="tok-fn">resp_error</span>(<span class="tok-num">404</span>, <span class="tok-str">"user not found"</span>)
+        forge.<span class="tok-fn">resp_json</span>(<span class="tok-num">200</span>, rows[<span class="tok-num">0</span>])
     )
 
     <span class="tok-com">// Delete a user — a parameterized statement, so pool_query (not pool_exec)</span>
-    forge.<span class="tok-fn">delete</span>(app, <span class="tok-str">"/users/:id"</span>, <span class="tok-kw">fn</span>(req)
+    forge.<span class="tok-fn">delete</span>(app, <span class="tok-str">"/users/:id"</span>, req =>
         forge_db.<span class="tok-fn">pool_query</span>(pool, <span class="tok-str">"DELETE FROM users WHERE id = ?"</span>, [req.params[<span class="tok-str">"id"</span>]])
-        forge.<span class="tok-fn">json_of</span>(<span class="tok-num">200</span>, {<span class="tok-str">"deleted"</span>: <span class="tok-kw">true</span>})
+        forge.<span class="tok-fn">resp_json</span>(<span class="tok-num">200</span>, {<span class="tok-str">"deleted"</span>: <span class="tok-kw">true</span>})
     )
 
-    forge.<span class="tok-fn">serve</span>(app, <span class="tok-num">8080</span>)</pre></div>
+    forge.<span class="tok-fn">serve_app</span>(app, <span class="tok-num">8080</span>)</pre></div>
     <ul>
       <li><code>forge_db.pool_open("app.db", 5)</code> — Opens a pool of 5 connections to the SQLite file, so concurrent handlers never contend for the same one.</li>
       <li><code>forge_db.pool_query_dicts(pool, sql, params, cols)</code> — Runs a parameterized query and returns a list of dicts keyed by <code>cols</code>. <code>cols</code> must match the SELECT list's order exactly — <code>pool_query_dicts</code> doesn't read column names back from SQLite the way <code>db_query_named</code> does, so a mismatch silently mislabels every field.</li>
       <li><code>forge_db.pool_insert(pool, sql, params)</code> — Runs a parameterized write and returns the new row's id. <code>forge_db.pool_exec(pool, sql)</code> (used above only for <code>CREATE TABLE</code>) takes exactly two arguments — no params list — because it exists purely for non-parameterized DDL.</li>
-      <li><code>if len(rows) == 0: return forge.not_found(...)</code> — If no rows matched, return a 404. The <code>return</code> exits the handler early — the <code>forge.json_of</code> line below does NOT execute.</li>
+      <li><code>let body: NewUser = from_json(req.body)</code> — typed JSON parsing, so <code>body.name</code>/<code>body.email</code> are real field access rather than untyped dict lookups on an <code>any</code>-typed result.</li>
+      <li><code>if len(rows) == 0: return forge.resp_error(404, ...)</code> — If no rows matched, return a 404 <code>Response</code>. The <code>return</code> exits the handler early — the <code>forge.resp_json</code> line below does NOT execute.</li>
     </ul>
     <div class="note-box"><p><strong>DON'T:</strong> Pass a <code>params</code> list to <code>pool_exec</code> — its signature is <code>pool_exec(pool, sql)</code>, exactly two arguments; a third argument is an arity error, not a silently-ignored one. <strong>DO:</strong> Reach for <code>pool_query</code> (list rows), <code>pool_query_dicts</code> (dict rows, needs <code>cols</code>), or <code>pool_insert</code> (returns the new id) for every parameterized statement — <code>pool_exec</code> is DDL-only.</p></div>
 
@@ -9140,42 +9258,59 @@ rows = forge_db.<span class="tok-fn">pool_query_dicts</span>(pool,
 
         <span class="tok-kw">let</span> app = forge.<span class="tok-fn">app</span>()
 
-        <span class="tok-com">// Create a project</span>
-        forge.<span class="tok-fn">post</span>(app, <span class="tok-str">"/projects"</span>, <span class="tok-kw">fn</span>(req)
-            <span class="tok-kw">let</span> body = forge.<span class="tok-fn">body_json</span>(req)
-            <span class="tok-kw">let</span> id = <span class="tok-fn">unwrap</span>(forge_orm.<span class="tok-fn">orm_save_id</span>(db, <span class="tok-ty">Project</span>(<span class="tok-num">0</span>, body[<span class="tok-str">"name"</span>])))
-            forge.<span class="tok-fn">json_of</span>(<span class="tok-num">201</span>, {<span class="tok-str">"id"</span>: id})
+        <span class="tok-com">// Create a project. Each handler is `req => &lt;block&gt;` — that arrow form (unlike</span>
+        <span class="tok-com">// the fn(req) keyword form) accepts a multi-statement body in call-argument position.</span>
+        <span class="tok-kw">type</span> <span class="tok-ty">NewProject</span>
+            name: <span class="tok-ty">string</span>
+
+        forge.<span class="tok-fn">post</span>(app, <span class="tok-str">"/projects"</span>, req =>
+            <span class="tok-kw">let</span> body: <span class="tok-ty">NewProject</span> = <span class="tok-fn">from_json</span>(req.body)
+            <span class="tok-kw">let</span> id = <span class="tok-fn">unwrap</span>(forge_orm.<span class="tok-fn">orm_save_id</span>(db, <span class="tok-ty">Project</span>(<span class="tok-num">0</span>, body.name)))
+            forge.<span class="tok-fn">resp_json</span>(<span class="tok-num">201</span>, {<span class="tok-str">"id"</span>: id})
         )
 
         <span class="tok-com">// Paginated project list with a real total -- .paginate() + orm_page_meta</span>
-        forge.<span class="tok-fn">get</span>(app, <span class="tok-str">"/projects"</span>, <span class="tok-kw">fn</span>(req)
+        forge.<span class="tok-fn">get</span>(app, <span class="tok-str">"/projects"</span>, req =>
             <span class="tok-kw">let</span> spec = forge_orm.<span class="tok-fn">orm_spec</span>(db, <span class="tok-ty">Project</span>(<span class="tok-num">0</span>, <span class="tok-str">""</span>))
             <span class="tok-kw">let</span> pg = <span class="tok-fn">unwrap</span>(forge_orm.<span class="tok-fn">orm_page_meta</span>(db, spec, <span class="tok-num">1</span>, <span class="tok-num">20</span>))
             <span class="tok-kw">let</span> page = spec.<span class="tok-fn">paginate</span>(<span class="tok-num">1</span>, <span class="tok-num">20</span>)
             <span class="tok-kw">let</span> items: <span class="tok-ty">list</span>&lt;<span class="tok-ty">Project</span>&gt; = forge_orm.<span class="tok-fn">orm_all</span>(db, page.<span class="tok-fn">sql</span>(), page.params)
-            forge.<span class="tok-fn">json_of</span>(<span class="tok-num">200</span>, {<span class="tok-str">"items"</span>: items, <span class="tok-str">"total"</span>: pg.op_total, <span class="tok-str">"has_next"</span>: pg.op_has_next})
+            forge.<span class="tok-fn">resp_json</span>(<span class="tok-num">200</span>, {<span class="tok-str">"items"</span>: items, <span class="tok-str">"total"</span>: pg.op_total, <span class="tok-str">"has_next"</span>: pg.op_has_next})
         )
 
-        <span class="tok-com">// One project by id -- orm_row so a missing id is a real 404, not a zero-valued struct</span>
-        forge.<span class="tok-fn">get</span>(app, <span class="tok-str">"/projects/:id"</span>, <span class="tok-kw">fn</span>(req)
-            <span class="tok-kw">let</span> t = forge_orm.<span class="tok-fn">orm_table_of</span>(db, <span class="tok-ty">Project</span>(<span class="tok-num">0</span>, <span class="tok-str">""</span>))
-            <span class="tok-kw">match</span> forge_orm.<span class="tok-fn">orm_row</span>(db, <span class="tok-str">"SELECT * FROM {t} WHERE id = ?"</span>, [req.params[<span class="tok-str">"id"</span>]])
-                <span class="tok-ty">Ok</span>(row) => forge.<span class="tok-fn">json_of</span>(<span class="tok-num">200</span>, row)
-                <span class="tok-ty">Err</span>(e)  => forge.<span class="tok-fn">not_found</span>(<span class="tok-str">"project not found"</span>)
-        )
+        <span class="tok-com">// One project by id -- orm_row so a missing id is a real 404, not a zero-valued struct.</span>
+        <span class="tok-com">// find_project below is an ORDINARY function, not the route handler itself, and it's</span>
+        <span class="tok-com">// the one that matches the Result -- see the callout after the JWT example for why that</span>
+        <span class="tok-com">// split matters here, not just as style.</span>
+        forge.<span class="tok-fn">get</span>(app, <span class="tok-str">"/projects/:id"</span>, req => <span class="tok-fn">handle_get_project</span>(req, db))
 
         <span class="tok-com">// Every project WITH its tasks -- 2 queries total, never 1 + one-per-project</span>
-        forge.<span class="tok-fn">get</span>(app, <span class="tok-str">"/projects-with-tasks"</span>, <span class="tok-kw">fn</span>(req)
+        forge.<span class="tok-fn">get</span>(app, <span class="tok-str">"/projects-with-tasks"</span>, req =>
             <span class="tok-kw">let</span> ps: <span class="tok-ty">list</span>&lt;<span class="tok-ty">Project</span>&gt; = forge_orm.<span class="tok-fn">orm_all</span>(db, <span class="tok-str">"SELECT * FROM {forge_orm.orm_table_of(db, Project(0, \"\"))}"</span>, [])
             <span class="tok-kw">let</span> by_pid = forge_orm.<span class="tok-fn">orm_load_related</span>(db, ps, <span class="tok-str">"Task"</span>, <span class="tok-str">"project_id"</span>)
             <span class="tok-kw">let</span> out = []
             <span class="tok-kw">for</span> p <span class="tok-kw">in</span> ps
                 <span class="tok-kw">let</span> tasks = <span class="tok-fn">get</span>(by_pid, <span class="tok-fn">str</span>(p.id), [])
                 <span class="tok-fn">push</span>(out, {<span class="tok-str">"project"</span>: p, <span class="tok-str">"tasks"</span>: tasks})
-            forge.<span class="tok-fn">json_of</span>(<span class="tok-num">200</span>, out)
+            forge.<span class="tok-fn">resp_json</span>(<span class="tok-num">200</span>, out)
         )
 
-        forge.<span class="tok-fn">serve</span>(app, <span class="tok-num">8080</span>)</pre></div>
+        forge.<span class="tok-fn">serve_app</span>(app, <span class="tok-num">8080</span>)
+
+    <span class="tok-com">// An ordinary function — not itself a route handler — is the one that matches the</span>
+    <span class="tok-com">// Result. See the callout after the JWT example: matching directly inside a function</span>
+    <span class="tok-com">// registered with forge.get/forge.post is a real, currently-open compiler bug.</span>
+    <span class="tok-kw">fn</span> <span class="tok-fn">find_project</span>(db, id)
+        <span class="tok-kw">let</span> t = forge_orm.<span class="tok-fn">orm_table_of</span>(db, <span class="tok-ty">Project</span>(<span class="tok-num">0</span>, <span class="tok-str">""</span>))
+        <span class="tok-kw">match</span> forge_orm.<span class="tok-fn">orm_row</span>(db, <span class="tok-str">"SELECT * FROM {t} WHERE id = ?"</span>, [id])
+            <span class="tok-ty">Err</span>(e)   => <span class="tok-kw">null</span>
+            <span class="tok-ty">Ok</span>(row) => row
+
+    <span class="tok-kw">fn</span> <span class="tok-fn">handle_get_project</span>(req: <span class="tok-ty">Request</span>, db) -&gt; <span class="tok-ty">Response</span>
+        <span class="tok-kw">let</span> row = <span class="tok-fn">find_project</span>(db, req.params[<span class="tok-str">"id"</span>])
+        <span class="tok-kw">if</span> row == <span class="tok-kw">null</span>
+            <span class="tok-kw">return</span> forge.<span class="tok-fn">resp_error</span>(<span class="tok-num">404</span>, <span class="tok-str">"project not found"</span>)
+        forge.<span class="tok-fn">resp_json</span>(<span class="tok-num">200</span>, row)</pre></div>
     <p>Every route above is zero-SQL-string-by-hand except the two spots that genuinely need a WHERE clause — and both of those route their table name through <code>orm_table_of</code> rather than writing <code>Project</code>/<code>Task</code> unquoted, so the same code that works against local SQLite during development keeps working unchanged the day this app is pointed at a real PostgreSQL database. That portability — one API, three databases, from a struct declaration to a paginated, N+1-safe REST endpoint — is the whole point of <code>forge_orm</code>.</p>
 
 
@@ -9203,7 +9338,7 @@ rows = forge_db.<span class="tok-fn">pool_query_dicts</span>(pool,
         <span class="tok-fn">ws_emit</span>(ws, <span class="tok-str">"You said: {msg}"</span>)   <span class="tok-com">// sends back to THIS client only</span>
     )
 
-    forge.<span class="tok-fn">serve</span>(app, <span class="tok-num">8080</span>)</pre></div>
+    forge.<span class="tok-fn">serve_app</span>(app, <span class="tok-num">8080</span>)</pre></div>
     <p><strong>Line-by-line:</strong></p>
     <ul>
       <li><code>forge.ws(app, "/echo", fn(ws, msg) ...)</code> — Registers a WebSocket endpoint. Unlike <code>forge.get</code> (one request, one response), this keeps a persistent connection open. The handler function is called every time the client sends a message. <code>ws</code> = the connection object; <code>msg</code> = the text the client sent.</li>
@@ -9227,7 +9362,7 @@ ws.send(<span class="tok-str">"hello"</span>);   <span class="tok-com">// Consol
         <span class="tok-fn">room_say</span>(hub, <span class="tok-str">"Someone said: {msg}"</span>)   <span class="tok-com">// broadcasts to ALL connected clients</span>
     )
 
-    forge.<span class="tok-fn">serve</span>(app, <span class="tok-num">8080</span>)</pre></div>
+    forge.<span class="tok-fn">serve_app</span>(app, <span class="tok-num">8080</span>)</pre></div>
     <p><strong>Line-by-line:</strong></p>
     <ul>
       <li><code>hub = forge.hub()</code> — Creates a broadcast hub. Think of it as a group chat room's shared state — every message goes to everyone.</li>
@@ -9250,7 +9385,7 @@ ws.send(<span class="tok-str">"hello"</span>);   <span class="tok-com">// Consol
             <span class="tok-fn">sse_send</span>(stream, <span class="tok-str">"tick {count}"</span>)
     )
 
-    forge.<span class="tok-fn">serve</span>(app, <span class="tok-num">8080</span>)</pre></div>
+    forge.<span class="tok-fn">serve_app</span>(app, <span class="tok-num">8080</span>)</pre></div>
     <p><strong>Consuming SSE from a browser</strong> — no library needed, <code>EventSource</code> is a built-in browser API that auto-reconnects on its own:</p>
     <div class="code-block"><div class="code-block__bar"><span class="dot dot--r"></span><span class="dot dot--y"></span><span class="dot dot--g"></span><span class="code-block__lang">javascript</span><button class="copy-btn">Copy</button></div><pre><span class="tok-kw">const</span> es = <span class="tok-kw">new</span> EventSource(<span class="tok-str">"http://localhost:8080/events"</span>);
 es.onmessage = (e) => console.log(<span class="tok-str">"got:"</span>, e.data);
@@ -9273,30 +9408,45 @@ es.onmessage = (e) => console.log(<span class="tok-str">"got:"</span>, e.data);
     <h3>Full login + protected route</h3>
     <div class="code-block"><div class="code-block__bar"><span class="dot dot--r"></span><span class="dot dot--y"></span><span class="dot dot--g"></span><span class="code-block__lang">nova</span><button class="copy-btn">Copy</button></div><pre><span class="tok-kw">import</span> forge
 
+<span class="tok-kw">type</span> <span class="tok-ty">LoginBody</span>
+    username: <span class="tok-ty">string</span>
+    password: <span class="tok-ty">string</span>
+
 <span class="tok-kw">fn</span> <span class="tok-fn">main</span>()
-    app = forge.<span class="tok-fn">app</span>()
-    secret = <span class="tok-fn">env</span>(<span class="tok-str">"JWT_SECRET"</span>)    <span class="tok-com">// NEVER hardcode secrets in source code!</span>
+    <span class="tok-kw">let</span> app = forge.<span class="tok-fn">app</span>()
+    <span class="tok-kw">let</span> secret = <span class="tok-fn">env</span>(<span class="tok-str">"JWT_SECRET"</span>)    <span class="tok-com">// NEVER hardcode secrets in source code!</span>
 
     <span class="tok-com">// POST /login — issue a token on successful login</span>
-    forge.<span class="tok-fn">post</span>(app, <span class="tok-str">"/login"</span>, <span class="tok-kw">fn</span>(req)
-        body = forge.<span class="tok-fn">body_json</span>(req)
-        <span class="tok-kw">if</span> body[<span class="tok-str">"username"</span>] == <span class="tok-str">"admin"</span> <span class="tok-kw">and</span> body[<span class="tok-str">"password"</span>] == <span class="tok-str">"secret"</span>
-            token = forge.<span class="tok-fn">jwt_encode</span>({<span class="tok-str">"sub"</span>: <span class="tok-str">"admin"</span>, <span class="tok-str">"role"</span>: <span class="tok-str">"admin"</span>}, secret)
-            forge.<span class="tok-fn">json</span>(<span class="tok-str">"{\"token\": \"{token}\"}"</span>)
+    forge.<span class="tok-fn">post</span>(app, <span class="tok-str">"/login"</span>, req =>
+        <span class="tok-kw">let</span> body: <span class="tok-ty">LoginBody</span> = <span class="tok-fn">from_json</span>(req.body)
+        <span class="tok-kw">if</span> body.username == <span class="tok-str">"admin"</span> <span class="tok-kw">and</span> body.password == <span class="tok-str">"secret"</span>
+            <span class="tok-kw">let</span> token = forge.<span class="tok-fn">jwt_encode</span>({<span class="tok-str">"sub"</span>: <span class="tok-str">"admin"</span>, <span class="tok-str">"role"</span>: <span class="tok-str">"admin"</span>}, secret)
+            forge.<span class="tok-fn">resp_json</span>(<span class="tok-num">200</span>, {<span class="tok-str">"token"</span>: token})
         <span class="tok-kw">else</span>
             forge.<span class="tok-fn">resp_error</span>(<span class="tok-num">401</span>, <span class="tok-str">"invalid credentials"</span>)
     )
 
     <span class="tok-com">// GET /admin — protected: requires a valid JWT token</span>
-    forge.<span class="tok-fn">get</span>(app, <span class="tok-str">"/admin"</span>, <span class="tok-kw">fn</span>(req)
-        token = forge.<span class="tok-fn">bearer_token</span>(req)
-        claims = forge.<span class="tok-fn">jwt_verify</span>(token, secret)
-        <span class="tok-kw">if</span> claims == <span class="tok-kw">null</span>
-            <span class="tok-kw">return</span> forge.<span class="tok-fn">resp_error</span>(<span class="tok-num">401</span>, <span class="tok-str">"invalid token"</span>)
-        forge.<span class="tok-fn">json</span>(<span class="tok-str">"{\"message\": \"Welcome, {claims[\"sub\"]}!\"}"</span>)
-    )
+    forge.<span class="tok-fn">get</span>(app, <span class="tok-str">"/admin"</span>, req => <span class="tok-fn">handle_admin</span>(req, secret))
 
-    forge.<span class="tok-fn">serve</span>(app, <span class="tok-num">8080</span>)</pre></div>
+    forge.<span class="tok-fn">serve_app</span>(app, <span class="tok-num">8080</span>)
+
+<span class="tok-com">// A verification helper, called FROM the handler rather than inlined into it. This is</span>
+<span class="tok-com">// not just style: matching a Result directly inside a function registered as a Forge</span>
+<span class="tok-com">// route handler is a real, currently-open compiler bug — the matched-out payload comes</span>
+<span class="tok-com">// back zeroed. Delegating the match to an ordinary function and handing the handler a</span>
+<span class="tok-com">// plain value avoids it entirely; see the callout after the next example.</span>
+<span class="tok-kw">fn</span> <span class="tok-fn">verify_claims</span>(token, secret)
+    <span class="tok-kw">match</span> forge.<span class="tok-fn">jwt_verify</span>(token, secret)
+        <span class="tok-ty">Err</span>(e) => <span class="tok-kw">null</span>
+        <span class="tok-ty">Ok</span>(claims) => claims
+
+<span class="tok-kw">fn</span> <span class="tok-fn">handle_admin</span>(req: <span class="tok-ty">Request</span>, secret: <span class="tok-ty">string</span>) -&gt; <span class="tok-ty">Response</span>
+    <span class="tok-kw">let</span> token = forge.<span class="tok-fn">bearer_token</span>(req)
+    <span class="tok-kw">let</span> claims = <span class="tok-fn">verify_claims</span>(token, secret)
+    <span class="tok-kw">if</span> claims == <span class="tok-kw">null</span>
+        <span class="tok-kw">return</span> forge.<span class="tok-fn">resp_error</span>(<span class="tok-num">401</span>, <span class="tok-str">"invalid token"</span>)
+    forge.<span class="tok-fn">resp_json</span>(<span class="tok-num">200</span>, {<span class="tok-str">"message"</span>: <span class="tok-str">"Welcome, {claims["sub"]}!"</span>})</pre></div>
     <p><strong>Line-by-line:</strong></p>
     <ul>
       <li><code>secret = env("JWT_SECRET")</code> — Reads the JWT secret from an environment variable. Run the server as: <code>JWT_SECRET=my-long-secret nova run app.nova</code>. Never hardcode secrets.</li>
@@ -9345,7 +9495,7 @@ curl http://localhost:8080/admin
         forge.<span class="tok-fn">text</span>(<span class="tok-str">"Received: {data[\"data\"]}"</span>)
     )
 
-    forge.<span class="tok-fn">serve</span>(app, <span class="tok-num">8080</span>)</pre></div>
+    forge.<span class="tok-fn">serve_app</span>(app, <span class="tok-num">8080</span>)</pre></div>
     <ul>
       <li><code>forge.mw_csrf()</code> — Enables CSRF protection on all POST/PUT/DELETE routes. Rejected with 403 if the token is missing or invalid.</li>
       <li><code>forge.csrf_token(req)</code> — Generates a unique token for this request, tied to the user's session. Embed it as a hidden field in every form.</li>
@@ -9388,7 +9538,7 @@ curl http://localhost:8080/admin
         forge.<span class="tok-fn">html</span>(<span class="tok-num">200</span>, forge_html.<span class="tok-fn">page</span>(<span class="tok-str">"NOVA"</span>, <span class="tok-str">""</span>, body))
     )
 
-    forge.<span class="tok-fn">serve</span>(app, <span class="tok-num">8080</span>)</pre></div>
+    forge.<span class="tok-fn">serve_app</span>(app, <span class="tok-num">8080</span>)</pre></div>
     <p><strong>Line-by-line:</strong></p>
     <ul>
       <li><code>import forge_html</code> — Loads the HTML builder functions. Like every Forge module, its functions are called with the <code>forge_html.</code> prefix.</li>
@@ -9476,7 +9626,7 @@ forge_html.<span class="tok-fn">li</span>({}, forge_html.<span class="tok-fn">es
     )
 
     forge.<span class="tok-fn">get</span>(app, <span class="tok-str">"/health"</span>, <span class="tok-kw">fn</span>(req) {<span class="tok-str">"status"</span>: <span class="tok-str">"ok"</span>})
-    forge.<span class="tok-fn">serve</span>(app, <span class="tok-num">8080</span>)</pre></div>
+    forge.<span class="tok-fn">serve_app</span>(app, <span class="tok-num">8080</span>)</pre></div>
 
     <h3>Declarative input validation</h3>
     <p>Never trust user input. Forge's validation system checks fields with composable rules:</p>
@@ -9497,7 +9647,7 @@ forge_html.<span class="tok-fn">li</span>({}, forge_html.<span class="tok-fn">es
         forge.<span class="tok-fn">json</span>(<span class="tok-str">"{\"created\": true}"</span>)
     )
 
-    forge.<span class="tok-fn">serve</span>(app, <span class="tok-num">8080</span>)</pre></div>
+    forge.<span class="tok-fn">serve_app</span>(app, <span class="tok-num">8080</span>)</pre></div>
     <p><strong>Line-by-line:</strong></p>
     <ul>
       <li><code>body = forge.body_json(req)</code> — Parses JSON request body into a dict.</li>
@@ -9575,7 +9725,7 @@ forge.<span class="tok-fn">get</span>(app, <span class="tok-str">"/static/:file"
         forge.<span class="tok-fn">json_of</span>(<span class="tok-num">200</span>, [])
     , sample)
 
-    forge.<span class="tok-fn">serve</span>(app, <span class="tok-num">8080</span>)
+    forge.<span class="tok-fn">serve_app</span>(app, <span class="tok-num">8080</span>)
 <span class="tok-com">// Visit http://localhost:8080/docs for interactive docs</span></pre></div>
     <p><code>forge.enable_docs(app, title, version)</code> takes the API's display name and version — both required, they appear at the top of the generated Swagger UI. <code>get_doc(app, pattern, handler, resp_sample)</code> takes the handler as its 3rd argument and a sample response instance as its 4th — the sample's field names and types are reflected into a JSON Schema, so the docs stay accurate without a separate schema language to maintain. <code>post_doc</code>/<code>put_doc</code>/<code>patch_doc</code> additionally take a request-sample and a validation-rules dict for documenting the request body; see the language reference for their full signatures. Routes registered with the plain <code>forge.get</code>/<code>forge.post</code> (not the <code>_doc</code> variants) still work exactly the same — they just don't appear in the generated docs.</p>
 
@@ -10184,12 +10334,13 @@ c = <span class="tok-fn">tensor_matmul</span>(a, b)
     <h3>Activation functions</h3>
     <p>Activation functions introduce non-linearity — without them, any number of matrix multiplications would just be one big linear transformation:</p>
     <div class="code-block"><div class="code-block__bar"><span class="dot dot--r"></span><span class="dot dot--y"></span><span class="dot dot--g"></span><span class="code-block__lang">nova</span><button class="copy-btn">Copy</button></div><pre>x = <span class="tok-fn">tensor_from_list</span>([-<span class="tok-num">1.0</span>, <span class="tok-num">0.0</span>, <span class="tok-num">1.0</span>, <span class="tok-num">2.0</span>], [<span class="tok-num">4</span>])
-<span class="tok-fn">print</span>(<span class="tok-fn">tensor_relu</span>(x))       <span class="tok-com">// [0, 0, 1, 2] — max(0, x)</span>
-<span class="tok-fn">print</span>(<span class="tok-fn">tensor_sigmoid</span>(x))    <span class="tok-com">// [0.269, 0.5, 0.731, 0.881]</span>
-<span class="tok-fn">print</span>(<span class="tok-fn">tensor_tanh</span>(x))       <span class="tok-com">// [-0.762, 0, 0.762, 0.964]</span>
-<span class="tok-fn">print</span>(<span class="tok-fn">tensor_softmax</span>(x))    <span class="tok-com">// probabilities summing to 1.0</span>
+<span class="tok-com">// print() on a tensor shows its internal representation, not its values —</span>
+<span class="tok-com">// convert with tensor_to_list() first to see the numbers themselves.</span>
+<span class="tok-fn">print</span>(<span class="tok-fn">tensor_to_list</span>(<span class="tok-fn">tensor_relu</span>(x)))       <span class="tok-com">// [0.0, 0.0, 1.0, 2.0] — max(0, x)</span>
+<span class="tok-fn">print</span>(<span class="tok-fn">tensor_to_list</span>(<span class="tok-fn">tensor_sigmoid</span>(x)))    <span class="tok-com">// [0.269, 0.5, 0.731, 0.881]</span>
+<span class="tok-fn">print</span>(<span class="tok-fn">tensor_to_list</span>(<span class="tok-fn">tensor_tanh</span>(x)))       <span class="tok-com">// [-0.762, 0.0, 0.762, 0.964]</span>
+<span class="tok-fn">print</span>(<span class="tok-fn">tensor_to_list</span>(<span class="tok-fn">tensor_softmax</span>(x)))    <span class="tok-com">// probabilities summing to 1.0</span>
 
-<span class="tok-fn">print</span>(<span class="tok-fn">tensor_sum</span>(x))        <span class="tok-com">// 2.0</span>
 <span class="tok-fn">print</span>(<span class="tok-fn">tensor_argmax</span>(x))     <span class="tok-com">// 3 (index of max value 2.0)</span>
 
 t = <span class="tok-fn">tensor_from_list</span>([<span class="tok-num">1.0</span>, <span class="tok-num">2.0</span>, <span class="tok-num">3.0</span>, <span class="tok-num">4.0</span>, <span class="tok-num">5.0</span>, <span class="tok-num">6.0</span>], [<span class="tok-num">2</span>, <span class="tok-num">3</span>])
@@ -10614,18 +10765,18 @@ result = <span class="tok-fn">buf_to_str</span>(buf)
     <p>The practical implication: you can spawn one green task per HTTP connection, per database query, per item to process. The scheduler handles thousands of parked tasks without burning CPU.</p>
 
     <h3>Performance comparison: NOVA vs C vs Python</h3>
-    <p>Measured ratios — 1x = identical to C. Lower is better for NOVA. Higher is worse.</p>
+    <p>The NOVA-vs-C columns are this project's own measured ratios (1x = identical to C, from the perf-regression gate that runs before every compiler commit). The Python column is the well-known, widely-documented order of magnitude for CPython's interpreter overhead on compute-bound code — not a benchmark run in this repo against a specific Python program, so treat it as "roughly this ballpark," not a precise measurement.</p>
     <table>
-      <tr><th>Operation</th><th>NOVA</th><th>C (clang -O2)</th><th>Python 3</th><th>Notes</th></tr>
+      <tr><th>Operation</th><th>NOVA (measured)</th><th>C (clang -O2)</th><th>Python 3 (typical, not benchmarked here)</th><th>Notes</th></tr>
       <tr><td>Integer loop</td><td>~1x</td><td>1x (baseline)</td><td>~50x slower</td><td>NOVA generates identical machine code to C</td></tr>
       <tr><td>Struct field math (lowercase)</td><td>~1.04x</td><td>1x</td><td>~150x slower</td><td>NOVA within 4% of C</td></tr>
       <tr><td>Struct field math (Capital)</td><td>~150x slower!</td><td>1x</td><td>~150x slower</td><td>Both equally slow — avoid Capital types</td></tr>
       <tr><td>Float array operations</td><td>~1.05x</td><td>1x</td><td>~100x slower</td><td>NOVA within 5% of C</td></tr>
       <tr><td>String concat in loop</td><td>1.2–2x</td><td>1x</td><td>varies</td><td>Use <code>join()</code> for loops</td></tr>
       <tr><td>Dict lookup</td><td>1.5–3x</td><td>N/A</td><td>~5–10x slower</td><td>Open-addressing hash table</td></tr>
-      <tr><td>Green task spawn</td><td>~1µs</td><td>N/A</td><td>~10µs (OS thread)</td><td>NOVA 10x cheaper to spawn</td></tr>
-      <tr><td>HTTP round-trip (Forge)</td><td>&lt;100µs</td><td>N/A</td><td>~1ms (Flask)</td><td>Forge ~10x faster than Flask</td></tr>
+      <tr><td>Green task spawn</td><td>~38µs avg (10k tasks incl. 10k parked, in 382ms)</td><td>N/A</td><td>N/A</td><td>An OS thread is well known to cost far more per spawn — we haven't measured our own OS-thread baseline to put a multiplier on it here</td></tr>
     </table>
+    <p style="margin-top:8px">We don't have an HTTP-round-trip number for Forge that we're confident enough in to publish next to a named competing framework — when we run that benchmark properly, it'll go here.</p>
 
     <h3>The compiler is the genius — you write simple code</h3>
     <p>The NOVA compiler handles optimization. You do NOT need to:</p>
@@ -12478,8 +12629,9 @@ b = [<span class="tok-num">3</span>, <span class="tok-num">4</span>, <span class
     <table>
       <tr><th>NOVA</th><th>Python</th><th>Go</th></tr>
       <tr>
-        <td><pre>name = env("USER")
-if name == "": name = "stranger"
+        <td><pre>let mut name = env("USER")
+if name == ""
+    name = "stranger"
 print("Hello, {name}!")</pre></td>
         <td><pre>import os
 name = os.environ.get("USER", "stranger")
@@ -12551,11 +12703,10 @@ wg.Wait()</pre></td>
       <tr><th>NOVA</th><th>Rust</th><th>Python</th></tr>
       <tr>
         <td><pre>fn load(path)
-    match read_file(path)
-        ok(text) -> process(text)
-        err(msg) ->
-            print("Warning: {msg}")
-            []</pre></td>
+    if not file_exists(path)
+        print("Warning: {path} not found")
+        return []
+    process(read_file(path))</pre></td>
         <td><pre>fn load(path: &amp;str) -&gt; Vec&lt;Item&gt; {
     match fs::read_to_string(path) {
         Ok(text) => process(&text),
@@ -12574,7 +12725,7 @@ wg.Wait()</pre></td>
         return []</pre></td>
       </tr>
     </table>
-    <p>NOVA and Rust are structurally similar — both use an explicit <code>match</code> on a <code>Result</code> type. The difference: NOVA doesn't require type annotations on the function signature or the returned value. Python uses exceptions which are invisible in the function signature — you have to read the implementation (or docs) to know it can fail.</p>
+    <p>Rust's <code>fs::read_to_string</code> returns a <code>Result</code>, so the failure path is a <code>match</code> arm. NOVA's <code>read_file</code> returns a plain string and would crash on a missing file, so the idiom is to check first with <code>file_exists</code> — an explicit guard rather than an explicit <code>Result</code>, but the same property Rust is going for: the failure path is visible in the code, not hidden the way a Python exception is (you'd have to read the implementation, or the docs, to know <code>open()</code> can raise).</p>
 
     <h3>Struct with methods — a 2D vector</h3>
     <table>
@@ -12584,14 +12735,13 @@ wg.Wait()</pre></td>
     x: float
     y: float
 
-impl Vec2
-    fn length(self)
-        sqrt(self.x * self.x + self.y * self.y)
+fn Vec2.length(self)
+    sqrt(self.x * self.x + self.y * self.y)
 
-    fn scale(self, s)
-        Vec2 { x: self.x * s, y: self.y * s }
+fn Vec2.scale(self, s)
+    Vec2(self.x * s, self.y * s)
 
-v = Vec2 { x: 3.0, y: 4.0 }
+v = Vec2(3.0, 4.0)
 print(v.length())   // 5.0</pre></td>
         <td><pre>import math
 class Vec2:
@@ -12616,7 +12766,7 @@ print(v.length())  # 5.0</pre></td>
 // System.out.println(v.length());</pre></td>
       </tr>
     </table>
-    <p>NOVA separates data declaration (<code>type</code>) from behavior (<code>impl</code>). This is the same design as Rust — it makes it easy to add methods to a type you didn't write (you can write an <code>impl</code> block for any <code>type</code>). Python bundles data and methods in <code>class</code>, requiring <code>__init__</code> boilerplate. Java's <code>record</code> (modern Java) is the closest to NOVA in conciseness.</p>
+    <p>NOVA separates data declaration (<code>type</code>) from behavior — methods are just functions named <code>fn TypeName.method_name(self, ...)</code>, defined wherever you like, with no wrapping <code>impl</code> block (unlike Rust) and no keyword marking them as methods at all beyond the dotted name. That also means you can add a method to a struct from a different file than the one that declares it — there's no "orphan rule" to work around. Python bundles data and methods in <code>class</code>, requiring <code>__init__</code> boilerplate. Java's <code>record</code> (modern Java) is the closest to NOVA in conciseness.</p>
 
     <h3>Pattern matching on enum variants</h3>
     <table>
@@ -12628,8 +12778,8 @@ print(v.length())  # 5.0</pre></td>
 
 fn area(s)
     match s
-        Circle(r) -> 3.14159 * r * r
-        Rect(w, h) -> w * h</pre></td>
+        Circle(r) => 3.14159 * r * r
+        Rect(w, h) => w * h</pre></td>
         <td><pre>enum Shape {
     Circle { radius: f64 },
     Rect { w: f64, h: f64 },
@@ -12663,9 +12813,8 @@ def area(s):
 
 fn main()
     app = forge.app()
-    forge.get(app, "/", fn(req)
-        forge.json({"status": "ok"}))
-    forge.serve(app, 8080)</pre></td>
+    forge.get(app, "/", fn(req) forge.resp_json(200, {"status": "ok"}))
+    forge.serve_app(app, 8080)</pre></td>
         <td><pre>from fastapi import FastAPI
 app = FastAPI()
 
