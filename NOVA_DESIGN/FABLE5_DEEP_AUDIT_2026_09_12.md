@@ -8,6 +8,45 @@ codegen, module resolution, LSP, toolchain). NOT a line-by-line exhaustive audit
 
 ---
 
+## ⬤ LEDGER — every finding, DONE or OPEN (authoritative; read this first)
+
+Committed `85c7fdab`. **24 of 52 closed. 28 open.** Per-finding status below; the
+individual `STATUS:` lines further down describe whether a finding was *previously
+tracked*, NOT whether it is fixed — this table is the one that says fixed.
+
+**✅ DONE (24)**
+
+| Runtime (11) | Compiler (13) |
+|---|---|
+| R-01 term_decode varint overflow | C-02 field_index slot-0 default |
+| R-02 repeat len*count overflow | C-03 method-suffix ambiguity |
+| R-03 range n*sizeof overflow | C-04 match fall-through (warn/strict) |
+| R-06 json int-keyed dict deref | C-05 interpolation W1002 |
+| R-07 str_safe on 8 builtins | C-09 wasm post-link import audit |
+| R-10 JSON number signed-overflow UB | C-11 strict unifier depth fail-closed |
+| R-11 product/average/sum_by UB | C-13 farray null guard |
+| R-13 localtime() N>1 race (10 sites) | C-13b **list_len null segfault** |
+| R-17 shuffle rand() | C-13c **field_get/field_set null segfault** |
+| R-18 monitor realloc unchecked | C-14 liveness fixpoint cap |
+| R-23 dict/intern hash seeding | C-17 --old backend deleted |
+| | C-18 cache key honours build flags |
+| | + stage-1b Docker gate gap (CI integrity) |
+
+**⬜ OPEN (28)** — nothing below has been touched
+
+| Tier | Findings | Why still open |
+|---|---|---|
+| **Mechanical, ready to do** | R-04 (OOM-path, ~12 sites), R-05/C-15 (pthread_create), R-08 (container find_tag guards), R-12 (sum_float boxed), R-18-adjacent, R-20 (spawn leak) | Straightforward; each needs its own probe + an arc. R-04 is one batch. |
+| **Bounded but delicate** | R-09 (ProcessInfo UAF), R-14 (channel teardown), R-15 (recv_timeout carrier stall), R-16 (wake spins), R-19 (futures leak), C-16 (const_fold escape), C-20 (trait conformance), C-24 (catch error types) | Concurrency/lifetime work — RED tier, full arc each, adversarial review warranted. |
+| **Correctness, wide blast radius** | C-06 (imported bodies unchecked), C-07 (indexing → any), C-08 (lambdas untyped), C-10 (bool unifies with numerics), C-12 (any-widening lattice) | Each changes what the type checker ACCEPTS, so each can red thousands of tests. Do one at a time. |
+| **Architectural (multi-day each)** | C-01 (tagged values), C-21 (per-module compilation), C-23 (monomorphization), C-22 (compiler-backed LSP), R-21 (epoll/kqueue/IOCP), R-22 (per-carrier alloc) | Genuine rewrites. C-01 changes the representation of every value in the language. Not startable as a session tail-end task. |
+| **Polish / ecosystem** | R-24 (O(n²) hot spots), R-25 (HTTP/WS/IPv6), C-19 (package integrity), C-25 (typed DWARF) | Real but non-blocking. C-19 matters before any third-party ecosystem exists. |
+
+**Recommended next batch** (one arc, mechanical, high value): R-04 + R-08 + R-12 + R-20.
+The correct OOM/guard patterns already exist in-file; this is applying them uniformly.
+
+---
+
 ## ⬤ STATUS 2026-09-12 — FIXES APPLIED & VERIFIED
 
 23 fixes landed (12 runtime + 11 compiler). Reconverge `gen5.ll == gen6.ll` PASSED.
