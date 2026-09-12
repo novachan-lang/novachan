@@ -6284,13 +6284,25 @@ fn codegen_expr(cg: CodeGen, expr: Expr) -> string
                 // Member access: field name is in 'value'
                 // Lookup struct field index from struct_defs
                 let field_idx = get_field_index(cg, value)
-                let r = fresh_reg(cg)
-                let ptr = fresh_tmp(cg)
-                emit_indent(cg, ptr + " = inttoptr i64 " + target_r + " to ptr")
-                let gep = fresh_tmp(cg)
-                emit_indent(cg, gep + " = getelementptr i64, ptr " + ptr + ", i64 " + str(field_idx))
-                emit_indent(cg, r + " = load i64, ptr " + gep + ", align 8")
-                r
+                if field_idx < 0
+                    // C-02: unknown field -- no compile-time slot. Resolve BY NAME
+                    // at runtime instead of silently reading slot 0 (wrong memory).
+                    let fni = intern_string(cg, value)
+                    let fnp = fresh_reg(cg)
+                    emit_indent(cg, fnp + " = " + strlit_gep(fni, len(value) + 1))
+                    let fnr = fresh_reg(cg)
+                    emit_indent(cg, fnr + " = ptrtoint ptr " + fnp + " to i64")
+                    let rby = fresh_reg(cg)
+                    emit_indent(cg, rby + " = call i64 @nova_rt_field_get_abs(i64 " + target_r + ", i64 " + fnr + ")")
+                    rby
+                else
+                    let r = fresh_reg(cg)
+                    let ptr = fresh_tmp(cg)
+                    emit_indent(cg, ptr + " = inttoptr i64 " + target_r + " to ptr")
+                    let gep = fresh_tmp(cg)
+                    emit_indent(cg, gep + " = getelementptr i64, ptr " + ptr + ", i64 " + str(field_idx))
+                    emit_indent(cg, r + " = load i64, ptr " + gep + ", align 8")
+                    r
             else if tag == "list"
                 let r = fresh_reg(cg)
                 emit_indent(cg, r + " = call i64 @nova_rt_list_create()")
@@ -6575,11 +6587,23 @@ fn codegen_assign_target(cg: CodeGen, target: Expr, val_reg: string)
             else if tag == "member"
                 let target_r = codegen_expr(cg, children[0])
                 let field_idx = get_field_index(cg, value)
-                let ptr = fresh_tmp(cg)
-                emit_indent(cg, ptr + " = inttoptr i64 " + target_r + " to ptr")
-                let gep = fresh_tmp(cg)
-                emit_indent(cg, gep + " = getelementptr i64, ptr " + ptr + ", i64 " + str(field_idx))
-                emit_indent(cg, "store i64 " + val_reg + ", ptr " + gep + ", align 8")
+                if field_idx < 0
+                    // C-02: unknown field -- no compile-time slot. Resolve BY NAME
+                    // at runtime instead of silently clobbering slot 0 (wrong memory).
+                    // do_inc=0 matches this backend's plain-store (no RC) semantics.
+                    let fni = intern_string(cg, value)
+                    let fnp = fresh_reg(cg)
+                    emit_indent(cg, fnp + " = " + strlit_gep(fni, len(value) + 1))
+                    let fnr = fresh_reg(cg)
+                    emit_indent(cg, fnr + " = ptrtoint ptr " + fnp + " to i64")
+                    let fsr = fresh_reg(cg)
+                    emit_indent(cg, fsr + " = call i64 @nova_rt_field_set_by_name(i64 " + target_r + ", i64 " + fnr + ", i64 " + val_reg + ", i64 0)")
+                else
+                    let ptr = fresh_tmp(cg)
+                    emit_indent(cg, ptr + " = inttoptr i64 " + target_r + " to ptr")
+                    let gep = fresh_tmp(cg)
+                    emit_indent(cg, gep + " = getelementptr i64, ptr " + ptr + ", i64 " + str(field_idx))
+                    emit_indent(cg, "store i64 " + val_reg + ", ptr " + gep + ", align 8")
 
 fn codegen_if_stmt(cg: CodeGen, stmt: Stmt)
     match stmt
@@ -9535,7 +9559,9 @@ fn resolve_method_fn(name: string) -> string
 fn get_field_index(cg: CodeGen, field_name: string) -> int
     if contains(cg.field_map, field_name)
         return cg.field_map[field_name]
-    return 0
+    // C-02: -1 = unknown field. Callers must NOT emit a GEP for this -- a
+    // silent 0 here meant every unknown field read/wrote slot 0 (wrong memory).
+    return -1
 
 // ── LLVM Module Emission ─────────────────────────────────────────────────────
 
@@ -9581,6 +9607,7 @@ fn emit_runtime_declarations(cg: CodeGen)
     emit(cg, "declare i64 @nova_rt_dict_get_abs(i64, i64) nounwind")        // 1.6 absent -> null
     emit(cg, "declare i64 @nova_rt_index_get_abs(i64, i64) nounwind")       // 1.6 absent -> null
     emit(cg, "declare i64 @nova_rt_field_get_abs(i64, i64) nounwind")       // 1.6 absent -> null
+    emit(cg, "declare i64 @nova_rt_field_set_by_name(i64, i64, i64, i64) nounwind")  // C-02 unknown-field slow path
     emit(cg, "declare i64 @nova_rt_str_concat(i64, i64) nounwind")
     emit(cg, "declare i64 @nova_rt_int_to_str(i64) nounwind")
     emit(cg, "declare i64 @nova_rt_bool_to_str(i64) nounwind")
@@ -13479,6 +13506,16 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                     m_arm_idx = m_arm_idx + 1
                     m_ai = m_ai + 1
                 ir_start_block(b, m_fall)
+                // C-04: no arm matched -- the old code silently produced 0, with nothing
+                // anywhere saying so. nova_rt_match_fail NAMES it on stderr and, by
+                // default, RETURNS (NOVA_MATCH_STRICT=1 makes it panic instead). The
+                // 0-store below is therefore the LIVE default path, not merely IR
+                // bookkeeping: it reproduces the historical value exactly, which is what
+                // keeps code written against the old fall-through working.
+                let m_fp_msg = ir_fresh_reg(b)
+                ir_emit_inst(b, "const_str", m_fp_msg, ir_type_str(), [], "unmatched match: no arm matched the subject value", 0)
+                let m_fp_r = ir_fresh_reg(b)
+                ir_emit_side(b, "call", m_fp_r, ir_type_int(), [m_fp_msg], "nova_rt_match_fail", 0)
                 let m_zero = ir_fresh_reg(b)
                 ir_emit_inst(b, "const_int", m_zero, ir_type_int(), [], "0", 0)
                 ir_emit_inst(b, "slot_store", "", ir_type_void(), [m_zero], m_slot, 0)
@@ -14585,6 +14622,13 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                     arm_idx = arm_idx + 1
                 ir_start_block(b, fall_label)
                 if b.ir_clabel != ""
+                    // C-04: no arm matched -- was a silent no-op. Now NAMED on stderr;
+                    // returns by default, panics under NOVA_MATCH_STRICT=1. Unreachable
+                    // whenever an arm always matches (wildcard or proven-exhaustive).
+                    let mf_msg = ir_fresh_reg(b)
+                    ir_emit_inst(b, "const_str", mf_msg, ir_type_str(), [], "unmatched match: no arm matched the subject value", 0)
+                    let mf_r = ir_fresh_reg(b)
+                    ir_emit_side(b, "call", mf_r, ir_type_int(), [mf_msg], "nova_rt_match_fail", 0)
                     ir_finish_block(b, IrInst("goto", "", ir_type_void(), [], exit_label, 0, "pure", b.ir_cur_line))
                 ir_start_block(b, exit_label)
             else if tag == "spawn"
@@ -14868,6 +14912,14 @@ fn ir_lower_last_stmt(b: IrBuilder, stmt: Stmt)
                     arm_idx = arm_idx + 1
                 ir_start_block(b, fall_label)
                 if b.ir_clabel != ""
+                    // C-04: no arm matched -- the old code silently returned 0. Now NAMED
+                    // on stderr; returns by default, panics under NOVA_MATCH_STRICT=1.
+                    // The `return 0` below is the live default path (and keeps the IR
+                    // well-formed on the strict path, where the call does not return).
+                    let rmf_msg = ir_fresh_reg(b)
+                    ir_emit_inst(b, "const_str", rmf_msg, ir_type_str(), [], "unmatched match: no arm matched the subject value", 0)
+                    let rmf_r = ir_fresh_reg(b)
+                    ir_emit_side(b, "call", rmf_r, ir_type_int(), [rmf_msg], "nova_rt_match_fail", 0)
                     ir_emit_defers(b)
                     ir_finish_block(b, IrInst("return", "", ir_type_void(), ["0"], "", 0, "pure", b.ir_cur_line))
             else if tag == "if"
@@ -16242,12 +16294,19 @@ fn ti_unify_d(st: TiState, a: NType, b: NType, line: int, depth: int)
     st.ti_unify_count = st.ti_unify_count + 1
     // TIER 1.2: STRICT is now the DEFAULT. The per-ti_solve-drain budget reset lives in ti_solve
     // (1.1, applied in BOTH modes); here STRICT raises the per-drain cap to 1,000,000 and makes
-    // exhaustion FAIL-CLOSED (a type error, not a silent-accept), while the depth bound stays silent
-    // (deep type = incompleteness, not a mismatch). Opt OUT with NOVA_TI_STRICT=0 (historical
-    // fail-open path: global-accumulate, silent-skip). The old "IrInst arity 2-vs-8" note was STALE —
-    // 1.0 (return-inference) removed those false-rejections; strict self-compiles the compiler 0-error.
+    // exhaustion FAIL-CLOSED (a type error, not a silent-accept). C-11: the depth bound is now
+    // ALSO fail-closed in strict mode -- silently returning at depth > 50 was a fail-open hole
+    // (a pathological/cyclic type was silently ACCEPTED). Opt OUT with NOVA_TI_STRICT=0
+    // (historical fail-open path: global-accumulate, silent-skip). The old "IrInst arity 2-vs-8"
+    // note was STALE — 1.0 (return-inference) removed those false-rejections; strict self-compiles
+    // the compiler 0-error.
     if st.ti_strict
         if depth > 50
+            // Reported at most once per drain; shares the budget flag -- both errors
+            // mean "inference gave up", and one clear message per drain is enough.
+            if not st.ti_budget_reported
+                st.ti_budget_reported = true
+                ti_error(st, "type inference depth limit exceeded (types nested deeper than 50): this declaration is too deeply nested to fully type-check", line)
             return
         if st.ti_unify_count > 1000000
             if not st.ti_budget_reported
@@ -18293,8 +18352,16 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                 // `{expr}` interpolation means literal braces in YAML/JSON/format strings (e.g. `{a: 1}`)
                 // parse as an interpolation of `a`; inferring the parts turns every such literal-brace
                 // string into an "unknown identifier" error (broke 5 existing tests + unknown user code).
-                // The `{undefined}` -> silent "0" footgun needs a WARNING (or a brace-literal audit), not a
-                // hard error. Tracked in the Track A backlog. See [[reference-nova-module-authoring-gotchas]].
+                // C-05: the `{undefined}` -> silent "0" footgun now gets exactly that WARNING (never an
+                // error, so brace literals keep compiling). Only a SINGLE BARE IDENTIFIER part is
+                // checked -- complex parts stay un-inferred. The part's own line is from the inner
+                // re-tokenize (starts at 1), so the diagnostic uses eline, the string's real line.
+                if tag == "str_interp"
+                    for _ip_part in children
+                        match _ip_part
+                            Expr(_ipt, _ipv, _ipn, _ipc, _ipf, _ipl) =>
+                                if _ipt == "ident" and ti_has_name(st, _ipv) == 0
+                                    ti_warn_full(st, "W1002", "unknown identifier '" + _ipv + "' in string interpolation -- it will print as 0", eline, "if a literal brace was intended, escape it as " + "\\" + "\{")
                 return nt_string()
             if tag == "bool"
                 return nt_bool()
@@ -24097,6 +24164,12 @@ fn ire_emit_farray_read(e: IrEmitter, dest: string, harg: string, iarg: string)
     //
     // `icmp ult` does BOTH bounds checks in one compare: a negative index wraps
     // to a huge unsigned and fails the same test as index >= size.
+    //
+    // C-13: the header loads (size@8, elem_kind@24) dereference the handle, so a
+    // NULL (0) handle must branch to the slow path BEFORE them -- the old code
+    // ran inttoptr+load unconditionally and segfaulted on a null list instead of
+    // reaching the runtime's proper error path.
+    let _fa_nz = ire_fresh_tmp(e, "fanz")
     let _fa_lp = ire_fresh_tmp(e, "falp")
     let _fa_szp = ire_fresh_tmp(e, "faszp")
     let _fa_sz = ire_fresh_tmp(e, "fasz")
@@ -24111,9 +24184,13 @@ fn ire_emit_farray_read(e: IrEmitter, dest: string, harg: string, iarg: string)
     let _fa_sv = ire_fresh_tmp(e, "fasv")
     let _fa_n = str(e.ire_tc)
     e.ire_tc = e.ire_tc + 1
+    let _fa_chk = "fa_chk" + _fa_n
     let _fa_fast = "fa_fast" + _fa_n
     let _fa_slow = "fa_slow" + _fa_n
     let _fa_join = "fa_join" + _fa_n
+    ire_indent(e, _fa_nz + " = icmp ne i64 " + harg + ", 0")
+    ire_indent(e, "br i1 " + _fa_nz + ", label %" + _fa_chk + ", label %" + _fa_slow)
+    ire_line(e, _fa_chk + ":")
     ire_indent(e, _fa_lp + " = inttoptr i64 " + harg + " to ptr")
     ire_indent(e, _fa_szp + " = getelementptr inbounds i8, ptr " + _fa_lp + ", i64 8")
     ire_indent(e, _fa_sz + " = load i64, ptr " + _fa_szp + ", align 8")
@@ -25279,11 +25356,34 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                     ire_indent(e, _pf_i + " = ptrtoint ptr " + _pf_p + " to i64")
                     ire_indent(e, dest + " = call i64 @nova_rt_field_get(i64 " + args[0] + ", i64 " + _pf_i + ")")
                     return
+                // C-13c: NULL-handle guard on the INLINED field read (same class as the
+                // farray read and list_len). A 0 receiver -- NOVA's `null` IS 0, and a
+                // fn declared `-> Point` may return it -- used to inttoptr+GEP+load at
+                // slot offset and SEGFAULT with no diagnostic. VERIFIED reachable:
+                // `fn f() -> Point  null` then `f().px` crashed before this guard.
+                // Null yields 0, matching nova_rt_field_get_abs's documented
+                // absent -> null and the 1.6 "null is absence" semantics. The dynamic
+                // path above already routes through the guarded runtime call.
+                let fg_n = str(e.ire_tc)
+                e.ire_tc = e.ire_tc + 1
+                let fg_fast = "fg_fast" + fg_n
+                let fg_null = "fg_null" + fg_n
+                let fg_join = "fg_join" + fg_n
+                let fg_nz = dest + ".nz"
+                let fg_v = dest + ".v"
                 let ptr_name = dest + ".ptr"
+                ire_indent(e, fg_nz + " = icmp ne i64 " + args[0] + ", 0")
+                ire_indent(e, "br i1 " + fg_nz + ", label %" + fg_fast + ", label %" + fg_null)
+                ire_line(e, fg_fast + ":")
                 ire_indent(e, ptr_name + " = inttoptr i64 " + args[0] + " to ptr")
                 let gep = dest + ".gep"
                 ire_indent(e, gep + " = getelementptr i64, ptr " + ptr_name + ", i64 " + str(num))
-                ire_indent(e, dest + " = load i64, ptr " + gep + ", align 8")
+                ire_indent(e, fg_v + " = load i64, ptr " + gep + ", align 8")
+                ire_indent(e, "br label %" + fg_join)
+                ire_line(e, fg_null + ":")
+                ire_indent(e, "br label %" + fg_join)
+                ire_line(e, fg_join + ":")
+                ire_indent(e, dest + " = phi i64 [ " + fg_v + ", %" + fg_fast + " ], [ 0, %" + fg_null + " ]")
                 // PERF Stage 3: a float field is now guaranteed to hold RAW double bits
                 // (every write narrows any->raw), so mark the read result "float" — the
                 // Stage-2 ire_float_load then emits bitcast-only and skips nova_rt_unbox.
@@ -25302,11 +25402,26 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                     IrType(_fstk, _fstn, _fstp, _fstid) =>
                         _fs_kind = _fstk
                 if _fs_kind == "int" or _fs_kind == "float" or _fs_kind == "bool"
+                    // C-13c: NULL-handle guard on the INLINED scalar field write, the
+                    // write-side twin of the field_get guard above. A 0 receiver would
+                    // store THROUGH null at the slot offset -- a wild write, strictly
+                    // worse than the read. A write to absence is DROPPED (no phi needed:
+                    // a store yields no value), consistent with 1.6 "null is absence".
+                    let fs_n = str(e.ire_tc)
+                    e.ire_tc = e.ire_tc + 1
+                    let fs_do = "fs_do" + fs_n
+                    let fs_skip = "fs_skip" + fs_n
+                    let fs_nz = dest + ".snz"
                     let ptr_name = dest + ".ptr"
+                    ire_indent(e, fs_nz + " = icmp ne i64 " + args[0] + ", 0")
+                    ire_indent(e, "br i1 " + fs_nz + ", label %" + fs_do + ", label %" + fs_skip)
+                    ire_line(e, fs_do + ":")
                     ire_indent(e, ptr_name + " = inttoptr i64 " + args[0] + " to ptr")
                     let gep = dest + ".gep"
                     ire_indent(e, gep + " = getelementptr i64, ptr " + ptr_name + ", i64 " + str(num))
                     ire_indent(e, "store i64 " + args[1] + ", ptr " + gep + ", align 8")
+                    ire_indent(e, "br label %" + fs_skip)
+                    ire_line(e, fs_skip + ":")
                 else
                     let _fs_do_inc = "0"
                     if len(args) >= 2 and contains(e.ire_load_origin, args[1])
@@ -25405,11 +25520,37 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                     if contains(e.ire_load_origin, args[2])
                         e.ire_slot_escaped[e.ire_load_origin[args[2]]] = 1
             else if op == "list_len"
+                // C-13b: NULL-handle guard, same bug class as the farray read above.
+                // The inlined size load derefs the handle at +8, so a 0 handle (the
+                // runtime returns 0 for a refused/over-cap allocation, and NOVA's
+                // `null` IS 0) segfaulted at address 8 with no diagnostic instead of
+                // reaching nova_rt_list_len, which is fully guarded (null + find_tag)
+                // and returns 0. Found by the R-03 range-overflow fix: capping
+                // range(huge) to a 0 handle made this latent crash reachable.
+                // The fast path is unchanged, so hot `len()` in a loop bound still
+                // inlines; the null test is one predictable compare LLVM hoists.
                 let ll_lp = dest + ".lp"
                 let ll_szp = dest + ".szp"
+                let ll_nz = dest + ".nz"
+                let ll_v = dest + ".v"
+                let ll_sv = dest + ".sv"
+                let ll_n = str(e.ire_tc)
+                e.ire_tc = e.ire_tc + 1
+                let ll_fast = "ll_fast" + ll_n
+                let ll_slow = "ll_slow" + ll_n
+                let ll_join = "ll_join" + ll_n
+                ire_indent(e, ll_nz + " = icmp ne i64 " + args[0] + ", 0")
+                ire_indent(e, "br i1 " + ll_nz + ", label %" + ll_fast + ", label %" + ll_slow)
+                ire_line(e, ll_fast + ":")
                 ire_indent(e, ll_lp + " = inttoptr i64 " + args[0] + " to ptr")
                 ire_indent(e, ll_szp + " = getelementptr i64, ptr " + ll_lp + ", i64 1")
-                ire_indent(e, dest + " = load i64, ptr " + ll_szp + ", align 8, !tbaa !6")
+                ire_indent(e, ll_v + " = load i64, ptr " + ll_szp + ", align 8, !tbaa !6")
+                ire_indent(e, "br label %" + ll_join)
+                ire_line(e, ll_slow + ":")
+                ire_indent(e, ll_sv + " = call i64 @nova_rt_list_len(i64 " + args[0] + ")")
+                ire_indent(e, "br label %" + ll_join)
+                ire_line(e, ll_join + ":")
+                ire_indent(e, dest + " = phi i64 [ " + ll_v + ", %" + ll_fast + " ], [ " + ll_sv + ", %" + ll_slow + " ]")
             else if op == "copy"
                 // LOCK-4 inc3c-part2: a copy carrying a sized width NARROWS. This is what makes an
                 // annotation a real type rather than a label -- the IR bridge used to width-TAG the
@@ -25655,7 +25796,12 @@ fn ire_liveness(blocks: list, slot_names: list) -> dict
                 live_out[lbl] = {}
     let changed = true
     let iters = 0
-    while changed and iters < 64
+    // C-14: the fixpoint is monotone over a finite lattice (live sets only grow,
+    // bounded by the slot count), so it always terminates -- but a cap of 64 could
+    // silently STOP EARLY on a very deep CFG, leaving live sets under-approximated
+    // (a slot dropped while still live). 10000 is unreachable for any real function;
+    // hitting it now WARNS instead of silently mis-analyzing.
+    while changed and iters < 10000
         changed = false
         iters = iters + 1
         let i = n - 1
@@ -25688,6 +25834,11 @@ fn ire_liveness(blocks: list, slot_names: list) -> dict
                     live_out[lbl] = new_out
                     live_in[lbl] = new_in
             i = i - 1
+    // C-14: still changing at the cap = the analysis is UNDER-approximated, which is a
+    // use-after-free hazard for slot dropping. Should be impossible (finite monotone
+    // lattice); warn loudly if it ever fires so it is investigated, never silent.
+    if changed
+        print("warning: liveness fixpoint hit the 10000-iteration cap without converging -- live sets may be incomplete; please report this function")
     live_out
 
 // ALWAYS-FLOAT SLOT PRE-PASS (3.1). A slot_load can only skip its defensive unbox if the SLOT is
@@ -26404,53 +26555,9 @@ fn ire_emit_function(e: IrEmitter, func: IrFunction)
             ire_line(e, "")
 
 // ── Main Compiler Pipeline ───────────────────────────────────────────────────
-
-fn compile(source: string) -> string
-    let tokens = tokenize(source)
-    let _cpe = []
-    let stmts = parse_program(tokens, _cpe)
-    let cg = new_codegen()
-
-    // Separate functions from top-level statements
-    let functions = []
-    let top_stmts = []
-    for s in stmts
-        match s
-            Stmt(tag, name, expr, body, params, else_body, annotations, sline) =>
-                if tag == "fn"
-                    push(functions, s)
-                    push(cg.fn_names, name)
-                else if tag == "type"
-                    // Register struct fields and build field→index map
-                    cg.struct_defs[name] = params
-                    let fi = 0
-                    for p in params
-                        match p
-                            Param(pname, ptype, pdefault) =>
-                                cg.field_map[pname] = fi
-                        fi = fi + 1
-                else if tag != "import" and tag != "trait" and tag != "type_alias"
-                    push(top_stmts, s)
-
-    // Pass 1: Generate all string constants (by doing a dry-run or pre-scan)
-    // For now, strings are interned during codegen
-
-    // Emit module
-    emit_module_header(cg)
-    emit_runtime_declarations(cg)
-
-    // Emit user functions
-    for fn_stmt in functions
-        emit_function(cg, fn_stmt)
-
-    // Emit main
-    emit_nova_main(cg, top_stmts)
-    emit_main_entry(cg)
-
-    // Emit string constants (at end, so we know all of them)
-    emit_string_constants(cg)
-
-    join(cg.output, "\n")
+// C-17: the legacy non-IR `compile()` entry (no type checking, discarded parse
+// errors, global last-wins field map) is REMOVED. The IR pipeline below is the
+// only compilation path.
 
 // ── IR-Based Compiler Pipeline ───────────────────────────────────────────────
 
@@ -26573,7 +26680,16 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                     let dunder_pos = find(fn_name, "__")
                     if dunder_pos > 0
                         let method_suffix = fn_name[dunder_pos + 2:999999999]
-                        b.ir_methods[method_suffix] = fn_name
+                        // C-03: same ambiguity guard as the import path (~29840). The old
+                        // unconditional write meant LAST-WINS when two types declare a method
+                        // with the same suffix -- the bare-name fallback then dispatched to
+                        // whichever was registered last. Mark ambiguous and keep the first;
+                        // typed dispatch (ir_method_dispatch) handles ambiguous names.
+                        if contains(b.ir_methods, method_suffix)
+                            if b.ir_methods[method_suffix] != fn_name
+                                b.ir_methods_ambig[method_suffix] = 1
+                        if not contains(b.ir_methods_ambig, method_suffix)
+                            b.ir_methods[method_suffix] = fn_name
                 else if tag == "extern_fn"
                     push(b.ir_externs, s)
                     push(b.ir_fnames, name)
@@ -26776,7 +26892,14 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                                 let dd_pos = find(synth_name, "__")
                                 if dd_pos > 0
                                     let dd_suffix = synth_name[dd_pos + 2:999999999]
-                                    b.ir_methods[dd_suffix] = synth_name
+                                    // C-03: same ambiguity guard as above -- without it this
+                                    // later registration would clobber entries (including
+                                    // suffixes already marked ambiguous).
+                                    if contains(b.ir_methods, dd_suffix)
+                                        if b.ir_methods[dd_suffix] != synth_name
+                                            b.ir_methods_ambig[dd_suffix] = 1
+                                    if not contains(b.ir_methods_ambig, dd_suffix)
+                                        b.ir_methods[dd_suffix] = synth_name
 
     // Build method dispatch table: method_name → [(type_hash, fn_name), ...]
     let mdt_collect = {}
@@ -27820,6 +27943,9 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     ire_line(e, "declare i64 @nova_rt_arch_name() nounwind")
     ire_line(e, "declare i64 @nova_rt_type_name(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_panic(i64) nounwind")
+    // C-04: unmatched-match handler. NOT readnone/readonly -- it writes stderr and may
+    // abort, so the optimiser must never sink, CSE or delete a call to it.
+    ire_line(e, "declare i64 @nova_rt_match_fail(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_fiber_create(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_fiber_resume(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_fiber_yield() nounwind")
@@ -28587,12 +28713,28 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     b.ir_rc = 0
     b.ir_locals = {}
     b.ir_list_elem_stype = {}   // CVE-critical: reset for the top-level scope too
-    // P5 const-baking: build each bakeable const aggregate ONCE here, at the very
-    // start of nova_main (before top_stmts and the user-main call -> before any
-    // use), and cache the handle. The literal expr is lowered with the normal
-    // make_list path (correct element boxing); nova_rt_const_set stores it with a
-    // permanent reference. Use-sites load it via nova_rt_const_get. Empty when no
-    // const is bakeable -> nova_main is unchanged.
+    // P5 const-baking: build each bakeable const aggregate ONCE and cache the handle. The literal
+    // expr is lowered with the normal make_list path (correct element boxing); nova_rt_const_set
+    // stores it with a permanent reference. Use-sites load it via nova_rt_const_get.
+    //
+    // ⛔ THIS LIVES IN @nova_const_init, NOT AT THE TOP OF @nova_main. MEASURED 2026-09-11.
+    // It used to be emitted inline at the start of nova_main. Under wasm the module links with
+    // -Wl,--no-entry and the host calls @nova_user_main directly, so @nova_main IS NEVER CALLED --
+    // the const table was therefore NEVER POPULATED, and EVERY module-level `let` holding a
+    // collection read back as empty in EVERY wasm program. Silently: `let CELL = [1]` then
+    // `CELL[0]` yields 0, `len(CELL)` yields 0, and every write through it is lost, with no error
+    // anywhere. It made module-level mutable state impossible under wasm, which is what a
+    // framework runtime needs to hold its state between two exported calls.
+    // Same defect class as the init prologue itself (fixed earlier the same day): initialization
+    // parked in a function the wasm entry path never reaches. The cure is the same -- put it in
+    // @nova_prog_init, which BOTH entry paths call (@main natively, @nova_user_main under wasm)
+    // and which carries the once-guard, so const_set still runs exactly once per process.
+    b.ir_insts = []
+    b.ir_blocks = []
+    b.ir_clabel = "entry"
+    b.ir_rc = 0
+    b.ir_locals = {}
+    b.ir_list_elem_stype = {}
     for _cb in b.ir_const_build_order
         let _cb_name = _cb[0]
         let _cb_expr = _cb[1]
@@ -28602,6 +28744,19 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
         ir_emit_inst(b, "const_int", _cb_idr, ir_type_int(), [], "", _cb_id)
         let _cb_sr = ir_fresh_reg(b)
         ir_emit_side(b, "call", _cb_sr, ir_type_any(), [_cb_idr, _cb_h], "nova_rt_const_set", 0)
+    ir_flush_pending_block(b)
+    if len(b.ir_blocks) == 0
+        ir_finish_block(b, IrInst("return", "", ir_type_void(), ["0"], "", 0, "pure", b.ir_cur_line))
+    push(ir_fns, IrFunction("nova_const_init", [], ir_type_any(), b.ir_blocks, [], 0))
+
+    // Now lower @nova_main proper (top-level statements + the user-main call). Reset the builder
+    // again so nova_const_init's registers and blocks do not leak into it.
+    b.ir_insts = []
+    b.ir_blocks = []
+    b.ir_clabel = "entry"
+    b.ir_rc = 0
+    b.ir_locals = {}
+    b.ir_list_elem_stype = {}
     for s in top_stmts
         ir_lower_stmt(b, s)
     if list_contains(b.ir_fnames, "nova_user_main")
@@ -29513,6 +29668,13 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
             cri = cri + 1
     if e.ire_dbg_instr_enabled == 1
         ire_indent(e, "%dbgen = call i64 @nova_rt_dbg_enable()")
+    // ⛔ MODULE-LEVEL `let` INITIALISATION. Must run here, not in @nova_main: under wasm the host
+    // calls @nova_user_main and @nova_main is never reached, which left the const table empty and
+    // made every module-level collection read back as 0/empty in every wasm program. See the
+    // matching note at the nova_const_init lowering site.
+    // Emitted LAST in this function on purpose -- a baked const may hold string literals, so it
+    // must come after nova_rt_lit_reloc_all, and may hold structs, so after RTTI registration.
+    ire_indent(e, "%ci = call i64 @nova_const_init()")
     ire_indent(e, "ret void")
     ire_line(e, "}")
     ire_line(e, "")
@@ -30039,7 +30201,12 @@ fn nova_compile_file(input_path: string, output_path: string, use_ir: int, targe
     // parse — the whole point of this check is to run BEFORE parsing, and a scan is
     // enough to find the file set. It fails SAFE: an import that cannot be resolved
     // makes the scan return 0, which forces a rebuild rather than trusting the cache.
-    if file_exists(output_path) and env("NOVA_NO_CACHE") != "1" and env("NOVA_COV") != "1"
+    // C-18: build-affecting env vars (NOVA_DBG, NOVA_STRUCT_RET, NOVA_TI_STRICT,
+    // NOVA_DWARF_VARS; NOVA_COV was already handled) change the emitted .ll but are
+    // NOT part of the mtime-only cache key -- a cached .ll built under different
+    // flags was silently served. If ANY of them is set, bypass the cache entirely.
+    let _cache_env_set = env("NOVA_DBG") != "" or env("NOVA_STRUCT_RET") != "" or env("NOVA_TI_STRICT") != "" or env("NOVA_DWARF_VARS") != ""
+    if file_exists(output_path) and env("NOVA_NO_CACHE") != "1" and env("NOVA_COV") != "1" and not _cache_env_set
         let in_mt = nova_newest_source_mtime(input_path)
         let out_mt = build_file_mtime(output_path)
         if in_mt > 0 and out_mt >= in_mt
@@ -30047,10 +30214,9 @@ fn nova_compile_file(input_path: string, output_path: string, use_ir: int, targe
     let source = read_file(input_path)
     let base_dir = path_dir(input_path)
     nova_check_version_compat(base_dir)
-    let llvm_ir = if use_ir == 1
-        compile_ir_core_named(source, base_dir, input_path, target)
-    else
-        compile(source)
+    // C-17: use_ir is retained in the signature for call-site compatibility, but the
+    // IR pipeline is the ONLY backend -- the legacy compile() path was removed.
+    let llvm_ir = compile_ir_core_named(source, base_dir, input_path, target)
     write_file(output_path, llvm_ir)
     return output_path
 
@@ -30220,6 +30386,56 @@ fn nova_find_wasm_runtime() -> string
         if contains(read_file(c), "createRuntime")
             return c
     return ""
+
+// C-09 helper: does the JS wasm runtime implement `name`? A plain substring test is
+// wrong here -- nova_rt_list_get is a PREFIX of nova_rt_list_get_f -- so an occurrence
+// only counts when the character after it cannot extend the identifier.
+fn _wasm_rt_implements(rt_text: string, name: string) -> int
+    let _wri_base = 0
+    while _wri_base < len(rt_text)
+        let _wri_p = find(slice(rt_text, _wri_base, len(rt_text)), name)
+        if _wri_p < 0
+            return 0
+        let _wri_after = _wri_base + _wri_p + len(name)
+        if _wri_after >= len(rt_text)
+            return 1
+        let _wri_c = slice(rt_text, _wri_after, _wri_after + 1)
+        if not contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", _wri_c)
+            return 1
+        _wri_base = _wri_after
+    return 0
+
+// C-09: post-link wasm import audit. --allow-undefined is kept (the JS runtime supplies
+// nova_rt_* at instantiation), but an import the runtime does NOT implement silently
+// returns 0 when called -- the classic wasm silent-zero bug. The module's import set is
+// exactly the nova_rt_* symbols DECLARED in the .ll and CALLED somewhere in it (an
+// uncalled declare is never imported), so scan the .ll TEXT rather than the .wasm binary
+// (a binary read into a NOVA string would NUL-truncate). Diagnostic only: prints a
+// warning naming each uncovered import; never fails the build.
+fn _wasm_audit_imports(wasm_ll: string, wrt_src: string)
+    let _wau_ll_text = read_file(wasm_ll)
+    let _wau_rt_text = read_file(wrt_src)
+    if _wau_ll_text == "" or _wau_rt_text == ""
+        return 0
+    let _wau_missing = []
+    for _wau_raw in split(_wau_ll_text, "\n")
+        let _wau_t = trim(_wau_raw)
+        if starts_with(_wau_t, "declare ")
+            let _wau_at = find(_wau_t, "@nova_rt_")
+            if _wau_at >= 0
+                let _wau_rest = slice(_wau_t, _wau_at + 1, len(_wau_t))
+                let _wau_par = find(_wau_rest, "(")
+                if _wau_par > 0
+                    let _wau_name = slice(_wau_rest, 0, _wau_par)
+                    let _wau_called = contains(_wau_ll_text, "call i64 @" + _wau_name + "(") or contains(_wau_ll_text, "call void @" + _wau_name + "(") or contains(_wau_ll_text, "call double @" + _wau_name + "(") or contains(_wau_ll_text, "call ptr @" + _wau_name + "(")
+                    if _wau_called and _wasm_rt_implements(_wau_rt_text, _wau_name) == 0 and not list_contains(_wau_missing, _wau_name)
+                        push(_wau_missing, _wau_name)
+    if len(_wau_missing) > 0
+        print("warning: " + str(len(_wau_missing)) + " nova_rt_* wasm import(s) are not implemented by _wasm_runtime.cjs -- each one SILENTLY returns 0 when called at runtime:")
+        for _wau_m in _wau_missing
+            print("  " + _wau_m)
+        print("  (the link stays green under --allow-undefined; cover these builtins in _wasm_runtime.cjs or avoid them in wasm-targeted code)")
+    return len(_wau_missing)
 
 // Reject paths containing shell-active characters before they are interpolated into a
 // system() command line for @link_source/@link_object. Quoting alone is not safe across
@@ -32275,15 +32491,21 @@ fn lsp_find_in_imports(docs: dict, uri: string, word: string) -> dict
             return result
     empty
 
-fn lsp_get_completions(docs: dict, uri: string, builtin_names: list) -> string
+fn lsp_get_completions(docs: dict, uri: string, builtin_names: list, builtin_docs: dict, keyword_docs: dict) -> string
     let items = []
-    // 1. NOVA keywords
+    // 1. NOVA keywords (with documentation)
     let kws = ["fn", "return", "if", "else", "for", "while", "match", "break", "continue", "type", "enum", "spawn", "send", "receive", "channel", "import", "true", "false", "null", "in", "as", "select", "try", "catch", "trait", "matches", "yield", "let", "extern", "unsafe", "with", "defer", "const", "unless", "until", "loop"]
     for kw in kws
-        push(items, "\{\"label\":\"" + kw + "\",\"kind\":14,\"sortText\":\"2_" + kw + "\"\}")
-    // 2. Builtin functions (~1335)
+        let kw_doc = ""
+        if contains(keyword_docs, kw)
+            kw_doc = ",\"documentation\":\{\"kind\":\"markdown\",\"value\":\"" + lsp_escape_json(keyword_docs[kw]) + "\"\}"
+        push(items, "\{\"label\":\"" + kw + "\",\"kind\":14,\"sortText\":\"2_" + kw + "\"" + kw_doc + "\}")
+    // 2. Builtin functions (~1335, with documentation where available)
     for bn in builtin_names
-        push(items, "\{\"label\":\"" + lsp_escape_json(bn) + "\",\"kind\":3,\"sortText\":\"3_" + lsp_escape_json(bn) + "\"\}")
+        let bn_doc = ""
+        if contains(builtin_docs, bn)
+            bn_doc = ",\"documentation\":\{\"kind\":\"markdown\",\"value\":\"" + lsp_escape_json(builtin_docs[bn]) + "\"\}"
+        push(items, "\{\"label\":\"" + lsp_escape_json(bn) + "\",\"kind\":3,\"sortText\":\"3_" + lsp_escape_json(bn) + "\"" + bn_doc + "\}")
     // 3. Current file declarations
     if contains(docs, uri)
         let source = docs[uri]
@@ -33061,6 +33283,422 @@ fn lsp_semantic_tokens(docs: dict, uri: string, builtin_set: dict) -> string
         sti = sti + 1
     "\{\"data\":[" + join(st_parts, ",") + "]\}"
 
+// ── Dot-access context — extracts both the word under the cursor AND the
+// receiver before the dot (if any), so hover/definition can resolve
+// `obj.field` as a field access rather than a bare identifier. ──
+fn lsp_get_dot_context(docs: dict, uri: string, line_num: int, col: int) -> dict
+    let result = {}
+    result["word"] = ""
+    result["receiver"] = ""
+    result["is_dot"] = 0
+    if not contains(docs, uri)
+        return result
+    let source = docs[uri]
+    let lines = split(source, "\n")
+    if line_num >= len(lines)
+        return result
+    let line = lines[line_num]
+    if col >= len(line)
+        return result
+    let start = col
+    while start > 0
+        let ch = ord(line[start - 1])
+        if ch == 32 or ch == 34 or ch == 39 or ch == 40 or ch == 41 or ch == 44 or ch == 58 or ch == 61 or ch == 46 or ch == 91 or ch == 93 or ch == 123 or ch == 125
+            break
+        start = start - 1
+    let wend = col
+    while wend < len(line)
+        let ch = ord(line[wend])
+        if ch == 32 or ch == 34 or ch == 39 or ch == 40 or ch == 41 or ch == 44 or ch == 58 or ch == 61 or ch == 46 or ch == 91 or ch == 93 or ch == 123 or ch == 125
+            break
+        wend = wend + 1
+    if start >= wend
+        return result
+    result["word"] = slice(line, start, wend)
+    if start > 0 and line[start - 1] == "."
+        result["is_dot"] = 1
+        let dot_pos = start - 1
+        let rstart = dot_pos
+        while rstart > 0
+            let ch = ord(line[rstart - 1])
+            if ch == 32 or ch == 34 or ch == 39 or ch == 40 or ch == 41 or ch == 44 or ch == 58 or ch == 61 or ch == 46 or ch == 91 or ch == 93 or ch == 123 or ch == 125
+                break
+            rstart = rstart - 1
+        if rstart < dot_pos
+            result["receiver"] = slice(line, rstart, dot_pos)
+    result
+
+// ── Collect body lines — returns the indented body lines of a type/enum/trait
+// definition as a single string, used for hover display. ──
+fn _lsp_collect_body(lines: list, start_line: int) -> string
+    let out = ""
+    let n = len(lines)
+    let j = start_line + 1
+    let count = 0
+    while j < n and count < 20
+        let raw = lines[j]
+        let body = trim(raw)
+        if len(body) == 0
+            j = j + 1
+            continue
+        if not starts_with(raw, "    ") and not starts_with(raw, "\t")
+            break
+        out = out + "    " + body + "\n"
+        count = count + 1
+        j = j + 1
+    out
+
+// ── Find field info — searches all type/enum bodies in a file for a field
+// matching `field_name` and returns a hover-ready markdown string. ──
+fn lsp_find_field_info(source: string, field_name: string) -> string
+    let lines = split(source, "\n")
+    let n = len(lines)
+    let i = 0
+    while i < n
+        let line = trim(lines[i])
+        let type_header = ""
+        if starts_with(line, "type ") or starts_with(line, "enum ")
+            type_header = line
+        if type_header != ""
+            let j = i + 1
+            while j < n
+                let raw = lines[j]
+                let body = trim(raw)
+                if len(body) == 0
+                    j = j + 1
+                    continue
+                if not starts_with(raw, "    ") and not starts_with(raw, "\t")
+                    break
+                if starts_with(body, field_name + ":") or starts_with(body, field_name + " :")
+                    let colon_pos = find(body, ":")
+                    let field_type = ""
+                    if colon_pos >= 0
+                        field_type = trim(slice(body, colon_pos + 1, len(body)))
+                    return "```nova\n(field) " + field_name + ": " + field_type + "\n```\nDefined in `" + type_header + "`"
+                j = j + 1
+        i = i + 1
+    ""
+
+// ── Find field definition line — returns the line number of a struct/enum
+// field declaration, or -1 if not found. When `receiver_type` is non-empty,
+// narrows to that specific type; otherwise returns the first match. ──
+fn lsp_find_field_def_line(source: string, field_name: string, receiver_type: string) -> int
+    let lines = split(source, "\n")
+    let n = len(lines)
+    let i = 0
+    let first_match = -1
+    while i < n
+        let line = trim(lines[i])
+        let is_target = false
+        if starts_with(line, "type ") or starts_with(line, "enum ")
+            if receiver_type != ""
+                if contains(line, receiver_type)
+                    is_target = true
+            else
+                is_target = true
+        if is_target
+            let j = i + 1
+            while j < n
+                let raw = lines[j]
+                let body = trim(raw)
+                if len(body) == 0
+                    j = j + 1
+                    continue
+                if not starts_with(raw, "    ") and not starts_with(raw, "\t")
+                    break
+                if starts_with(body, field_name + ":") or starts_with(body, field_name + " :")
+                    if receiver_type != ""
+                        return j
+                    if first_match < 0
+                        first_match = j
+                j = j + 1
+        i = i + 1
+    first_match
+
+// ── Builtin documentation database — one-line descriptions for the most
+// commonly used builtin functions. Loaded once at LSP startup. ──
+fn lsp_build_builtin_docs() -> dict
+    let d = {}
+    d["len"] = "Returns the length of a string, list, or dict."
+    d["push"] = "Appends an item to the end of a list (modifies in-place)."
+    d["pop"] = "Removes and returns the last item from a list."
+    d["print"] = "Prints a value to stdout followed by a newline."
+    d["println"] = "Prints a value to stdout followed by a newline."
+    d["write_raw"] = "Writes a string to stderr without a trailing newline."
+    d["split"] = "Splits a string by a delimiter, returns a list of substrings."
+    d["join"] = "Joins a list of strings with a separator between them."
+    d["trim"] = "Removes leading and trailing whitespace from a string."
+    d["replace"] = "Replaces all occurrences of a substring with another."
+    d["find"] = "Returns the index of the first occurrence, or -1 if not found."
+    d["slice"] = "Returns a substring from start index to end index (strings only; for lists use list_slice)."
+    d["list_slice"] = "Returns a sub-list from start index to end index."
+    d["starts_with"] = "Returns true if a string starts with the given prefix."
+    d["ends_with"] = "Returns true if a string ends with the given suffix."
+    d["contains"] = "Returns true if a string contains a substring, or a dict contains a key."
+    d["lower"] = "Converts a string to lowercase."
+    d["upper"] = "Converts a string to uppercase."
+    d["chr"] = "Converts an integer Unicode code point to a single-character string."
+    d["ord"] = "Returns the integer code point of the first character in a string."
+    d["str_last_index_of"] = "Returns the last index of a substring, or -1 if not found."
+    d["char_count"] = "Returns the number of Unicode characters (not bytes) in a string."
+    d["code_points"] = "Returns a list of Unicode code points (integers) from a string."
+    d["from_codepoint"] = "Converts an integer code point to a string character."
+    d["str_chars"] = "Returns byte-level characters as a list (use code_points for Unicode)."
+    d["sort"] = "Returns a new list sorted in ascending order."
+    d["sort_by"] = "Returns a new list sorted by a key function: xs.sort_by(fn(x) x.field)."
+    d["reverse"] = "Returns a new list with elements in reverse order."
+    d["filter"] = "Returns a new list containing only elements matching a predicate."
+    d["map"] = "Returns a new list with a function applied to each element."
+    d["any_match"] = "Returns true if any element in the list matches the predicate."
+    d["all_match"] = "Returns true if all elements in the list match the predicate."
+    d["flatten"] = "Flattens a list of lists into a single list."
+    d["enumerate"] = "Returns a list of [index, element] pairs."
+    d["zip"] = "Combines two lists into a list of [a, b] pairs."
+    d["sum"] = "Returns the sum of all numeric elements in a list."
+    d["reduce"] = "Reduces a list to a single value using an accumulator function."
+    d["keys"] = "Returns a list of all keys in a dict."
+    d["values"] = "Returns a list of all values in a dict."
+    d["items"] = "Returns a list of [key, value] pairs from a dict."
+    d["remove"] = "Removes a key from a dict (modifies in-place)."
+    d["abs"] = "Returns the absolute value of a number."
+    d["min"] = "Returns the minimum of two values."
+    d["max"] = "Returns the maximum of two values."
+    d["sqrt"] = "Returns the square root of a number (returns float)."
+    d["pow"] = "Returns base raised to the power of exponent."
+    d["floor"] = "Returns the largest integer less than or equal to the value."
+    d["ceil"] = "Returns the smallest integer greater than or equal to the value."
+    d["round"] = "Rounds a number to the nearest integer."
+    d["random_int"] = "Returns a random integer between min and max (inclusive)."
+    d["random_float"] = "Returns a random float between 0.0 and 1.0."
+    d["read_file"] = "Reads the entire contents of a file as a string."
+    d["write_file"] = "Writes a string to a file, creating or overwriting it."
+    d["append_file"] = "Appends a string to the end of a file."
+    d["file_exists"] = "Returns true if a file exists at the given path."
+    d["read_line"] = "Reads a line of input from stdin."
+    d["input"] = "Prints a prompt and reads a line from stdin."
+    d["str"] = "Converts any value to its string representation."
+    d["int"] = "Converts a value to an integer."
+    d["float"] = "Converts a value to a floating-point number."
+    d["parse_float"] = "Parses a string as a floating-point number."
+    d["parse_int"] = "Parses a string as an integer."
+    d["type_of"] = "Returns a string describing the runtime type of a value."
+    d["type_name"] = "Returns the name of a struct or enum type."
+    d["is_null"] = "Returns true if the value is null."
+    d["spawn"] = "Creates a new lightweight process running a function."
+    d["send"] = "Sends a value on a channel."
+    d["receive"] = "Receives a value from a channel (blocks until available)."
+    d["channel"] = "Creates a new typed channel for inter-process communication."
+    d["sleep"] = "Pauses execution for the given number of milliseconds."
+    d["to_json"] = "Converts a value (struct, dict, list) to a JSON string."
+    d["json_parse"] = "Parses a JSON string into a dict or list."
+    d["os_name"] = "Returns the OS name: \"windows\", \"linux\", or \"darwin\"."
+    d["env"] = "Returns the value of an environment variable, or empty string."
+    d["set_env"] = "Sets an environment variable for the current process."
+    d["exit"] = "Exits the program with the given integer status code."
+    d["time_ms"] = "Returns the current time in milliseconds since Unix epoch."
+    d["path_join"] = "Joins path components with the platform separator."
+    d["path_exists"] = "Returns true if the given filesystem path exists."
+    d["path_parent"] = "Returns the parent directory of a path."
+    d["assert"] = "Asserts that a condition is true; panics with a message if false."
+    d["hash"] = "Returns an integer hash of the given value."
+    d["copy"] = "Returns a deep copy of a value (struct, list, dict)."
+    d["range"] = "Creates a list of integers from start to end (exclusive)."
+    d["alloc_raw"] = "(unsafe) Allocates raw unmanaged memory of the given byte size."
+    d["free_raw"] = "(unsafe) Frees raw memory previously allocated with alloc_raw."
+    d["ptr_read_i32"] = "(unsafe) Reads a 32-bit signed integer from a raw memory address."
+    d["ptr_write_u32"] = "(unsafe) Writes a 32-bit unsigned integer to a raw memory address."
+    d["ptr_add"] = "(unsafe) Adds a byte offset to a raw pointer."
+    d["make_dir"] = "Creates a directory (and parent directories if needed)."
+    d["list_dir"] = "Returns a list of filenames in a directory."
+    d["is_dir"] = "Returns true if the path is a directory."
+    d["delete_file"] = "Deletes a file at the given path."
+    d["rename_file"] = "Renames or moves a file."
+    d["str_repeat"] = "Returns a string repeated N times."
+    d["str_pad_left"] = "Pads a string on the left to the given width."
+    d["str_pad_right"] = "Pads a string on the right to the given width."
+    d["hex"] = "Converts an integer to its hexadecimal string representation."
+    d["bin"] = "Converts an integer to its binary string representation."
+    d["oct"] = "Converts an integer to its octal string representation."
+    d["regex_match"] = "Returns true if a string matches a regular expression pattern."
+    d["regex_find"] = "Returns the first match of a regex pattern in a string."
+    d["regex_replace"] = "Replaces regex matches in a string with a replacement."
+    d["regex_find_all"] = "Returns all matches of a regex pattern in a string."
+    d["error"] = "Creates an error value with the given message."
+    d["is_error"] = "Returns true if the value is an error."
+    d["unwrap"] = "Extracts the value from a Result, panics on error."
+    d["unwrap_or"] = "Extracts the value from a Result, or returns a default on error."
+    d["ok"] = "Wraps a value in a successful Result."
+    d["err"] = "Wraps an error message in a failed Result."
+    d["select_timeout"] = "Waits on a channel with a timeout in milliseconds."
+    d["pmap"] = "Parallel map: applies a function to each element using multiple cores."
+    d["pfilter"] = "Parallel filter: filters elements using multiple cores."
+    d["pfor"] = "Parallel for: executes a function on each element in parallel."
+    d["monitor"] = "Monitors a process and receives a notification if it dies."
+    d["process_info"] = "Returns information about a running process."
+    d["self_pid"] = "Returns the process ID of the current process."
+    d["is_alive"] = "Returns true if a process is still running."
+    d["tcp_connect"] = "Opens a TCP connection to host:port."
+    d["tcp_listen"] = "Starts a TCP server listening on the given port."
+    d["tcp_accept"] = "Accepts an incoming TCP connection."
+    d["tcp_send"] = "Sends data over a TCP connection."
+    d["tcp_recv"] = "Receives data from a TCP connection."
+    d["tcp_close"] = "Closes a TCP connection."
+    d["http_get"] = "Performs an HTTP GET request (blocks the carrier; prefer forge_http_client)."
+    d["http_post"] = "Performs an HTTP POST request (blocks the carrier; prefer forge_http_client)."
+    d
+
+// ── Keyword documentation — brief explanations for NOVA keywords. ──
+fn lsp_build_keyword_docs() -> dict
+    let d = {}
+    d["fn"] = "**fn** - Function declaration\n\nDeclares a function. NOVA infers parameter and return types automatically.\n```nova\nfn greet(name)\n    print(\"Hello, \" + name)\n```"
+    d["let"] = "**let** - Variable binding\n\nDeclares an immutable variable. Use `let mut` for mutable variables.\n```nova\nlet x = 42\nlet mut counter = 0\n```"
+    d["if"] = "**if** - Conditional\n\nExecutes code conditionally. Can be used as an expression.\n```nova\nif score > 100\n    print(\"High score!\")\nelse\n    print(\"Keep trying\")\n```"
+    d["else"] = "**else** - Alternative branch\n\nProvides an alternative branch for an `if` expression."
+    d["for"] = "**for** - Iteration\n\nIterates over ranges or collections.\n```nova\nfor x in 0..10\n    print(x)\nfor item in my_list\n    process(item)\n```"
+    d["while"] = "**while** - Conditional loop\n\nRepeats a block while a condition is true.\n```nova\nwhile running\n    tick()\n```"
+    d["match"] = "**match** - Pattern matching\n\nMatches a value against patterns and executes the corresponding branch.\n```nova\nmatch direction\n    Up(_) => move_up()\n    Down(_) => move_down()\n    _ => stay()\n```"
+    d["return"] = "**return** - Early return\n\nReturns a value from the current function. The last expression is returned implicitly."
+    d["type"] = "**type** - Struct declaration\n\nDeclares a struct type with named fields.\n```nova\ntype Point\n    x: int\n    y: int\n```"
+    d["enum"] = "**enum** - Algebraic data type\n\nDeclares an enum with variants that can hold data.\n```nova\nenum Shape\n    Circle(radius: float)\n    Rect(w: float, h: float)\n```"
+    d["trait"] = "**trait** - Interface declaration\n\nDeclares a trait that types can implement.\n```nova\ntrait Printable\n    fn show(self) -> string\n```"
+    d["import"] = "**import** - Module import\n\nImports declarations from another NOVA module.\n```nova\nimport my_module\nimport utils/helpers\n```"
+    d["spawn"] = "**spawn** - Process creation\n\nCreates a new lightweight process.\n```nova\nlet pid = spawn(fn() worker())\n```"
+    d["send"] = "**send** - Channel send\n\nSends a value on a channel.\n```nova\nsend(ch, message)\n```"
+    d["receive"] = "**receive** - Channel receive\n\nReceives a value from a channel (blocks until available).\n```nova\nlet msg = receive(ch)\n```"
+    d["channel"] = "**channel** - Channel creation\n\nCreates a typed channel for inter-process communication."
+    d["select"] = "**select** - Multi-channel wait\n\nWaits on multiple channels, executes the first one ready."
+    d["try"] = "**try** - Error handling\n\nBegins a try/catch block.\n```nova\ntry\n    risky_op()\ncatch e\n    handle(e)\n```"
+    d["catch"] = "**catch** - Error handler\n\nCatches errors from a try block."
+    d["break"] = "**break** - Loop exit\n\nExits the innermost loop immediately."
+    d["continue"] = "**continue** - Skip iteration\n\nSkips to the next iteration of the innermost loop."
+    d["const"] = "**const** - Compile-time constant\n\nDeclares a compile-time constant.\n```nova\nconst MAX_SIZE = 1024\n```"
+    d["extern"] = "**extern** - Foreign function\n\nDeclares a foreign function for FFI interop.\n```nova\nextern fn printf(fmt: string) -> int\n```"
+    d["unsafe"] = "**unsafe** - Bypass safety\n\nMarks code that bypasses safety checks (required for FFI and raw pointers)."
+    d["defer"] = "**defer** - Deferred cleanup\n\nSchedules code to run when the current scope exits.\n```nova\ndefer close(file)\n```"
+    d["with"] = "**with** - Resource management\n\nContext manager for automatic resource cleanup."
+    d["in"] = "**in** - Membership / iteration\n\nUsed in `for` loops and containment checks."
+    d["as"] = "**as** - Type cast / alias\n\nUsed for type conversions or import aliases."
+    d["true"] = "**true** - Boolean literal\n\nThe boolean value `true`."
+    d["false"] = "**false** - Boolean literal\n\nThe boolean value `false`."
+    d["null"] = "**null** - Null value\n\nRepresents the absence of a value. Note: in NOVA, `null` is indistinguishable from integer `0`."
+    d["not"] = "**not** - Logical negation\n\nNegates a boolean expression."
+    d["and"] = "**and** - Logical AND\n\nShort-circuiting logical AND operator."
+    d["or"] = "**or** - Logical OR\n\nShort-circuiting logical OR operator."
+    d["yield"] = "**yield** - Generator yield\n\nYields a value from a generator function."
+    d["loop"] = "**loop** - Infinite loop\n\nLoops indefinitely. Use `break` to exit.\n```nova\nloop\n    if done\n        break\n```"
+    d["unless"] = "**unless** - Negated conditional\n\nExecutes code unless a condition is true (inverse of `if`)."
+    d["until"] = "**until** - Negated loop\n\nLoops until a condition becomes true (inverse of `while`)."
+    d["mut"] = "**mut** - Mutable modifier\n\nMakes a `let` binding mutable.\n```nova\nlet mut count = 0\ncount = count + 1\n```"
+    d["matches"] = "**matches** - Pattern test\n\nTests whether a value matches a pattern, returns bool.\n```nova\nif value matches Some(_)\n    use(value)\n```"
+    d
+
+// ── Rich hover info — returns markdown hover text with full context:
+// struct fields, enum variants, function signatures, builtin docs,
+// keyword explanations, and field type info for dot-access. ──
+fn lsp_hover_markdown(docs: dict, uri: string, word: string, is_dot: int, receiver: string, builtin_docs: dict, keyword_docs: dict, builtin_set: dict) -> string
+    if contains(keyword_docs, word)
+        return keyword_docs[word]
+    if contains(builtin_set, word)
+        let doc = ""
+        if contains(builtin_docs, word)
+            doc = builtin_docs[word]
+        if doc != ""
+            return "```nova\n(builtin) " + word + "\n```\n" + doc
+        return "```nova\n(builtin) " + word + "\n```"
+    if is_dot == 1 and contains(docs, uri)
+        let field_info = lsp_find_field_info(docs[uri], word)
+        if field_info != ""
+            return field_info
+        let src_path = lsp_uri_to_path(uri)
+        let src_dir = lsp_path_dir(src_path)
+        let imp_source = docs[uri]
+        for raw_line in split(imp_source, "\n")
+            let trimmed = trim(raw_line)
+            if not starts_with(trimmed, "import ")
+                continue
+            let rest = trim(slice(trimmed, 7, len(trimmed)))
+            let module_name = rest
+            let space_pos = find(rest, " ")
+            if space_pos >= 0
+                module_name = slice(rest, 0, space_pos)
+            if len(module_name) == 0
+                continue
+            let file_path = src_dir + module_name + ".nova"
+            if file_exists(file_path)
+                let mcontent = read_file(file_path)
+                if len(mcontent) > 0
+                    let mfi = lsp_find_field_info(mcontent, word)
+                    if mfi != ""
+                        return mfi + "\n*(from " + module_name + ")*"
+    if not contains(docs, uri)
+        return ""
+    let source = docs[uri]
+    let lines = split(source, "\n")
+    let i = 0
+    while i < len(lines)
+        let line = trim(lines[i])
+        if starts_with(line, "fn " + word + "(") or starts_with(line, "fn " + word + "<")
+            let sig = trim(slice(line, 3, len(line)))
+            return "```nova\nfn " + sig + "\n```"
+        if starts_with(line, "type " + word + " ") or starts_with(line, "type " + word + "<") or line == "type " + word
+            let body = _lsp_collect_body(lines, i)
+            if len(body) > 0
+                return "```nova\n" + line + "\n" + body + "```"
+            return "```nova\n" + line + "\n```"
+        if starts_with(line, "enum " + word + " ") or starts_with(line, "enum " + word + "<") or line == "enum " + word
+            let body = _lsp_collect_body(lines, i)
+            if len(body) > 0
+                return "```nova\n" + line + "\n" + body + "```"
+            return "```nova\n" + line + "\n```"
+        if starts_with(line, "trait " + word + " ") or starts_with(line, "trait " + word + "<") or line == "trait " + word
+            let body = _lsp_collect_body(lines, i)
+            if len(body) > 0
+                return "```nova\n" + line + "\n" + body + "```"
+            return "```nova\n" + line + "\n```"
+        if starts_with(line, "let " + word + " ") or starts_with(line, "let " + word + "=") or starts_with(line, "let " + word + ":")
+            return "```nova\n" + line + "\n```"
+        if starts_with(line, "let mut " + word + " ") or starts_with(line, "let mut " + word + "=")
+            return "```nova\n" + line + "\n```"
+        if starts_with(line, "const " + word + " ") or starts_with(line, "const " + word + "=")
+            return "```nova\n" + line + "\n```"
+        i = i + 1
+    let src_path = lsp_uri_to_path(uri)
+    let src_dir = lsp_path_dir(src_path)
+    for raw_line in split(source, "\n")
+        let trimmed = trim(raw_line)
+        if not starts_with(trimmed, "import ")
+            continue
+        let rest = trim(slice(trimmed, 7, len(trimmed)))
+        let module_name = rest
+        let space_pos = find(rest, " ")
+        if space_pos >= 0
+            module_name = slice(rest, 0, space_pos)
+        if len(module_name) == 0
+            continue
+        let file_path = src_dir + module_name + ".nova"
+        if file_exists(file_path)
+            let mcontent = read_file(file_path)
+            if len(mcontent) > 0
+                let mlines = split(mcontent, "\n")
+                let mi = 0
+                while mi < len(mlines)
+                    let mline = trim(mlines[mi])
+                    if starts_with(mline, "fn " + word + "(") or starts_with(mline, "fn " + word + "<")
+                        let msig = trim(slice(mline, 3, len(mline)))
+                        return "```nova\nfn " + msig + "\n```\n*(from " + module_name + ")*"
+                    if starts_with(mline, "type " + word + " ") or starts_with(mline, "type " + word + "<") or mline == "type " + word
+                        let mbody = _lsp_collect_body(mlines, mi)
+                        if len(mbody) > 0
+                            return "```nova\n" + mline + "\n" + mbody + "```\n*(from " + module_name + ")*"
+                        return "```nova\n" + mline + "\n```\n*(from " + module_name + ")*"
+                    if starts_with(mline, "enum " + word + " ") or starts_with(mline, "enum " + word + "<") or mline == "enum " + word
+                        let mbody = _lsp_collect_body(mlines, mi)
+                        if len(mbody) > 0
+                            return "```nova\n" + mline + "\n" + mbody + "```\n*(from " + module_name + ")*"
+                        return "```nova\n" + mline + "\n```\n*(from " + module_name + ")*"
+                    mi = mi + 1
+    ""
+
 fn lsp_server_main()
     write_raw("NOVA LSP server started\n")
     let docs = {}
@@ -33071,6 +33709,9 @@ fn lsp_server_main()
     for bn in builtin_names
         builtin_set[bn] = 1
     write_raw("[nova-lsp] loaded " + str(len(builtin_names)) + " builtins for completions\n")
+    let builtin_docs = lsp_build_builtin_docs()
+    let keyword_docs = lsp_build_keyword_docs()
+    write_raw("[nova-lsp] loaded " + str(len(builtin_docs)) + " builtin docs + " + str(len(keyword_docs)) + " keyword docs\n")
     // Workspace root, captured from the initialize request. Empty until then, and the
     // workspace-wide handlers degrade to "no results" rather than scanning the whole
     // filesystem if the client never sends one.
@@ -33170,14 +33811,21 @@ fn lsp_server_main()
                 let hpos = hparams["position"]
                 let hline = hpos["line"]
                 let hcol = hpos["character"]
-                let hword = lsp_get_word_at(docs, huri, hline, hcol)
+                let hctx = lsp_get_dot_context(docs, huri, hline, hcol)
+                let hword = hctx["word"]
+                let h_is_dot = hctx["is_dot"]
+                let h_receiver = hctx["receiver"]
                 if hword != ""
-                    let htype = lsp_infer_type_hint(docs, huri, hword)
-                    if htype != ""
-                        let hover_md = "```nova\n" + hword + " : " + htype + "\n```"
+                    let hover_md = lsp_hover_markdown(docs, huri, hword, h_is_dot, h_receiver, builtin_docs, keyword_docs, builtin_set)
+                    if hover_md != ""
                         lsp_respond(id, "\{\"contents\":\{\"kind\":\"markdown\",\"value\":\"" + lsp_escape_json(hover_md) + "\"\}\}")
                     else
-                        lsp_respond(id, "\{\"contents\":\{\"kind\":\"markdown\",\"value\":\"" + lsp_escape_json(hword) + "\"\}\}")
+                        let htype = lsp_infer_type_hint(docs, huri, hword)
+                        if htype != ""
+                            let hover_fallback = "```nova\n" + hword + " : " + htype + "\n```"
+                            lsp_respond(id, "\{\"contents\":\{\"kind\":\"markdown\",\"value\":\"" + lsp_escape_json(hover_fallback) + "\"\}\}")
+                        else
+                            lsp_respond(id, "\{\"contents\":\{\"kind\":\"markdown\",\"value\":\"" + lsp_escape_json(hword) + "\"\}\}")
                 else
                     lsp_respond(id, "null")
         else if method == "textDocument/definition"
@@ -33188,26 +33836,72 @@ fn lsp_server_main()
                 let dpos = dparams["position"]
                 let dline = dpos["line"]
                 let dcol = dpos["character"]
-                let dword = lsp_get_word_at(docs, duri, dline, dcol)
-                let ddef = lsp_find_definition(docs, duri, dword)
+                let dctx = lsp_get_dot_context(docs, duri, dline, dcol)
+                let dword = dctx["word"]
+                let d_is_dot = dctx["is_dot"]
+                let d_receiver = dctx["receiver"]
+                let mut ddef = -1
+                if d_is_dot == 1 and contains(docs, duri)
+                    let fdef = lsp_find_field_def_line(docs[duri], dword, d_receiver)
+                    if fdef >= 0
+                        ddef = fdef
+                if ddef < 0
+                    ddef = lsp_find_definition(docs, duri, dword)
                 if ddef >= 0
                     let dloc = "\{\"uri\":\"" + lsp_escape_json(duri) + "\",\"range\":\{\"start\":\{\"line\":" + str(ddef) + ",\"character\":0\},\"end\":\{\"line\":" + str(ddef) + ",\"character\":0\}\}\}"
                     lsp_respond(id, dloc)
                 else
-                    let dcross = lsp_find_in_imports(docs, duri, dword)
-                    if dcross["found"] == 1
-                        let cross_uri = dcross["uri"]
-                        let cross_line = dcross["line"]
-                        let dloc = "\{\"uri\":\"" + lsp_escape_json(cross_uri) + "\",\"range\":\{\"start\":\{\"line\":" + str(cross_line) + ",\"character\":0\},\"end\":\{\"line\":" + str(cross_line) + ",\"character\":0\}\}\}"
-                        lsp_respond(id, dloc)
+                    if d_is_dot == 1
+                        let src_path = lsp_uri_to_path(duri)
+                        let src_dir = lsp_path_dir(src_path)
+                        let mut def_found = false
+                        if contains(docs, duri)
+                            for raw_line in split(docs[duri], "\n")
+                                let trimmed = trim(raw_line)
+                                if not starts_with(trimmed, "import ")
+                                    continue
+                                let rest = trim(slice(trimmed, 7, len(trimmed)))
+                                let module_name = rest
+                                let space_pos = find(rest, " ")
+                                if space_pos >= 0
+                                    module_name = slice(rest, 0, space_pos)
+                                if len(module_name) == 0
+                                    continue
+                                let file_path = src_dir + module_name + ".nova"
+                                if file_exists(file_path)
+                                    let mcontent = read_file(file_path)
+                                    if len(mcontent) > 0
+                                        let mfdef = lsp_find_field_def_line(mcontent, dword, d_receiver)
+                                        if mfdef >= 0
+                                            let mod_uri = "file:///" + file_path
+                                            let dloc = "\{\"uri\":\"" + lsp_escape_json(mod_uri) + "\",\"range\":\{\"start\":\{\"line\":" + str(mfdef) + ",\"character\":0\},\"end\":\{\"line\":" + str(mfdef) + ",\"character\":0\}\}\}"
+                                            lsp_respond(id, dloc)
+                                            def_found = true
+                                            break
+                        if not def_found
+                            let dcross = lsp_find_in_imports(docs, duri, dword)
+                            if dcross["found"] == 1
+                                let cross_uri = dcross["uri"]
+                                let cross_line = dcross["line"]
+                                let dloc = "\{\"uri\":\"" + lsp_escape_json(cross_uri) + "\",\"range\":\{\"start\":\{\"line\":" + str(cross_line) + ",\"character\":0\},\"end\":\{\"line\":" + str(cross_line) + ",\"character\":0\}\}\}"
+                                lsp_respond(id, dloc)
+                            else
+                                lsp_respond(id, "null")
                     else
-                        lsp_respond(id, "null")
+                        let dcross = lsp_find_in_imports(docs, duri, dword)
+                        if dcross["found"] == 1
+                            let cross_uri = dcross["uri"]
+                            let cross_line = dcross["line"]
+                            let dloc = "\{\"uri\":\"" + lsp_escape_json(cross_uri) + "\",\"range\":\{\"start\":\{\"line\":" + str(cross_line) + ",\"character\":0\},\"end\":\{\"line\":" + str(cross_line) + ",\"character\":0\}\}\}"
+                            lsp_respond(id, dloc)
+                        else
+                            lsp_respond(id, "null")
         else if method == "textDocument/completion"
             if has_id
                 let cparams = msg["params"]
                 let ctd = cparams["textDocument"]
                 let curi = ctd["uri"]
-                let citems = lsp_get_completions(docs, curi, builtin_names)
+                let citems = lsp_get_completions(docs, curi, builtin_names, builtin_docs, keyword_docs)
                 lsp_respond(id, "\{\"isIncomplete\":false,\"items\":[" + citems + "]\}")
         else if method == "textDocument/documentSymbol"
             if has_id
@@ -34066,7 +34760,6 @@ fn compiler_main()
         print("    linux, linux-arm64, macos, macos-arm64, windows, windows-msvc, wasm")
         print("    (windows = GNU/mingw ABI, the self-contained default; windows-msvc requires")
         print("     your own separately-installed MSVC/Visual Studio Build Tools)")
-        print("  --old                 Use legacy non-IR compiler")
         exit(0)
     let cmd = arguments[1]
     if cmd == "version" or cmd == "--version"
@@ -34467,6 +35160,9 @@ fn compiler_main()
         if len(wasm_dir) > 0
             wrt_dst = wasm_dir + "_wasm_runtime.cjs"
         copy_file(wrt_src, wrt_dst)
+        // C-09: post-link diagnostic -- name every nova_rt_* import the JS runtime does
+        // not implement (each would silently return 0 at runtime). Warning only.
+        let _wau_n = _wasm_audit_imports(wasm_ll, wrt_src)
         // Emit the <base>.run.cjs loader (resolves the runtime + wasm relative to __dirname).
         let wasm_stem = nova_replace_ext(path_name(wasm_path), ".wasm", "")
         let nl = chr(10)
@@ -34481,7 +35177,7 @@ fn compiler_main()
         print("  " + wrt_dst)
         print("Run with: node " + wasm_loader)
         exit(0)
-    // Parse: nova run/build/compile [--old] [-O0] [-o out] [--target T] <file>
+    // Parse: nova run/build/compile [-O0] [-o out] [--target T] <file>
     if cmd == "emit"
         // Compile to LLVM IR (default) or native assembly (--asm) and print to
         // stdout. --target selects the triple. `nova emit file.nova` = IR;
@@ -34550,9 +35246,7 @@ fn compiler_main()
         let i = 2
         while i < len(arguments)
             let a = arguments[i]
-            if a == "--old"
-                use_ir = 0
-            else if a == "-O0"
+            if a == "-O0"
                 opt_level = "-O0"
             else if a == "-O2"
                 opt_level = "-O2"
@@ -34611,12 +35305,12 @@ fn compiler_main()
             exit(run_ret)
         exit(0)
     // Legacy mode: nova <file.nova> [output.ll]
+    // C-17: the --old flag (legacy non-IR backend: no type checking, discarded parse
+    // errors, global last-wins field map) is REMOVED. --ir is kept as an accepted
+    // no-op prefix for compatibility (IR is the only pipeline).
     let use_ir = 1
     let file_idx = 1
-    if arguments[1] == "--old"
-        use_ir = 0
-        file_idx = 2
-    else if arguments[1] == "--ir"
+    if arguments[1] == "--ir"
         file_idx = 2
     if file_idx >= len(arguments)
         print("error: no input file")
@@ -34627,10 +35321,7 @@ fn compiler_main()
     else
         nova_replace_ext(input_path, ".nova", ".ll")
     nova_compile_file(input_path, output_path, use_ir, "")
-    if use_ir == 1
-        print("Compiled (IR): " + input_path + " -> " + output_path)
-    else
-        print("Compiled: " + input_path + " -> " + output_path)
+    print("Compiled (IR): " + input_path + " -> " + output_path)
 
 // ── Read-set analysis (PRISM M3.4 step 1) ────────────────────────────────────
 // GENERAL, PRISM-agnostic capability -- nothing here knows what a "face" or a
@@ -35396,19 +36087,22 @@ fn run_self_test()
     let stmts = parse_program(tokens2, _tpe)
     assert(len(stmts) == 3, "parser: expected 3 stmts, got " + str(len(stmts)))
 
-    let source = "x = 42\nprint(x)"
-    let result = compile(source)
-    assert(contains(result, "define i64 @nova_main"), "codegen: has nova_main")
+    // C-17: these fixtures now exercise the IR pipeline (compile_ir_core) -- the
+    // legacy compile() backend was removed. Non-exported functions get `internal`
+    // linkage in this backend, so the asserts accept either linkage form.
+    let source = "let x = 42\nprint(x)"
+    let result = compile_ir_core(source, "")
+    assert(contains(result, "i64 @nova_main("), "codegen: has nova_main")
     assert(contains(result, "nova_rt_print_any"), "codegen: has print call")
 
     // Test function compilation
-    let fn_source = "fn add(a, b)\n    return a + b\nresult = add(3, 4)\nprint(result)"
-    let fn_result = compile(fn_source)
-    assert(contains(fn_result, "define i64 @add"), "codegen: has user function")
+    let fn_source = "fn add(a, b)\n    return a + b\nlet result = add(3, 4)\nprint(result)"
+    let fn_result = compile_ir_core(fn_source, "")
+    assert(contains(fn_result, "define internal i64 @add(") or contains(fn_result, "define i64 @add("), "codegen: has user function")
 
     // Test string literal compilation (full pipeline)
-    let str_source = "x = \"hello\"\nprint(x)"
-    let str_result = compile(str_source)
+    let str_source = "let x = \"hello\"\nprint(x)"
+    let str_result = compile_ir_core(str_source, "")
     assert(contains(str_result, "@.str."), "codegen: has string constant")
     assert(contains(str_result, "nova_rt_print_any"), "codegen: string print call")
 

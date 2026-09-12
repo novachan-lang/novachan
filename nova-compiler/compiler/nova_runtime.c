@@ -357,6 +357,42 @@ int64_t nova_rt_panic(int64_t msg_ptr) {
     return 0;                                 /* unreachable */
 }
 
+/* UNMATCHED-MATCH handler (C-04). A match whose subject matched NO arm used to yield a
+   silent 0/"" -- precisely the silent-wrong-result class this codebase exists to remove.
+   Panicking UNCONDITIONALLY, however, breaks code written against the old fall-through:
+   PRISM's caps KAT deliberately forges an out-of-range enum tag and documents the empty
+   name it gets back ("[known compiler gap, not scored] ... kind_name=''"). So the failure
+   is VISIBLE by default and FATAL on demand:
+
+     default             -> name the site on stderr, then RETURN. Every call site's IR
+                            already stores the old 0 default immediately after this call,
+                            so behaviour is exactly what it was before the check existed.
+     NOVA_MATCH_STRICT=1 -> panic. The strict end-state, once a corpus is clean.
+
+   Mirrors NOVA_TI_STRICT's opt-out shape, phased the other way round because the existing
+   corpus predates the check. Under wasm getenv() is the freestanding shim's stub (returns
+   NULL), so wasm always takes the warn path -- correct, and it must never hard-fail there.
+
+   THREAD SAFETY: the `strict` cache is a benign idempotent race -- concurrent initialisers
+   read the same immutable environment variable and write the same value, so no lock is
+   needed and no torn state is observable (int write is atomic on every target we emit for). */
+int64_t nova_rt_match_fail(int64_t msg_ptr) {
+    const char* msg = (const char*)(uintptr_t)msg_ptr;
+    if (!msg) msg = "unmatched match";
+    static int nova_match_strict = -1;
+    if (nova_match_strict < 0) {
+        const char* e = getenv("NOVA_MATCH_STRICT");
+        nova_match_strict = (e && e[0] == '1') ? 1 : 0;
+    }
+    if (nova_match_strict) {
+        fprintf(stderr, "nova: panic: %s\n", msg);
+        nova_panic(msg);
+        return 0;                             /* unreachable */
+    }
+    fprintf(stderr, "nova: warning: %s (set NOVA_MATCH_STRICT=1 to make this fatal)\n", msg);
+    return 0;
+}
+
 /* Capture a spawned Process's exit reason as a stable heap string: the panic message
    (thread-local __nova_error_msg, set by nova_panic on this worker) for a crash, or
    "normal" for a clean exit. Erlang-style {DOWN, reason}; read via exit_reason(p). */
@@ -397,6 +433,18 @@ static int g_carrier_count;
    compares BEFORE dereferencing it — essential on Linux/macOS where there is no
    IsBadReadPtr to catch a bad read. Every header-creating allocation must call this. */
 static void nova_track_heap_bounds(uintptr_t base_addr, uintptr_t end_addr) {
+    /* ── ⛔ NEVER SET THE OBJECT-SPACE ENVELOPE UNDER FREESTANDING (2026-09-12) ────────────────
+       On wasm, managed objects live in `nova_fs_heap` and the OA extent -- both deliberately
+       OUTSIDE [nova_heap_base, nova_heap_top). Setting the envelope there does not describe object
+       space, it describes ONE arbitrary allocation, and find_tag then rejects every object outside
+       it. nova_oa_commit already refuses to call this for exactly that reason (see its note); this
+       makes the rule hold for EVERY caller instead of one disciplined one.
+       Belt-and-braces with find_tag's per-extent envelope: that fix bounds the guards correctly,
+       and this keeps a stray caller from re-arming a meaningless global envelope underneath it. */
+#ifdef NOVA_FREESTANDING
+    (void)base_addr; (void)end_addr;
+    return;
+#else
     if (g_carrier_count > 1) {
         /* N>1 (Stage 0A): monotonic ATOMIC update — base only shrinks, top only grows. Fixes the
            read-check-write CLOBBER where two carriers race this tracker and one's wider extent is
@@ -419,6 +467,7 @@ static void nova_track_heap_bounds(uintptr_t base_addr, uintptr_t end_addr) {
         if (nova_heap_base == 0 || base_addr < nova_heap_base) nova_heap_base = base_addr;
         if (end_addr > nova_heap_top) nova_heap_top = end_addr;
     }
+#endif /* NOVA_FREESTANDING */
 }
 
 /* ── NOVA OBJECT SPACE — exact-ownership segregated allocator ─────────────────
@@ -514,6 +563,11 @@ void __asan_unpoison_memory_region(void const volatile* addr, size_t size);
 #endif
 
 static uintptr_t nova_fs_heap_lo = 0, nova_fs_heap_hi = 0;   /* freestanding static heap extent */
+/* Freestanding OA-chunk extent. Under NOVA_FREESTANDING nova_oa_commit cannot mmap/mprotect, so
+   it takes chunks from the libc bump allocator -- which nova_oa_owns() knows nothing about. Without
+   its own tracked extent, find_tag rejects every object inside those chunks (fat strings, notably),
+   so len()/type_name() report nothing for them. Tracked exactly like nova_fs_heap above. */
+static uintptr_t nova_fs_oa_lo = 0, nova_fs_oa_hi = 0;
 
 #ifdef _WIN32
 static CRITICAL_SECTION g_oa_lock;
@@ -709,6 +763,32 @@ static int nova_oa_reserve(void) {
 
 /* Commit the next `bytes` (arena-multiple) of the reservation. Caller holds the lock. */
 static void* nova_oa_commit(size_t bytes) {
+#ifdef NOVA_FREESTANDING
+    /* ⛔ FREESTANDING / WASM: the reserve+commit scheme CANNOT work here, and its failure was
+       silent. `nova_oa_reserve` needs mmap and this function needs mprotect, but the wasm shim
+       defines mmap to return MAP_FAILED and mprotect to return -1 unconditionally ("no guard
+       pages in wasm"). So every nova_oa_commit returned NULL, every nova_oa_alloc failed, and
+       `nova_fat_str_create`'s NON-ARENA path -- which is what nova_rt_create_string /
+       cstr_to_string use -- could never allocate a string.
+       The symptom was maximally confusing: ordinary string work SUCCEEDED (an active per-task
+       arena takes the nova_arena_bump path instead), so strings plainly worked, while adopting a
+       C string from the host silently produced "" or a NULL handle. Measured 2026-09-08 while
+       wiring PRISM's SPA to its JSON API: json_decode received an empty string and returned a
+       one-empty-key dict, so every field read as 0.
+       Take the chunk from the static-buffer allocator instead (the shim's malloc is a 16 MB bump
+       allocator) and track its bounds, so nova_mem_find_tag still classifies objects inside it. */
+    void* fp = malloc(bytes);
+    if (!fp) return NULL;
+    /* Track as an OA extent, NOT via nova_track_heap_bounds: that sets the object-space envelope,
+       which would then REJECT everything in nova_fs_heap (a different array entirely) and break
+       find_tag for every ordinary managed object. Ask find_tag to accept this range explicitly. */
+    {
+        uintptr_t lo = (uintptr_t)fp, hi = (uintptr_t)fp + bytes;
+        if (nova_fs_oa_lo == 0 || lo < nova_fs_oa_lo) nova_fs_oa_lo = lo;
+        if (hi > nova_fs_oa_hi) nova_fs_oa_hi = hi;
+    }
+    return fp;
+#else
     if (!nova_oa_reserve()) return NULL;
     uintptr_t start = g_oa_region_end;
     if (start + bytes > g_oa_region_cap) return NULL;   /* reservation exhausted -> OOM */
@@ -722,6 +802,7 @@ static void* nova_oa_commit(size_t bytes) {
     __atomic_store_n(&g_oa_region_end, start + bytes, __ATOMIC_RELEASE);
     nova_track_heap_bounds(start, start + bytes);
     return (void*)start;
+#endif  /* NOVA_FREESTANDING */
 }
 
 static int nova_oa_class_of(size_t size, size_t* out_sz) {
@@ -1407,6 +1488,39 @@ static NovaMemTag nova_mem_find_tag(void* ptr) {
     if (!ptr) return (NovaMemTag)-1;
     uintptr_t addr = (uintptr_t)ptr;
     if (addr < 0x10000ULL) return (NovaMemTag)-1;
+    /* ── ⛔ THE STRUCTURAL GUARDS MUST BE BOUNDED BY THE EXTENT THAT OWNS `ptr` (2026-09-12) ────
+       The four per-kind guards below read a candidate's size/cap fields, and bound that read with
+       the object-space envelope [nova_heap_base, nova_heap_top). On NATIVE that envelope is the
+       malloc heap and every managed object is inside it.
+
+       Under NOVA_FREESTANDING (wasm) managed objects live in two STATIC extents that are
+       deliberately OUTSIDE that envelope -- `nova_fs_heap` (lists/dicts/structs) and the OA extent
+       carved from the libc bump heap. `nova_heap_base` is meant to stay 0 there, which switches the
+       guards OFF; that is the only reason wasm has ever worked.
+
+       `nova_fat_str_create`'s non-arena path calls nova_track_heap_bounds() unconditionally, so the
+       FIRST fat string allocated set the envelope to its own ~26-byte extent. From that instant
+       every list and dict in the program failed `ptr + span > nova_heap_top`, find_tag returned -1,
+       and `len()` -> 0, `list[i]` -> 0, `push()` a silent no-op -- with no error anywhere. In
+       practice `str_chars` was the trigger, which is why a router that merely validated a path
+       string appeared to corrupt unrelated module state.
+
+       nova_oa_commit (line ~733) already documents this exact hazard and refuses to call
+       nova_track_heap_bounds for it. This does the same thing one layer down: pick the envelope
+       that actually CONTAINS the pointer, so the guards are bounded correctly instead of by an
+       unrelated allocation.
+
+       NATIVE IS A TEXTUAL NO-OP: without NOVA_FREESTANDING these are unconditionally
+       nova_heap_base/nova_heap_top, so the guards compile to exactly what they were. On wasm they
+       now actually RUN, correctly bounded, instead of being permanently disabled. */
+    uintptr_t nova_env_lo = nova_heap_base, nova_env_hi = nova_heap_top;
+#ifdef NOVA_FREESTANDING
+    if (nova_fs_heap_lo && addr >= nova_fs_heap_lo && addr < nova_fs_heap_hi) {
+        nova_env_lo = nova_fs_heap_lo; nova_env_hi = nova_fs_heap_hi;
+    } else if (nova_fs_oa_lo && addr >= nova_fs_oa_lo && addr < nova_fs_oa_hi) {
+        nova_env_lo = nova_fs_oa_lo; nova_env_hi = nova_fs_oa_hi;
+    }
+#endif
     if (nova_int_str_cache_inited &&
         (const char*)ptr >= (const char*)&nova_int_str_cache[0] &&
         (const char*)ptr < NOVA_INTSTR_END)
@@ -1414,12 +1528,31 @@ static NovaMemTag nova_mem_find_tag(void* ptr) {
     if (nova_strpool_contains(ptr)) return NOVA_MEM_RAW;
     /* Cheap envelope pre-reject: outside the tracked extent nothing can be ours, and
        this rejects the overwhelming majority of non-pointer values with two compares. */
-    if (nova_heap_base && (addr < nova_heap_base || addr >= nova_heap_top)) return (NovaMemTag)-1;
+    /* ⛔ The freestanding static extent must be EXEMPT from this pre-reject, not merely accepted
+       after it. Under NOVA_FREESTANDING managed objects are bump-allocated from a static array
+       (nova_fs_heap) which is NOT inside the object-space extent this envelope tracks, so an
+       address in it fails the envelope and returns -1 before ever reaching the freestanding
+       acceptance a few lines below.
+       This stayed hidden for as long as nova_heap_base was 0 under wasm -- nothing was tracked,
+       because nova_oa_commit could not commit (its mprotect is a hard -1 in the wasm shim), so the
+       guard short-circuited and the freestanding branch below did its job. Fixing nova_oa_commit
+       to use the static allocator started tracking bounds for the FIRST time, which set
+       nova_heap_base to the libc-heap range and made this envelope reject every object in
+       nova_fs_heap. Symptom: find_tag classified nothing, so nova_rt_len_any returned 0 and
+       nova_rt_type_name returned "" for perfectly valid dicts and strings -- json_decode appeared
+       to fail while actually returning a correct dict nobody could measure. Measured 2026-09-08. */
+    if (nova_heap_base && (addr < nova_heap_base || addr >= nova_heap_top)
+#ifdef NOVA_FREESTANDING
+        && !(nova_fs_heap_lo && addr >= nova_fs_heap_lo && addr < nova_fs_heap_hi)
+        && !(nova_fs_oa_lo && addr >= nova_fs_oa_lo && addr < nova_fs_oa_hi)
+#endif
+        ) return (NovaMemTag)-1;
 #ifdef NOVA_FREESTANDING
     /* Freestanding builds bump-allocate from a static array rather than the object
        space, so accept that range explicitly (it is exact — a single static extent). */
-    if (nova_fs_heap_lo && addr >= nova_fs_heap_lo && addr < nova_fs_heap_hi) {
-        /* fall through to the header checks: this extent is exclusively ours */
+    if ((nova_fs_heap_lo && addr >= nova_fs_heap_lo && addr < nova_fs_heap_hi) ||
+        (nova_fs_oa_lo   && addr >= nova_fs_oa_lo   && addr < nova_fs_oa_hi)) {
+        /* fall through to the header checks: both extents are exclusively ours */
     } else
 #endif
     /* EXACT OWNERSHIP — the soundness fix. The envelope above is NOT exclusive: foreign
@@ -1471,13 +1604,13 @@ static NovaMemTag nova_mem_find_tag(void* ptr) {
            magic, same defense as LIST/DICT. A reorder of this below the mask reintroduces the
            CVE-class wild read. */
         if (NOVA_RC_TAG(ptr) == NOVA_MEM_BYTES) {
-            if (nova_heap_base) {
+            if (nova_env_lo) {
                 /* 32, not 24: NovaBytes gained the `owner` field (3.4 views), so the struct is
                    32 bytes and the mutation guards read offset 24..32. Every legitimate bytes
                    struct is a 32-byte allocation, so tightening rejects nothing real -- it just
                    stops a faked pointer near the heap top from being over-read. Matches the
                    TARRAY arm below, which already validates +32 for its 4-field struct. */
-                if ((uintptr_t)((const char*)ptr + 32) > nova_heap_top) return (NovaMemTag)-1;
+                if ((uintptr_t)((const char*)ptr + 32) > nova_env_hi) return (NovaMemTag)-1;
                 int64_t bsz = ((const int64_t*)ptr)[1];
                 int64_t bcp = ((const int64_t*)ptr)[2];
                 if (bsz < 0 || bcp < bsz || (uint64_t)bcp > (1ULL << 40)) return (NovaMemTag)-1;
@@ -1488,8 +1621,8 @@ static NovaMemTag nova_mem_find_tag(void* ptr) {
            range check on `kind` -- an out-of-range kind means this is not one of ours, and the
            width table is indexed by it further down. */
         if (NOVA_RC_TAG(ptr) == NOVA_MEM_TARRAY) {
-            if (nova_heap_base) {
-                if ((uintptr_t)((const char*)ptr + 32) > nova_heap_top) return (NovaMemTag)-1;
+            if (nova_env_lo) {
+                if ((uintptr_t)((const char*)ptr + 32) > nova_env_hi) return (NovaMemTag)-1;
                 int64_t tsz = ((const int64_t*)ptr)[1];
                 int64_t tcp = ((const int64_t*)ptr)[2];
                 int64_t tkd = ((const int64_t*)ptr)[3];
@@ -1517,15 +1650,15 @@ static NovaMemTag nova_mem_find_tag(void* ptr) {
            zero hot-path cost. Layouts: NovaList{data,size,cap} -> size@+8 cap@+16;
            NovaDict{keys,vals,hashes,size,cap,...} -> size@+24 cap@+32;
            fat-string NOVA_FAT_LEN -> int64 at ptr-16. */
-        if (nova_heap_base && (kind == NOVA_MEM_LIST || kind == NOVA_MEM_DICT)) {
+        if (nova_env_lo && (kind == NOVA_MEM_LIST || kind == NOVA_MEM_DICT)) {
             size_t span = (kind == NOVA_MEM_DICT) ? 40u : 24u;
-            if ((uintptr_t)((const char*)ptr + span) > nova_heap_top) return (NovaMemTag)-1;
+            if ((uintptr_t)((const char*)ptr + span) > nova_env_hi) return (NovaMemTag)-1;
             int64_t sz, cp;
             if (kind == NOVA_MEM_LIST) { sz = ((const int64_t*)ptr)[1]; cp = ((const int64_t*)ptr)[2]; }
             else                       { sz = ((const int64_t*)ptr)[3]; cp = ((const int64_t*)ptr)[4]; }
             if (sz < 0 || cp < sz || (uint64_t)cp > (1ULL << 40)) return (NovaMemTag)-1;
-        } else if (nova_heap_base && kind == NOVA_MEM_FAT_STR) {
-            if ((uintptr_t)((const char*)ptr - 16) < nova_heap_base) return (NovaMemTag)-1;
+        } else if (nova_env_lo && kind == NOVA_MEM_FAT_STR) {
+            if ((uintptr_t)((const char*)ptr - 16) < nova_env_lo) return (NovaMemTag)-1;
             int64_t len = ((const int64_t*)ptr)[-2];
             if (len < 0 || (uint64_t)len > (1ULL << 40)) return (NovaMemTag)-1;
         }
@@ -2265,6 +2398,22 @@ static inline int64_t nova_str_len_fast(const char* s) {
 
 /* int_to_str cache declared above (before nova_mem_find_tag) */
 
+/* Hash-flood mitigation: a process-random seed folded into the FNV-1a basis of the runtime's
+   INTERNAL hash functions (the string-intern table below, and the dict key hash further down)
+   so an attacker who knows the algorithm cannot precompute keys that all collide into the same
+   bucket and degrade a dict/intern-table from O(1) to O(n) (an algorithmic-complexity DoS --
+   e.g. an HTTP server building a dict from attacker-controlled JSON/form keys). Seeded once in
+   nova_rt_init(); reads as 0 for anything hashed before init (single-threaded startup, so this
+   is deterministic, just not yet randomized -- never a correctness issue).
+   Deliberately NOT folded into nova_rt_str_hash (the `str_hash` builtin NOVA source calls
+   directly): prism_wire.nova documents and relies on it being a PURE, cross-process-stable
+   function of its input ("same inputs always produce the same value") to derive deterministic
+   per-key retry jitter across independent processes -- seeding it would silently break that
+   contract for a builtin whose whole contract IS reproducibility, in exchange for a DoS
+   mitigation that function was never the vector for (it hashes short, code-controlled keys,
+   not attacker-supplied bulk input in a loop). */
+static uint64_t nova_hash_seed = 0;
+
 /* ── String Intern Table (dedup string constants, enable pointer equality) ── */
 
 #define NOVA_INTERN_INIT_CAP 1024
@@ -2275,7 +2424,7 @@ static int64_t      nova_intern_cap   = 0;
 static int64_t      nova_intern_used  = 0;
 
 static uint64_t nova_intern_hash(const char* s) {
-    uint64_t h = 14695981039346656037ULL;
+    uint64_t h = 14695981039346656037ULL ^ nova_hash_seed;
     while (*s) {
         h ^= (uint64_t)(unsigned char)*s++;
         h *= 1099511628211ULL;
@@ -2793,16 +2942,21 @@ static void* nova_back_calloc(size_t bytes) {
 }
 static void* nova_back_grow(void* obj, size_t oldbytes, size_t newbytes, void* oldptr) {
     if (NOVA_RC_COUNT(obj) & NOVA_RC_ARENA_BIT) {
-        /* Arena object: its backing must grow within ITS arena. Under the
-           single-scope-per-request model the creation arena IS the active arena
-           (per-task -> a parked task resumes with its own arena). Growing while no
-           scope is active means the object outlived its scope (an escape-rule
-           violation) -> panic rather than silently corrupt. */
         NovaArena* a = nova_cur()->active_arena;
-        if (!a) { nova_panic("arena container grown outside its scope"); return oldptr; }
-        void* nd = nova_arena_bump(a, newbytes);
-        if (nd && oldptr && oldbytes) memcpy(nd, oldptr, oldbytes);
-        return nd;
+        if (a) {
+            void* nd = nova_arena_bump(a, newbytes);
+            if (nd && oldptr && oldbytes) memcpy(nd, oldptr, oldbytes);
+            return nd;
+        }
+#ifdef NOVA_FREESTANDING
+        /* Freestanding heap marks ALL objects with ARENA_BIT to suppress individual
+           frees (bump allocator).  There is no arena — fall through to realloc,
+           which bumps new space and copies (old block leaked, reclaimed nowhere, but
+           this is the freestanding contract: no free, no reuse). */
+#else
+        nova_panic("arena container grown outside its scope");
+        return oldptr;
+#endif
     }
     return realloc(oldptr, newbytes);
 }
@@ -3422,6 +3576,11 @@ int64_t nova_rt_repeat(int64_t s, int64_t count) {
     }
     const char* str = nova_str_safe(s);
     size_t len = strlen(str);
+    if (len > 0 && (size_t)count > SIZE_MAX / len) {
+        char* r = (char*)nova_heap_alloc(1, NOVA_MEM_RAW);
+        if (r) r[0] = '\0';
+        return (int64_t)(uintptr_t)r;
+    }
     size_t total = len * (size_t)count;
     char* result = (char*)nova_heap_alloc(total + 1, NOVA_MEM_RAW);
     if (!result) return 0;
@@ -4186,7 +4345,7 @@ int64_t nova_rt_list_average(int64_t handle) {
     NovaList* l = (NovaList*)(uintptr_t)handle;
     if (l->size == 0) { double z = 0.0; int64_t r; memcpy(&r, &z, 8); return r; }
     int64_t total = 0;
-    for (int64_t i = 0; i < l->size; i++) total += l->data[i];
+    for (int64_t i = 0; i < l->size; i++) total = (int64_t)((uint64_t)total + (uint64_t)l->data[i]);
     double avg = (double)total / (double)l->size;
     int64_t r; memcpy(&r, &avg, 8); return r;
 }
@@ -4287,7 +4446,7 @@ int64_t nova_rt_list_product(int64_t handle) {
     NovaList* l = (NovaList*)(uintptr_t)handle;
     if (l->size == 0) return 1;
     int64_t prod = 1;
-    for (int64_t i = 0; i < l->size; i++) prod *= l->data[i];
+    for (int64_t i = 0; i < l->size; i++) prod = (int64_t)((uint64_t)prod * (uint64_t)l->data[i]);
     return prod;
 }
 
@@ -4306,6 +4465,8 @@ int64_t nova_rt_lerp_float(int64_t a, int64_t b, int64_t t) {
     int64_t r; memcpy(&r, &result, 8); return r;
 }
 
+int64_t nova_rt_random_int(int64_t min, int64_t max);  /* forward decl: defined below (random(min,max)) */
+
 int64_t nova_rt_list_shuffle(int64_t handle) {
     if (nova_mem_find_tag((void*)(uintptr_t)handle) != NOVA_MEM_LIST) return nova_rt_list_create();
     NovaList* l = (NovaList*)(uintptr_t)handle;
@@ -4314,7 +4475,10 @@ int64_t nova_rt_list_shuffle(int64_t handle) {
     for (int64_t i = 0; i < sz; i++) nova_rt_list_append(result, l->data[i]);
     NovaList* rl = (NovaList*)(uintptr_t)result;
     for (int64_t i = sz - 1; i > 0; i--) {
-        int64_t j = rand() % (i + 1);
+        /* nova_rt_random_int() consolidates every runtime random draw behind one call site
+           (the same pattern nova_rt_list_sample already uses) rather than each caller hitting
+           libc rand()'s process-global seed state directly. */
+        int64_t j = nova_rt_random_int(0, i);
         int64_t tmp = rl->data[i]; rl->data[i] = rl->data[j]; rl->data[j] = tmp;
     }
     return result;
@@ -4727,7 +4891,7 @@ int64_t nova_rt_list_sum_by(int64_t handle, int64_t closure) {
     typedef int64_t (*nova_fn1)(int64_t);
     nova_fn1 fn = (nova_fn1)(uintptr_t)closure;
     int64_t total = 0;
-    for (int64_t i = 0; i < l->size; i++) total += fn(l->data[i]);
+    for (int64_t i = 0; i < l->size; i++) total = (int64_t)((uint64_t)total + (uint64_t)fn(l->data[i]));
     return total;
 }
 
@@ -4915,8 +5079,8 @@ int64_t nova_rt_partition(int64_t s, int64_t sep) {
 
 /* rpartition(s, sep) -> [before, sep, after] at the LAST occurrence; sep absent -> ["","",s]. */
 int64_t nova_rt_rpartition(int64_t s, int64_t sep) {
-    const char* str = (const char*)(uintptr_t)s;
-    const char* d = (const char*)(uintptr_t)sep;
+    const char* str = nova_str_safe(s);
+    const char* d = nova_str_safe(sep);
     int64_t list = nova_rt_list_create();
     size_t dlen = strlen(d);
     const char* last = NULL;
@@ -5074,6 +5238,8 @@ int64_t nova_rt_list_concat(int64_t a, int64_t b) {
 
 int64_t nova_rt_range(int64_t n) {
     if (n < 0) n = 0;
+    if (n > 100000000) return 0;
+    if (n > 0 && (size_t)n > SIZE_MAX / sizeof(int64_t)) return 0;
     NovaList* list = (NovaList*)nova_heap_alloc(sizeof(NovaList), NOVA_MEM_LIST);
     if (!list) return 0;
     list->data = (n > 0) ? (int64_t*)malloc(n * sizeof(int64_t)) : NULL;
@@ -5088,6 +5254,8 @@ int64_t nova_rt_range(int64_t n) {
 int64_t nova_rt_range_from_to(int64_t from, int64_t to) {
     int64_t n = to - from;
     if (n < 0) n = 0;
+    if (n > 100000000) return 0;
+    if (n > 0 && (size_t)n > SIZE_MAX / sizeof(int64_t)) return 0;
     NovaList* list = (NovaList*)nova_heap_alloc(sizeof(NovaList), NOVA_MEM_LIST);
     if (!list) return 0;
     list->data = (n > 0) ? (int64_t*)malloc(n * sizeof(int64_t)) : NULL;
@@ -5358,7 +5526,7 @@ int64_t nova_rt_dict_create(void) {
 }
 
 static inline uint64_t nova_dict_hash_key(const char* s) {
-    uint64_t h = 14695981039346656037ULL;
+    uint64_t h = 14695981039346656037ULL ^ nova_hash_seed;
     while (*s) {
         h ^= (uint64_t)(unsigned char)*s++;
         h *= 1099511628211ULL;
@@ -6279,8 +6447,8 @@ int64_t nova_rt_proc_wait(int64_t handle) {
 /* ── Filesystem utilities ────────────────────────────────────────────────── */
 
 int64_t nova_rt_mkdir(int64_t path_val) {
-    const char* path = (const char*)(uintptr_t)path_val;
-    if (!path) return 0;
+    const char* path = nova_str_safe(path_val);
+    if (!path || !path[0]) return 0;
 #ifdef _WIN32
     BOOL ok = CreateDirectoryA(path, NULL);
     if (!ok && GetLastError() != ERROR_ALREADY_EXISTS) return 0;
@@ -6354,11 +6522,11 @@ int64_t nova_rt_path_exists(int64_t path_val) {
 /* ── Type conversions ─────────────────────────────────────────────────────── */
 
 int64_t nova_rt_parse_int(int64_t s) {
-    return atoll((const char*)(uintptr_t)s);
+    return atoll(nova_str_safe(s));
 }
 
 int64_t nova_rt_parse_float(int64_t s) {
-    double d = atof((const char*)(uintptr_t)s);
+    double d = atof(nova_str_safe(s));
     int64_t bits;
     memcpy(&bits, &d, sizeof(double));
     return bits;
@@ -6523,8 +6691,8 @@ int64_t nova_rt_path_within(int64_t root_v, int64_t path_v) {
 }
 
 int64_t nova_rt_write_file(int64_t path, int64_t content) {
-    const char* p = (const char*)(uintptr_t)path;
-    const char* c = (const char*)(uintptr_t)content;
+    const char* p = nova_str_safe(path);
+    const char* c = nova_str_safe(content);
     FILE* f = fopen(p, "wb");
     if (!f) {
         char errbuf[512];
@@ -6539,8 +6707,8 @@ int64_t nova_rt_write_file(int64_t path, int64_t content) {
 }
 
 int64_t nova_rt_append_file(int64_t path, int64_t content) {
-    const char* p = (const char*)(uintptr_t)path;
-    const char* c = (const char*)(uintptr_t)content;
+    const char* p = nova_str_safe(path);
+    const char* c = nova_str_safe(content);
     FILE* f = fopen(p, "ab");
     if (!f) {
         char errbuf[512];
@@ -6717,12 +6885,17 @@ static int64_t json_parse_number(JsonParser* p) {
            of leaking raw IEEE bits that render as a giant integer. */
         return nova_rt_box_float(bits);
     } else {
-        int64_t val = 0;
+        uint64_t uval = 0;
         int neg = 0;
         int64_t i = start;
         if (p->src[i] == '-') { neg = 1; i++; }
-        while (i < p->pos) { val = val * 10 + (p->src[i] - '0'); i++; }
-        return neg ? -val : val;
+        while (i < p->pos) {
+            uval = uval * 10 + (uint64_t)(p->src[i] - '0');
+            if (uval > (uint64_t)INT64_MAX) { uval = (uint64_t)INT64_MAX; break; }  /* saturate: no signed overflow UB */
+            i++;
+        }
+        int64_t val = neg ? -(int64_t)uval : (int64_t)uval;
+        return val;
     }
 }
 
@@ -6923,7 +7096,16 @@ static void json_stringify_value(JsonBuf* b, int64_t val, int depth) {
         jbuf_char(b, '{');
         for (int64_t i = 0; i < d->size; i++) {
             if (i > 0) jbuf_char(b, ',');
-            json_stringify_str(b, (const char*)(uintptr_t)d->keys[i]);
+            int64_t _k = d->keys[i];
+            if (nova_is_readable_str((void*)(uintptr_t)_k)) {
+                json_stringify_str(b, (const char*)(uintptr_t)_k);
+            } else {
+                /* non-string key (e.g. an int-keyed dict): render as a quoted
+                   number rather than strlen'ing an arbitrary handle -- SOUNDNESS. */
+                char _kbuf[32];
+                snprintf(_kbuf, sizeof(_kbuf), "\"%lld\"", (long long)_k);
+                jbuf_append(b, _kbuf, (int64_t)strlen(_kbuf));
+            }
             jbuf_char(b, ':');
             json_stringify_value(b, d->vals[i], depth + 1);
         }
@@ -7079,7 +7261,16 @@ static void json_pretty_value(JsonBuf* b, int64_t val, int depth, int indent) {
         for (int64_t i = 0; i < d->size; i++) {
             if (i > 0) jbuf_char(b, ',');
             jbuf_newline_indent(b, indent + 1);
-            json_stringify_str(b, (const char*)(uintptr_t)d->keys[i]);
+            {
+                int64_t _k = d->keys[i];
+                if (nova_is_readable_str((void*)(uintptr_t)_k)) {
+                    json_stringify_str(b, (const char*)(uintptr_t)_k);
+                } else {
+                    char _kbuf[32];
+                    snprintf(_kbuf, sizeof(_kbuf), "\"%lld\"", (long long)_k);
+                    jbuf_append(b, _kbuf, (int64_t)strlen(_kbuf));
+                }
+            }
             jbuf_append(b, ": ", 2);
             json_pretty_value(b, d->vals[i], depth + 1, indent + 1);
         }
@@ -7333,6 +7524,7 @@ static int64_t term_decode_value(NovaTermRd* r, int depth) {
     if (t == NOVA_TT_BOOL)  return nova_rt_box_bool((int64_t)ntr_byte(r));
     if (t == NOVA_TT_STR) {
         uint64_t n = ntr_varint(r);
+        if (n > (uint64_t)(r->len - r->pos)) return 0;
         char* s = (char*)malloc((size_t)n + 1);
         if (!s) return 0;
         for (uint64_t i = 0; i < n; i++) s[i] = (char)ntr_byte(r);
@@ -7343,15 +7535,18 @@ static int64_t term_decode_value(NovaTermRd* r, int depth) {
     }
     if (t == NOVA_TT_LIST) {
         uint64_t n = ntr_varint(r);
+        if (n > (uint64_t)(r->len - r->pos)) return 0;
         int64_t lst = nova_rt_list_create();
         for (uint64_t i = 0; i < n; i++) nova_rt_list_append(lst, term_decode_value(r, depth + 1));
         return lst;
     }
     if (t == NOVA_TT_DICT) {
         uint64_t n = ntr_varint(r);
+        if (n > (uint64_t)(r->len - r->pos)) return 0;
         int64_t d = nova_rt_dict_create();
         for (uint64_t i = 0; i < n; i++) {
             uint64_t kn = ntr_varint(r);
+            if (kn > (uint64_t)(r->len - r->pos)) return d;
             char* k = (char*)malloc((size_t)kn + 1);
             if (!k) return d;
             for (uint64_t j = 0; j < kn; j++) k[j] = (char)ntr_byte(r);
@@ -12445,6 +12640,18 @@ void nova_rt_init(void) {
         free(probe);
     }
     srand((unsigned int)time(NULL));
+    /* Hash-flood mitigation seed (see declaration site): time+pid gives an attacker who knows
+       process start time a small search space, so fold in the address of a stack local too --
+       ASLR makes that unpredictable from outside the process. */
+    {
+        int _stack_probe;
+#ifdef _WIN32
+        uint64_t _pid = (uint64_t)GetCurrentProcessId();
+#else
+        uint64_t _pid = (uint64_t)getpid();
+#endif
+        nova_hash_seed = (uint64_t)time(NULL) ^ (_pid << 32) ^ (uint64_t)(uintptr_t)&_stack_probe;
+    }
 }
 
 /* LOCK-6 Phase 2 — idempotent, thread-safe global init.
@@ -12773,8 +12980,16 @@ int64_t nova_rt_monitor(int64_t proc_handle) {
             return ch;
         }
         if (gt->monitor_count >= gt->monitor_cap) {
-            gt->monitor_cap = gt->monitor_cap == 0 ? 4 : gt->monitor_cap * 2;
-            gt->monitors = (int64_t*)realloc(gt->monitors, (size_t)gt->monitor_cap * sizeof(int64_t));
+            int64_t new_cap = gt->monitor_cap == 0 ? 4 : gt->monitor_cap * 2;
+            int64_t* tmp = (int64_t*)realloc(gt->monitors, (size_t)new_cap * sizeof(int64_t));
+            if (!tmp) {
+                /* OOM: leave the existing monitor list intact (no corruption); this monitor
+                   is simply not registered rather than writing past the old capacity. */
+                if (_gml) NOVA_CS_UNLOCK(g_green_monitor_lock);
+                return ch;
+            }
+            gt->monitors = tmp;
+            gt->monitor_cap = new_cap;
         }
         gt->monitors[gt->monitor_count++] = ch;
         if (_gml) NOVA_CS_UNLOCK(g_green_monitor_lock);
@@ -12792,8 +13007,14 @@ int64_t nova_rt_monitor(int64_t proc_handle) {
         return ch;
     }
     if (proc->monitor_count >= proc->monitor_cap) {
-        proc->monitor_cap = proc->monitor_cap == 0 ? 4 : proc->monitor_cap * 2;
-        proc->monitors = (int64_t*)realloc(proc->monitors, (size_t)proc->monitor_cap * sizeof(int64_t));
+        int64_t new_cap = proc->monitor_cap == 0 ? 4 : proc->monitor_cap * 2;
+        int64_t* tmp = (int64_t*)realloc(proc->monitors, (size_t)new_cap * sizeof(int64_t));
+        if (!tmp) {
+            LeaveCriticalSection(&proc->lock);
+            return ch;   /* OOM: monitor not registered, but no corruption */
+        }
+        proc->monitors = tmp;
+        proc->monitor_cap = new_cap;
     }
     proc->monitors[proc->monitor_count++] = ch;
     LeaveCriticalSection(&proc->lock);
@@ -12805,8 +13026,14 @@ int64_t nova_rt_monitor(int64_t proc_handle) {
         return ch;
     }
     if (proc->monitor_count >= proc->monitor_cap) {
-        proc->monitor_cap = proc->monitor_cap == 0 ? 4 : proc->monitor_cap * 2;
-        proc->monitors = (int64_t*)realloc(proc->monitors, (size_t)proc->monitor_cap * sizeof(int64_t));
+        int64_t new_cap = proc->monitor_cap == 0 ? 4 : proc->monitor_cap * 2;
+        int64_t* tmp = (int64_t*)realloc(proc->monitors, (size_t)new_cap * sizeof(int64_t));
+        if (!tmp) {
+            pthread_mutex_unlock(&proc->lock);
+            return ch;   /* OOM: monitor not registered, but no corruption */
+        }
+        proc->monitors = tmp;
+        proc->monitor_cap = new_cap;
     }
     proc->monitors[proc->monitor_count++] = ch;
     pthread_mutex_unlock(&proc->lock);
@@ -21252,9 +21479,26 @@ int64_t nova_rt_test_reset(void) {
 
 /* ── Date/Time Library ─────────────────────────────────────────────────── */
 
+/* THREAD SAFETY: bare localtime() writes through a process-global static struct tm --
+   two threads calling it concurrently race on that buffer (TOCTOU on the shared fields).
+   Route every call through the reentrant, thread-local variant on each platform. */
+#ifdef _WIN32
+#define NOVA_LOCALTIME(t, buf) localtime_s((buf), (t))
+#elif defined(__wasm__)
+/* The freestanding wasm build supplies its own minimal libc (nova_runtime_wasm.c) which
+   has localtime() but NOT localtime_r(), so the POSIX branch below fails to compile there
+   ("call to undeclared function 'localtime_r'"). wasm32 is single-threaded, so the shared
+   -static race that the reentrant variant exists to prevent cannot occur; copying out of
+   localtime()'s static is both sufficient and correct. NULL-safe: a failed conversion
+   leaves a zeroed struct rather than an uninitialised stack read. */
+#define NOVA_LOCALTIME(t, buf) do { struct tm _nl_zero = {0}; struct tm* _nl_p = localtime(t); *(buf) = _nl_p ? *_nl_p : _nl_zero; } while (0)
+#else
+#define NOVA_LOCALTIME(t, buf) localtime_r((t), (buf))
+#endif
+
 int64_t nova_rt_datetime_now(void) {
     time_t t = time(NULL);
-    struct tm* tm = localtime(&t);
+    struct tm tm_buf; NOVA_LOCALTIME(&t, &tm_buf); struct tm* tm = &tm_buf;
     if (!tm) return NOVA_LIT("1970-01-01T00:00:00");
     char buf[32];
     int len = snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02d",
@@ -21270,49 +21514,49 @@ int64_t nova_rt_datetime_timestamp(void) {
 
 int64_t nova_rt_datetime_year(int64_t ts) {
     time_t t = (time_t)ts;
-    struct tm* tm = localtime(&t);
+    struct tm tm_buf; NOVA_LOCALTIME(&t, &tm_buf); struct tm* tm = &tm_buf;
     return tm ? (int64_t)(tm->tm_year + 1900) : 0;
 }
 
 int64_t nova_rt_datetime_month(int64_t ts) {
     time_t t = (time_t)ts;
-    struct tm* tm = localtime(&t);
+    struct tm tm_buf; NOVA_LOCALTIME(&t, &tm_buf); struct tm* tm = &tm_buf;
     return tm ? (int64_t)(tm->tm_mon + 1) : 0;
 }
 
 int64_t nova_rt_datetime_day(int64_t ts) {
     time_t t = (time_t)ts;
-    struct tm* tm = localtime(&t);
+    struct tm tm_buf; NOVA_LOCALTIME(&t, &tm_buf); struct tm* tm = &tm_buf;
     return tm ? (int64_t)tm->tm_mday : 0;
 }
 
 int64_t nova_rt_datetime_hour(int64_t ts) {
     time_t t = (time_t)ts;
-    struct tm* tm = localtime(&t);
+    struct tm tm_buf; NOVA_LOCALTIME(&t, &tm_buf); struct tm* tm = &tm_buf;
     return tm ? (int64_t)tm->tm_hour : 0;
 }
 
 int64_t nova_rt_datetime_minute(int64_t ts) {
     time_t t = (time_t)ts;
-    struct tm* tm = localtime(&t);
+    struct tm tm_buf; NOVA_LOCALTIME(&t, &tm_buf); struct tm* tm = &tm_buf;
     return tm ? (int64_t)tm->tm_min : 0;
 }
 
 int64_t nova_rt_datetime_second(int64_t ts) {
     time_t t = (time_t)ts;
-    struct tm* tm = localtime(&t);
+    struct tm tm_buf; NOVA_LOCALTIME(&t, &tm_buf); struct tm* tm = &tm_buf;
     return tm ? (int64_t)tm->tm_sec : 0;
 }
 
 int64_t nova_rt_datetime_weekday(int64_t ts) {
     time_t t = (time_t)ts;
-    struct tm* tm = localtime(&t);
+    struct tm tm_buf; NOVA_LOCALTIME(&t, &tm_buf); struct tm* tm = &tm_buf;
     return tm ? (int64_t)tm->tm_wday : 0;
 }
 
 int64_t nova_rt_datetime_format(int64_t ts, int64_t fmt_str) {
     time_t t = (time_t)ts;
-    struct tm* tm = localtime(&t);
+    struct tm tm_buf; NOVA_LOCALTIME(&t, &tm_buf); struct tm* tm = &tm_buf;
     if (!tm) return NOVA_LIT("");
     const char* fmt = (const char*)(uintptr_t)fmt_str;
     if (!fmt || *fmt == '\0') fmt = "%Y-%m-%d %H:%M:%S";
@@ -23616,7 +23860,7 @@ static void nova_log_emit(int level, const char* msg, int64_t fields_dict) {
 
     /* ISO-8601 timestamp */
     time_t t = time(NULL);
-    struct tm* tm = localtime(&t);
+    struct tm tm_buf; NOVA_LOCALTIME(&t, &tm_buf); struct tm* tm = &tm_buf;
     char ts[32] = "1970-01-01T00:00:00";
     if (tm) snprintf(ts, sizeof(ts), "%04d-%02d-%02dT%02d:%02d:%02d",
         tm->tm_year+1900, tm->tm_mon+1, tm->tm_mday, tm->tm_hour, tm->tm_min, tm->tm_sec);

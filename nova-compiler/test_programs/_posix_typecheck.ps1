@@ -19,11 +19,37 @@ Set-Location $PSScriptRoot
 
 $img  = "nova-posix-check:1"
 $repo = (Resolve-Path "$PSScriptRoot\..\..").Path
+$fail = 0
+
+# --- wasm32 freestanding carve -- NEEDS NO DOCKER, so it runs FIRST ---------------------------
+# FIXED 2026-09-12: this check used to sit at the BOTTOM of this script, i.e. BELOW the Docker
+# probe's `exit 0`. On any machine without Docker (this dev box included) it therefore NEVER RAN
+# -- the whole script bailed before reaching it, while still printing a reassuring SKIP line.
+# Measured cost: a localtime_r() call, which does NOT exist in the freestanding wasm shim, was
+# added to nova_runtime.c and sailed through this stage, only to break the wasm build 30+ minutes
+# later at stage 2l. clang cross-compiles to wasm32 natively and needs no container, so there was
+# never a reason for this check to sit behind the Docker gate. Same class as the stage-2k
+# exit-code bug nova_ci.ps1 documents: a gate that cannot run is a decoration.
+Push-Location "$PSScriptRoot\..\compiler"
+$w = & clang --target=wasm32 -ffreestanding -nostdlib -fno-builtin -O2 -ferror-limit=200 `
+        -c nova_runtime_wasm.c -o "$env:TEMP\_wasm_typecheck.o" 2>&1
+if ($LASTEXITCODE -eq 0) {
+    Write-Host "  PASS  wasm32 freestanding carve"
+} else {
+    Write-Host "  FAIL  wasm32 freestanding carve"
+    @($w) | Where-Object { $_ -match 'error:' } | Select-Object -First 6 | ForEach-Object { Write-Host "        $_" }
+    $fail++
+}
+Remove-Item "$env:TEMP\_wasm_typecheck.o" -Force -ErrorAction SilentlyContinue
+Pop-Location
 
 # --- is Docker usable? -----------------------------------------------------------------------
+# Only the POSIX/OpenSSL configurations need the container. A missing Docker daemon skips THOSE,
+# and must NOT discard the wasm result computed above.
 $null = & docker info --format '{{.ServerVersion}}' 2>&1
 if ($LASTEXITCODE -ne 0) {
-    Write-Host "  SKIP posix type-check: Docker daemon not available (start Docker Desktop to enable)"
+    Write-Host "  SKIP posix/OpenSSL type-check: Docker daemon not available (start Docker Desktop to enable)"
+    if ($fail -gt 0) { Write-Host "  wasm32 freestanding carve FAILED"; exit 1 }
     exit 0
 }
 
@@ -49,7 +75,8 @@ $env:MSYS_NO_PATHCONV = "1"
 # TWO configurations, because the bug that prompted this lived in the intersection: the OpenSSL
 # block sits inside the POSIX branch, so only "POSIX *and* OpenSSL" reaches it. The no-OpenSSL
 # build is kept too -- that is what a user without libssl-dev compiles, and it must also work.
-$fail = 0
+# ($fail is initialised at the TOP now. Re-zeroing it here would silently DISCARD the wasm
+#  carve's result, turning a real wasm failure back into a green stage.)
 foreach ($cfg in @(
     @{ name = "POSIX + OpenSSL"; flags = "-DNOVA_HAVE_OPENSSL" },
     @{ name = "POSIX, no OpenSSL"; flags = "" }
@@ -65,21 +92,7 @@ foreach ($cfg in @(
     }
 }
 
-# The wasm carve is the third build of the same translation unit and drifts the same way -- it
-# #includes nova_runtime.c wholesale under a freestanding shim. It needs no container (clang
-# cross-compiles to wasm32 natively), but it belongs in the same check for the same reason.
-Push-Location "$PSScriptRoot\..\compiler"
-$w = & clang --target=wasm32 -ffreestanding -nostdlib -fno-builtin -O2 -ferror-limit=200 `
-        -c nova_runtime_wasm.c -o "$env:TEMP\_wasm_typecheck.o" 2>&1
-if ($LASTEXITCODE -eq 0) {
-    Write-Host "  PASS  wasm32 freestanding carve"
-} else {
-    Write-Host "  FAIL  wasm32 freestanding carve"
-    @($w) | Where-Object { $_ -match 'error:' } | Select-Object -First 6 | ForEach-Object { Write-Host "        $_" }
-    $fail++
-}
-Remove-Item "$env:TEMP\_wasm_typecheck.o" -Force -ErrorAction SilentlyContinue
-Pop-Location
+# (the wasm32 carve ran FIRST, above the Docker probe -- see the note there)
 
 if ($fail -gt 0) { Write-Host "  POSIX type-check: $fail configuration(s) FAILED"; exit 1 }
 Write-Host "  POSIX type-check: all 3 configurations compile"
