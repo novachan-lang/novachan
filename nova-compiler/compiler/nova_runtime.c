@@ -3230,6 +3230,8 @@ int64_t nova_rt_list_set(int64_t handle, int64_t index, int64_t value) {
 }
 
 int64_t nova_rt_eq(int64_t a, int64_t b);  /* fwd decl: value equality, used by list_remove (def below) */
+int64_t nova_rt_hash(int64_t val);         /* fwd decl: R-24: structural hash, used by list_unique (def below) */
+int64_t nova_rt_dict_get_or(int64_t handle, int64_t key, int64_t def);  /* fwd decl: R-24: O(1) hash-index lookup, used by list_frequency (def below) */
 int64_t nova_rt_float_to_str(int64_t bits); /* fwd decl: S4.2 kind=2 list_to_str formats raw doubles */
 
 /* pop the LAST element and RETURN it. Ownership TRANSFERS to the caller (NO rc_dec -- so a heap
@@ -3690,10 +3692,17 @@ int64_t nova_rt_math_lerp(int64_t a_val, int64_t b_val, int64_t t_val) {
     return out;
 }
 
-int64_t nova_rt_list_unique(int64_t handle) {
-    if (nova_mem_find_tag((void*)(uintptr_t)handle) != NOVA_MEM_LIST) return nova_rt_list_create();
-    NovaList* src = (NovaList*)(uintptr_t)handle;
-    int64_t out = nova_rt_list_create();
+/* R-24: was O(n^2) -- for each element, rescan the OUTPUT so far via nova_rt_eq. Now backed
+   by a scratch open-addressing hash SET (hash = nova_rt_hash, eq = nova_rt_eq -- exactly the
+   notions the old linear rescan alone used, so "seen before" means the identical thing) ->
+   O(n) amortized. First-occurrence order is unchanged: `out` is still built by appending in
+   source order the first time each value is seen; the set only accelerates the membership
+   test. The table stores bare value handles it does not own (every value already lives in
+   `src` or `out`), so it is released with a plain free() -- no RC bookkeeping needed. Falls
+   back to the original O(n^2) scan if the scratch table can't be allocated or the list is
+   large enough that no power-of-two capacity can keep it under 50% full (never silently
+   wrong, never an unterminating probe). */
+static int64_t nova_rt_list_unique_scan_fallback(NovaList* src, int64_t out) {
     for (int64_t i = 0; i < src->size; i++) {
         int64_t v = src->data[i];
         int found = 0;
@@ -3703,6 +3712,40 @@ int64_t nova_rt_list_unique(int64_t handle) {
         }
         if (!found) nova_rt_list_append(out, v);
     }
+    return out;
+}
+
+int64_t nova_rt_list_unique(int64_t handle) {
+    if (nova_mem_find_tag((void*)(uintptr_t)handle) != NOVA_MEM_LIST) return nova_rt_list_create();
+    NovaList* src = (NovaList*)(uintptr_t)handle;
+    int64_t out = nova_rt_list_create();
+    if (src->size < 2) return nova_rt_list_unique_scan_fallback(src, out);  /* trivial size: skip the table entirely */
+    int64_t cap = 16;
+    while (cap < src->size * 2 && cap < (1LL << 30)) cap *= 2;
+    if (cap <= src->size) return nova_rt_list_unique_scan_fallback(src, out);  /* pathological size: guarantee termination */
+    int64_t* seen_slots = (int64_t*)calloc((size_t)cap, sizeof(int64_t));
+    uint8_t* seen_used = (uint8_t*)calloc((size_t)cap, sizeof(uint8_t));
+    if (!seen_slots || !seen_used) {
+        free(seen_slots); free(seen_used);
+        return nova_rt_list_unique_scan_fallback(src, out);  /* OOM on the scratch table: never crash, just go slow */
+    }
+    for (int64_t i = 0; i < src->size; i++) {
+        int64_t v = src->data[i];
+        uint64_t h = (uint64_t)nova_rt_hash(v);
+        int64_t slot = (int64_t)(h & (uint64_t)(cap - 1));
+        int found = 0;
+        while (seen_used[slot]) {
+            if (nova_rt_eq(seen_slots[slot], v)) { found = 1; break; }
+            slot = (slot + 1) & (cap - 1);
+        }
+        if (!found) {
+            seen_slots[slot] = v;
+            seen_used[slot] = 1;
+            nova_rt_list_append(out, v);
+        }
+    }
+    free(seen_slots);
+    free(seen_used);
     return out;
 }
 
@@ -4175,11 +4218,12 @@ int64_t nova_rt_list_frequency(int64_t handle) {
     int64_t dict = nova_rt_dict_create();
     for (int64_t i = 0; i < l->size; i++) {
         int64_t key = nova_rt_any_to_str(l->data[i]);
-        NovaDict* dd = (NovaDict*)(uintptr_t)dict;
-        int64_t cur = 0;
-        for (int64_t j = 0; j < dd->size; j++) {
-            if (nova_rt_eq(dd->keys[j], key)) { cur = dd->vals[j]; break; }
-        }
+        /* R-24: was an O(n) rescan of dd->keys/dd->vals to recover the running count before
+           every dict_set (dict_set itself already resolves the same key in O(1) via its hash
+           index -- the rescan was pure duplicated work). nova_rt_dict_get_or (fixed above to
+           use that same hash index) gets the identical value: absent key -> 0, else the exact
+           d->vals[] entry the scan would have found. */
+        int64_t cur = nova_rt_dict_get_or(dict, key, 0);
         nova_rt_dict_set(dict, key, cur + 1);
     }
     return dict;
@@ -4288,6 +4332,22 @@ int64_t nova_rt_str_count_lines(int64_t s) {
     return count;
 }
 
+/* R-24: sort key + original index + item, decorated so qsort (below) can replace the old
+   O(n^2) insertion sort while staying STABLE -- qsort is NOT guaranteed stable by the C
+   standard, so ties are broken on `idx` to reproduce the insertion sort's exact tie order
+   (equal-key elements keep their original relative order, byte-for-byte identical result). */
+typedef struct { int64_t key; int64_t idx; int64_t item; } NovaSortByEntry;
+
+static int nova_cmp_sort_by_entry(const void* a, const void* b) {
+    const NovaSortByEntry* ea = (const NovaSortByEntry*)a;
+    const NovaSortByEntry* eb = (const NovaSortByEntry*)b;
+    if (ea->key < eb->key) return -1;   /* ascending by key, matching the old `kvals[j] > kv` shift */
+    if (ea->key > eb->key) return 1;
+    if (ea->idx < eb->idx) return -1;   /* stability tie-break */
+    if (ea->idx > eb->idx) return 1;
+    return 0;
+}
+
 int64_t nova_rt_list_sorted_by(int64_t handle, int64_t closure) {
     if (nova_mem_find_tag((void*)(uintptr_t)handle) != NOVA_MEM_LIST) return nova_rt_list_create();
     NovaList* l = (NovaList*)(uintptr_t)handle;
@@ -4300,21 +4360,18 @@ int64_t nova_rt_list_sorted_by(int64_t handle, int64_t closure) {
     int64_t* rec = (int64_t*)(uintptr_t)closure;
     typedef int64_t (*nova_fn1)(int64_t, int64_t);
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
-    int64_t* items = (int64_t*)malloc(sz * sizeof(int64_t));
-    int64_t* kvals = (int64_t*)malloc(sz * sizeof(int64_t));
-    if (!items || !kvals) { free(items); free(kvals); return nova_rt_list_create(); }
+    /* R-24: was O(n^2) insertion sort; qsort is O(n log n), same result (see stability note above). */
+    NovaSortByEntry* entries = (NovaSortByEntry*)malloc((size_t)sz * sizeof(NovaSortByEntry));
+    if (!entries) return nova_rt_list_create();
     for (int64_t i = 0; i < sz; i++) {
-        items[i] = l->data[i];
-        kvals[i] = fn(closure, l->data[i]);
+        entries[i].item = l->data[i];
+        entries[i].key = fn(closure, l->data[i]);
+        entries[i].idx = i;
     }
-    for (int64_t i = 1; i < sz; i++) {
-        int64_t kv = kvals[i]; int64_t iv = items[i]; int64_t j = i - 1;
-        while (j >= 0 && kvals[j] > kv) { kvals[j+1] = kvals[j]; items[j+1] = items[j]; j--; }
-        kvals[j+1] = kv; items[j+1] = iv;
-    }
+    qsort(entries, (size_t)sz, sizeof(NovaSortByEntry), nova_cmp_sort_by_entry);
     int64_t result = nova_rt_list_create();
-    for (int64_t i = 0; i < sz; i++) nova_rt_list_append(result, items[i]);
-    free(items); free(kvals);
+    for (int64_t i = 0; i < sz; i++) nova_rt_list_append(result, entries[i].item);
+    free(entries);
     return result;
 }
 
@@ -5017,22 +5074,38 @@ int64_t nova_rt_list_filled(int64_t val, int64_t count) {
     return out;
 }
 
+/* R-24 fwd decls: nova_dict_keyhash/keymatch are defined later (with dict_set, dict_has,
+   dict_get) but this needs their exact O(1) hash-index probe now, without moving those
+   definitions or duplicating their bodies (they stay the single source of truth). */
+static inline uint64_t nova_dict_keyhash(int64_t key, int key_is_str);
+static inline int nova_dict_keymatch(int64_t stored, int64_t probe, int probe_is_str);
+
 int64_t nova_rt_dict_get_or(int64_t handle, int64_t key, int64_t def) {
+    /* R-24: was an O(n) linear scan over d->keys via nova_rt_eq, ignoring the hash index
+       that dict_get/dict_has/dict_set already probe in O(1). Now walks the SAME hash
+       index with the SAME keyhash/keymatch helpers, but deliberately returns the RAW
+       stored value (NOT routed through nova_rt_unbox_elem, unlike nova_rt_dict_get) so a
+       boxed bool/float value round-trips exactly as the old linear scan returned it --
+       identical result, only faster. Zero change to iteration/insertion order: this only
+       reads keys/vals/idx, never mutates them. */
     if (nova_mem_find_tag((void*)(uintptr_t)handle) != NOVA_MEM_DICT) return def;
     NovaDict* d = (NovaDict*)(uintptr_t)handle;
-    for (int64_t i = 0; i < d->size; i++) {
-        if (nova_rt_eq(d->keys[i], key)) return d->vals[i];
+    int key_is_str = nova_is_readable_str((const void*)(uintptr_t)key);
+    uint64_t h = nova_dict_keyhash(key, key_is_str);
+    int64_t slot = (int64_t)(h & (uint64_t)(d->idx_cap - 1));
+    while (d->idx[slot] != DICT_IDX_EMPTY) {
+        int64_t ei = d->idx[slot];
+        if (d->hashes[ei] == h && nova_dict_keymatch(d->keys[ei], key, key_is_str))
+            return d->vals[ei];
+        slot = (slot + 1) & (d->idx_cap - 1);
     }
     return def;
 }
 
 int64_t nova_rt_dict_has_key(int64_t handle, int64_t key) {
-    if (nova_mem_find_tag((void*)(uintptr_t)handle) != NOVA_MEM_DICT) return 0;
-    NovaDict* d = (NovaDict*)(uintptr_t)handle;
-    for (int64_t i = 0; i < d->size; i++) {
-        if (nova_rt_eq(d->keys[i], key)) return 1;
-    }
-    return 0;
+    /* R-24: was an O(n) linear scan duplicating nova_rt_dict_has's own O(1) hash-index
+       probe. Delegate directly -- identical result (non-dict handle -> 0, else presence). */
+    return nova_rt_dict_has(handle, key);
 }
 
 int64_t nova_rt_split(int64_t s, int64_t delim) {
@@ -8234,17 +8307,30 @@ int64_t nova_rt_eq(int64_t a, int64_t b) {
         return 1;
     }
     if (ta == NOVA_MEM_DICT && tb == NOVA_MEM_DICT) {
+        /* R-24: was O(n*m) -- for each key in da, linear-scan ALL of db's keys via
+           nova_rt_eq. Now probes db's own hash index (nova_dict_keyhash/keymatch,
+           the SAME pair dict_get/dict_has/dict_set already use, defined above this
+           point in the file) -> O(n) amortized instead. Values are still compared
+           with nova_rt_eq on the RAW stored int64s exactly as before (nova_rt_eq
+           unboxes both sides itself), so this is bit-for-bit the same equality test,
+           just reached via db's index instead of a full rescan per key. */
         NovaDict* da = (NovaDict*)(uintptr_t)a;
         NovaDict* db = (NovaDict*)(uintptr_t)b;
         if (da->size != db->size) return 0;
         for (int64_t i = 0; i < da->size; i++) {
+            int64_t key = da->keys[i];
+            int key_is_str = nova_is_readable_str((const void*)(uintptr_t)key);
+            uint64_t h = nova_dict_keyhash(key, key_is_str);
+            int64_t slot = (int64_t)(h & (uint64_t)(db->idx_cap - 1));
             int found = 0;
-            for (int64_t j = 0; j < db->size; j++) {
-                if (nova_rt_eq(da->keys[i], db->keys[j])) {
-                    if (!nova_rt_eq(da->vals[i], db->vals[j])) return 0;
+            while (db->idx[slot] != DICT_IDX_EMPTY) {
+                int64_t ei = db->idx[slot];
+                if (db->hashes[ei] == h && nova_dict_keymatch(db->keys[ei], key, key_is_str)) {
+                    if (!nova_rt_eq(da->vals[i], db->vals[ei])) return 0;
                     found = 1;
                     break;
                 }
+                slot = (slot + 1) & (db->idx_cap - 1);
             }
             if (!found) return 0;
         }

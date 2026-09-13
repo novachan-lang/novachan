@@ -32,6 +32,66 @@ tracked*, NOT whether it is fixed — this table is the one that says fixed.
 | | C-18 cache key honours build flags |
 | | + stage-1b Docker gate gap (CI integrity) |
 
+### ⬤ BATCH 2 + 3a RESULTS (arcs 7-8)
+
+**Batch 2 — concurrency (all 5 DONE, arc 7 green incl. N>1 at CARRIERS=4/8):**
+R-09 ProcessInfo UAF · R-14 channel teardown (defers while waiters exist; destroys BOTH
+condvars — `not_full` was never destroyed, leaking one per channel; releases queued items)
+· R-15 recv_timeout green path (poll-yield; deliberately did NOT invent a timed-park
+primitive — two waiter lists for one task is a double-wake hazard) · R-16 wake-spin
+backoff · R-19 futures leak.
+
+**Batch 3a — type checker:**
+- **C-12 DONE** — `NOVA_EXPLAIN_ANY=1` reports the 6 most informative points where the
+  checker gives up and widens to `any`. Env-gated: unset ⇒ byte-identical behaviour.
+- **C-10 SKIPPED, deliberately** — narrowing `bool` vs int/float requires a "condition
+  context" signal the unifier DOES NOT HAVE; implementing it means threading new context
+  through `ti_unify`. Second hazard found: `assert()` is typed `fn(bool, string)`, so any
+  legacy `assert(some_int, msg)` would flip from accepted to a hard error — an
+  unenumerable caller class. Reported rather than guessed. **Still OPEN.**
+- **C-06(a) DONE** — imported-module parse errors were collected and NEVER READ; a syntax
+  error in a dependency silently dropped its functions, surfacing as an unrelated E1002 or
+  link error far from the cause. Now fatal, naming the module.
+- **C-06(b) DONE — after removing the phantom import it exposed.** An unresolved TRANSITIVE
+  import was silently skipped (the top level correctly errored). Turning the check on
+  revealed a REAL defect in the shipped tree: `prism/ui/prism_ui_header.nova`, its
+  `nova-compiler/lib/` copy, and BOTH KATs each carried `import prism_link` — **no such
+  module exists anywhere**. The module defining `prism_link()` is `prism_interact`, which
+  all four files ALREADY import on the line directly above, and none referenced the
+  phantom. Dead line removed from all four; the check then landed. *The defect was found
+  only by trying to enable the check — which is the argument for the check.*
+- **C-06(c) NOT ATTEMPTED** — type-checking imported BODIES is a large change that would
+  reject code corpus-wide. Still OPEN.
+
+### ⬤ BATCH 3b + TOOLCHAIN (awaiting arc 9)
+
+- **C-07 DONE** — indexing returns the REAL element/value type (`list<T>`→T, `dict<K,V>`→V,
+  string→string) instead of `nt_any()` unconditionally. The walked types were already being
+  COMPUTED for checking and then thrown away. Safety argument (traced, not assumed):
+  `ti_unify_d` treats a concrete `any` as a silent no-op and an unresolved var simply binds,
+  so the ONLY new rejection surface is two already-concrete incompatible types meeting.
+  Newly caught: `names[0] + 1` on `list<string>` (was silently accepted via `any`),
+  and `xs[0].emial` typos on `list<Todo>` (now a real "no such field" error).
+- **C-08 DONE** — lambdas now infer as `nt_fn([params], body)` with a pushed scope and fresh
+  vars per param, instead of `nt_any()`. All HOF/callback code (map/filter/every Prism
+  callback across ~55k lines) becomes visible to the checker for the first time.
+  Verified `map(xs, fn(x) x + 1)` still checks by tracing the stdlib scheme. Non-ident
+  params (tuple-destructure edge cases) still fall back to `nt_any()`.
+- **C-19 DONE** — package manager integrity. `sha256()` exists as a builtin, so real content
+  hashing was possible: per-package `hash = "sha256:..."` in the lockfile, verified on EVERY
+  build; `pkg_version` now actually selects content (versioned registry layout); marker-file
+  hit no longer skips verification; the `raw/main` moving-branch fallback now fetches the
+  requested ref and PINS whatever ref resolved. Fails ONLY on a genuine mismatch — a missing
+  lockfile or missing hash proceeds exactly as before.
+- **C-25 DONE (float only — deliberately narrower than first specified).** The original
+  instruction was to emit pointer DWARF types for strings/structs. That would have been a
+  REGRESSION: `nova_lldb.py` registers its structural pretty-printer BY DWARF TYPE NAME
+  (`nova_value`) and decodes via the heap RC-header at runtime, so strings/lists/structs
+  already render correctly. Retyping them would rename them away from `nova_value` and
+  break the working summary. Only FLOAT slots lack a header — that is the actual mechanism
+  behind "a float shows as a bit pattern" — so only floats got `DW_ATE_float`.
+  `NOVA_DWARF_VARS`-off output stays byte-identical (CI gates exactly this).
+
 ### ⚠ NEW FINDINGS (not in the original 52 — found while fixing, 2026-09-13)
 
 **N-01. A user enum with a variant named `Ok` is SILENTLY MIS-DISPATCHED today.**

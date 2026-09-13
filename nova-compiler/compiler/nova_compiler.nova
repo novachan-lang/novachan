@@ -15694,6 +15694,7 @@ type TiState
     ti_type_method_rtype: dict     // LOCK-3: impl type -> {method -> return type annotation}
     ti_variant_ptypes: dict        // enum payload typing: variant name -> [ordered payload field type annotations] so match binders take the DECLARED type (not a fresh var)
     ti_fn_pnames: dict             // NAMED ARGS: fn -> declared [param names], so an out-of-order call is reordered BEFORE unification
+    ti_explain_any: bool           // C-12: NOVA_EXPLAIN_ANY=1 opt-in -- reports the most informative sites where the checker widened to `any`. OFF (default) = zero behavior/output change.
 
 // ── NType constructors ───────────────────────────────────────────────────────
 
@@ -15872,7 +15873,11 @@ fn ti_new_named(source_lines: list, filename: string) -> TiState
     // self-compiles the compiler with 0 errors. Opt OUT with NOVA_TI_STRICT=0 (the old fail-open path).
     let _ti_strict_env = env("NOVA_TI_STRICT")
     let _ti_strict = not (len(_ti_strict_env) > 0 and _ti_strict_env[0] == "0")
-    TiState(1, {}, [], [], [], [{}], {}, {}, nt_unit(), "", stdlib, 0, false, _ti_strict, source_lines, {}, {}, {}, filename, {}, {}, {}, {}, {}, {}, [], {}, 0, 0, {}, {}, {}, {}, [], {}, {}, {}, {}, false, [], {}, {}, {}, {}, {}, {}, {})
+    // C-12: NOVA_EXPLAIN_ANY=1 opt-in diagnostic -- see ti_explain_any_at. Mirrors the NOVA_TI_STRICT
+    // idiom directly above. Unset/any other value = false = zero behavior change (the historical path).
+    let _ti_explain_any_env = env("NOVA_EXPLAIN_ANY")
+    let _ti_explain_any = len(_ti_explain_any_env) > 0 and _ti_explain_any_env[0] == "1"
+    TiState(1, {}, [], [], [], [{}], {}, {}, nt_unit(), "", stdlib, 0, false, _ti_strict, source_lines, {}, {}, {}, filename, {}, {}, {}, {}, {}, {}, [], {}, 0, 0, {}, {}, {}, {}, [], {}, {}, {}, {}, false, [], {}, {}, {}, {}, {}, {}, {}, _ti_explain_any)
 
 fn ti_fresh(st: TiState) -> NType
     let vid = st.ti_next_id
@@ -16088,6 +16093,17 @@ fn ti_warn_full(st: TiState, code: string, msg: string, line: int, help: string)
     if help != ""
         out = out + "  = help: " + help + "\n"
     push(st.ti_warnings, out)
+
+// C-12: opt-in diagnostic for NOVA_EXPLAIN_ANY=1. Reports a site where the type checker gave up
+// and widened to `any` -- i.e. where soundness checking STOPPED. Only instrumented at the handful
+// of most informative sites (heterogeneous return join, ambiguous bare method call, `?` on a
+// non-Result operand, tuple destructuring, indexing, lambda bodies), not all ~430 nt_any() sites.
+// Routed through ti_warn_full/ti_warnings, the existing non-fatal-diagnostic channel: it prints
+// alongside the build and NEVER affects the exit code. When st.ti_explain_any is false (the
+// default -- env var unset), this is a complete no-op: no push, no output, no behavior change.
+fn ti_explain_any_at(st: TiState, line: int, reason: string)
+    if st.ti_explain_any
+        ti_warn_full(st, "ANY000", "type checker widened to `any` here -- " + reason, line, "diagnostic only (NOVA_EXPLAIN_ANY=1); does not affect compilation")
 
 fn ti_error(st: TiState, msg: string, line: int)
     let code = "E1000"
@@ -18697,6 +18713,9 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                     while _mc_ai2 < len(children)
                         ti_infer_expr(st, children[_mc_ai2])
                         _mc_ai2 = _mc_ai2 + 1
+                    // C-12: bare method name '<value>' matches methods on more than one type -- the
+                    // checker cannot pick a receiver type, so the call's result type is `any`.
+                    ti_explain_any_at(st, eline, "method call '." + value + "(...)' is ambiguous -- more than one type defines a method named '" + value + "', so its result type is `any`")
                     return nt_any()
                 let ufcs_arg_types = []
                 let uai = 0
@@ -18786,6 +18805,13 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                 let idx_subj = ti_infer_expr(st, children[0])
                 let idx_key = ti_infer_expr(st, children[1])
                 let idx_w = ti_walk(st, idx_subj)
+                // C-07: `x[i]` used to be `any` unconditionally -- the walked container type
+                // (iwk/iwp below) was computed only to VALIDATE the key and then thrown away.
+                // Track whether we can confidently name the element/value type; if the container
+                // kind isn't one we handle here (still an unresolved var, `any` itself, a tuple,
+                // a struct, ...) this stays `any` EXACTLY as before -- never invent a type.
+                let _idx_result = nt_any()
+                let _idx_concrete = false
                 match idx_w
                     NType(iwk, iwn, iwp, iwi) =>
                         if iwk == "int" or iwk == "float" or iwk == "bool" or iwk == "range"
@@ -18797,6 +18823,17 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                                 NType(kwk, kwn, kwp, kwi) =>
                                     if kwk == "string" or kwk == "list" or kwk == "dict" or kwk == "struct" or kwk == "range"
                                         ti_error(st, "type " + ti_type_str(idx_w) + " requires an integer index, but found " + ti_type_str(kw), eline)
+                            // C-07: a string indexes to a string (mirrors str_char_at's own
+                            // declared stdlib scheme, reg["str_char_at"] ~16926, which returns
+                            // nt_string()); a list indexes to its element-type parameter, which
+                            // nt_list(elem) always carries as params[0]. If a list type somehow
+                            // reaches here with no element param, fall back to `any` (below).
+                            if iwk == "string"
+                                _idx_result = nt_string()
+                                _idx_concrete = true
+                            else if iwk == "list" and len(iwp) > 0
+                                _idx_result = iwp[0]
+                                _idx_concrete = true
                         else if iwk == "dict" and len(iwp) > 0
                             // dict key type comes from the type parameter.
                             // Only flag when both sides are concrete and
@@ -18819,7 +18856,17 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                                 let k_num = k_kind == "int" or k_kind == "float" or k_kind == "bool"
                                 if not (dk_num and k_num)
                                     ti_error(st, "dict has key type " + ti_type_str(dkw) + ", but index is of type " + ti_type_str(kw), eline)
-                return nt_any()
+                            // C-07: propagate the dict's value-type parameter (nt_dict(k, v)
+                            // always carries it as params[1]) through indexing.
+                            if len(iwp) > 1
+                                _idx_result = iwp[1]
+                                _idx_concrete = true
+                if not _idx_concrete
+                    // C-12: indexing fell back to `any` -- the container kind above couldn't be
+                    // classified into a concrete element/value type (still an unresolved var,
+                    // `any` itself, or a kind this checker doesn't index, e.g. a tuple/struct).
+                    ti_explain_any_at(st, eline, "the result of `[]` indexing is `any` -- element type is not tracked for this container kind")
+                return _idx_result
             if tag == "member"
                 if len(children) > 0
                     let obj_t = ti_infer_expr(st, children[0])
@@ -18850,6 +18897,44 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                     let _tl = _expr_contains_try_unwrap(children[0])
                     if _tl > 0
                         ti_error(st, "the `?` operator inside a lambda silently swallows errors instead of propagating them to the enclosing function. Use an explicit loop with `?`, or `prism_ui_collect`, or map + any_match(is_err) + map(unwrap) instead", _tl)
+                // C-08: infer the lambda as a real function type instead of leaving it `any`.
+                // Mirrors the named-fn parameter-binding idiom used for a top-level `fn` body
+                // (ti_push_scope / ti_define(name, ti_mono(fresh_var)) per param / infer the
+                // body / ti_pop_scope, ~19244-19263) -- but a lambda body is always exactly ONE
+                // expression (a multi-statement `param => <indented block>` callback is a
+                // "lambda_blk" node, already LIFTED into a real named fn before inference ever
+                // runs, see the pass run "BEFORE every other pass" ~4479), so there is no
+                // ret_var/return-collection machinery to replicate.
+                //
+                // CONSERVATIVE: only when the body exists AND every declared parameter is a
+                // plain identifier (the overwhelmingly common shape -- `fn(x) ...`, `x => ...`)
+                // do we build the real fn type. Anything else (no body, or a param that is not
+                // a bare ident -- e.g. a nested destructuring pattern from `(a, b) => ...`)
+                // falls back to `any` EXACTLY as before: a WRONG fn type would unify against
+                // call sites and reject valid code, which is strictly worse than staying `any`.
+                let _lam_ok = len(children) > 0
+                let _lam_param_names = []
+                if _lam_ok
+                    for _lam_p in fields
+                        match _lam_p
+                            Expr(_lpt, _lpv, _lpn, _lpc, _lpf, _lpl) =>
+                                if _lpt == "ident"
+                                    push(_lam_param_names, _lpv)
+                                else
+                                    _lam_ok = false
+                if _lam_ok
+                    ti_push_scope(st)
+                    let _lam_param_types = []
+                    for _lam_pn in _lam_param_names
+                        let _lam_pt = ti_fresh(st)
+                        push(_lam_param_types, _lam_pt)
+                        ti_define(st, _lam_pn, ti_mono(_lam_pt))
+                    let _lam_body_t = ti_infer_expr(st, children[0])
+                    ti_pop_scope(st)
+                    return nt_fn(_lam_param_types, _lam_body_t)
+                // C-12: a lambda's body is not type-checked here (only scanned for the `?` footgun
+                // above) -- the lambda expression's own type is always `any`.
+                ti_explain_any_at(st, eline, "lambda expression's body is not type-checked; the lambda's own type is `any`")
                 return nt_any()
             if tag == "match"
                 let m_subj = nt_any()
@@ -18916,6 +19001,8 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                         NType(ik, inm, ipar, iid) =>
                             if ik == "sum" and len(ipar) >= 1
                                 return ipar[0]
+                // C-12: `?` applied to an operand that isn't a known Result/Sum type.
+                ti_explain_any_at(st, eline, "`?` was applied to an operand whose type is not a known Result, so its unwrapped type is `any`")
                 return nt_any()
             if tag == "catch"
                 let catch_t = nt_any()
@@ -19248,6 +19335,8 @@ fn ti_infer_stmt_inner(st: TiState, stmt: Stmt) -> NType
                     let _het = ti_ret_join_bind(st, ret_var, my_ret_seen, sline)
                     if _het
                         st.ti_fn_hetero[fn_name] = 1
+                        // C-12: heterogeneous return join widened to `any`.
+                        ti_explain_any_at(st, sline, "function '" + fn_name + "' returns genuinely different concrete types on different paths, so its inferred return type widened to `any`")
                 let _mu_tail_set = {}
                 if len(body) > 0
                     match body[len(body) - 1]
@@ -19484,6 +19573,9 @@ fn ti_infer_stmt_inner(st: TiState, stmt: Stmt) -> NType
                         match lhs_expr
                             Expr(let2, lev2, len2, lec2, lef2, leln2) =>
                                 if let2 == "tuple"
+                                    // C-12: tuple destructuring binds every element to `any` (no
+                                    // per-element type is tracked here).
+                                    ti_explain_any_at(st, sline, "tuple destructuring assignment binds every element to `any`")
                                     for telem in lec2
                                         match telem
                                             Expr(tet, tev, ten, tec, tef, teln) =>
@@ -20304,9 +20396,20 @@ fn ti_infer_program_named(stmts: list, source_lines: list, filename: string) -> 
                     if mod_path != ""
                         let mod_source = read_file(mod_path)
                         if len(mod_source) > 0
-                            let mod_tokens = tokenize(mod_source)
+                            // C-06(a): tokenize_file (not tokenize) so a parse error in the imported
+                            // module reports its REAL file + a correct source snippet instead of
+                            // "<source>". Filename only affects diagnostic text, never tokenization.
+                            let mod_tokens = tokenize_file(mod_source, mod_path)
                             let mod_pe = []
                             let mod_stmts = parse_program(mod_tokens, mod_pe)
+                            // C-06(a): mod_pe was collected here and NEVER READ -- a syntax error in
+                            // an imported module made its exported functions silently vanish from the
+                            // compile (you'd get an unrelated E1002/link error far from the true
+                            // cause). Surface it now as a real, fatal error naming the importing
+                            // module, with the original (fully-formatted) parser message preserved.
+                            if len(mod_pe) > 0
+                                for _mod_perr in mod_pe
+                                    push(st.ti_errors, "error[E0001]: module '" + mod_alias + "' (imported at line " + str(sline) + ") failed to parse:\n" + _mod_perr)
                             let mod_fn_types = {}
                             for ms in mod_stmts
                                 match ms
@@ -24156,7 +24259,7 @@ type IrEmitter
     ire_s5_sdefs: dict          // #15 S5 ABI: reference to ir_sdefs for field kind lookups during emission.
     ire_s5_struct_ptr: dict     // #15 S5 ABI: per-function: dest_reg -> ptr_name for stackable make_struct dests (so call-site scalarization can GEP from it).
     ire_dwarf_vars: int         // #33: when 1 (NOVA_DWARF_VARS / `nova debug`), emit DWARF DILocalVariable + llvm.dbg.declare so lldb can inspect NOVA locals. Default 0 -> byte-identical line-tables-only DWARF.
-    ire_dbg_vars: list          // #33: collected [varid, name, sp_id, line] DILocalVariable entries, emitted in the metadata section. EMPTY unless ire_dwarf_vars.
+    ire_dbg_vars: list          // #33: collected [varid, name, sp_id, line, type_ref] DILocalVariable entries, emitted in the metadata section. EMPTY unless ire_dwarf_vars. type_ref (C-25) is "!106" (nova_value/i64, default) or "!108" (double, for a slot proven float by the SAME ire_reg_types tracking ire_mark_float feeds).
     ire_cur_fn_line: int        // #33: source line of the function currently being emitted (for DILocalVariable line attrs).
     ire_frt_snapshot: dict      // function return kinds, for the always-float slot pre-pass
     ire_keep_external: dict     // names that MUST keep external linkage (@export/@cdecl/entry). Everything else is emitted `internal`, which is what lets LLVM inline a small float fn.
@@ -24190,12 +24293,32 @@ fn ire_mark_float(e: IrEmitter, d: string)
 // lldb can inspect the NOVA local by name. No-op unless NOVA_DWARF_VARS is on and the
 // current function carries debug info. The variable is typed `nova_value` (a 64-bit value);
 // the nova_lldb.py summary renders it structurally via the runtime formatter.
+//
+// C-25: EXCEPT for a slot proven to hold a raw IEEE-754 double -- nova_lldb.py's structural
+// summary decodes a NOVA heap RC-header tag byte-by-byte, and a raw double has no such header
+// (its bits are the float itself), so that summary can only ever print the bit pattern
+// reinterpreted as a meaningless integer for those slots. Every other kind (list, dict,
+// string, struct, plain int, unknown) keeps the nova_value typedef exactly as before --
+// nova_lldb.py already renders those correctly via the RC-header tag at RUNTIME, and giving
+// them a distinct static DWARF type would rename them away from "nova_value" (lldb's summary
+// providers match by type name) and silently regress that already-working structural display.
+// So "confidently determined" here means confidently float; anything else is left alone.
+//
+// Caller contract: by the time this is called, e.ire_reg_types["slot.<vname>"] must already
+// reflect this specific slot's tracked type for THIS function -- true for both call sites
+// (params: called after the ptype match sets it; locals: called after
+// ire_float_slot_prepass populates it), which is the SAME reg-type tracking ire_mark_float
+// feeds elsewhere. If it's not set (or not "float"), the slot keeps the i64 default.
 fn ire_emit_dbg_local(e: IrEmitter, vname: string)
     if e.ire_dwarf_vars != 1 or e.ire_fn_sp_id == 0
         return 0
     let vid = e.ire_dbg_counter
     e.ire_dbg_counter = e.ire_dbg_counter + 1
-    push(e.ire_dbg_vars, [vid, vname, e.ire_fn_sp_id, e.ire_cur_fn_line])
+    let type_ref = "!106"
+    if contains(e.ire_reg_types, "slot." + vname)
+        if e.ire_reg_types["slot." + vname] == "float"
+            type_ref = "!108"
+    push(e.ire_dbg_vars, [vid, vname, e.ire_fn_sp_id, e.ire_cur_fn_line, type_ref])
     ire_indent(e, "call void @llvm.dbg.declare(metadata ptr %slot." + vname + ", metadata !" + str(vid) + ", metadata !DIExpression()), !dbg !" + str(e.ire_dbg_loc))
     0
 
@@ -26452,11 +26575,9 @@ fn ire_emit_function(e: IrEmitter, func: IrFunction)
                                             e.ire_tc = e.ire_tc + 1
                                             ire_indent(e, _s5r_pti + " = ptrtoint ptr " + _s5r_alloca + " to i64")
                                             ire_indent(e, "store i64 " + _s5r_pti + ", ptr %slot." + pname + ", align 8")
-                                            ire_emit_dbg_local(e, pname)
                                         else
                                             ire_indent(e, "%slot." + pname + " = alloca i64, align 8")
                                             ire_indent(e, "store i64 %p" + str(pi2) + ", ptr %slot." + pname + ", align 8")
-                                            ire_emit_dbg_local(e, pname)
                                         match ptype
                                             IrType(pk, _, _, _) =>
                                                 if pk == "list" or pk == "intlist"
@@ -26473,6 +26594,13 @@ fn ire_emit_function(e: IrEmitter, func: IrFunction)
                                                     // invisible call-site classes that broke the first attempt.
                                                     if not contains(e.ire_addr_taken, name)
                                                         e.ire_reg_types["slot." + pname] = "float"
+                                        // C-25: emit AFTER the ptype match above so ire_emit_dbg_local sees this
+                                        // param's tracked type already recorded in e.ire_reg_types (moved from the
+                                        // two branches above -- both called it identically, so this is also a
+                                        // straight de-duplication). No text-order change: the match block above
+                                        // emits no IR lines, so the dbg.declare call lands in the exact same
+                                        // position in the output either way.
+                                        ire_emit_dbg_local(e, pname)
                                 pi2 = pi2 + 1
                             // 3.1: mark always-float LOCAL slots before any load is emitted.
                             let _fsl = ire_float_slot_prepass(func, e.ire_frt_snapshot)
@@ -29826,8 +29954,14 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
             // "long long" and the custom name is lost.
             ire_line(e, "!106 = !DIDerivedType(tag: DW_TAG_typedef, name: " + dq + "nova_value" + dq + ", baseType: !107)")
             ire_line(e, "!107 = !DIBasicType(name: " + dq + "i64" + dq + ", size: 64, encoding: DW_ATE_signed)")
+            // C-25: a real `double` type for slots proven (via ire_emit_dbg_local, same tracking
+            // ire_mark_float feeds) to hold raw IEEE-754 bits. lldb renders these natively and
+            // correctly; the nova_value structural summary cannot interpret raw double bits at
+            // all (no RC-header tag to read), which is exactly the "meaningless bit pattern" C-25
+            // reported. Every other kind keeps !106 -- see ire_emit_dbg_local for why.
+            ire_line(e, "!108 = !DIBasicType(name: " + dq + "double" + dq + ", size: 64, encoding: DW_ATE_float)")
             for dv in e.ire_dbg_vars
-                ire_line(e, "!" + str(dv[0]) + " = !DILocalVariable(name: " + dq + dv[1] + dq + ", scope: !" + str(dv[2]) + ", file: !101, line: " + str(dv[3]) + ", type: !106)")
+                ire_line(e, "!" + str(dv[0]) + " = !DILocalVariable(name: " + dq + dv[1] + dq + ", scope: !" + str(dv[2]) + ", file: !101, line: " + str(dv[3]) + ", type: " + dv[4] + ")")
         ire_line(e, "")
 
     // Emit TBAA and loop metadata
@@ -29925,9 +30059,18 @@ fn resolve_module_file(name: string, base_dir: string) -> string
     return ""
 
 fn compile_module_ir(b: IrBuilder, mod_source: string, mod_name: string, visited: dict, mod_base_dir: string) -> list
-    let tokens = tokenize(mod_source)
+    let tokens = tokenize_file(mod_source, mod_name)
     let _mpe = []
     let stmts = parse_program(tokens, _mpe)
+    // C-06(a): _mpe was collected here and NEVER READ -- a syntax error in an imported module's
+    // OWN source silently dropped its functions from codegen, surfacing later as an unrelated
+    // link error. Mirror the top-level parse-error idiom (resolve_and_compile_imports / the
+    // top-level nova_compile_file path): print every message, then a fatal exit(1).
+    if len(_mpe) > 0
+        for _mod_perr in _mpe
+            print("module '" + mod_name + "': " + _mod_perr)
+        print("compilation failed: " + str(len(_mpe)) + " error(s) in module '" + mod_name + "'")
+        exit(1)
     let transitive_fns = []
     for s in stmts
         match s
@@ -29947,8 +30090,24 @@ fn compile_module_ir(b: IrBuilder, mod_source: string, mod_name: string, visited
                             for sf in sub_fns
                                 push(transitive_fns, sf)
                         else
-                            if not contains(visited, sub_mod)
-                                visited[sub_mod] = sub_alias
+                            // C-06(b): an unresolved TRANSITIVE import is now a HARD ERROR, matching
+                            // what the top level already does. It used to be skipped in SILENCE, so a
+                            // typo'd dependency simply vanished from the compile and surfaced later as
+                            // an unrelated E1002 or a link error far from the real cause.
+                            //
+                            // Landing this required first removing a phantom import that this very
+                            // silence had been hiding: prism_ui_header.nova (plus its lib copy and both
+                            // KATs) carried a dead `import prism_link` -- no such module exists anywhere
+                            // in the tree. The module that actually defines prism_link() is
+                            // prism_interact, which all four files ALREADY import on the line above, and
+                            // none of them referenced the phantom. The dead line was removed, so nothing
+                            // in the shipped tree depends on this branch staying quiet.
+                            //
+                            // That import is exactly the class of defect this check exists to catch, and
+                            // it was found ONLY by trying to turn the check on -- which is the argument
+                            // for having it.
+                            print("error: cannot resolve module '" + sub_mod + "' imported by '" + mod_name + "'")
+                            exit(1)
     // Every identifier referenced from inside this module's own FUNCTION bodies. A top-level
     // `let`/`const` is baked (below) only if it appears here -- see the gate note in the "assign"
     // branch for why baking an unreferenced name corrupts importers' lambda captures.
@@ -32154,13 +32313,103 @@ fn nova_pkg_deps_of(pkg_name: string) -> dict
         return {}
     nova_parse_toml_deps(index_content)
 
-fn nova_pkg_download(pkg_name: string, pkg_version: string) -> int
+// C-19: one section of nova.lock as a flat dict, e.g. {"version": "...", "hash": "sha256:..."}.
+// Returns {} when the file or the section is absent -- callers MUST treat that as "nothing
+// pinned yet", never as an error. This is why a legacy lockfile (version-only, from before this
+// fix) still parses fine: `hash` is simply missing from the section, exactly like a fresh one.
+fn nova_lock_read_section(path: string, section: string) -> dict
+    let out = {}
+    if path_exists(path) == 0
+        return out
+    let content = read_file(path)
+    let lines = split(content, "\n")
+    let cur = ""
+    let idx = 0
+    while idx < len(lines)
+        let trimmed = trim(lines[idx])
+        if len(trimmed) > 0 and slice(trimmed, 0, 1) == "["
+            let close = find(trimmed, "]")
+            if close > 0
+                cur = slice(trimmed, 1, close)
+            else
+                cur = ""
+        else if cur == section and len(trimmed) > 0 and slice(trimmed, 0, 1) != "#"
+            let eq = find(trimmed, "=")
+            if eq >= 0
+                let key = trim(slice(trimmed, 0, eq))
+                let val = trim(slice(trimmed, eq + 1, len(trimmed)))
+                if len(val) >= 1 and slice(val, 0, 1) == "\""
+                    let vrest = slice(val, 1, len(val))
+                    let vclose = find(vrest, "\"")
+                    if vclose >= 0
+                        val = slice(vrest, 0, vclose)
+                    else
+                        val = vrest
+                out[key] = val
+        idx = idx + 1
+    out
+
+// C-19: the content hash nova.lock recorded for `pkg_name`, or "" when none is recorded (no
+// lockfile yet, package not in it, or an older lockfile written before hashes existed). "" means
+// "nothing to verify against" -- NEVER treat it as a mismatch.
+fn nova_pkg_lock_hash(pkg_name: string) -> string
+    let sec = nova_lock_read_section("nova.lock", pkg_name)
+    if contains(sec, "hash")
+        return sec["hash"]
+    ""
+
+// PkgFetchResult: nova_pkg_download used to return a bare int (ok/fail), which lost two things
+// nova_pkg_install needs for C-19: the REF actually fetched (may differ from the request -- see
+// below) and a content hash to pin. `ok` is 1/0 exactly like the old int return.
+type PkgFetchResult
+    ok: int
+    ref: string
+    hash: string
+
+// Downloads (and, via the caller, compiles+executes) third-party source -- security-critical.
+// C-19 fixes three defects here, all in code that previously trusted its input completely:
+//   (a) `pkg_version` now actually SELECTS content: a versioned registry path
+//       (<pkg>/<version>/index.toml, then <pkg>/<version>/<pkg>.nova) is tried before the
+//       unversioned ones, and the direct-repo fallback fetches that exact git ref. An older
+//       registry with no versioned layout simply returns "" from those fetches and every
+//       existing project falls through to the SAME behavior as before -- no regression.
+//   (b) a marker-file hit is RE-VERIFIED against nova.lock's recorded hash instead of trusted
+//       blindly, so a corrupted/partial/tampered on-disk copy is caught on every build, not
+//       just skipped forever after the first successful download.
+//   (c) the direct-repo fallback no longer silently always hits the moving "main" branch head;
+//       when no version is requested it still defaults to "main" (there is no version-discovery
+//       API to consult here) but the ACTUAL ref used is returned so nova_pkg_install can pin it
+//       in nova.lock, and any later drift on that branch is caught by (b) on the next build.
+// Returns PkgFetchResult{ok, ref, hash}: `hash` is "sha256:<hex>" of the installed content, or
+// "" when it could not be computed -- never a reason to fail (see nova_pkg_install: a missing
+// hash is simply omitted from the lockfile, not an error).
+fn nova_pkg_download(pkg_name: string, pkg_version: string) -> PkgFetchResult
     let pkg_dir = path_join("nova_packages", pkg_name)
     let marker = path_join(pkg_dir, pkg_name + ".nova")
     if path_exists(marker) == 1
-        return 1
+        // C-19(b): re-verify every time, not just on first install.
+        let existing = read_file(marker)
+        let actual_hash = "sha256:" + sha256(existing)
+        let recorded = nova_pkg_lock_hash(pkg_name)
+        if len(recorded) > 0 and recorded != actual_hash
+            print("  error: " + pkg_name + " on disk does not match nova.lock")
+            print("    recorded: " + recorded)
+            print("    actual:   " + actual_hash)
+            print("  This means a corrupted download, a tampered package, or a local edit nova.lock doesn't know about.")
+            print("  Fix: delete nova_packages/" + pkg_name + " and reinstall, or update nova.lock if this change is expected.")
+            return PkgFetchResult(0, pkg_version, actual_hash)
+        return PkgFetchResult(1, pkg_version, actual_hash)
     mkdir_p(path_join("nova_packages", pkg_name))
-    let index_content = nova_registry_fetch(pkg_name + "/index.toml")
+    let has_version = 0
+    if len(pkg_version) > 0 and pkg_version != "*"
+        has_version = 1
+    // C-19(a): try the versioned registry layout first; "" (not found) falls through to the
+    // original unversioned lookup untouched.
+    let index_content = ""
+    if has_version == 1
+        index_content = nova_registry_fetch(pkg_name + "/" + pkg_version + "/index.toml")
+    if len(index_content) == 0
+        index_content = nova_registry_fetch(pkg_name + "/index.toml")
     if len(index_content) > 0 and nova_pkg_is_valid_source(index_content) == 0
         let src_url = nova_toml_scalar(index_content, "source")
         if len(src_url) > 0
@@ -32168,25 +32417,36 @@ fn nova_pkg_download(pkg_name: string, pkg_version: string) -> int
             if nova_pkg_is_valid_source(content) == 1
                 write_file(marker, content)
                 print("  Downloaded " + pkg_name)
-                return 1
+                return PkgFetchResult(1, pkg_version, "sha256:" + sha256(content))
             else
                 print("  warning: " + pkg_name + " source '" + src_url + "' returned invalid content")
         // No `source` key: fall back to the convention that a registry vendors the package
-        // source beside its index as <pkg>/<pkg>.nova.
+        // source beside its index as <pkg>/<pkg>.nova (or <pkg>/<version>/<pkg>.nova).
+        if has_version == 1
+            let versioned_vendored = nova_registry_fetch(pkg_name + "/" + pkg_version + "/" + pkg_name + ".nova")
+            if nova_pkg_is_valid_source(versioned_vendored) == 1
+                write_file(marker, versioned_vendored)
+                print("  Downloaded " + pkg_name)
+                return PkgFetchResult(1, pkg_version, "sha256:" + sha256(versioned_vendored))
         let vendored = nova_registry_fetch(pkg_name + "/" + pkg_name + ".nova")
         if nova_pkg_is_valid_source(vendored) == 1
             write_file(marker, vendored)
             print("  Downloaded " + pkg_name)
-            return 1
-    let gh_url = "https://bitbucket.org/manemangesh/pkg-" + pkg_name + "/raw/main/" + pkg_name + ".nova"
+            return PkgFetchResult(1, pkg_version, "sha256:" + sha256(vendored))
+    // C-19(c): fetch the REQUESTED ref (tag or commit) -- never a hardcoded branch head. No
+    // version given still defaults to "main", but the actual ref used is returned for pinning.
+    let ref_name = pkg_version
+    if has_version == 0
+        ref_name = "main"
+    let gh_url = "https://bitbucket.org/manemangesh/pkg-" + pkg_name + "/raw/" + ref_name + "/" + pkg_name + ".nova"
     let content = http_get(gh_url)
     if nova_pkg_is_valid_source(content) == 1
         write_file(marker, content)
-        print("  Downloaded " + pkg_name + " (direct repo)")
-        return 1
+        print("  Downloaded " + pkg_name + " (direct repo @ " + ref_name + ")")
+        return PkgFetchResult(1, ref_name, "sha256:" + sha256(content))
     print("  error: could not download " + pkg_name + " — not found in registry " + nova_registry_url())
     print("  Set NOVA_REGISTRY to a reachable registry, or place " + pkg_name + ".nova in nova_packages/" + pkg_name + "/ manually")
-    return 0
+    return PkgFetchResult(0, pkg_version, "")
 
 // Transitive closure of `direct` over each package's declared dependencies.
 // Worklist, not recursion: a package already in `seen` is never revisited, so a dependency
@@ -32210,19 +32470,70 @@ fn nova_pkg_resolve_all(direct: dict) -> dict
                 push(queue, dep)
     seen
 
+// C-19: every package's `version` field across all sections of nova.lock, as a flat dict.
+// Replaces the builtin lockfile_read (which returns the same shape) now that nova.lock also
+// carries a `hash` line the builtin reader doesn't know about -- nova_lock_read_section reads
+// that half. Same tolerant behavior as before: {} when the file is absent or empty.
+fn nova_lock_read_versions(path: string) -> dict
+    let out = {}
+    if path_exists(path) == 0
+        return out
+    let content = read_file(path)
+    let lines = split(content, "\n")
+    let cur = ""
+    let idx = 0
+    while idx < len(lines)
+        let trimmed = trim(lines[idx])
+        if len(trimmed) > 0 and slice(trimmed, 0, 1) == "["
+            let close = find(trimmed, "]")
+            if close > 0
+                cur = slice(trimmed, 1, close)
+            else
+                cur = ""
+        else if len(cur) > 0 and starts_with(trimmed, "version")
+            let eq = find(trimmed, "=")
+            if eq >= 0
+                let val = trim(slice(trimmed, eq + 1, len(trimmed)))
+                if len(val) >= 1 and slice(val, 0, 1) == "\""
+                    let vrest = slice(val, 1, len(val))
+                    let vclose = find(vrest, "\"")
+                    if vclose >= 0
+                        val = slice(vrest, 0, vclose)
+                    else
+                        val = vrest
+                out[cur] = val
+        idx = idx + 1
+    out
+
+// C-19: writes nova.lock with BOTH the resolved ref/version and a content hash per package
+// (when known), replacing the builtin lockfile_write (which only ever understood `version`).
+// `hashes` may have fewer keys than `versions` -- a package with no computable hash simply gets
+// no `hash` line, matching what nova_lock_read_section tolerates on the way back in.
+fn nova_lock_write(path: string, versions: dict, hashes: dict) -> int
+    let out = "# nova.lock — auto-generated, do not edit\n# Generated by NOVA package manager\n\n"
+    for pkg in keys(versions)
+        out = out + "[" + pkg + "]\n"
+        out = out + "version = " + chr(34) + versions[pkg] + chr(34) + "\n"
+        if contains(hashes, pkg)
+            out = out + "hash = " + chr(34) + hashes[pkg] + chr(34) + "\n"
+        out = out + "\n"
+    write_file(path, out)
+    1
+
 fn nova_pkg_install()
     let toml = read_file("nova.toml")
     if len(toml) == 0
         print("error: no nova.toml found. Run nova init first")
         exit(1)
-    // Reproducible installs (#26): if nova.lock exists, honor its EXACT pinned versions (like
-    // `npm ci` / `cargo --locked`) so every machine + CI resolves identically. Otherwise resolve
-    // from nova.toml and WRITE nova.lock, pinning the resolution for next time.
-    let locked = lockfile_read("nova.lock")
+    // Reproducible installs (#26 + C-19): if nova.lock exists, honor its EXACT pinned versions
+    // (like `npm ci` / `cargo --locked`) so every machine + CI resolves identically. Otherwise
+    // resolve from nova.toml and WRITE nova.lock, pinning the resolution AND a content hash for
+    // next time. Verification against that hash happens inside nova_pkg_download, every call --
+    // not just on first install (C-19b).
+    let locked = nova_lock_read_versions("nova.lock")
     let use_lock = 0
-    if locked != 0
-        if len(keys(locked)) > 0
-            use_lock = 1
+    if len(keys(locked)) > 0
+        use_lock = 1
     let deps = {}
     if use_lock == 1
         deps = locked
@@ -32244,16 +32555,19 @@ fn nova_pkg_install()
         print("Installing " + str(len(dep_keys)) + " package(s)...")
     let installed = 0
     let resolved = {}
+    let resolved_hashes = {}
     for pkg_name in dep_keys
         let version = deps[pkg_name]
-        let ok = nova_pkg_download(pkg_name, version)
-        if ok == 1
+        let fetch = nova_pkg_download(pkg_name, version)
+        if fetch.ok == 1
             installed = installed + 1
-            resolved[pkg_name] = version
+            resolved[pkg_name] = fetch.ref
+            if len(fetch.hash) > 0
+                resolved_hashes[pkg_name] = fetch.hash
     print("Installed " + str(installed) + "/" + str(len(dep_keys)) + " packages")
     // Pin the resolution so the next install is byte-reproducible (only when we resolved from toml).
     if use_lock == 0 and installed > 0
-        if lockfile_write("nova.lock", resolved) == 1
+        if nova_lock_write("nova.lock", resolved, resolved_hashes) == 1
             print("Wrote nova.lock (" + str(len(keys(resolved))) + " packages pinned)")
 
 fn nova_pkg_get(pkg_spec: string)
@@ -32275,7 +32589,10 @@ fn nova_pkg_get(pkg_spec: string)
     let new_toml = toml + dep_line
     write_file("nova.toml", new_toml)
     print("Added " + pkg_name + "@" + pkg_version + " to nova.toml")
-    nova_pkg_download(pkg_name, pkg_version)
+    // C-19: nova_pkg_download now returns PkgFetchResult, not a bare int -- bind (and ignore) it
+    // rather than leaving it as the function's dangling tail expression.
+    let _fetch = nova_pkg_download(pkg_name, pkg_version)
+    0
 
 // ── LSP Server ──────────────────────────────────────────────────────────────
 
