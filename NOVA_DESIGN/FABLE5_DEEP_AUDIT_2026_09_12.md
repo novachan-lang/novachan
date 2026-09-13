@@ -32,7 +32,28 @@ tracked*, NOT whether it is fixed — this table is the one that says fixed.
 | | C-18 cache key honours build flags |
 | | + stage-1b Docker gate gap (CI integrity) |
 
-**⬜ OPEN (28)** — nothing below has been touched
+### ⚠ NEW FINDINGS (not in the original 52 — found while fixing, 2026-09-13)
+
+**N-01. A user enum with a variant named `Ok` is SILENTLY MIS-DISPATCHED today.**
+The name-based Ok/Err/Some/None handling is smeared across ~6 sites with **mutually
+inconsistent** shadowing rules: inference (`~19733`) is shadow-sensitive and types the
+value as the USER enum, but expression lowering (`~13361-13372`) treats Ok/Err/Some/None
+as "ALWAYS built-in" for an unmarked pattern and emits the builtin sum-tag compare.
+So such a match is typed one way and lowered another — wrong arm, no diagnostic.
+Other sites: exhaustiveness `~19917` (shadow-sensitive), statement lowering `~14471`,
+`~14758`, `~13601`. **Deliberately NOT half-fixed**: patching inference alone de-syncs it
+from exhaustiveness and yields spurious "missing variant" errors. Needs ONE coordinated
+change across all six sites, with a KAT per site. OPEN.
+
+**N-02. `catch` cannot carry a non-string error payload — runtime, pre-existing.**
+Codegen fills the catch variable via `load_error_msg` → `nova_rt_take_error_msg()`
+(`nova_runtime.c:234`). It returns string payloads correctly, but `strlen`-wraps a STRUCT
+payload into a garbage fat string and would segfault on an INT payload. C-24 made the
+static typing honest (catch binds the real `E` of `Result<T,E>`), but the runtime path
+must deliver the raw payload before non-string `E` is actually usable. The typing is
+therefore correct-but-ahead-of-the-runtime. OPEN.
+
+**⬜ OPEN (28 original + 2 new)** — nothing below has been touched
 
 | Tier | Findings | Why still open |
 |---|---|---|

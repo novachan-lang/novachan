@@ -11896,9 +11896,17 @@ type IrBuilder
     // is created. Consumed only by the @main registration-call emission (mirrors ir_sredact's own
     // build-then-register-at-@main shape) -- empty dict for every program with no `@face` usage.
     ir_face_readsets: dict
+    // N-01: user-declared enum VARIANT name -> its enum name. The IR-side mirror of the
+    // inferrer's ti_variant_enum, populated at the same two places ir_sdefs registers enum
+    // variants (main-module + imported-module stmt loops). Consulted ONLY by
+    // ir_is_builtin_sum_ctor so match lowering applies the SAME shadowing rule inference
+    // already applies to Ok/Err/Some/None: a user variant of that name wins over the
+    // built-in Result/Option constructor. Empty for any program declaring no enums (the
+    // compiler itself included), so the non-shadowed path is unchanged.
+    ir_enum_variants: dict
 
 fn new_ir_builder() -> IrBuilder
-    IrBuilder([], 0, [], "entry", {}, [], {}, 0, [], {}, {}, {}, {}, "", "", [], 0, {}, {}, [], {}, {}, {}, {}, [], {}, {}, 0, {}, {}, {}, {}, {}, {}, [], {}, {}, "", "", {}, {}, {}, [], {}, {}, {}, {}, {}, {}, {}, {})
+    IrBuilder([], 0, [], "entry", {}, [], {}, 0, [], {}, {}, {}, {}, "", "", [], 0, {}, {}, [], {}, {}, {}, {}, [], {}, {}, 0, {}, {}, {}, {}, {}, {}, [], {}, {}, "", "", {}, {}, {}, [], {}, {}, {}, {}, {}, {}, {}, {}, {})
 
 // When `match r { Ok(s) => s.field }` runs and `r` was bound `let r: Result<Struct> = ...`, the Ok
 // payload IS that struct -- but the binding defaulted to `any`, so a FLOAT field read via str()/arith
@@ -13353,23 +13361,12 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                                     if m_pt == "pat_ctor"
                                         if m_arm_idx > 0
                                             ir_start_block(b, m_check_labels[m_arm_idx - 1])
-                                        let m_expected = type_name_hash(m_pv)
-                                        if m_pn == 1
-                                            m_expected = 1
-                                            if m_pv == "Ok" or m_pv == "Some"
-                                                m_expected = 0
-                                        else if m_pv == "Ok" or m_pv == "Err" or m_pv == "Some" or m_pv == "None"
-                                            // Ok/Err (Result) and Some/None (Option) are ALWAYS built-in sum
-                                            // constructors (no user type is named these). If inference did NOT
-                                            // mark this match as a sum (m_pn != 1 -- e.g. an `any`-typed value
-                                            // from a `-> any` fn, the common module/library case), fall back to
-                                            // the fixed sum tag (Ok/Some->0, Err/None->1) instead of the bogus
-                                            // type-name-hash that matches NEITHER arm. Fixes `match` on an
-                                            // any-typed Result OR Option inside a module fn (Option was missed;
-                                            // imported std/core/opt mis-dispatched + crashed).
-                                            m_expected = 0
-                                            if m_pv == "Err" or m_pv == "None"
-                                                m_expected = 1
+                                        // N-01: shared rule (see ir_ctor_expected_tag). pn==1 = inference-marked
+                                        // sum tag; an unmarked UNSHADOWED Ok/Err/Some/None (any-typed `-> any`
+                                        // subject, the common module/library case) still gets the fixed sum tag
+                                        // (Ok/Some->0, Err/None->1) instead of a bogus type-name-hash; a user
+                                        // enum variant shadowing one of the four names compares its hash.
+                                        let m_expected = ir_ctor_expected_tag(b, m_pv, m_pn)
                                         let m_exp_reg = ir_fresh_reg(b)
                                         ir_emit_inst(b, "const_int", m_exp_reg, ir_type_int(), [], str(m_expected), m_expected)
                                         let m_cmp = ir_fresh_reg(b)
@@ -13563,19 +13560,35 @@ fn ir_variant_field_name(b: IrBuilder, sname: string, idx: int) -> string
                     return _vfn_pn
     "__f" + str(idx)
 
-// 2.1: the runtime tag a ctor pattern must match. Mirrors the per-site logic exactly:
-// `pn == 1` means inference marked this a built-in sum match (compare the NovaResult TAG:
-// Ok/Some = 0, Err/None = 1); otherwise a user enum variant compares its type-name hash,
-// except that a bare Ok/Err/Some/None on an un-inferred (`any`) subject still uses the
-// fixed sum tag rather than a bogus hash.
-fn ir_ctor_expected_tag(pv: string, pn: int) -> int
+// N-01: THE one shadowing rule for constructor names, shared by every lowering site.
+// Answers: is `name` the BUILT-IN Result/Option sum constructor here, or a user variant?
+// Matches the inference predicate at ti_infer_pattern's pat_ctor arm exactly
+// (`... and not contains(st.ti_variant_enum, value)`): Ok/Err/Some/None are built-in
+// ONLY when no user-declared enum variant of the same name is in scope. Before this,
+// the lowering sites treated the four names as unconditionally built-in, so a user
+// enum variant named `Ok` was TYPED as the user enum (inference is shadow-sensitive)
+// but LOWERED with the builtin sum-tag compare -- silent wrong-arm dispatch.
+fn ir_is_builtin_sum_ctor(b: IrBuilder, name: string) -> bool
+    if name == "Ok" or name == "Err" or name == "Some" or name == "None"
+        return not contains(b.ir_enum_variants, name)
+    false
+
+// 2.1: the runtime tag a ctor pattern must match. `pn == 1` means inference marked this
+// a built-in sum match (compare the NovaResult TAG: Ok/Some = 0, Err/None = 1) -- it is
+// only ever set after inference's own shadow test, so it is trusted as-is. Otherwise a
+// user enum variant compares its type-name hash, except that a bare UNSHADOWED
+// Ok/Err/Some/None on an un-inferred (`any`) subject still uses the fixed sum tag
+// rather than a bogus hash; when a user enum variant shadows the name, the hash path
+// IS the correct one (N-01 -- variants are structs whose __type_hash is their
+// type-name hash, and inference/exhaustiveness already resolve the name that way).
+fn ir_ctor_expected_tag(b: IrBuilder, pv: string, pn: int) -> int
     if pn == 1
         if pv == "Ok" or pv == "Some"
             return 0
         return 1
-    if pv == "Ok" or pv == "Some"
-        return 0
-    if pv == "Err" or pv == "None"
+    if ir_is_builtin_sum_ctor(b, pv)
+        if pv == "Ok" or pv == "Some"
+            return 0
         return 1
     type_name_hash(pv)
 
@@ -13604,7 +13617,7 @@ fn ir_destructure_ctor(b: IrBuilder, subj: string, pv: string, pfields: list, ne
                     ir_emit_inst(b, "field_get", _dc_fd, ir_type_any(), [subj], _dc_nm, _dc_fi)
                     let _dc_h = ir_fresh_reg(b)
                     ir_emit_inst(b, "field_get", _dc_h, ir_type_int(), [_dc_fd], "__type_hash", 0)
-                    let _dc_exp = ir_ctor_expected_tag(_dc_fv, _dc_fn)
+                    let _dc_exp = ir_ctor_expected_tag(b, _dc_fv, _dc_fn)
                     let _dc_er = ir_fresh_reg(b)
                     ir_emit_inst(b, "const_int", _dc_er, ir_type_int(), [], str(_dc_exp), _dc_exp)
                     let _dc_cmp = ir_fresh_reg(b)
@@ -14471,22 +14484,13 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                                     if pt == "pat_ctor"
                                         if arm_idx > 0
                                             ir_start_block(b, check_labels[arm_idx - 1])
-                                        // pn==1 marks a Result/Option sum-match (set by the
-                                        // inferrer): compare the NovaResult tag (Ok/Some=0,
-                                        // Err/None=1) instead of a type-name hash.
-                                        let expected = type_name_hash(pv)
-                                        if pn == 1
-                                            expected = 1
-                                            if pv == "Ok" or pv == "Some"
-                                                expected = 0
-                                        else if pv == "Ok" or pv == "Err" or pv == "Some" or pv == "None"
-                                            // Ok/Err (Result) + Some/None (Option) are built-in sum ctors. If
-                                            // inference did not mark this a sum (pn != 1 -- an `any`-typed value
-                                            // from a `-> any` fn, common in a module), use the fixed sum tag
-                                            // (Ok/Some->0, Err/None->1) not the bogus type-name-hash path.
-                                            expected = 0
-                                            if pv == "Err" or pv == "None"
-                                                expected = 1
+                                        // N-01: shared rule (see ir_ctor_expected_tag). pn==1 marks an
+                                        // inference-verified Result/Option sum-match (NovaResult tag,
+                                        // Ok/Some=0, Err/None=1); an unmarked UNSHADOWED Ok/Err/Some/None
+                                        // (any-typed `-> any` value, common in a module) still gets the
+                                        // fixed sum tag; a user enum variant shadowing one of the four
+                                        // names compares its type-name hash.
+                                        let expected = ir_ctor_expected_tag(b, pv, pn)
                                         let exp_reg = ir_fresh_reg(b)
                                         ir_emit_inst(b, "const_int", exp_reg, ir_type_int(), [], str(expected), expected)
                                         let cmp_reg = ir_fresh_reg(b)
@@ -14758,19 +14762,10 @@ fn ir_lower_last_stmt(b: IrBuilder, stmt: Stmt)
                                     if pt == "pat_ctor"
                                         if arm_idx > 0
                                             ir_start_block(b, rcheck_labels[arm_idx - 1])
-                                        let expected = type_name_hash(pv)
-                                        if pn == 1
-                                            expected = 1
-                                            if pv == "Ok" or pv == "Some"
-                                                expected = 0
-                                        else if pv == "Ok" or pv == "Err" or pv == "Some" or pv == "None"
-                                            // Ok/Err (Result) + Some/None (Option) are built-in sum ctors. If
-                                            // inference did not mark this a sum (pn != 1 -- any-typed `-> any`
-                                            // subject in a module), use the fixed sum tag (Ok/Some->0,
-                                            // Err/None->1).
-                                            expected = 0
-                                            if pv == "Err" or pv == "None"
-                                                expected = 1
+                                        // N-01: shared rule (see ir_ctor_expected_tag) -- inference-marked
+                                        // sum tag, unmarked-unshadowed sum-name fallback, or user-variant
+                                        // type-name hash.
+                                        let expected = ir_ctor_expected_tag(b, pv, pn)
                                         let exp_reg = ir_fresh_reg(b)
                                         ir_emit_inst(b, "const_int", exp_reg, ir_type_int(), [], str(expected), expected)
                                         let cmp_reg = ir_fresh_reg(b)
@@ -18928,7 +18923,26 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                     catch_t = ti_infer_expr(st, children[0])
                 ti_push_scope(st)
                 if value != ""
-                    ti_define(st, value, ti_mono(nt_string()))
+                    // C-24: bind the catch variable at the guarded expression's KNOWN
+                    // error type instead of erasing every error to string. Only when
+                    // the guarded expression resolves to a Result/Sum<T,E> whose E is
+                    // CONCRETE (not var/any/unit) do we bind E; every other case keeps
+                    // the historical string binding, so existing code compiles
+                    // unchanged. ti_solve first because ti_constrain only defers —
+                    // same idiom as the match subject above (~"tag == match") — so a
+                    // Result-returning call is a concrete Sum here, not a bare var.
+                    ti_solve(st)
+                    let catch_err_t = nt_string()
+                    let catch_w = ti_walk(st, catch_t)
+                    match catch_w
+                        NType(cwk, cwn, cwp, cwi) =>
+                            if cwk == "sum" and len(cwp) >= 2
+                                let cew = ti_walk(st, cwp[1])
+                                match cew
+                                    NType(cek, cen, cep, cei) =>
+                                        if cek != "var" and cek != "any" and cek != "unit" and cek != ""
+                                            catch_err_t = cew
+                    ti_define(st, value, ti_mono(catch_err_t))
                 if num > 0
                     for s in fields
                         ti_infer_stmt(st, s)
@@ -20663,6 +20677,11 @@ fn ti_check_bounds(st: TiState)
         match resolved
             NType(rk, rn, rp, ri) =>
                 if rk == "any" or rk == "var"
+                    // C-20: an unresolved/any type here means the trait bound is
+                    // NOT CHECKED at this call site — that is a hole, not a pass.
+                    // Surface it as a warning (never an error: legitimately
+                    // dynamic code must keep compiling).
+                    ti_warn_full(st, "W1003", "trait bound '" + bc_trait + "' required by " + bc_fn + " could not be checked -- the argument's type is still unresolved (`any`) at this call site, so conformance is NOT verified", bc_line, "add a type annotation at the call site (or on the value) so the bound can be checked at compile time")
                     continue
                 let type_name = rk
                 if rk == "struct"
@@ -20690,12 +20709,32 @@ fn _sig_norm_ty(t: string) -> string
 fn _sig_is_known_prim(t: string) -> bool
     return t == "int" or t == "float" or t == "bool" or t == "string" or t == "bytes"
 
-// LOCK-3 signature conformance: return false ONLY when both sides are provably-distinct primitives
-// (int/float/bool/string/bytes) — the type-confusion-dangerous case for dynamic dispatch, where the
-// runtime returns the impl's value reinterpreted as the trait's DECLARED type. Anything involving an
-// unannotated slot, `any`, a user type, a generic parameter, or a container is treated as compatible ->
-// no false positives; whole-program inference + call-site unification still guard the static-dispatch cases.
-fn _sig_type_compatible(a: string, b: string) -> bool
+// C-20 helper: a name is a provably-concrete NOMINAL type only when it is a REGISTERED
+// struct or enum of this program AND not a plausible generic parameter. Generic params
+// are conventionally single letters (T, U, E, K, V), so single-character names are never
+// treated as nominal (a one-letter struct loses the check and stays compatible — safe
+// direction). Unregistered names (imports the checker cannot see, aliases, generic
+// applications like list<int>) also stay compatible — no false positives.
+fn _sig_is_nominal(st: TiState, t: string) -> bool
+    if len(t) <= 1
+        return false
+    if contains(st.ti_structs, t)
+        return true
+    if contains(st.ti_enum_variants, t)
+        return true
+    return false
+
+// LOCK-3 signature conformance: return false ONLY on PROVABLY-distinct types — the
+// type-confusion-dangerous case for dynamic dispatch, where the runtime returns the
+// impl's value reinterpreted as the trait's DECLARED type. Two classes are provable:
+//   1. distinct known primitives (int/float/bool/string/bytes), and
+//   2. C-20: distinct concrete NOMINAL types — both sides name a registered struct or
+//      enum, the names differ, and neither is a plausible generic parameter. A trait
+//      declaring `-> Square` implemented with `-> Circle` was silently accepted before.
+// Anything involving an unannotated slot, `any`, a generic parameter, an unregistered
+// name, or a container is still treated as compatible -> no false positives;
+// whole-program inference + call-site unification still guard the static-dispatch cases.
+fn _sig_type_compatible(st: TiState, a: string, b: string) -> bool
     if a == "" or b == "" or a == "any" or b == "any"
         return true
     let na = _sig_norm_ty(a)
@@ -20703,6 +20742,8 @@ fn _sig_type_compatible(a: string, b: string) -> bool
     if na == nb
         return true
     if _sig_is_known_prim(na) and _sig_is_known_prim(nb)
+        return false
+    if _sig_is_nominal(st, na) and _sig_is_nominal(st, nb)
         return false
     return true
 
@@ -20767,11 +20808,11 @@ fn ti_check_trait_conformance(st: TiState)
                             if len(_tps) == len(_ips)
                                 let _pk = 0
                                 while _pk < len(_tps)
-                                    if not _sig_type_compatible(_tps[_pk], _ips[_pk])
+                                    if not _sig_type_compatible(st, _tps[_pk], _ips[_pk])
                                         push(type_errs, rm + "() param " + str(_pk + 1) + ": trait requires " + _tps[_pk] + ", impl has " + _ips[_pk])
                                     _pk = _pk + 1
                         if contains(_tr_rt2, rm) and contains(_ty_rt2, rm)
-                            if not _sig_type_compatible(_tr_rt2[rm], _ty_rt2[rm])
+                            if not _sig_type_compatible(st, _tr_rt2[rm], _ty_rt2[rm])
                                 push(type_errs, rm + "() returns " + _ty_rt2[rm] + ", trait requires " + _tr_rt2[rm])
                 if len(missing) > 0
                     let msg = "type '" + tn + "' does not fully implement trait '" + trait_name + "': missing "
@@ -21357,6 +21398,24 @@ fn ir_const_fold(func: IrFunction) -> IrFunction
             // const_int). A sized operand makes the fold BAIL — the add/sub/mul is left in the
             // stream so ir_infer_types propagates the width and the backend masks/wraps it.
             let const_width = {}
+            // C-16: CONSERVATIVE slot-escape kill for the slot_store->slot_load
+            // forward below. A slot_addr result can escape through ANY consuming
+            // instruction (pushed into a list, packed into a struct/closure, ...),
+            // not only a `call` — and once escaped, a later write through that
+            // pointer need not mention the address register at all (e.g. a call
+            // that receives only the container), so no block-local arg scan can
+            // see it. Correctness over optimisation: if a slot's address is taken
+            // ANYWHERE in the function, never forward a store to a load of that
+            // slot. Losing a fold is fine; forwarding a stale register is not.
+            let escaped_slots = {}
+            for esc_block in blocks
+                match esc_block
+                    IrBlock(_, esc_insts, _) =>
+                        for esc_inst in esc_insts
+                            match esc_inst
+                                IrInst(esc_op, _, _, _, esc_value, _, _, _) =>
+                                    if esc_op == "slot_addr"
+                                        escaped_slots[esc_value] = 1
             let new_blocks = []
             for block in blocks
                 match block
@@ -21365,7 +21424,12 @@ fn ir_const_fold(func: IrFunction) -> IrFunction
                         // Track slot_addr results so calls that escape a slot
                         // address can invalidate slot_last for that slot (FFI
                         // out<T>: C writes through the pointer, NOVA must
-                        // re-load the slot afterwards).
+                        // re-load the slot afterwards). C-16: this call-only
+                        // rule was NOT the whole escape surface; escaped_slots
+                        // (computed function-wide above) now additionally kills
+                        // forwarding outright for every address-taken slot, so
+                        // this block-local machinery is a redundant belt kept
+                        // for clarity of the original FFI case.
                         let addr_regs = {}
                         let slot_invalid = {}
                         let new_insts = []
@@ -21391,6 +21455,13 @@ fn ir_const_fold(func: IrFunction) -> IrFunction
                                         push(new_insts, inst)
                                     else if op == "slot_load"
                                         let invalidated = contains(slot_invalid, value) and slot_invalid[value] == 1
+                                        // C-16: an address-taken slot is NEVER forwarded (see
+                                        // escaped_slots above) — a slot_store cannot resurrect
+                                        // it, because a write through the escaped pointer can
+                                        // happen between the store and this load without any
+                                        // instruction here mentioning the address register.
+                                        if contains(escaped_slots, value)
+                                            invalidated = true
                                         if contains(slot_last, value) and not invalidated
                                             let fwd = slot_last[value]
                                             push(new_insts, IrInst("copy", dest, typ, [fwd], "", 0, "pure", line))
@@ -26808,6 +26879,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                             Stmt(vtag, vname, vexpr, vbody, vparams, velse, vann, vln) =>
                                 if vtag == "type"
                                     b.ir_sdefs[vname] = vparams
+                                    b.ir_enum_variants[vname] = name
                                     let vfi = 1
                                     for vp in vparams
                                         match vp
@@ -30037,6 +30109,7 @@ fn compile_module_ir(b: IrBuilder, mod_source: string, mod_name: string, visited
                             Stmt(vtag, vname, vexpr, vbody, vparams, velse, vann, vln) =>
                                 if vtag == "type"
                                     b.ir_sdefs[vname] = vparams
+                                    b.ir_enum_variants[vname] = name
                                     let vfi = 1
                                     for vp in vparams
                                         match vp

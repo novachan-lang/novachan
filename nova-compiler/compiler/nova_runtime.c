@@ -1260,11 +1260,21 @@ static CRITICAL_SECTION g_intern_lock;
    realloc raced a concurrent finish() read of t->monitors = heap corruption/UAF. Taken ONLY when
    g_carrier_count>1 (N=1 cooperative path is byte-identical, no lock). Init'd in nova_rt_init pre-carrier. */
 static CRITICAL_SECTION g_green_monitor_lock;
+/* R-19: guards the future generational slot-map (alloc/free/deref + the per-future `waiters`
+   count) exactly the way g_green_monitor_lock guards the task slot-map. Futures are NOT
+   green-scheduler objects (async() runs on the plain OS-thread pool, reachable from ANY thread,
+   not just carriers) so they get their own lock rather than reusing g_green_monitor_lock --
+   sharing it would serialize thread-pool futures against the whole green scheduler for no reason
+   and risks a lock-ordering surprise. Always engaged (not gated by g_carrier_count>1): async/
+   await are thread-pool primitives, used the same way at N=1 and N>1, so there is no
+   single-carrier "byte-identical, skip the lock" case to preserve here. Init'd in nova_rt_init. */
+static CRITICAL_SECTION g_future_slot_lock;
 #else
 #define NOVA_CS_LOCK(x)   pthread_mutex_lock(&(x))
 #define NOVA_CS_UNLOCK(x) pthread_mutex_unlock(&(x))
 static pthread_mutex_t g_intern_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_green_monitor_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_future_slot_lock = PTHREAD_MUTEX_INITIALIZER;
 #endif
 
 /* ── Embedded RC Header ────────────────────────────────────────────────────
@@ -2630,9 +2640,12 @@ static void dict_rebuild_index(NovaDict* d) {
 static void dict_maybe_grow(NovaDict* d) {
     if (d->size * 3 < d->idx_cap * 2) return;
     int64_t old_idx_cap = d->idx_cap;
-    d->idx_cap *= 2;
-    d->idx = (int64_t*)nova_back_grow((void*)d, (size_t)old_idx_cap * sizeof(int64_t),
-        (size_t)d->idx_cap * sizeof(int64_t), d->idx);
+    int64_t new_idx_cap = old_idx_cap * 2;
+    int64_t* nidx = (int64_t*)nova_back_grow((void*)d, (size_t)old_idx_cap * sizeof(int64_t),
+        (size_t)new_idx_cap * sizeof(int64_t), d->idx);
+    if (!nidx) return;  /* R-04: grow failed -> leave idx/idx_cap untouched; the old (smaller-headroom) index is still valid */
+    d->idx = nidx;
+    d->idx_cap = new_idx_cap;
     dict_rebuild_index(d);  /* fully rebuilds idx (0xFF + re-insert), so the copied bytes are overwritten */
 }
 
@@ -3022,10 +3035,13 @@ int64_t nova_rt_list_append(int64_t handle, int64_t elem) {
     if (list->elem_kind == 2) nova_list_deopt(handle);
     if (list->size >= list->cap) {
         int64_t old_cap = list->cap;
-        list->cap *= 2;
-        list->data = (int64_t*)nova_back_grow((void*)list,
+        int64_t new_cap = old_cap * 2;
+        int64_t* nd = (int64_t*)nova_back_grow((void*)list,
             (size_t)old_cap * sizeof(int64_t),
-            (size_t)list->cap * sizeof(int64_t), list->data);
+            (size_t)new_cap * sizeof(int64_t), list->data);
+        if (!nd) { nova_set_error("list_append: out of memory"); return handle; }  /* R-04: don't commit cap on a failed grow */
+        list->cap = new_cap;
+        list->data = nd;
     }
     list->data[list->size++] = elem;
     nova_rc_inc(elem);
@@ -3123,10 +3139,13 @@ int64_t nova_rt_list_append_fraw(int64_t handle, int64_t bits) {
         return nova_rt_list_append(handle, nova_rt_box_float(bits));
     if (list->size >= list->cap) {
         int64_t old_cap = list->cap;
-        list->cap *= 2;
-        list->data = (int64_t*)nova_back_grow((void*)list,
+        int64_t new_cap = old_cap * 2;
+        int64_t* nd = (int64_t*)nova_back_grow((void*)list,
             (size_t)old_cap * sizeof(int64_t),
-            (size_t)list->cap * sizeof(int64_t), list->data);
+            (size_t)new_cap * sizeof(int64_t), list->data);
+        if (!nd) { nova_set_error("list_append_fraw: out of memory"); return handle; }  /* R-04 */
+        list->cap = new_cap;
+        list->data = nd;
     }
     list->data[list->size++] = bits;   /* raw double bits inline; no box, no rc_inc */
     list->elem_kind = 2;
@@ -3167,7 +3186,9 @@ int64_t nova_rt_list_append_bbox(int64_t handle, int64_t v) {
 }
 
 int64_t nova_rt_list_get(int64_t handle, int64_t index) {
-    NovaList* list = (NovaList*)(uintptr_t)handle;
+    void* p = (void*)(uintptr_t)handle;
+    if (!p || nova_mem_find_tag(p) != NOVA_MEM_LIST) return 0;  /* R-08: don't deref a non-list */
+    NovaList* list = (NovaList*)p;
     if (index < 0) index += list->size;
     if (index < 0 || index >= list->size) {
         char buf[128];
@@ -3186,6 +3207,8 @@ int64_t nova_rt_list_get(int64_t handle, int64_t index) {
 }
 
 int64_t nova_rt_list_set(int64_t handle, int64_t index, int64_t value) {
+    void* p0 = (void*)(uintptr_t)handle;
+    if (!p0 || nova_mem_find_tag(p0) != NOVA_MEM_LIST) return 0;  /* R-08: don't deref a non-list */
     nova_list_deopt(handle);  /* S4.2: index-set runs the boxed path (v1; raw in-place is a follow-on) */
     NovaList* list = (NovaList*)(uintptr_t)handle;
     if (index < 0) index += list->size;
@@ -3236,10 +3259,13 @@ int64_t nova_rt_list_insert(int64_t handle, int64_t index, int64_t value) {
     if (i > list->size) i = list->size;
     if (list->size >= list->cap) {
         int64_t old_cap = list->cap;
-        list->cap *= 2;
-        list->data = (int64_t*)nova_back_grow((void*)list,
+        int64_t new_cap = old_cap * 2;
+        int64_t* nd = (int64_t*)nova_back_grow((void*)list,
             (size_t)old_cap * sizeof(int64_t),
-            (size_t)list->cap * sizeof(int64_t), list->data);
+            (size_t)new_cap * sizeof(int64_t), list->data);
+        if (!nd) { nova_set_error("list_insert: out of memory"); return handle; }  /* R-04 */
+        list->cap = new_cap;
+        list->data = nd;
     }
     for (int64_t k = list->size; k > i; k--)
         list->data[k] = list->data[k - 1];
@@ -3360,6 +3386,7 @@ int64_t nova_rt_list_to_str(int64_t handle) {
     NovaList* list = (NovaList*)(uintptr_t)handle;
     size_t cap = 256;
     char* buf = malloc(cap);
+    if (!buf) return (int64_t)(uintptr_t)nova_fat_str_create("[]", 2);  /* R-04: OOM -> safe default, no corrupted state */
     size_t pos = 0;
     buf[pos++] = '[';
     for (int64_t i = 0; i < list->size; i++) {
@@ -3368,7 +3395,12 @@ int64_t nova_rt_list_to_str(int64_t handle) {
             /* S4.2: raw-double element -> format as float directly; never find_tag raw bits. */
             const char* fe = (const char*)(uintptr_t)nova_rt_float_to_str(list->data[i]);
             size_t fn = strlen(fe);
-            while (pos + fn + 6 >= cap) { cap *= 2; buf = realloc(buf, cap); }
+            while (pos + fn + 6 >= cap) {
+                size_t ncap = cap * 2;
+                char* nb = realloc(buf, ncap);
+                if (!nb) { free(buf); return (int64_t)(uintptr_t)nova_fat_str_create("[]", 2); }  /* R-04 */
+                buf = nb; cap = ncap;
+            }
             memcpy(buf + pos, fe, fn);
             pos += fn;
             continue;
@@ -3380,7 +3412,12 @@ int64_t nova_rt_list_to_str(int64_t handle) {
         int is_str = (etag == NOVA_MEM_RAW || etag == NOVA_MEM_FAT_STR)
                   || (etag == (NovaMemTag)-1 && (uint64_t)list->data[i] > 0x10000
                       && nova_is_readable_str((void*)(uintptr_t)list->data[i]));
-        while (pos + n + 6 >= cap) { cap *= 2; buf = realloc(buf, cap); }
+        while (pos + n + 6 >= cap) {
+            size_t ncap = cap * 2;
+            char* nb = realloc(buf, ncap);
+            if (!nb) { free(buf); return (int64_t)(uintptr_t)nova_fat_str_create("[]", 2); }  /* R-04 */
+            buf = nb; cap = ncap;
+        }
         if (is_str) buf[pos++] = '"';
         memcpy(buf + pos, elem, n);
         pos += n;
@@ -4330,9 +4367,11 @@ int64_t nova_rt_list_sum_float(int64_t handle) {
             double d = atof((const char*)(uintptr_t)v);
             total += d;
         } else {
-            double d; memcpy(&d, &v, 8);
-            if (d > -1e15 && d < 1e15) total += d;
-            else total += (double)v;
+            /* R-12: a boxed float element's POINTER got bit-reinterpreted as a double here (~1e-310,
+               effectively 0) because the old code never checked nova_is_box -- silently wrong sums.
+               nova_elem_to_double is the existing, type-aware unboxer (same one cmp_elem_double uses
+               for sorting): boxed float -> real double, boxed bool -> 0.0/1.0, plain int -> cast. */
+            total += nova_elem_to_double(v);
         }
     }
     int64_t r; memcpy(&r, &total, 8); return r;
@@ -4344,9 +4383,12 @@ int64_t nova_rt_list_average(int64_t handle) {
     }
     NovaList* l = (NovaList*)(uintptr_t)handle;
     if (l->size == 0) { double z = 0.0; int64_t r; memcpy(&r, &z, 8); return r; }
-    int64_t total = 0;
-    for (int64_t i = 0; i < l->size; i++) total = (int64_t)((uint64_t)total + (uint64_t)l->data[i]);
-    double avg = (double)total / (double)l->size;
+    /* R-12: the old loop summed l->data[i] as a raw int64 -- for a boxed-float element that adds the
+       BOX'S HEAP POINTER as if it were the number. nova_elem_to_double (same helper cmp_elem_double
+       and the sum_float fix above use) unboxes floats/bools correctly and passes plain ints through. */
+    double total = 0.0;
+    for (int64_t i = 0; i < l->size; i++) total += nova_elem_to_double(l->data[i]);
+    double avg = total / (double)l->size;
     int64_t r; memcpy(&r, &avg, 8); return r;
 }
 
@@ -5220,10 +5262,12 @@ int64_t nova_rt_list_concat(int64_t a, int64_t b) {
     int64_t total = la->size + lb->size;
     if (total > result->cap) {
         int64_t old_cap = result->cap;
-        result->cap = total;
-        result->data = (int64_t*)nova_back_grow((void*)result,
+        int64_t* nd = (int64_t*)nova_back_grow((void*)result,
             (size_t)old_cap * sizeof(int64_t),
             (size_t)total * sizeof(int64_t), result->data);
+        if (!nd) { nova_set_error("list_concat: out of memory"); return new_list; }  /* R-04: keep result at its old (smaller) cap, no OOB writes below */
+        result->cap = total;
+        result->data = nd;
     }
     for (int64_t i = 0; i < la->size; i++) {
         result->data[result->size++] = la->data[i];
@@ -5457,10 +5501,12 @@ int64_t nova_rt_list_slice(int64_t handle, int64_t start, int64_t end) {
     int64_t n = end - start;
     if (n > result->cap) {
         int64_t old_cap = result->cap;
-        result->cap = n;
-        result->data = (int64_t*)nova_back_grow((void*)result,
+        int64_t* nd = (int64_t*)nova_back_grow((void*)result,
             (size_t)old_cap * sizeof(int64_t),
             (size_t)n * sizeof(int64_t), result->data);
+        if (!nd) { nova_set_error("list_slice: out of memory"); return new_list; }  /* R-04: keep result at its old (smaller) cap, no OOB writes below */
+        result->cap = n;
+        result->data = nd;
     }
     for (int64_t i = start; i < end; i++) {
         result->data[result->size++] = l->data[i];
@@ -5583,14 +5629,27 @@ int64_t nova_rt_dict_set(int64_t handle, int64_t key, int64_t val) {
         slot = (slot + 1) & (d->idx_cap - 1);
     }
     if (d->size >= d->cap) {
+        /* R-04: three PARALLEL arrays back this dict (keys/vals/hashes). d->cap gates the bounds of
+           ALL three, so it must only advance once every array has room for it -- else a failed grow
+           on e.g. hashes would leave d->cap claiming capacity that hashes doesn't have, and the write
+           below would run off the end of it. Each individual realloc that DOES succeed is committed
+           to its own field immediately (a successful realloc invalidates the old pointer, so there is
+           no "undo" for that one array) -- only d->cap is held back until all three agree. */
         int64_t old_cap = d->cap;
-        d->cap *= 2;
-        d->keys = (int64_t*)nova_back_grow((void*)d, (size_t)old_cap * sizeof(int64_t),
-            (size_t)d->cap * sizeof(int64_t), d->keys);
-        d->vals = (int64_t*)nova_back_grow((void*)d, (size_t)old_cap * sizeof(int64_t),
-            (size_t)d->cap * sizeof(int64_t), d->vals);
-        d->hashes = (uint64_t*)nova_back_grow((void*)d, (size_t)old_cap * sizeof(uint64_t),
-            (size_t)d->cap * sizeof(uint64_t), d->hashes);
+        int64_t new_cap = old_cap * 2;
+        int64_t* nk = (int64_t*)nova_back_grow((void*)d, (size_t)old_cap * sizeof(int64_t),
+            (size_t)new_cap * sizeof(int64_t), d->keys);
+        if (!nk) { nova_set_error("dict_set: out of memory"); return 0; }
+        d->keys = nk;
+        int64_t* nv = (int64_t*)nova_back_grow((void*)d, (size_t)old_cap * sizeof(int64_t),
+            (size_t)new_cap * sizeof(int64_t), d->vals);
+        if (!nv) { nova_set_error("dict_set: out of memory"); return 0; }
+        d->vals = nv;
+        uint64_t* nh = (uint64_t*)nova_back_grow((void*)d, (size_t)old_cap * sizeof(uint64_t),
+            (size_t)new_cap * sizeof(uint64_t), d->hashes);
+        if (!nh) { nova_set_error("dict_set: out of memory"); return 0; }
+        d->hashes = nh;
+        d->cap = new_cap;
     }
     d->keys[d->size] = key;
     d->vals[d->size] = val;
@@ -5718,6 +5777,8 @@ int64_t nova_rt_memo_unlock(void) {
 }
 
 int64_t nova_rt_dict_del(int64_t handle, int64_t key) {
+    void* p0 = (void*)(uintptr_t)handle;
+    if (!p0 || nova_mem_find_tag(p0) != NOVA_MEM_DICT) return 0;  /* R-08: don't deref a non-dict */
     NovaDict* d = (NovaDict*)(uintptr_t)handle;
     int key_is_str = nova_is_readable_str((const void*)(uintptr_t)key);  /* SOUND: drives both hash + match; a non-string key is never strcmp'd */
     uint64_t h = nova_dict_keyhash(key, key_is_str);
@@ -5747,6 +5808,8 @@ int64_t nova_rt_dict_del(int64_t handle, int64_t key) {
 /* ── Fused concat-key dict ops (zero-allocation for GET, single-alloc for SET) ── */
 
 int64_t nova_rt_dict_get_concat2(int64_t handle, int64_t a, int64_t b) {
+    void* p0 = (void*)(uintptr_t)handle;
+    if (!p0 || nova_mem_find_tag(p0) != NOVA_MEM_DICT) return 0;  /* R-08: don't deref a non-dict */
     NovaDict* d = (NovaDict*)(uintptr_t)handle;
     const char* sa = (const char*)(uintptr_t)a;
     const char* sb = (const char*)(uintptr_t)b;
@@ -5781,6 +5844,8 @@ int64_t nova_rt_dict_get_concat2(int64_t handle, int64_t a, int64_t b) {
 }
 
 int64_t nova_rt_dict_set_concat2(int64_t handle, int64_t a, int64_t b, int64_t val) {
+    void* p0 = (void*)(uintptr_t)handle;
+    if (!p0 || nova_mem_find_tag(p0) != NOVA_MEM_DICT) return 0;  /* R-08: don't deref a non-dict */
     NovaDict* d = (NovaDict*)(uintptr_t)handle;
     const char* sa = (const char*)(uintptr_t)a;
     const char* sb = (const char*)(uintptr_t)b;
@@ -5815,14 +5880,25 @@ int64_t nova_rt_dict_set_concat2(int64_t handle, int64_t a, int64_t b, int64_t v
     memcpy(combined + la, sb, lb + 1);
 
     if (d->size >= d->cap) {
+        /* R-04: same three-parallel-array discipline as nova_rt_dict_set -- only advance d->cap once
+           every one of keys/vals/hashes has actually grown; a successful individual realloc is
+           committed right away (its old pointer is already invalid), a failed one aborts before any
+           OOB write can happen. */
         int64_t old_cap = d->cap;
-        d->cap *= 2;
-        d->keys = (int64_t*)nova_back_grow((void*)d, (size_t)old_cap * sizeof(int64_t),
-            (size_t)d->cap * sizeof(int64_t), d->keys);
-        d->vals = (int64_t*)nova_back_grow((void*)d, (size_t)old_cap * sizeof(int64_t),
-            (size_t)d->cap * sizeof(int64_t), d->vals);
-        d->hashes = (uint64_t*)nova_back_grow((void*)d, (size_t)old_cap * sizeof(uint64_t),
-            (size_t)d->cap * sizeof(uint64_t), d->hashes);
+        int64_t new_cap = old_cap * 2;
+        int64_t* nk = (int64_t*)nova_back_grow((void*)d, (size_t)old_cap * sizeof(int64_t),
+            (size_t)new_cap * sizeof(int64_t), d->keys);
+        if (!nk) { nova_set_error("dict_set_concat2: out of memory"); return 0; }
+        d->keys = nk;
+        int64_t* nv = (int64_t*)nova_back_grow((void*)d, (size_t)old_cap * sizeof(int64_t),
+            (size_t)new_cap * sizeof(int64_t), d->vals);
+        if (!nv) { nova_set_error("dict_set_concat2: out of memory"); return 0; }
+        d->vals = nv;
+        uint64_t* nh = (uint64_t*)nova_back_grow((void*)d, (size_t)old_cap * sizeof(uint64_t),
+            (size_t)new_cap * sizeof(uint64_t), d->hashes);
+        if (!nh) { nova_set_error("dict_set_concat2: out of memory"); return 0; }
+        d->hashes = nh;
+        d->cap = new_cap;
     }
     d->keys[d->size] = (int64_t)(uintptr_t)combined;
     d->vals[d->size] = val;
@@ -6308,6 +6384,7 @@ typedef struct {
     HANDLE hProcess;
     HANDLE hStdinWrite;
     HANDLE hStdoutRead;
+    int waited;   /* R-09: idempotency guard for nova_rt_proc_wait -- see there */
 } NovaProcHandle;
 
 int64_t nova_rt_proc_open(int64_t cmd_str) {
@@ -6334,6 +6411,7 @@ int64_t nova_rt_proc_open(int64_t cmd_str) {
     NovaProcHandle* ph = (NovaProcHandle*)malloc(sizeof(NovaProcHandle));
     if (!ph) { CloseHandle(pi.hProcess); CloseHandle(hStdinWrite); CloseHandle(hStdoutRead); return 0; }
     ph->hProcess = pi.hProcess; ph->hStdinWrite = hStdinWrite; ph->hStdoutRead = hStdoutRead;
+    ph->waited = 0;
     return (int64_t)(uintptr_t)ph;
 }
 
@@ -6371,12 +6449,20 @@ int64_t nova_rt_proc_close_stdin(int64_t handle) {
 int64_t nova_rt_proc_wait(int64_t handle) {
     NovaProcHandle* ph = (NovaProcHandle*)(uintptr_t)handle;
     if (!ph) return -1;
+    /* R-09: idempotency guard, not a free-then-check -- freeing ph here and having a SECOND
+       call read ph->waited to detect that would itself be the use-after-free (the check needs
+       to read memory that decision would just have released). Instead ph is never freed at all
+       (a small, deliberately bounded leak: subprocess spawns are not a hot per-request path the
+       way async()'s futures were pre-R-19), so a stale/repeated handle can always be safely
+       re-inspected. A second wait() on the same handle is a defined no-op (-1) instead of a
+       double CloseHandle/double free. */
+    if (ph->waited) return -1;
+    ph->waited = 1;
     WaitForSingleObject(ph->hProcess, INFINITE);
     DWORD code; GetExitCodeProcess(ph->hProcess, &code);
     CloseHandle(ph->hProcess);
-    if (ph->hStdinWrite) CloseHandle(ph->hStdinWrite);
+    if (ph->hStdinWrite) { CloseHandle(ph->hStdinWrite); ph->hStdinWrite = NULL; }   /* R-09: null after close so a LATER proc_close_stdin() on this handle can't double-close it */
     CloseHandle(ph->hStdoutRead);
-    free(ph);
     return (int64_t)code;
 }
 #else
@@ -6384,6 +6470,7 @@ typedef struct {
     pid_t pid;
     int stdin_fd;
     int stdout_fd;
+    int waited;   /* R-09: idempotency guard for nova_rt_proc_wait -- see there */
 } NovaProcHandle;
 
 int64_t nova_rt_proc_open(int64_t cmd_str) {
@@ -6405,6 +6492,7 @@ int64_t nova_rt_proc_open(int64_t cmd_str) {
     NovaProcHandle* ph = (NovaProcHandle*)malloc(sizeof(NovaProcHandle));
     if (!ph) { close(stdin_pipe[1]); close(stdout_pipe[0]); return 0; }
     ph->pid = pid; ph->stdin_fd = stdin_pipe[1]; ph->stdout_fd = stdout_pipe[0];
+    ph->waited = 0;
     return (int64_t)(uintptr_t)ph;
 }
 
@@ -6435,11 +6523,16 @@ int64_t nova_rt_proc_close_stdin(int64_t handle) {
 int64_t nova_rt_proc_wait(int64_t handle) {
     NovaProcHandle* ph = (NovaProcHandle*)(uintptr_t)handle;
     if (!ph) return -1;
+    /* R-09: idempotency guard, not a free-then-check -- see the WIN32 nova_rt_proc_wait above for
+       why ph is never freed here (a small, deliberately bounded leak instead of a UAF). A second
+       wait() also matters more than "just" memory safety on POSIX: waitpid() on an already-reaped
+       pid can, after PID reuse, end up waiting on a completely unrelated process. */
+    if (ph->waited) return -1;
+    ph->waited = 1;
     int status; waitpid(ph->pid, &status, 0);
-    if (ph->stdin_fd >= 0) close(ph->stdin_fd);
+    if (ph->stdin_fd >= 0) { close(ph->stdin_fd); ph->stdin_fd = -1; }   /* R-09: -1 so a LATER proc_close_stdin() can't double-close it */
     close(ph->stdout_fd);
     int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-    free(ph);
     return (int64_t)code;
 }
 #endif
@@ -7008,12 +7101,17 @@ static void jbuf_init(JsonBuf* b) {
     b->cap = 256;
     b->buf = malloc((size_t)b->cap);
     b->len = 0;
+    if (!b->buf) b->cap = 0;  /* R-04: OOM -> cap=0 makes every jbuf_append below a safe no-op instead of a NULL deref */
 }
 
 static void jbuf_append(JsonBuf* b, const char* s, int64_t n) {
+    if (!b->buf) return;  /* R-04: already OOM (init or a prior grow failed) -- stay a safe no-op */
     while (b->len + n >= b->cap) {
-        b->cap *= 2;
-        b->buf = realloc(b->buf, (size_t)b->cap);
+        int64_t new_cap = b->cap * 2;
+        char* nb = realloc(b->buf, (size_t)new_cap);
+        if (!nb) { free(b->buf); b->buf = NULL; b->cap = 0; b->len = 0; return; }  /* R-04: don't commit cap on a failed grow */
+        b->buf = nb;
+        b->cap = new_cap;
     }
     memcpy(b->buf + b->len, s, (size_t)n);
     b->len += n;
@@ -7221,7 +7319,7 @@ int64_t nova_rt_json_stringify(int64_t val) {
     json_stringify_value(&b, val, 0);
     jbuf_char(&b, '\0');
     char* tracked = (char*)nova_heap_alloc((size_t)b.len, NOVA_MEM_RAW);
-    if (tracked) memcpy(tracked, b.buf, (size_t)b.len);
+    if (tracked && b.len) memcpy(tracked, b.buf, (size_t)b.len);  /* R-04: b.buf/b.len are both 0/NULL on an OOM abort inside jbuf_append -- never memcpy a NULL source */
     free(b.buf);
     return (int64_t)(uintptr_t)tracked;
 }
@@ -7356,7 +7454,7 @@ int64_t nova_rt_json_stringify_pretty(int64_t val) {
     jbuf_char(&b, '\n');
     jbuf_char(&b, '\0');
     char* tracked = (char*)nova_heap_alloc((size_t)b.len, NOVA_MEM_RAW);
-    if (tracked) memcpy(tracked, b.buf, (size_t)b.len);
+    if (tracked && b.len) memcpy(tracked, b.buf, (size_t)b.len);  /* R-04: b.buf/b.len are both 0/NULL on an OOM abort inside jbuf_append -- never memcpy a NULL source */
     free(b.buf);
     return (int64_t)(uintptr_t)tracked;
 }
@@ -7706,7 +7804,7 @@ static int64_t nova_struct_to_str(int64_t val) {
     jbuf_append(&b, " }", 2);
     jbuf_char(&b, '\0');
     char* result = (char*)nova_heap_alloc((size_t)b.len, NOVA_MEM_RAW);
-    if (result) memcpy(result, b.buf, (size_t)b.len);
+    if (result && b.len) memcpy(result, b.buf, (size_t)b.len);  /* R-04: b.buf/b.len are both 0/NULL on an OOM abort inside jbuf_append */
     free(b.buf);
     return (int64_t)(uintptr_t)result;
 }
@@ -8289,6 +8387,15 @@ typedef struct {
     int64_t  bound;   /* 0 = unbounded; >0 = max queued items before send back-pressures */
     void*    green_waiters;       /* Stage 2a: green tasks parked on recv (empty channel) */
     void*    green_send_waiters;  /* Stage 2a (F3): green tasks parked on send (full bounded channel) */
+    /* R-14: count of plain OS threads (non-green) currently blocked inside a
+       pthread_cond_wait/timedwait or SleepConditionVariableCS on THIS channel's not_empty/
+       not_full. Incremented/decremented immediately around each such call, always under
+       `lock` (the wait itself holds it, so no separate atomic is needed -- same convention
+       as `count`/`closed` below). nova_rc_free consults this + green_waiters/green_send_waiters
+       before destroying the channel's sync objects: a nonzero count means a thread is
+       genuinely inside a blocking OS wait on this channel's condvar/mutex RIGHT NOW, and
+       destroying them out from under it is undefined behavior (UAF-class), not just a leak. */
+    int64_t  os_waiters;
 #ifdef _WIN32
     CRITICAL_SECTION lock;
     CONDITION_VARIABLE not_empty;
@@ -8347,10 +8454,15 @@ int64_t nova_rt_channel_bounded(int64_t bound) {
     return h;
 }
 
-static void channel_enqueue(NovaChannel* ch, int64_t value) {
+/* R-04/R-08: returns 1 on success, 0 on OOM. Every caller holds ch->lock; on failure the caller
+   MUST release the lock itself (this function never blocks/panics while holding it) -- ch->buf/cap
+   /count/head are left exactly as they were, so the channel stays a valid, usable (just still-full
+   or still-same-size) queue rather than a struct with a cap that outran its actual buffer. */
+static int channel_enqueue(NovaChannel* ch, int64_t value) {
     if (ch->count >= ch->cap) {
         int64_t new_cap = ch->cap * 2;
         int64_t* new_buf = malloc((size_t)new_cap * sizeof(int64_t));
+        if (!new_buf) return 0;
         int64_t mask = ch->cap - 1;
         for (int64_t i = 0; i < ch->count; i++)
             new_buf[i] = ch->buf[(ch->head + i) & mask];
@@ -8362,6 +8474,7 @@ static void channel_enqueue(NovaChannel* ch, int64_t value) {
     int64_t tail = (ch->head + ch->count) & (ch->cap - 1);
     ch->buf[tail] = value;
     ch->count++;
+    return 1;
 }
 
 static int64_t channel_dequeue(NovaChannel* ch) {
@@ -8397,7 +8510,12 @@ int64_t nova_rt_channel_send(int64_t handle, int64_t value) {
             if (ch->closed) { LeaveCriticalSection(&ch->lock); nova_rc_dec(copy); return -1; }
             if (ch->bound <= 0 || ch->count < ch->bound) {
                 int we = (ch->count == 0);
-                channel_enqueue(ch, copy);
+                if (!channel_enqueue(ch, copy)) {  /* R-04: OOM growing the channel buffer */
+                    LeaveCriticalSection(&ch->lock);
+                    nova_set_error("channel_send: out of memory");
+                    nova_rc_dec(copy);
+                    return -1;
+                }
                 if (we) WakeConditionVariable(&ch->not_empty);
                 nova_sched_wake_one(ch);
                 LeaveCriticalSection(&ch->lock);
@@ -8410,7 +8528,12 @@ int64_t nova_rt_channel_send(int64_t handle, int64_t value) {
             if (ch->closed) { pthread_mutex_unlock(&ch->lock); nova_rc_dec(copy); return -1; }
             if (ch->bound <= 0 || ch->count < ch->bound) {
                 int we = (ch->count == 0);
-                channel_enqueue(ch, copy);
+                if (!channel_enqueue(ch, copy)) {  /* R-04: OOM growing the channel buffer */
+                    pthread_mutex_unlock(&ch->lock);
+                    nova_set_error("channel_send: out of memory");
+                    nova_rc_dec(copy);
+                    return -1;
+                }
                 if (we) pthread_cond_signal(&ch->not_empty);
                 nova_sched_wake_one(ch);
                 pthread_mutex_unlock(&ch->lock);
@@ -8424,29 +8547,45 @@ int64_t nova_rt_channel_send(int64_t handle, int64_t value) {
     }
 #ifdef _WIN32
     EnterCriticalSection(&ch->lock);
-    while (ch->bound > 0 && ch->count >= ch->bound && !ch->closed)
+    while (ch->bound > 0 && ch->count >= ch->bound && !ch->closed) {
+        ch->os_waiters++;   /* R-14: mark "genuinely blocked in a condvar wait" for nova_rc_free */
         SleepConditionVariableCS(&ch->not_full, &ch->lock, INFINITE);
+        ch->os_waiters--;
+    }
     if (ch->closed) {
         LeaveCriticalSection(&ch->lock);
         nova_rc_dec(copy);
         return -1;
     }
     int was_empty = (ch->count == 0);
-    channel_enqueue(ch, copy);
+    if (!channel_enqueue(ch, copy)) {  /* R-04: OOM growing the channel buffer */
+        LeaveCriticalSection(&ch->lock);
+        nova_set_error("channel_send: out of memory");
+        nova_rc_dec(copy);
+        return -1;
+    }
     if (was_empty) WakeConditionVariable(&ch->not_empty);
     nova_sched_wake_one(ch);   /* Stage 2a: unpark a green receiver, if any */
     LeaveCriticalSection(&ch->lock);
 #else
     pthread_mutex_lock(&ch->lock);
-    while (ch->bound > 0 && ch->count >= ch->bound && !ch->closed)
+    while (ch->bound > 0 && ch->count >= ch->bound && !ch->closed) {
+        ch->os_waiters++;   /* R-14: mark "genuinely blocked in a condvar wait" for nova_rc_free */
         pthread_cond_wait(&ch->not_full, &ch->lock);
+        ch->os_waiters--;
+    }
     if (ch->closed) {
         pthread_mutex_unlock(&ch->lock);
         nova_rc_dec(copy);
         return -1;
     }
     int was_empty = (ch->count == 0);
-    channel_enqueue(ch, copy);
+    if (!channel_enqueue(ch, copy)) {  /* R-04: OOM growing the channel buffer */
+        pthread_mutex_unlock(&ch->lock);
+        nova_set_error("channel_send: out of memory");
+        nova_rc_dec(copy);
+        return -1;
+    }
     if (was_empty) pthread_cond_signal(&ch->not_empty);
     nova_sched_wake_one(ch);   /* Stage 2a: unpark a green receiver, if any */
     pthread_mutex_unlock(&ch->lock);
@@ -8486,7 +8625,11 @@ int64_t nova_rt_channel_send_move(int64_t handle, int64_t value) {
             if (ch->closed) { LeaveCriticalSection(&ch->lock); return -1; }
             if (ch->bound <= 0 || ch->count < ch->bound) {
                 int we = (ch->count == 0);
-                channel_enqueue(ch, value);
+                if (!channel_enqueue(ch, value)) {  /* R-04: OOM growing the channel buffer */
+                    LeaveCriticalSection(&ch->lock);
+                    nova_set_error("channel_send: out of memory");
+                    return -1;
+                }
                 if (we) WakeConditionVariable(&ch->not_empty);
                 nova_sched_wake_one(ch);
                 LeaveCriticalSection(&ch->lock);
@@ -8499,7 +8642,11 @@ int64_t nova_rt_channel_send_move(int64_t handle, int64_t value) {
             if (ch->closed) { pthread_mutex_unlock(&ch->lock); return -1; }
             if (ch->bound <= 0 || ch->count < ch->bound) {
                 int we = (ch->count == 0);
-                channel_enqueue(ch, value);
+                if (!channel_enqueue(ch, value)) {  /* R-04: OOM growing the channel buffer */
+                    pthread_mutex_unlock(&ch->lock);
+                    nova_set_error("channel_send: out of memory");
+                    return -1;
+                }
                 if (we) pthread_cond_signal(&ch->not_empty);
                 nova_sched_wake_one(ch);
                 pthread_mutex_unlock(&ch->lock);
@@ -8513,27 +8660,41 @@ int64_t nova_rt_channel_send_move(int64_t handle, int64_t value) {
     }
 #ifdef _WIN32
     EnterCriticalSection(&ch->lock);
-    while (ch->bound > 0 && ch->count >= ch->bound && !ch->closed)
+    while (ch->bound > 0 && ch->count >= ch->bound && !ch->closed) {
+        ch->os_waiters++;   /* R-14: mark "genuinely blocked in a condvar wait" for nova_rc_free */
         SleepConditionVariableCS(&ch->not_full, &ch->lock, INFINITE);
+        ch->os_waiters--;
+    }
     if (ch->closed) {
         LeaveCriticalSection(&ch->lock);
         return -1;
     }
     int was_empty = (ch->count == 0);
-    channel_enqueue(ch, value);
+    if (!channel_enqueue(ch, value)) {  /* R-04: OOM growing the channel buffer */
+        LeaveCriticalSection(&ch->lock);
+        nova_set_error("channel_send: out of memory");
+        return -1;
+    }
     if (was_empty) WakeConditionVariable(&ch->not_empty);
     nova_sched_wake_one(ch);   /* Stage 2a: unpark a green receiver, if any */
     LeaveCriticalSection(&ch->lock);
 #else
     pthread_mutex_lock(&ch->lock);
-    while (ch->bound > 0 && ch->count >= ch->bound && !ch->closed)
+    while (ch->bound > 0 && ch->count >= ch->bound && !ch->closed) {
+        ch->os_waiters++;   /* R-14: mark "genuinely blocked in a condvar wait" for nova_rc_free */
         pthread_cond_wait(&ch->not_full, &ch->lock);
+        ch->os_waiters--;
+    }
     if (ch->closed) {
         pthread_mutex_unlock(&ch->lock);
         return -1;
     }
     int was_empty = (ch->count == 0);
-    channel_enqueue(ch, value);
+    if (!channel_enqueue(ch, value)) {  /* R-04: OOM growing the channel buffer */
+        pthread_mutex_unlock(&ch->lock);
+        nova_set_error("channel_send: out of memory");
+        return -1;
+    }
     if (was_empty) pthread_cond_signal(&ch->not_empty);
     nova_sched_wake_one(ch);   /* Stage 2a: unpark a green receiver, if any */
     pthread_mutex_unlock(&ch->lock);
@@ -8572,7 +8733,9 @@ int64_t nova_rt_channel_recv(int64_t handle) {
             LeaveCriticalSection(&ch->lock);
             return -1;
         }
+        ch->os_waiters++;   /* R-14: mark "genuinely blocked in a condvar wait" for nova_rc_free */
         SleepConditionVariableCS(&ch->not_empty, &ch->lock, INFINITE);
+        ch->os_waiters--;
     }
     int64_t value = channel_dequeue(ch);
     WakeConditionVariable(&ch->not_full);
@@ -8584,7 +8747,9 @@ int64_t nova_rt_channel_recv(int64_t handle) {
             pthread_mutex_unlock(&ch->lock);
             return -1;
         }
+        ch->os_waiters++;   /* R-14: mark "genuinely blocked in a condvar wait" for nova_rc_free */
         pthread_cond_wait(&ch->not_empty, &ch->lock);
+        ch->os_waiters--;
     }
     int64_t value = channel_dequeue(ch);
     pthread_cond_signal(&ch->not_full);
@@ -8675,7 +8840,9 @@ int64_t nova_rt_chan_for_recv(int64_t handle) {
             nova_rt_list_append(result, 0);
             return result;
         }
+        ch->os_waiters++;   /* R-14: mark "genuinely blocked in a condvar wait" for nova_rc_free */
         SleepConditionVariableCS(&ch->not_empty, &ch->lock, INFINITE);
+        ch->os_waiters--;
     }
     {
         int64_t value = channel_dequeue(ch);
@@ -8694,7 +8861,9 @@ int64_t nova_rt_chan_for_recv(int64_t handle) {
             nova_rt_list_append(result, 0);
             return result;
         }
+        ch->os_waiters++;   /* R-14: mark "genuinely blocked in a condvar wait" for nova_rc_free */
         pthread_cond_wait(&ch->not_empty, &ch->lock);
+        ch->os_waiters--;
     }
     {
         int64_t value = channel_dequeue(ch);
@@ -8944,20 +9113,22 @@ int64_t nova_rt_try_send(int64_t handle, int64_t value) {
     EnterCriticalSection(&ch->lock);
     if (!ch->closed && (ch->bound <= 0 || ch->count < ch->bound)) {
         int was_empty = (ch->count == 0);
-        channel_enqueue(ch, copy);
-        if (was_empty) WakeConditionVariable(&ch->not_empty);
-        nova_sched_wake_one(ch);
-        sent = 1;
+        if (channel_enqueue(ch, copy)) {  /* R-04: on OOM, leave sent=0 -> falls through to the existing "not sent" rc_dec below */
+            if (was_empty) WakeConditionVariable(&ch->not_empty);
+            nova_sched_wake_one(ch);
+            sent = 1;
+        }
     }
     LeaveCriticalSection(&ch->lock);
 #else
     pthread_mutex_lock(&ch->lock);
     if (!ch->closed && (ch->bound <= 0 || ch->count < ch->bound)) {
         int was_empty = (ch->count == 0);
-        channel_enqueue(ch, copy);
-        if (was_empty) pthread_cond_signal(&ch->not_empty);
-        nova_sched_wake_one(ch);
-        sent = 1;
+        if (channel_enqueue(ch, copy)) {  /* R-04: on OOM, leave sent=0 -> falls through to the existing "not sent" rc_dec below */
+            if (was_empty) pthread_cond_signal(&ch->not_empty);
+            nova_sched_wake_one(ch);
+            sent = 1;
+        }
     }
     pthread_mutex_unlock(&ch->lock);
 #endif
@@ -8969,6 +9140,49 @@ int64_t nova_rt_try_send(int64_t handle, int64_t value) {
    -1 on timeout or closed channel. */
 int64_t nova_rt_channel_recv_timeout(int64_t handle, int64_t timeout_ms) {
     NovaChannel* ch = (NovaChannel*)(uintptr_t)handle;
+    /* R-15: green-aware path. Unlike channel_send/channel_recv/chan_for_recv, this function used
+       to have NO nova_sched_in_task() branch at all -- a green task calling recv_timeout(ch, 30000)
+       blocked its CARRIER OS thread for up to 30s via pthread_cond_timedwait, freezing every other
+       green task scheduled on that carrier. If the would-be sender was itself one of those frozen
+       siblings, the call was a guaranteed timeout indistinguishable from a hang.
+       FIX reuses the ALREADY-established "channel + timeout" pattern for green tasks -- the same
+       one nova_rt_select_timeout (~line 8973) and nova_rt_recv_next_timed (~line 11595) use, and
+       whose governing comment explicitly documents WHY: "Poll-yield (not a true park) is the
+       established NOVA channel-or-timeout pattern... sound on green tasks (yields the carrier,
+       never starves siblings)". A channel has no single waiter list a task can time out of without
+       a SECOND, sleep-style registration racing the channel's own wake-on-send (two lists for one
+       task = a double-wake/double-enqueue hazard) -- that is precisely the "invent a new timed-park
+       primitive" this task was told to avoid, and it doesn't need inventing: cooperative
+       channel_try_recv + yield_runnable, checked against a wall-clock deadline each iteration, is
+       already proven sound here and is what this follows. Negative timeout_ms means "wait forever"
+       (matching select_timeout/recv_next_timed's own convention), not the native path's incidental
+       unsigned-wrap behavior below. */
+    if (nova_sched_in_task()) {
+        /* nova_sched_now_ms() is a static helper defined later in this file (~line 10874) --
+           mirror nova_rt_select_timeout's OWN choice (a few lines above this function) of a
+           direct GetTickCount()/gettimeofday() read instead of forward-declaring it. */
+#ifdef _WIN32
+        DWORD ct_start = GetTickCount();
+#else
+        struct timeval ct_tv0; gettimeofday(&ct_tv0, NULL);
+        int64_t ct_start = (int64_t)ct_tv0.tv_sec * 1000LL + ct_tv0.tv_usec / 1000LL;
+#endif
+        for (;;) {
+            int64_t v;
+            if (channel_try_recv(ch, &v)) return v;
+            if (channel_is_closed(ch)) return -1;             /* closed and empty (try_recv already drained any buffered value) */
+            if (timeout_ms >= 0) {
+#ifdef _WIN32
+                if (GetTickCount() - ct_start >= (DWORD)timeout_ms) return -1;
+#else
+                struct timeval ct_tv1; gettimeofday(&ct_tv1, NULL);
+                int64_t ct_now = (int64_t)ct_tv1.tv_sec * 1000LL + ct_tv1.tv_usec / 1000LL;
+                if (ct_now - ct_start >= timeout_ms) return -1;
+#endif
+            }
+            nova_sched_yield_runnable();   /* re-enqueue self + yield to the carrier so a sender/closer can run */
+        }
+    }
 #ifdef _WIN32
     EnterCriticalSection(&ch->lock);
     DWORD start = GetTickCount();
@@ -8983,7 +9197,10 @@ int64_t nova_rt_channel_recv_timeout(int64_t handle, int64_t timeout_ms) {
             return -1;
         }
         DWORD remaining = (DWORD)timeout_ms - elapsed;
-        if (!SleepConditionVariableCS(&ch->not_empty, &ch->lock, remaining)) {
+        ch->os_waiters++;   /* R-14: mark "genuinely blocked in a condvar wait" for nova_rc_free */
+        BOOL ct_ok = SleepConditionVariableCS(&ch->not_empty, &ch->lock, remaining);
+        ch->os_waiters--;
+        if (!ct_ok) {
             LeaveCriticalSection(&ch->lock);
             return -1;
         }
@@ -9004,7 +9221,9 @@ int64_t nova_rt_channel_recv_timeout(int64_t handle, int64_t timeout_ms) {
             pthread_mutex_unlock(&ch->lock);
             return -1;
         }
+        ch->os_waiters++;   /* R-14: mark "genuinely blocked in a condvar wait" for nova_rc_free */
         int rc = pthread_cond_timedwait(&ch->not_empty, &ch->lock, &deadline);
+        ch->os_waiters--;
         if (rc != 0) {
             pthread_mutex_unlock(&ch->lock);
             return -1;
@@ -10594,6 +10813,56 @@ int64_t nova_rt_kill_pending(void) {
     return (t && t->kill_requested) ? 1 : 0;
 }
 
+/* R-16: CPU-pause hint for the bounded F1 spin below. A plain empty-body `while(cond){}` burns
+   full-speed retired instructions on the spinning core, which starves the sibling hyperthread's
+   memory-issue ports on x86 and wastes power everywhere -- the standard fix in every SMP spinlock
+   is a PAUSE/YIELD instruction in the loop body, not to make one iteration faster but to make it
+   CHEAPER while polling. NOT available on wasm32 (no such instruction there, and g_carrier_count
+   is never >1 on that single-threaded target anyway, so the whole F1 path is dead code there --
+   this guard exists purely so the file still COMPILES for wasm32, per the wasm shim's stub-only
+   contract). ARM covers the Linux-arm64 / Apple-Silicon-macOS legs of the 4-platform CI matrix. */
+#if defined(__wasm__)
+#define NOVA_CPU_PAUSE() ((void)0)
+#elif defined(_WIN32)
+#define NOVA_CPU_PAUSE() YieldProcessor()
+#elif defined(__x86_64__) || defined(__i386__)
+#define NOVA_CPU_PAUSE() __builtin_ia32_pause()
+#elif defined(__aarch64__) || defined(__arm__)
+#define NOVA_CPU_PAUSE() __asm__ __volatile__("yield")
+#else
+#define NOVA_CPU_PAUSE() ((void)0)
+#endif
+
+/* R-16: nova_sched_wake_one/wake_send_one and 4 other F1 wake sites (sleepers, netpoller,
+   offload-completion, tcp_close waiter-drain) used to spin `while (!t->park_committed) {}` with NO
+   pause/backoff at all -- and nova_sched_wake_one is called from channel_send WHILE HOLDING
+   ch->lock. If the parking carrier is preempted mid-yield (a real possibility under OS scheduling
+   pressure, not just a theoretical race), the waker burns its entire scheduler quantum spinning
+   while EVERY other sender/receiver on that same channel is blocked waiting for ch->lock --
+   priority-inversion livelock, worst exactly when the system is already under load.
+   FIX: pause in the loop body (near-zero added cost on the committed-fast-path, which is the
+   overwhelming common case -- this is the ONLY change on that path) and, only if park_committed
+   still hasn't been set after NOVA_F1_SPIN_LIMIT pauses, give up the rest of this thread's
+   timeslice with SwitchToThread()/sched_yield() instead of continuing to spin -- so a preempted
+   parking carrier gets scheduled back in instead of the waker starving it further. This does not
+   change what is being waited for or who is allowed to proceed -- t->park_committed is still set
+   by exactly the same parking-carrier code this file already had; only the WAITING strategy changes. */
+#define NOVA_F1_SPIN_LIMIT 1000
+static inline void nova_f1_wait_committed(NovaSchedTask* t) {
+    int spins = 0;
+    while (!t->park_committed) {
+        NOVA_CPU_PAUSE();
+        if (++spins >= NOVA_F1_SPIN_LIMIT) {
+#ifdef _WIN32
+            SwitchToThread();
+#else
+            sched_yield();
+#endif
+            spins = 0;
+        }
+    }
+}
+
 static void nova_sched_wake_one(NovaChannel* ch) {
     NovaSchedTask* t = (NovaSchedTask*)ch->green_waiters;
     if (!t) return;
@@ -10609,7 +10878,7 @@ static void nova_sched_wake_one(NovaChannel* ch) {
        yielding before any wake can run on the same single carrier). */
     if (g_carrier_count > 1) {
         if (g_watchdog_on) { int cid = nova_carrier_id & 63; g_carrier_pc[cid] = 3; g_carrier_spin[cid] = t; }
-        while (!t->park_committed) { /* spin */ }
+        nova_f1_wait_committed(t);   /* R-16: bounded pause-spin, then yield if still uncommitted */
         if (g_watchdog_on) { int cid = nova_carrier_id & 63; g_carrier_pc[cid] = 0; g_carrier_spin[cid] = NULL; }
     }
     nova_sched_enqueue_task(t);                     /* PINNING: back to the task's HOME carrier's queue */
@@ -10622,7 +10891,7 @@ static void nova_sched_wake_send_one(NovaChannel* ch) {
     t->status = 0;
     if (g_carrier_count > 1) {
         if (g_watchdog_on) { int cid = nova_carrier_id & 63; g_carrier_pc[cid] = 3; g_carrier_spin[cid] = t; }
-        while (!t->park_committed) { /* spin: see nova_sched_wake_one */ }
+        nova_f1_wait_committed(t);   /* R-16: see nova_sched_wake_one */
         if (g_watchdog_on) { int cid = nova_carrier_id & 63; g_carrier_pc[cid] = 0; g_carrier_spin[cid] = NULL; }
     }
     nova_sched_enqueue_task(t);                     /* PINNING: back to the task's HOME carrier's queue */
@@ -10721,7 +10990,7 @@ static int nova_sched_wake_sleepers(void) {
         if (now >= w->wake_time_ms) {
             *pp = w->next;
             w->task->status = 0;
-            if (g_carrier_count > 1) while (!w->task->park_committed) { /* F1 spin */ }
+            if (g_carrier_count > 1) nova_f1_wait_committed(w->task);   /* R-16: bounded spin, then yield */
             nova_sched_enqueue_task(w->task);   /* PINNING: route to the task's HOME carrier */
             free(w);
             woken++;
@@ -10869,7 +11138,7 @@ static int nova_sched_poll_io(int timeout_ms) {
         if (ready) {
             *pp = w->next;
             w->task->status = 0;
-            if (g_carrier_count > 1) while (!w->task->park_committed) { /* F1 spin */ }
+            if (g_carrier_count > 1) nova_f1_wait_committed(w->task);   /* R-16: bounded spin, then yield */
             nova_sched_enqueue_task(w->task);   /* PINNING: route to the task's HOME carrier */
             free(w);
             woken++;
@@ -11040,7 +11309,7 @@ static int nova_sched_check_offload(void) {
         if (__atomic_load_n(&j->done, __ATOMIC_ACQUIRE)) {
             *pp = j->wnext;
             j->task->status = 0;
-            if (g_carrier_count > 1) while (!j->task->park_committed) { /* F1 spin */ }
+            if (g_carrier_count > 1) nova_f1_wait_committed(j->task);   /* R-16: bounded spin, then yield */
             nova_sched_enqueue_task(j->task);   /* PINNING: route to the task's HOME carrier */
             woken++;
         } else {
@@ -11079,7 +11348,10 @@ static void nova_sched_notify_channel(int64_t ch_handle, int64_t value) {
 #else
     pthread_mutex_lock(&ch->lock);
 #endif
-    channel_enqueue(ch, value);
+    /* R-04: value is always the scalar exit_status (0/1), never heap-managed, so a failed
+       grow here just drops the monitor notification instead of corrupting anything -- report it,
+       don't crash while holding ch->lock. */
+    if (!channel_enqueue(ch, value)) nova_set_error("channel_notify: out of memory");
     if (ch->green_waiters) nova_sched_wake_one(ch);
 #ifdef _WIN32
     LeaveCriticalSection(&ch->lock);
@@ -12171,10 +12443,25 @@ int64_t nova_rt_ws_init(int64_t num_workers) {
         ws_deque_init(&g_ws_workers[i].deque);
     }
     for (int i = 0; i < n; i++) {
+        /* R-05: an unchecked pthread_create/CreateThread here left g_ws_workers[i].thread either
+           NULL (Win32) or genuinely uninitialized garbage (POSIX -- pthread_t was never written) if
+           creation failed, and nova_rt_ws_shutdown below unconditionally joins every slot -- the
+           exact "join a garbage pthread_t is UB / can hang forever on Darwin" class already fixed
+           for the carrier-thread table (see the comment ~line 12027). g_ws_workers[i].active gates
+           that join now; the deque itself is unaffected -- work pushed to a never-started worker's
+           queue is still reachable by every OTHER worker via steal, so no task is stranded as long
+           as at least one worker actually started. */
 #ifdef _WIN32
         g_ws_workers[i].thread = CreateThread(NULL, 0, ws_worker_loop, &g_ws_workers[i], 0, NULL);
+        if (!g_ws_workers[i].thread) {
+            g_ws_workers[i].active = 0;
+            nova_set_error("ws_init: CreateThread failed");
+        }
 #else
-        pthread_create(&g_ws_workers[i].thread, NULL, ws_worker_loop, &g_ws_workers[i]);
+        if (pthread_create(&g_ws_workers[i].thread, NULL, ws_worker_loop, &g_ws_workers[i]) != 0) {
+            g_ws_workers[i].active = 0;
+            nova_set_error("ws_init: pthread_create failed");
+        }
 #endif
     }
     return (int64_t)n;
@@ -12219,6 +12506,7 @@ int64_t nova_rt_ws_task_count(void) {
 int64_t nova_rt_ws_shutdown(void) {
     g_ws_shutdown = 1;
     for (int i = 0; i < g_ws_worker_count; i++) {
+        if (!g_ws_workers[i].active) continue;  /* R-05: this slot's thread never started -- nothing to join */
 #ifdef _WIN32
         WaitForSingleObject(g_ws_workers[i].thread, 5000);
 #else
@@ -12251,6 +12539,14 @@ typedef struct {
 typedef struct NovaFuture {
     int64_t result;
     volatile int completed;
+    /* R-19: generational slot-map bookkeeping (mirrors NovaSchedTask's slot_index/generation,
+       ~line 10234/11259). `waiters` is the live count of nova_rt_await/await_any calls currently
+       between deref and finishing their read of this future -- see nova_future_reclaim below for
+       why this, not just "await completed once," is what makes reclaim race-free. Both fields are
+       touched ONLY under g_future_slot_lock, never under `lock` below. */
+    int64_t slot_index;
+    int64_t generation;
+    int64_t waiters;
 #ifdef _WIN32
     CRITICAL_SECTION lock;
     CONDITION_VARIABLE cv;
@@ -12275,6 +12571,7 @@ typedef struct {
 #else
     pthread_t workers[NOVA_POOL_MAX_WORKERS];
 #endif
+    char worker_ok[NOVA_POOL_MAX_WORKERS];  /* R-05: 1 iff workers[i] is a real, joinable thread */
     int worker_count;
 
     NovaPoolTask queue[NOVA_POOL_QUEUE_CAP];
@@ -12466,10 +12763,17 @@ static void nova_pool_init(void) {
 
     pool->worker_count = nova_detect_cpu_count();
     for (int i = 0; i < pool->worker_count; i++) {
+        /* R-05: same class as the ws-pool fix above -- an unchecked create left workers[i] NULL/
+           garbage, and nova_pool_shutdown below unconditionally waited/joined every slot (a garbage
+           pthread_t is UB to join, can hang indefinitely). worker_ok gates the join; the pool still
+           runs (just with one fewer worker) instead of crashing/hanging at shutdown. */
 #ifdef _WIN32
         pool->workers[i] = CreateThread(NULL, 0, nova_pool_worker, pool, 0, NULL);
+        pool->worker_ok[i] = pool->workers[i] ? 1 : 0;
+        if (!pool->worker_ok[i]) nova_set_error("pool_init: CreateThread failed");
 #else
-        pthread_create(&pool->workers[i], NULL, nova_pool_worker, pool);
+        pool->worker_ok[i] = (pthread_create(&pool->workers[i], NULL, nova_pool_worker, pool) == 0);
+        if (!pool->worker_ok[i]) nova_set_error("pool_init: pthread_create failed");
 #endif
     }
 
@@ -12487,6 +12791,7 @@ static void nova_pool_shutdown(void) {
     LeaveCriticalSection(&pool->lock);
 
     for (int i = 0; i < pool->worker_count; i++) {
+        if (!pool->worker_ok[i]) continue;  /* R-05: this slot's thread never started -- nothing to wait on */
         WaitForSingleObject(pool->workers[i], INFINITE);
         CloseHandle(pool->workers[i]);
     }
@@ -12498,7 +12803,7 @@ static void nova_pool_shutdown(void) {
     pthread_mutex_unlock(&pool->lock);
 
     for (int i = 0; i < pool->worker_count; i++)
-        pthread_join(pool->workers[i], NULL);
+        if (pool->worker_ok[i]) pthread_join(pool->workers[i], NULL);  /* R-05: skip a never-started slot */
 
     pthread_mutex_destroy(&pool->lock);
     pthread_cond_destroy(&pool->not_empty);
@@ -12619,6 +12924,7 @@ void nova_rt_init(void) {
     InitializeCriticalSection(&nova_proc_registry_lock);
     InitializeCriticalSection(&g_intern_lock);  /* Stage 0B: single-threaded init, before any carrier spawns */
     InitializeCriticalSection(&g_green_monitor_lock);  /* CRITICAL-1: green monitor-list lock (gated N>1) */
+    InitializeCriticalSection(&g_future_slot_lock);    /* R-19: future slot-map lock, always engaged */
 #endif
     /* Task-struct reclaim gate. NOVA_SCHED_RECLAIM_TASK=1 recycles finished task slots (bounds the per-task
        leak); 0 forces it off. This sets the EXPLICIT value + the N=1 default (OFF -> byte-identical N=1).
@@ -12912,18 +13218,33 @@ int64_t nova_rt_spawn(int64_t fn_ptr, int64_t ctx_ptr) {
     pthread_mutex_init(&proc->lock, NULL);
 #endif
 
-    /* Register in process table */
+    /* Register in process table. R-20: the registry used to be checked but a FULL table just
+       silently skipped the assignment -- proc was still enqueued and run below with no slot in
+       nova_processes[], so wait_all/monitor (which scan that array to reap a finished process,
+       free it, and deliver its exit_status) could never find it: the process, its monitors, and
+       its exit_reason all leaked forever, with zero error reported. Bail out BEFORE enqueuing --
+       same "report and release everything set up so far" shape as the !proc OOM check above. */
+    int _sp_registered = 0;
 #ifdef _WIN32
     EnterCriticalSection(&nova_proc_registry_lock);
-    if (nova_process_count < MAX_PROCESSES)
-        nova_processes[nova_process_count++] = proc;
+    if (nova_process_count < MAX_PROCESSES) { nova_processes[nova_process_count++] = proc; _sp_registered = 1; }
     LeaveCriticalSection(&nova_proc_registry_lock);
 #else
     pthread_mutex_lock(&nova_proc_registry_lock);
-    if (nova_process_count < MAX_PROCESSES)
-        nova_processes[nova_process_count++] = proc;
+    if (nova_process_count < MAX_PROCESSES) { nova_processes[nova_process_count++] = proc; _sp_registered = 1; }
     pthread_mutex_unlock(&nova_proc_registry_lock);
 #endif
+    if (!_sp_registered) {
+        nova_set_error("spawn: process table full (MAX_PROCESSES)");
+#ifdef _WIN32
+        DeleteCriticalSection(&proc->lock);
+#else
+        pthread_mutex_destroy(&proc->lock);
+#endif
+        nova_rc_dec(_sp_ctx);
+        free(proc);
+        return 0;
+    }
 
     /* Enqueue task on thread pool */
     NovaThreadPool* pool = nova_pool;
@@ -13090,17 +13411,18 @@ void nova_rt_wait_all(void) {
     pthread_mutex_unlock(&pool->lock);
 #endif
 
-    /* Clean up process info structs */
-    for (int64_t i = 0; i < nova_process_count; i++) {
-        NovaProcessInfo* proc = nova_processes[i];
-#ifdef _WIN32
-        DeleteCriticalSection(&proc->lock);
-#else
-        pthread_mutex_destroy(&proc->lock);
-#endif
-        if (proc->monitors) free(proc->monitors);
-        free(proc);
-    }
+    /* R-09: do NOT free these. wait_all() only promises "every submitted task has finished
+       running" -- it says nothing about every spawn() handle being dead, and a NOVA program is
+       free to call monitor(p) or exit_reason(p) on a handle it is still holding AFTER wait_all()
+       returns (that is a completely ordinary, legal call sequence: wait_all is a barrier, not a
+       handle-invalidation point). The old code freed every NovaProcessInfo here unconditionally,
+       so monitor/exit_reason on a still-live handle read freed memory -- a use-after-free driven
+       purely by API call ORDER, not by any race.
+       Leaving these allocated is a bounded leak: bounded by the total number of spawn() calls
+       across the program's lifetime, reclaimed at process exit like any other OS resource. This
+       matches the SAME tradeoff already accepted elsewhere in this file (futures pre-R-19, the
+       task slot-map's "struct persists, never freed" convention for messaging PIDs) -- a leak is
+       an acceptable, honest cost; a UAF from a plain, expected call sequence is not. */
     nova_process_count = 0;
 
     /* Shut down pool — workers join cleanly */
@@ -13213,7 +13535,9 @@ int64_t nova_rt_pmap(int64_t handle, int64_t closure) {
     int nt = nova_pmap_thread_count(n);
     if (nt == 1) return nova_rt_list_map(handle, closure);
 
-    int64_t* output = (int64_t*)malloc((size_t)n * sizeof(int64_t));
+    /* R-05: calloc (not malloc) so a slot some worker never reaches (belt-and-braces
+       against the fallback logic below) reads as 0, never uninitialized heap. */
+    int64_t* output = (int64_t*)calloc((size_t)n, sizeof(int64_t));
     if (!output) return nova_rt_list_map(handle, closure);
 
     NovaPTask* tasks = (NovaPTask*)malloc((size_t)nt * sizeof(NovaPTask));
@@ -13229,19 +13553,40 @@ int64_t nova_rt_pmap(int64_t handle, int64_t closure) {
         tasks[i].keep = NULL;
     }
 
+    /* R-05: pthread_create/CreateThread can fail (thread-table/resource exhaustion under high
+       concurrency). The old code ignored the result and unconditionally joined every slot -- a
+       failed CreateThread leaves th[i]==NULL fed straight into WaitForMultipleObjects (undefined
+       result), and a failed pthread_create leaves th[i] uninitialized and pthread_join on it is UB;
+       either way that chunk's `output` slice is never written, and nova_rc_inc below then walks
+       over garbage. FIX: on failure, run the chunk INLINE on the calling thread right there --
+       exactly the fallback nova_matmul_thread already uses (see ~line 19178) -- and only wait on
+       the slots that actually started. */
 #ifdef _WIN32
     HANDLE* threads = (HANDLE*)malloc((size_t)nt * sizeof(HANDLE));
-    for (int i = 0; i < nt; i++)
-        threads[i] = CreateThread(NULL, 0, nova_pmap_worker, &tasks[i], 0, NULL);
-    WaitForMultipleObjects((DWORD)nt, threads, TRUE, INFINITE);
-    for (int i = 0; i < nt; i++) CloseHandle(threads[i]);
-    free(threads);
+    if (!threads) {
+        for (int i = 0; i < nt; i++) nova_pmap_worker(&tasks[i]);
+    } else {
+        for (int i = 0; i < nt; i++) {
+            threads[i] = CreateThread(NULL, 0, nova_pmap_worker, &tasks[i], 0, NULL);
+            if (!threads[i]) nova_pmap_worker(&tasks[i]);  /* fallback: run inline if create fails */
+        }
+        for (int i = 0; i < nt; i++)
+            if (threads[i]) { WaitForSingleObject(threads[i], INFINITE); CloseHandle(threads[i]); }
+        free(threads);
+    }
 #else
     pthread_t* threads = (pthread_t*)malloc((size_t)nt * sizeof(pthread_t));
-    for (int i = 0; i < nt; i++)
-        pthread_create(&threads[i], NULL, nova_pmap_worker, &tasks[i]);
-    for (int i = 0; i < nt; i++) pthread_join(threads[i], NULL);
-    free(threads);
+    char* ok = (char*)calloc((size_t)nt, 1);
+    if (!threads || !ok) {
+        for (int i = 0; i < nt; i++) nova_pmap_worker(&tasks[i]);
+    } else {
+        for (int i = 0; i < nt; i++) {
+            if (pthread_create(&threads[i], NULL, nova_pmap_worker, &tasks[i]) == 0) ok[i] = 1;
+            else nova_pmap_worker(&tasks[i]);  /* fallback: run inline if create fails */
+        }
+        for (int i = 0; i < nt; i++) if (ok[i]) pthread_join(threads[i], NULL);
+    }
+    free(threads); free(ok);
 #endif
 
     int64_t result = nova_rt_list_create();
@@ -13285,19 +13630,34 @@ int64_t nova_rt_pfilter(int64_t handle, int64_t closure) {
         tasks[i].keep = keep;
     }
 
+    /* R-05: same thread-creation-failure fallback as nova_rt_pmap above -- run the chunk inline
+       instead of joining an uninitialized/NULL thread handle. */
 #ifdef _WIN32
     HANDLE* threads = (HANDLE*)malloc((size_t)nt * sizeof(HANDLE));
-    for (int i = 0; i < nt; i++)
-        threads[i] = CreateThread(NULL, 0, nova_pfilter_worker, &tasks[i], 0, NULL);
-    WaitForMultipleObjects((DWORD)nt, threads, TRUE, INFINITE);
-    for (int i = 0; i < nt; i++) CloseHandle(threads[i]);
-    free(threads);
+    if (!threads) {
+        for (int i = 0; i < nt; i++) nova_pfilter_worker(&tasks[i]);
+    } else {
+        for (int i = 0; i < nt; i++) {
+            threads[i] = CreateThread(NULL, 0, nova_pfilter_worker, &tasks[i], 0, NULL);
+            if (!threads[i]) nova_pfilter_worker(&tasks[i]);  /* fallback: run inline if create fails */
+        }
+        for (int i = 0; i < nt; i++)
+            if (threads[i]) { WaitForSingleObject(threads[i], INFINITE); CloseHandle(threads[i]); }
+        free(threads);
+    }
 #else
     pthread_t* threads = (pthread_t*)malloc((size_t)nt * sizeof(pthread_t));
-    for (int i = 0; i < nt; i++)
-        pthread_create(&threads[i], NULL, nova_pfilter_worker, &tasks[i]);
-    for (int i = 0; i < nt; i++) pthread_join(threads[i], NULL);
-    free(threads);
+    char* ok = (char*)calloc((size_t)nt, 1);
+    if (!threads || !ok) {
+        for (int i = 0; i < nt; i++) nova_pfilter_worker(&tasks[i]);
+    } else {
+        for (int i = 0; i < nt; i++) {
+            if (pthread_create(&threads[i], NULL, nova_pfilter_worker, &tasks[i]) == 0) ok[i] = 1;
+            else nova_pfilter_worker(&tasks[i]);  /* fallback: run inline if create fails */
+        }
+        for (int i = 0; i < nt; i++) if (ok[i]) pthread_join(threads[i], NULL);
+    }
+    free(threads); free(ok);
 #endif
 
     int64_t result = nova_rt_list_create();
@@ -13353,19 +13713,34 @@ int64_t nova_rt_pfor(int64_t start, int64_t end, int64_t closure) {
         tasks[i].closure = closure;
     }
 
+    /* R-05: same thread-creation-failure fallback as nova_rt_pmap above -- run the chunk inline
+       instead of joining an uninitialized/NULL thread handle. */
 #ifdef _WIN32
     HANDLE* threads = (HANDLE*)malloc((size_t)nt * sizeof(HANDLE));
-    for (int i = 0; i < nt; i++)
-        threads[i] = CreateThread(NULL, 0, nova_pfor_worker, &tasks[i], 0, NULL);
-    WaitForMultipleObjects((DWORD)nt, threads, TRUE, INFINITE);
-    for (int i = 0; i < nt; i++) CloseHandle(threads[i]);
-    free(threads);
+    if (!threads) {
+        for (int i = 0; i < nt; i++) nova_pfor_worker(&tasks[i]);
+    } else {
+        for (int i = 0; i < nt; i++) {
+            threads[i] = CreateThread(NULL, 0, nova_pfor_worker, &tasks[i], 0, NULL);
+            if (!threads[i]) nova_pfor_worker(&tasks[i]);  /* fallback: run inline if create fails */
+        }
+        for (int i = 0; i < nt; i++)
+            if (threads[i]) { WaitForSingleObject(threads[i], INFINITE); CloseHandle(threads[i]); }
+        free(threads);
+    }
 #else
     pthread_t* threads = (pthread_t*)malloc((size_t)nt * sizeof(pthread_t));
-    for (int i = 0; i < nt; i++)
-        pthread_create(&threads[i], NULL, nova_pfor_worker, &tasks[i]);
-    for (int i = 0; i < nt; i++) pthread_join(threads[i], NULL);
-    free(threads);
+    char* ok = (char*)calloc((size_t)nt, 1);
+    if (!threads || !ok) {
+        for (int i = 0; i < nt; i++) nova_pfor_worker(&tasks[i]);
+    } else {
+        for (int i = 0; i < nt; i++) {
+            if (pthread_create(&threads[i], NULL, nova_pfor_worker, &tasks[i]) == 0) ok[i] = 1;
+            else nova_pfor_worker(&tasks[i]);  /* fallback: run inline if create fails */
+        }
+        for (int i = 0; i < nt; i++) if (ok[i]) pthread_join(threads[i], NULL);
+    }
+    free(threads); free(ok);
 #endif
 
     free(tasks);
@@ -14652,16 +15027,63 @@ static void nova_rc_free(void* ptr) {
         }
         case NOVA_MEM_CHANNEL: {
             NovaChannel* ch = (NovaChannel*)ptr;
-            /* Release un-received buffered items. channel_send deep-copies every
-               value (nova_rt_deep_copy -> fresh RC=1, owned SOLELY by the buffer);
-               recv/dequeue TRANSFER ownership to the receiver (no dec, head advances,
-               count--). So any items STILL queued at free time are buffer-owned and
-               must be dec'd, or every un-received heap value leaks (the "chan ~2000"
-               leak_baseline residual once channels become droppable). Live items
-               occupy the ring [head, head+count); cap is always a power of two, so
-               (head+i) & (cap-1) is the correct index. Received items already left the
-               ring (not in [head,head+count)) -> never visited -> no double-free.
-               Immediates (ints) -> rc_dec_internal is a validated no-op. */
+            /* R-14: refuse to tear down a channel that still has a thread/task with live
+               business on it. RC reaching 0 means every NOVA-level REFERENCE is gone, but a
+               thread that grabbed the raw handle earlier can still be genuinely blocked inside
+               pthread_cond_wait/timedwait or SleepConditionVariableCS on ch->not_empty/not_full
+               RIGHT NOW (os_waiters>0), or a green task can still be linked into
+               green_waiters/green_send_waiters -- destroying the mutex/condvars or freeing the
+               struct out from under either is undefined behavior (a UAF-class bug), not merely a
+               leak. This cannot race a brand-new waiter appearing AFTER we decide to actually
+               tear down: starting a send/recv requires a live reference, and a live reference
+               cannot coexist with RC already having reached 0 (the same foundational borrow
+               invariant every other builtin taking a heap argument already relies on) -- so once
+               we observe zero waiters under ch->lock, no thread can begin a NEW wait on this
+               channel afterward, only ones already in flight (which os_waiters/green_waiters
+               would have already caught) could still be pending.
+               Lock ordering: ch->lock is taken, and nova_sched_wake_all() is called WHILE still
+               holding it -- this is the EXACT ordering nova_rt_channel_close already uses (~line
+               8720ish), not a new one, so no inversion is introduced here.
+               If there ARE waiters: wake them all (closed=1 + broadcast, exactly like a normal
+               close) and DEFER the free entirely -- the struct, its buffer, and its still-queued
+               items stay alive and fully functional forever (a bounded leak, same acceptable
+               tradeoff already made for futures/tasks) rather than risk destroying sync objects
+               a thread is using. This should be rare: it requires racing the LAST reference drop
+               against an in-flight send/recv on the same channel from another thread. */
+            int ch_has_waiters;
+#ifdef _WIN32
+            EnterCriticalSection(&ch->lock);
+            ch_has_waiters = (ch->os_waiters > 0) || ch->green_waiters || ch->green_send_waiters;
+            if (ch_has_waiters) {
+                ch->closed = 1;
+                WakeAllConditionVariable(&ch->not_empty);
+                WakeAllConditionVariable(&ch->not_full);
+                nova_sched_wake_all(ch);
+            }
+            LeaveCriticalSection(&ch->lock);
+#else
+            pthread_mutex_lock(&ch->lock);
+            ch_has_waiters = (ch->os_waiters > 0) || ch->green_waiters || ch->green_send_waiters;
+            if (ch_has_waiters) {
+                ch->closed = 1;
+                pthread_cond_broadcast(&ch->not_empty);
+                pthread_cond_broadcast(&ch->not_full);
+                nova_sched_wake_all(ch);
+            }
+            pthread_mutex_unlock(&ch->lock);
+#endif
+            if (ch_has_waiters) break;   /* deferred: struct, buffer, and queued items left intact */
+
+            /* No waiters: safe to actually tear down. Release un-received buffered items.
+               channel_send deep-copies every value (nova_rt_deep_copy -> fresh RC=1, owned
+               SOLELY by the buffer); recv/dequeue TRANSFER ownership to the receiver (no dec,
+               head advances, count--). So any items STILL queued at free time are buffer-owned
+               and must be dec'd, or every un-received heap value leaks (the "chan ~2000"
+               leak_baseline residual once channels become droppable). Live items occupy the
+               ring [head, head+count); cap is always a power of two, so (head+i) & (cap-1) is
+               the correct index. Received items already left the ring (not in [head,head+count))
+               -> never visited -> no double-free. Immediates (ints) -> rc_dec_internal is a
+               validated no-op. */
             if (ch->buf) {
                 int64_t mask = ch->cap - 1;
                 for (int64_t i = 0; i < ch->count; i++)
@@ -14673,6 +15095,7 @@ static void nova_rc_free(void* ptr) {
 #else
             pthread_mutex_destroy(&ch->lock);
             pthread_cond_destroy(&ch->not_empty);
+            pthread_cond_destroy(&ch->not_full);   /* R-14: was never destroyed before -- leaked every channel's not_full cond */
 #endif
             nova_oa_free((char*)ptr - NOVA_RC_HDR_SIZE);
             break;
@@ -14865,11 +15288,15 @@ static int64_t nova_simd_new(int64_t n, double** out_p) {
     if (!l) return 0;
     if (n > 0) {
         if (n > l->cap) {
+            /* R-04 (found auditing the same bug class elsewhere in this file): cap must not advance
+               until the grow actually succeeds -- committing l->cap=n first left it claiming room
+               that l->data (still the old, smaller block, or NULL) didn't have. */
             int64_t old_cap = l->cap;
+            int64_t* nd = (int64_t*)nova_back_grow((void*)l,
+                (size_t)old_cap * sizeof(int64_t), (size_t)n * sizeof(int64_t), l->data);
+            if (!nd) return h;  /* OOM: leave the list at its old (smaller) cap, caller sees size still 0 */
+            l->data = nd;
             l->cap = n;
-            l->data = (int64_t*)nova_back_grow((void*)l,
-                (size_t)old_cap * sizeof(int64_t), (size_t)l->cap * sizeof(int64_t), l->data);
-            if (!l->data) return h;
         }
         l->size = n;
         l->elem_kind = 2;
@@ -15536,12 +15963,17 @@ static void hbuf_init(HttpBuf* b) {
     b->cap = 4096;
     b->data = malloc((size_t)b->cap);
     b->len = 0;
+    if (!b->data) b->cap = 0;  /* R-04: OOM -> cap=0 makes every hbuf_append below a safe no-op instead of a NULL deref */
 }
 
 static void hbuf_append(HttpBuf* b, const char* chunk, int64_t n) {
+    if (!b->data) return;  /* R-04: already OOM (init or a prior grow failed) -- stay a safe no-op */
     while (b->len + n >= b->cap) {
-        b->cap *= 2;
-        b->data = realloc(b->data, (size_t)b->cap);
+        int64_t new_cap = b->cap * 2;
+        char* nd = realloc(b->data, (size_t)new_cap);
+        if (!nd) { free(b->data); b->data = NULL; b->cap = 0; b->len = 0; return; }  /* R-04: don't commit cap on a failed grow */
+        b->data = nd;
+        b->cap = new_cap;
     }
     memcpy(b->data + b->len, chunk, (size_t)n);
     b->len += n;
@@ -17357,7 +17789,7 @@ void nova_rt_tcp_close(int64_t sock_val) {
             *pp = w->next;
             if (w->task) {
                 w->task->status = 0;
-                if (g_carrier_count > 1) while (!w->task->park_committed) { /* F1: don't wake a task mid-park */ }
+                if (g_carrier_count > 1) nova_f1_wait_committed(w->task);   /* R-16: bounded spin, then yield */
                 nova_sched_enqueue_task(w->task);   /* PINNING: route to the task's HOME carrier */
             }
             free(w);
@@ -18355,11 +18787,16 @@ int64_t nova_rt_sort_by(int64_t handle, int64_t closure) {
     int64_t n = l->size;
     int64_t new_list = nova_rt_list_create();
     NovaList* result = (NovaList*)(uintptr_t)new_list;
+    /* R-04 (found auditing the same bug class elsewhere in this file): the old code committed
+       result->cap = n and then unconditionally memcpy'd into result->data with NO null check --
+       an OOM here crashed on the very next line. Grow into a temp, check it, only then commit. */
     int64_t old_cap = result->cap;
-    result->cap = n;
-    result->data = (int64_t*)nova_back_grow((void*)result,
+    int64_t* nd = (int64_t*)nova_back_grow((void*)result,
         (size_t)old_cap * sizeof(int64_t),
         (size_t)n * sizeof(int64_t), result->data);
+    if (!nd) { nova_set_error("sort_by: out of memory"); nova_rc_dec(new_list); return handle; }  /* release the empty result shell, leave the original list untouched */
+    result->cap = n;
+    result->data = nd;
     memcpy(result->data, l->data, (size_t)n * sizeof(int64_t));
     result->size = n;
     for (int64_t i = 0; i < n; i++) nova_rc_inc(result->data[i]);
@@ -19337,12 +19774,16 @@ int64_t nova_rt_bytes_create(int64_t size_val) {
 }
 
 int64_t nova_rt_bytes_get(int64_t handle, int64_t index) {
+    void* p0 = (void*)(uintptr_t)handle;
+    if (!p0 || nova_mem_find_tag(p0) != NOVA_MEM_BYTES) return 0;  /* R-08: don't deref a non-bytes handle */
     NovaBytes* b = (NovaBytes*)(uintptr_t)handle;
     if (!b || index < 0 || index >= b->size) return 0;
     return (int64_t)b->data[index];
 }
 
 void nova_rt_bytes_set(int64_t handle, int64_t index, int64_t value) {
+    void* p0 = (void*)(uintptr_t)handle;
+    if (!p0 || nova_mem_find_tag(p0) != NOVA_MEM_BYTES) return;  /* R-08: don't deref a non-bytes handle */
     NovaBytes* b = (NovaBytes*)(uintptr_t)handle;
     if (NOVA_BYTES_IS_VIEW(b)) nova_panic("bytes_set: cannot write through a read-only bytes_view");
     if (!b || index < 0 || index >= b->size) return;
@@ -21241,34 +21682,179 @@ int64_t nova_rt_iter_find(int64_t iter, int64_t closure) {
  * await(future)       — block until done, return result
  * await_all(futures)  — block until all done, return list of results
  * await_any(futures)  — block until first done, return [index, result]
- * ──────────────────────────────────────────────────────────────────────── */
+ *
+ * R-19: futures used to be a raw NovaFuture* returned as the handle, kept immortal by a
+ * permanent extra rc_inc (nova_heap_alloc'd so find_tag could safely see it as a first-class
+ * NOVA_MEM_RAW value stored in a list) because the async WORKER THREAD writes f->result after
+ * completion, and freeing the future out from under that write would be a UAF. RC never reached
+ * zero -> every async() leaked sizeof(NovaFuture) + a mutex + a condvar forever.
+ *
+ * FIX: a generational slot-map, exactly like the task slot-map (nova_task_encode/nova_task_deref,
+ * ~line 11259). The handle returned by async() is now an ODD-encoded (slot,gen) int64 (bit0=1),
+ * not a raw pointer -- same trick spawn() uses for process PIDs. Because a real 8-byte-aligned
+ * heap pointer is always EVEN, nova_mem_find_tag/nova_rc_is_managed already reject any odd value
+ * as "not a managed object" (that's the whole point of the odd encoding), so rc_inc/rc_dec on a
+ * future handle stored in a list are automatically safe no-ops -- identical to how a plain int or
+ * a task PID already behaves as a list element today. This takes the future OUT of the generic
+ * RC/value system entirely: no NovaMemTag change, no find_tag change, no change anywhere else in
+ * the value system (to_json, deep-copy, cyc-detect, list/dict) is needed.
+ *
+ * The slot struct itself is now a plain calloc (like NovaSchedTask), not nova_heap_alloc -- this
+ * also removes the original ASAN-flagged hazard by construction: a NOVA program never again holds
+ * the raw pointer, so find_tag never attempts to read an RC header at ptr-8 for it.
+ *
+ * A future is a single-consumption value: await() reclaims its slot once read (the overwhelming
+ * async/await idiom awaits a future exactly once -- see async_test.nova). A second await on the
+ * same (now stale) handle decodes to a generation mismatch and returns a defined 0 instead of
+ * touching freed memory -- it can't touch freed memory at all, because the underlying struct is
+ * never freed, only recycled (bounds the leak to the PEAK concurrent in-flight future count
+ * instead of the total number of async() calls ever made, exactly like the task slot-map bounds
+ * NovaSchedTask). await_any's non-winning ("losing") futures in a list are NOT reclaimed here --
+ * they were never a single definite consumer's responsibility even in the original design (nobody
+ * calls await() on a loser), so that narrow, pre-existing, and much smaller leak class is
+ * unchanged; it is bounded by how many await_any calls a program makes, not by how many async()
+ * calls it makes. */
 
-static NovaFuture* nova_future_create(void) {
-    /* nova_heap_alloc (NOT calloc) so the future carries a find_tag-safe RC header: a future is a
-       first-class value (e.g. stored in a list -> nova_rt_list_append rc_inc's it -> find_tag(future)
-       read the header at ptr-8 = OOB when calloc'd; ASAN-confirmed pre-existing heap-buffer-overflow).
-       PIN with one extra rc_inc: futures must be NEVER freed -- the async WORKER THREAD writes f->result
-       after completion, so freeing one (RC->0) while its worker runs would be a UAF. The permanent base
-       ref keeps RC>=1 forever (matching the prior calloc leak-by-design) while making the handle sound. */
-    NovaFuture* f = (NovaFuture*)nova_heap_alloc(sizeof(NovaFuture), NOVA_MEM_RAW);
-    if (!f) { fprintf(stderr, "nova: OOM allocating future\n"); exit(1); }
-    nova_rc_inc((int64_t)(uintptr_t)f);
-    f->result = 0;
-    f->completed = 0;
-#ifdef _WIN32
-    InitializeCriticalSection(&f->lock);
-    InitializeConditionVariable(&f->cv);
-#else
-    pthread_mutex_init(&f->lock, NULL);
-    pthread_cond_init(&f->cv, NULL);
-#endif
+#define NOVA_FUTURE_SLOT_BITS 20                                            /* up to ~1M concurrent futures */
+#define NOVA_FUTURE_SLOT_MASK ((int64_t)((1LL << NOVA_FUTURE_SLOT_BITS) - 1))
+static NovaFuture** g_future_slots = NULL;   /* slot -> stable struct ptr (the struct never moves) */
+static int64_t g_future_slot_count = 0;
+static int64_t g_future_slot_cap = 0;
+static int64_t* g_future_freelist = NULL;    /* stack of free slot indices (reuse) */
+static int64_t g_future_free_top = 0;
+static int64_t g_future_free_cap = 0;
+
+static inline int64_t nova_future_encode(int64_t slot, int64_t gen) {
+    return (gen << (NOVA_FUTURE_SLOT_BITS + 1)) | (slot << 1) | 1;   /* bit0=1 (odd) | slot | gen, bit63=0 */
+}
+
+/* Decode + validate. CALLER MUST hold g_future_slot_lock. NULL for a stale/invalid/already-
+   reclaimed handle (graceful), never a recycled wrong future. */
+static NovaFuture* nova_future_deref(int64_t handle) {
+    if (!(handle & 1)) return NULL;                                  /* a real encoded handle is always odd */
+    int64_t slot = (handle >> 1) & NOVA_FUTURE_SLOT_MASK;
+    int64_t gen  = (int64_t)((uint64_t)handle >> (NOVA_FUTURE_SLOT_BITS + 1));
+    if (slot < 0 || slot >= g_future_slot_count) return NULL;
+    NovaFuture* f = g_future_slots[slot];
+    if (!f || f->generation != gen) return NULL;
     return f;
+}
+
+/* Acquire a slot + its struct (reuse-if-available, else grow). CALLER HOLDS g_future_slot_lock.
+   Returns the slot index + sets *out_f, or -1 on OOM (the caller degrades gracefully -- this
+   replaces the old hard exit(1) on future-allocation OOM with the same "fail this one call"
+   convention nova_task_alloc_slot/spawn already use). A reused slot keeps its mutex/cond (never
+   destroyed -- see nova_future_free_slot) and only resets the scalar fields; a fresh slot calloc's
+   the struct and inits its sync primitives once. */
+static int64_t nova_future_alloc_slot(NovaFuture** out_f) {
+    NovaFuture* f; int64_t slot;
+    if (g_future_free_top > 0) {
+        slot = g_future_freelist[--g_future_free_top];
+        f = g_future_slots[slot];
+        /* generation was ALREADY bumped in nova_future_free_slot at reclaim time -- do not bump
+           again here, just take it as-is (this is what makes it the CURRENT valid generation). */
+        f->result = 0;
+        f->completed = 0;
+        f->waiters = 0;
+        f->slot_index = slot;
+    } else {
+        f = (NovaFuture*)calloc(1, sizeof(NovaFuture));
+        if (!f) { *out_f = NULL; return -1; }
+#ifdef _WIN32
+        InitializeCriticalSection(&f->lock);
+        InitializeConditionVariable(&f->cv);
+#else
+        pthread_mutex_init(&f->lock, NULL);
+        pthread_cond_init(&f->cv, NULL);
+#endif
+        if (g_future_slot_count >= g_future_slot_cap) {
+            int64_t newcap = g_future_slot_cap ? g_future_slot_cap * 2 : 256;
+            NovaFuture** ns = (NovaFuture**)realloc(g_future_slots, (size_t)newcap * sizeof(NovaFuture*));
+            if (!ns) {
+#ifdef _WIN32
+                DeleteCriticalSection(&f->lock);
+#else
+                pthread_mutex_destroy(&f->lock);
+                pthread_cond_destroy(&f->cv);
+#endif
+                free(f);
+                *out_f = NULL;
+                return -1;
+            }
+            g_future_slots = ns; g_future_slot_cap = newcap;
+        }
+        slot = g_future_slot_count++;
+        g_future_slots[slot] = f;
+        f->generation = 1;
+        f->slot_index = slot;
+    }
+    *out_f = f;
+    return slot;
+}
+
+/* CALLER HOLDS g_future_slot_lock. Bumps the generation (any handle encoding the OLD generation
+   now derefs to NULL) and returns the slot to the freelist for reuse. The struct + its mutex/cond
+   are NEVER destroyed -- like nova_task_free_slot, this bounds the live set to the peak concurrent
+   in-flight future count rather than freeing per-call, which is what turns the R-19 unbounded
+   leak into a bounded one without risking a UAF on the sync primitives themselves. */
+static void nova_future_free_slot(NovaFuture* f) {
+    /* R-19 CORRECTNESS FIX (caught by a direct smoke test, not by inspection): unlike
+       nova_task_free_slot -- which deliberately leaves a finished task's generation UNCHANGED
+       until the slot is actually reused, so monitor()/exit_reason() can keep reading a
+       just-finished task's real exit_status -- a future is meant to be SINGLE-CONSUMPTION: a
+       second await() on an already-reclaimed handle must observe "gone" (defined 0) RIGHT AWAY,
+       not merely "gone once some unrelated later async() happens to recycle this exact slot".
+       Bumping the generation HERE, at reclaim time, is what actually invalidates the handle
+       immediately; nova_future_alloc_slot's reuse branch then just takes the already-current
+       generation as-is instead of bumping again. */
+    f->generation++;
+    if (g_future_free_top >= g_future_free_cap) {
+        int64_t newcap = g_future_free_cap ? g_future_free_cap * 2 : 256;
+        int64_t* nf = (int64_t*)realloc(g_future_freelist, (size_t)newcap * sizeof(int64_t));
+        if (!nf) return;                                             /* OOM -> just don't recycle (leak, never crash) */
+        g_future_freelist = nf; g_future_free_cap = newcap;
+    }
+    g_future_freelist[g_future_free_top++] = f->slot_index;
+}
+
+/* Register interest in `handle` BEFORE touching f->lock/cv: this is what makes reclaim race-free
+   against a SECOND concurrent awaiter of the same handle (e.g. two tasks holding the same future
+   out of a shared list) without any separate "consumed" flag or ABA hazard. Returns NULL for a
+   stale/invalid handle (caller treats exactly like "already consumed" -> defined 0 / not-ready). */
+static NovaFuture* nova_future_register_waiter(int64_t handle) {
+    NOVA_CS_LOCK(g_future_slot_lock);
+    NovaFuture* f = nova_future_deref(handle);
+    if (f) f->waiters++;
+    NOVA_CS_UNLOCK(g_future_slot_lock);
+    return f;
+}
+
+/* Pairs with nova_future_register_waiter. `saw_completed` must be exactly what the caller itself
+   observed under f->lock (NOT a re-check here) -- reclaim requires BOTH "this was the last
+   registered waiter" AND "a waiter actually saw it complete", so a pure not-ready peek (await_any
+   scanning a not-yet-done future) can safely drop to waiters==0 without ever reclaiming a future
+   the worker hasn't finished writing to yet. Two racing waiters both finishing at once cannot
+   double-reclaim: both decrements happen serialized under g_future_slot_lock, so only the ONE that
+   observes the post-decrement count hit <=0 calls free_slot; the other sees a nonzero count and
+   does nothing further. */
+static void nova_future_release_waiter(NovaFuture* f, int saw_completed) {
+    NOVA_CS_LOCK(g_future_slot_lock);
+    f->waiters--;
+    if (saw_completed && f->waiters <= 0) nova_future_free_slot(f);
+    NOVA_CS_UNLOCK(g_future_slot_lock);
 }
 
 int64_t nova_rt_async(int64_t closure) {
     if (!nova_pool) nova_pool_init();
     NovaThreadPool* pool = nova_pool;
-    NovaFuture* f = nova_future_create();
+
+    NovaFuture* f;
+    int64_t slot;
+    NOVA_CS_LOCK(g_future_slot_lock);
+    slot = nova_future_alloc_slot(&f);
+    NOVA_CS_UNLOCK(g_future_slot_lock);
+    if (slot < 0 || !f) return 0;   /* R-19: graceful OOM degrade (was: fprintf + exit(1)) */
+    int64_t handle = nova_future_encode(slot, f->generation);
 
 #ifdef _WIN32
     EnterCriticalSection(&pool->lock);
@@ -21296,12 +21882,12 @@ int64_t nova_rt_async(int64_t closure) {
     pthread_mutex_unlock(&pool->lock);
 #endif
 
-    return (int64_t)(uintptr_t)f;
+    return handle;
 }
 
 int64_t nova_rt_await(int64_t handle) {
-    NovaFuture* f = (NovaFuture*)(uintptr_t)handle;
-    if (!f) return 0;
+    NovaFuture* f = nova_future_register_waiter(handle);
+    if (!f) return 0;   /* stale/invalid/already-consumed handle: defined result, no UAF */
 #ifdef _WIN32
     EnterCriticalSection(&f->lock);
     while (!f->completed)
@@ -21315,6 +21901,7 @@ int64_t nova_rt_await(int64_t handle) {
     int64_t result = f->result;
     pthread_mutex_unlock(&f->lock);
 #endif
+    nova_future_release_waiter(f, /*saw_completed=*/1);   /* always true here (the wait loop above cannot exit otherwise) */
     return result;
 }
 
@@ -21334,31 +21921,58 @@ int64_t nova_rt_await_any(int64_t list_handle) {
     if (!list || list->size == 0) return nova_rt_none();
     for (;;) {
         for (int64_t i = 0; i < list->size; i++) {
-            NovaFuture* f = (NovaFuture*)(uintptr_t)list->data[i];
-            if (f->completed) {
+            NovaFuture* f = nova_future_register_waiter(list->data[i]);
+            if (!f) continue;   /* stale handle -> treat as not-ready, keep scanning */
+            int done;
+            int64_t val = 0;
+#ifdef _WIN32
+            EnterCriticalSection(&f->lock);
+            done = f->completed;
+            if (done) val = f->result;
+            LeaveCriticalSection(&f->lock);
+#else
+            pthread_mutex_lock(&f->lock);
+            done = f->completed;
+            if (done) val = f->result;
+            pthread_mutex_unlock(&f->lock);
+#endif
+            nova_future_release_waiter(f, done);   /* reclaims iff this was the last waiter AND it's done */
+            if (done) {
                 int64_t pair = nova_rt_list_create();
                 nova_rt_list_append(pair, i);
-                nova_rt_list_append(pair, f->result);
+                nova_rt_list_append(pair, val);
                 return pair;
             }
         }
+        /* Nothing ready yet: brief timed sleep on the first element's condvar before rescanning.
+           (Kept from the original design -- polling the first future is an approximation, not a
+           true wait-on-any; it just throttles the rescan loop instead of busy-spinning.) Must
+           re-register for this element too, for the same reclaim-race reason as the scan above. */
+        NovaFuture* first = nova_future_register_waiter(list->data[0]);
+        if (first) {
 #ifdef _WIN32
-        NovaFuture* first = (NovaFuture*)(uintptr_t)list->data[0];
-        EnterCriticalSection(&first->lock);
-        if (!first->completed)
-            SleepConditionVariableCS(&first->cv, &first->lock, 1);
-        LeaveCriticalSection(&first->lock);
+            EnterCriticalSection(&first->lock);
+            if (!first->completed)
+                SleepConditionVariableCS(&first->cv, &first->lock, 1);
+            int fdone = first->completed;
+            LeaveCriticalSection(&first->lock);
 #else
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_nsec += 1000000;
-        if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
-        NovaFuture* first = (NovaFuture*)(uintptr_t)list->data[0];
-        pthread_mutex_lock(&first->lock);
-        if (!first->completed)
-            pthread_cond_timedwait(&first->cv, &first->lock, &ts);
-        pthread_mutex_unlock(&first->lock);
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 1000000;
+            if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+            pthread_mutex_lock(&first->lock);
+            if (!first->completed)
+                pthread_cond_timedwait(&first->cv, &first->lock, &ts);
+            int fdone = first->completed;
+            pthread_mutex_unlock(&first->lock);
 #endif
+            /* saw_completed=0 unconditionally: even if `first` completed during this sleep, the
+               NEXT loop iteration's own scan is what claims and reclaims it (with the real index
+               and value) -- doing it here too would double-count against a concurrent scan claim. */
+            (void)fdone;
+            nova_future_release_waiter(first, 0);
+        }
     }
 }
 
