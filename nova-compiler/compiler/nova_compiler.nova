@@ -15695,6 +15695,20 @@ type TiState
     ti_variant_ptypes: dict        // enum payload typing: variant name -> [ordered payload field type annotations] so match binders take the DECLARED type (not a fresh var)
     ti_fn_pnames: dict             // NAMED ARGS: fn -> declared [param names], so an out-of-order call is reordered BEFORE unification
     ti_explain_any: bool           // C-12: NOVA_EXPLAIN_ANY=1 opt-in -- reports the most informative sites where the checker widened to `any`. OFF (default) = zero behavior/output change.
+    // C-22: LSP real-semantics hover/go-to-def. ti_def_scope mirrors ti_scope frame-for-frame
+    // (kept in lockstep by ti_push_scope/ti_pop_scope) but maps name -> the SOURCE LINE where that
+    // binding was introduced, populated only at ti_define_at call sites (locals/params/for-vars/
+    // lambda-params/match-binders/top-level fns). ti_hover_log records one entry per resolved
+    // identifier -- both READS (the "ident" ti_infer_expr case, the single choke point every
+    // variable reference passes through) and a handful of BINDING sites -- as [use_line, name,
+    // resolved NType, def_line]. Both are pure appends: they never influence unification, codegen,
+    // or diagnostics, so they cannot change compiler output or reconverge behavior.
+    ti_def_scope: list
+    ti_hover_log: list
+    ti_check_imports: bool         // C-06c: NOVA_CHECK_IMPORTS=1 opt-in -- also infer imported module
+                                    // BODIES (not just signatures) as a post-pass; see
+                                    // ti_check_imported_bodies. OFF (default) = zero behavior change
+                                    // (historical signature-only path).
 
 // ── NType constructors ───────────────────────────────────────────────────────
 
@@ -15877,7 +15891,15 @@ fn ti_new_named(source_lines: list, filename: string) -> TiState
     // idiom directly above. Unset/any other value = false = zero behavior change (the historical path).
     let _ti_explain_any_env = env("NOVA_EXPLAIN_ANY")
     let _ti_explain_any = len(_ti_explain_any_env) > 0 and _ti_explain_any_env[0] == "1"
-    TiState(1, {}, [], [], [], [{}], {}, {}, nt_unit(), "", stdlib, 0, false, _ti_strict, source_lines, {}, {}, {}, filename, {}, {}, {}, {}, {}, {}, [], {}, 0, 0, {}, {}, {}, {}, [], {}, {}, {}, {}, false, [], {}, {}, {}, {}, {}, {}, {}, _ti_explain_any)
+    // C-06c: NOVA_CHECK_IMPORTS=1 opt-in diagnostic -- also infer imported module BODIES (not just
+    // their signatures) and report their errors, naming the module. Mirrors the NOVA_TI_STRICT /
+    // NOVA_EXPLAIN_ANY idiom directly above. Unset/any other value = false = zero behavior change
+    // (the historical signature-only path) -- see ti_check_imported_bodies for the full contract.
+    let _ti_check_imports_env = env("NOVA_CHECK_IMPORTS")
+    let _ti_check_imports = len(_ti_check_imports_env) > 0 and _ti_check_imports_env[0] == "1"
+    // C-22: trailing [{}], [] are ti_def_scope (starts with one empty frame, matching ti_scope's
+    // initial [{}]) and ti_hover_log (starts empty, grows only via ti_define_at / the ident-use log).
+    TiState(1, {}, [], [], [], [{}], {}, {}, nt_unit(), "", stdlib, 0, false, _ti_strict, source_lines, {}, {}, {}, filename, {}, {}, {}, {}, {}, {}, [], {}, 0, 0, {}, {}, {}, {}, [], {}, {}, {}, {}, false, [], {}, {}, {}, {}, {}, {}, {}, _ti_explain_any, [{}], [], _ti_check_imports)
 
 fn ti_fresh(st: TiState) -> NType
     let vid = st.ti_next_id
@@ -15886,6 +15908,8 @@ fn ti_fresh(st: TiState) -> NType
 
 fn ti_push_scope(st: TiState)
     push(st.ti_scope, {})
+    // C-22: kept in lockstep with ti_scope so ti_def_scope's frame count never drifts.
+    push(st.ti_def_scope, {})
 
 fn ti_pop_scope(st: TiState)
     if len(st.ti_scope) > 1
@@ -15895,10 +15919,39 @@ fn ti_pop_scope(st: TiState)
             push(ns, st.ti_scope[i])
             i = i + 1
         st.ti_scope = ns
+        // C-22: same pop-last-frame rebuild, mirrored onto ti_def_scope.
+        let ns2 = []
+        let j = 0
+        while j < len(st.ti_def_scope) - 1
+            push(ns2, st.ti_def_scope[j])
+            j = j + 1
+        st.ti_def_scope = ns2
 
 fn ti_define(st: TiState, vname: string, scheme: NTypeScheme)
     let top = st.ti_scope[len(st.ti_scope) - 1]
     top[vname] = scheme
+
+// C-22: like ti_define, but also records the SOURCE LINE this binding was introduced at, in the
+// matching ti_def_scope frame. Used only at the handful of binding sites the LSP go-to-definition
+// path cares about (locals/params/for-vars/lambda-params/match-binders/top-level fns) -- every other
+// ti_define call site (struct/enum ctors, aliases, etc.) is untouched, so this is purely additive.
+fn ti_define_at(st: TiState, vname: string, scheme: NTypeScheme, line: int)
+    ti_define(st, vname, scheme)
+    if len(st.ti_def_scope) > 0
+        let dtop = st.ti_def_scope[len(st.ti_def_scope) - 1]
+        dtop[vname] = line
+
+// C-22: mirrors ti_lookup's innermost-out scope walk, but over ti_def_scope -- returns the source
+// line of the innermost binding named `vname` currently in scope, or -1 if it has no recorded def
+// site (a builtin/stdlib name, or a binding registered via plain ti_define).
+fn ti_def_line_lookup(st: TiState, vname: string) -> int
+    let i = len(st.ti_def_scope) - 1
+    while i >= 0
+        let frame = st.ti_def_scope[i]
+        if contains(frame, vname)
+            return frame[vname]
+        i = i - 1
+    0 - 1
 
 fn ti_mono(t: NType) -> NTypeScheme
     NTypeScheme([], t)
@@ -18383,7 +18436,14 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                     return ti_infer_expr(st, children[0])
                 return nt_any()
             if tag == "ident"
-                return ti_lookup(st, value, eline)
+                let _hv_t = ti_lookup(st, value, eline)
+                // C-22: log every identifier READ for the LSP's real-semantics hover/go-to-def --
+                // this is the single choke point every variable/param/fn reference passes through
+                // during inference, so it captures the call-site-INSTANTIATED type (a generic name
+                // used twice gets two distinct, correctly-specialized entries) plus the innermost
+                // binding's def line, at zero cost to unification/codegen (pure side-log append).
+                push(st.ti_hover_log, [eline, value, _hv_t, ti_def_line_lookup(st, value)])
+                return _hv_t
             if tag == "call"
                 if value == "static_assert"
                     // Compile-time assertion: evaluate the constant argument NOW and
@@ -18438,6 +18498,11 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                 if value == "orm_with_tx"
                     _orm_check_tx_escape(st, children, eline)
                 let fn_t = ti_lookup(st, value, eline)
+                // C-22: a call's callee NAME is resolved directly via ti_lookup here, not through
+                // the generic "ident" Expr branch above -- so without this it would never reach
+                // ti_hover_log, and hovering/go-to-def on a called function name (the single most
+                // common query) would miss real data even for a local closure the text scan can't see.
+                push(st.ti_hover_log, [eline, value, fn_t, ti_def_line_lookup(st, value)])
                 // NAMED ARGS: reorder to the DECLARED parameter order before inferring, so
                 // `f(b: 2, a: 1)` checks against the right parameters. Mirrors what the IR
                 // lowering already does; without it the checker compared positionally and
@@ -18928,7 +18993,12 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                     for _lam_pn in _lam_param_names
                         let _lam_pt = ti_fresh(st)
                         push(_lam_param_types, _lam_pt)
-                        ti_define(st, _lam_pn, ti_mono(_lam_pt))
+                        // C-22: lambda params are always declared on the lambda's own line, so
+                        // `eline` (the lambda Expr's line) is an exact, not approximate, def site.
+                        // Also logged directly so hovering the param name itself (not just a later
+                        // use inside the lambda body) resolves -- no text-scan fallback covers it.
+                        ti_define_at(st, _lam_pn, ti_mono(_lam_pt), eline)
+                        push(st.ti_hover_log, [eline, _lam_pn, _lam_pt, eline])
                     let _lam_body_t = ti_infer_expr(st, children[0])
                     ti_pop_scope(st)
                     return nt_fn(_lam_param_types, _lam_body_t)
@@ -19294,7 +19364,9 @@ fn ti_infer_stmt_inner(st: TiState, stmt: Stmt) -> NType
                     let pre_t = ti_lookup(st, name, sline)
                     ti_unify(st, fn_type, pre_t, sline)
                 let fn_scheme = ti_mono(fn_type)
-                ti_define(st, name, fn_scheme)
+                // C-22: top-level fn decl -- go-to-def already works via the text scan for these,
+                // but recording it here is free and lets the real-inference path agree with it.
+                ti_define_at(st, name, fn_scheme, sline)
                 let saved_ret = st.ti_ret_var
                 st.ti_ret_var = ret_var
                 let saved_ret_open = st.ti_ret_open
@@ -19306,7 +19378,15 @@ fn ti_infer_stmt_inner(st: TiState, stmt: Stmt) -> NType
                 for p in params
                     match p
                         Param(pname, ptype, pdefault) =>
-                            ti_define(st, pname, ti_mono(param_types[pi]))
+                            // C-22: Param carries no line of its own -- NOVA fn signatures are a
+                            // single physical line, so the enclosing fn's `sline` IS the param's
+                            // declaration line (exact, not approximate). Also logged directly (not
+                            // just via ti_def_scope): a bare param name in a signature matches no
+                            // text-scan fallback anywhere in the LSP, so without this, hovering the
+                            // parameter's OWN name (as opposed to a later use in the body) showed
+                            // nothing at all.
+                            ti_define_at(st, pname, ti_mono(param_types[pi]), sline)
+                            push(st.ti_hover_log, [sline, pname, param_types[pi], sline])
                             pi = pi + 1
                 let last_t = nt_unit()
                 for s in body
@@ -19496,6 +19576,22 @@ fn ti_infer_stmt_inner(st: TiState, stmt: Stmt) -> NType
                             if la_pty != ""
                                 let la_ann = ti_ann_to_type_g(st, la_pty, {})
                                 if expr != null_expr()
+                                    // C-10: a numeric LITERAL against an explicit `bool` annotation is
+                                    // unambiguously a mistake (`let flag: bool = 3.14`). ti_unify_d
+                                    // deliberately keeps int/float/bool mutually compatible (needed for
+                                    // C-style truthiness in if/while/and/or/not, and to keep legacy
+                                    // int-valued call sites like `assert(some_int, msg)` accepted), so
+                                    // that shared rule can't be tightened without a much larger blast
+                                    // radius. Catching it HERE instead -- before the constraint is even
+                                    // queued -- does not touch ti_unify at all: every other numeric<->bool
+                                    // site (truthiness, call arguments, computed expressions such as
+                                    // `let flag: bool = f()` where f returns int) is completely
+                                    // unaffected. Literal-only by design: only a bare numeric literal
+                                    // written directly against a `bool` annotation is unambiguous enough
+                                    // to reject with zero false-positive risk (verified: no `: bool = `
+                                    // followed by a numeric literal anywhere in the NOVA corpus).
+                                    if la_ann.kind == "bool" and (expr.tag == "int" or expr.tag == "float")
+                                        ti_error(st, "type mismatch: expected bool, found a numeric literal (bool must be `true` or `false`, not a number)", sline)
                                     ti_constrain(st, la_ann, rhs, sline)
                                     // ORM: the annotation names the target STRUCT and the call carries the
                                     // SQL literal, so a mistyped column is catchable HERE -- at compile
@@ -19527,7 +19623,11 @@ fn ti_infer_stmt_inner(st: TiState, stmt: Stmt) -> NType
                                 in_local = true
                         _fi2 = _fi2 + 1
                     if not in_local
-                        ti_define(st, name, ti_mono(rhs))
+                        // C-22: `let name = ...` (or first assignment) -- a genuine new binding,
+                        // and its own declaration line, so hovering directly on `name` here (not
+                        // just later reads of it) resolves to the real inferred type too.
+                        ti_define_at(st, name, ti_mono(rhs), sline)
+                        push(st.ti_hover_log, [sline, name, rhs, sline])
                     else
                         let existing = ti_lookup(st, name, sline)
                         let we = ti_walk(st, existing)
@@ -19537,9 +19637,14 @@ fn ti_infer_stmt_inner(st: TiState, stmt: Stmt) -> NType
                                 if wk == "any" and wn == ""
                                     we_is_unbound_any = true
                         if we_is_unbound_any
-                            ti_define(st, name, ti_mono(rhs))
+                            ti_define_at(st, name, ti_mono(rhs), sline)
+                            push(st.ti_hover_log, [sline, name, rhs, sline])
                         else
                             ti_constrain(st, existing, rhs, sline)
+                            // C-22: a plain reassignment (`x = e`) isn't a new declaration -- keep
+                            // the ORIGINAL def site, but still log this line's resolved type so
+                            // hovering the reassignment itself shows the (unified) type.
+                            push(st.ti_hover_log, [sline, name, existing, ti_def_line_lookup(st, name)])
                     return nt_unit()
                 else if len(annotations) > 0
                     let lhs_expr = annotations[0]
@@ -19704,7 +19809,10 @@ fn ti_infer_stmt_inner(st: TiState, stmt: Stmt) -> NType
                         else if wk == "int" or wk == "float" or wk == "bool" or wk == "struct" or wk == "process"
                             ti_error(st, "cannot iterate over type " + ti_type_str(wi) + "; for-loop expects list, dict, string, range, or channel", sline)
                 ti_push_scope(st)
-                ti_define(st, name, ti_mono(elem_var))
+                // C-22: `for name in ...` -- the loop var's declaration is the `for` line itself.
+                // Logged directly too: no text-scan fallback recognizes a for-loop binder.
+                ti_define_at(st, name, ti_mono(elem_var), sline)
+                push(st.ti_hover_log, [sline, name, elem_var, sline])
                 st.ti_orm_loop_depth = st.ti_orm_loop_depth + 1
                 for s in body
                     ti_infer_stmt(st, s)
@@ -19796,7 +19904,10 @@ fn ti_infer_pattern(st: TiState, pat: Expr, expected: NType)
                         NType(pvk, pvn, pvp, pvi) =>
                             if pvk == "int" or pvk == "float" or pvk == "bool" or pvk == "string" or pvk == "range" or pvk == "list" or pvk == "dict"
                                 ti_error(st, "cannot match enum variant '" + value + "' against subject of type " + ti_type_str(pv_w), eline)
-                ti_define(st, value, ti_mono(expected))
+                // C-22: match-arm binder (e.g. `x` in `Ok(x) =>` or a bare `n =>`) -- declared here.
+                // Logged directly too: no text-scan fallback recognizes a pattern binder.
+                ti_define_at(st, value, ti_mono(expected), eline)
+                push(st.ti_hover_log, [eline, value, expected, eline])
             else if tag == "pat_wild"
                 return
             else if tag == "pat_tuple"
@@ -19852,7 +19963,11 @@ fn ti_infer_pattern(st: TiState, pat: Expr, expected: NType)
                         match child
                             Expr(ct, cv, cn, cc, cf, cln) =>
                                 if ct == "pat_var"
-                                    ti_define(st, cv, ti_mono(payload_t))
+                                    // C-22: `Ok(x)`/`Err(x)`/etc. payload binder -- `cln` is this
+                                    // child pattern's own line. Logged directly too: no text-scan
+                                    // fallback recognizes a payload binder.
+                                    ti_define_at(st, cv, ti_mono(payload_t), cln)
+                                    push(st.ti_hover_log, [cln, cv, payload_t, cln])
                                 else if ct == "pat_ctor" or ct == "pat_tuple"
                                     // 2.1: `Ok(Some(x))` / `Err(MyErr(code))` -- recurse with the
                                     // sum's payload type so the inner pattern is checked and its
@@ -19882,7 +19997,9 @@ fn ti_infer_pattern(st: TiState, pat: Expr, expected: NType)
                                             NType(_dk, _dn, _dp, _di) =>
                                                 if _dk != "var"
                                                     _bind_t = _decl_t
-                                    ti_define(st, cv, ti_mono(_bind_t))
+                                    // C-22: user-enum-variant payload binder, e.g. `x` in `Circle(x) =>`.
+                                    ti_define_at(st, cv, ti_mono(_bind_t), cln)
+                                    push(st.ti_hover_log, [cln, cv, _bind_t, cln])
                                 else if ct == "pat_ctor" or ct == "pat_tuple"
                                     // 2.1: a NESTED pattern in a payload position. Recurse with the
                                     // payload's DECLARED type as `expected`, so the inner ctor is
@@ -20361,9 +20478,18 @@ fn move_check_program(stmts: list, track_send: int) -> list
 // ── Main entry point: infer types for a parsed program ───────────────────────
 
 fn ti_infer_program(stmts: list, source_lines: list) -> TiState
-    ti_infer_program_named(stmts, source_lines, "")
+    // C-21: no shared parse cache to thread through here -- this wrapper has no codegen
+    // counterpart reading a cache, so a throwaway dict is exactly as cheap as before.
+    ti_infer_program_named(stmts, source_lines, "", {})
 
-fn ti_infer_program_named(stmts: list, source_lines: list, filename: string) -> TiState
+// C-21: `mod_parse_cache` is a per-COMPILATION cache (RESOLVED module path -> already-parsed
+// `stmts`), created once by the caller and also threaded into codegen's
+// resolve_and_compile_imports/compile_module_ir -- see compile_ir_core_named. It lets a module
+// imported directly by the entry file be parsed ONCE instead of twice (here for signature
+// extraction, again in compile_module_ir for codegen). Callers with no codegen counterpart
+// (nova_check_file, the LSP paths) just pass a throwaway `{}`: identical cost to before, since
+// nothing else ever reads it.
+fn ti_infer_program_named(stmts: list, source_lines: list, filename: string, mod_parse_cache: dict) -> TiState
     let st = ti_new_named(source_lines, filename)
     let seen_fns = {}
     // L11 collision detection: track the source module of each EXPORTED module fn name, so two
@@ -20373,6 +20499,11 @@ fn ti_infer_program_named(stmts: list, source_lines: list, filename: string) -> 
     let fn_src_path = {}
     let fn_src_mod = {}
     let base_dir = path_dir(filename)
+    // C-06c: NOVA_CHECK_IMPORTS=1 opt-in -- collects [mod_alias, mod_path, mod_source, mod_stmts]
+    // for every cleanly-parsed import below, so ti_check_imported_bodies can body-check them as a
+    // POST-PASS once every import's signature (this loop, below) is fully registered. Left empty
+    // (and never read) when the flag is off, so this is a zero-cost, zero-behavior no-op by default.
+    let _ic_pending = []
     // Pre-scan transparent type aliases first, so any declaration (extern_fn,
     // fn signature, struct field) can resolve an alias regardless of where it
     // appears in source order. Aliases are compile-time-only synonyms.
@@ -20396,20 +20527,37 @@ fn ti_infer_program_named(stmts: list, source_lines: list, filename: string) -> 
                     if mod_path != ""
                         let mod_source = read_file(mod_path)
                         if len(mod_source) > 0
-                            // C-06(a): tokenize_file (not tokenize) so a parse error in the imported
-                            // module reports its REAL file + a correct source snippet instead of
-                            // "<source>". Filename only affects diagnostic text, never tokenization.
-                            let mod_tokens = tokenize_file(mod_source, mod_path)
+                            // C-21: reuse a cache entry for this RESOLVED path when one exists.
+                            // Gated OFF whenever NOVA_CHECK_IMPORTS=1 (st.ti_check_imports): that flag
+                            // later runs ti_infer_pattern over these exact statement objects (via
+                            // ti_check_imported_bodies's same-file "fn" inference path), which MUTATES
+                            // a pat_ctor Expr's `num` field in place (built-in sum-match marking,
+                            // ~19954/~13576) -- the ONLY AST mutation found anywhere in this compiler.
+                            // Sharing a cache entry across that mutation would hand codegen an AST it
+                            // never independently parsed, so caching is disabled outright whenever the
+                            // flag is set: every module is then parsed exactly as before, and the
+                            // cache is left untouched (codegen's own lookups simply miss).
+                            let mod_stmts = []
                             let mod_pe = []
-                            let mod_stmts = parse_program(mod_tokens, mod_pe)
-                            // C-06(a): mod_pe was collected here and NEVER READ -- a syntax error in
-                            // an imported module made its exported functions silently vanish from the
-                            // compile (you'd get an unrelated E1002/link error far from the true
-                            // cause). Surface it now as a real, fatal error naming the importing
-                            // module, with the original (fully-formatted) parser message preserved.
-                            if len(mod_pe) > 0
-                                for _mod_perr in mod_pe
-                                    push(st.ti_errors, "error[E0001]: module '" + mod_alias + "' (imported at line " + str(sline) + ") failed to parse:\n" + _mod_perr)
+                            let _c21_use_cache = not st.ti_check_imports
+                            if _c21_use_cache and contains(mod_parse_cache, mod_path)
+                                mod_stmts = mod_parse_cache[mod_path]
+                            else
+                                // C-06(a): tokenize_file (not tokenize) so a parse error in the imported
+                                // module reports its REAL file + a correct source snippet instead of
+                                // "<source>". Filename only affects diagnostic text, never tokenization.
+                                let mod_tokens = tokenize_file(mod_source, mod_path)
+                                mod_stmts = parse_program(mod_tokens, mod_pe)
+                                // C-06(a): mod_pe was collected here and NEVER READ -- a syntax error in
+                                // an imported module made its exported functions silently vanish from the
+                                // compile (you'd get an unrelated E1002/link error far from the true
+                                // cause). Surface it now as a real, fatal error naming the importing
+                                // module, with the original (fully-formatted) parser message preserved.
+                                if len(mod_pe) > 0
+                                    for _mod_perr in mod_pe
+                                        push(st.ti_errors, "error[E0001]: module '" + mod_alias + "' (imported at line " + str(sline) + ") failed to parse:\n" + _mod_perr)
+                                else if _c21_use_cache
+                                    mod_parse_cache[mod_path] = mod_stmts
                             let mod_fn_types = {}
                             for ms in mod_stmts
                                 match ms
@@ -20583,6 +20731,12 @@ fn ti_infer_program_named(stmts: list, source_lines: list, filename: string) -> 
                                             // wrong outright if struct fields ever gain defaults.
                                             // Parity with the same-file path IS the fix.
                             st.ti_modules[mod_alias] = mod_fn_types
+                            // C-06c: queue this module for opt-in body-checking (see _ic_pending
+                            // above). Skipped when the module itself failed to parse (mod_pe non-
+                            // empty) -- that failure is already surfaced above, and walking a
+                            // best-effort/partial AST from a broken parse would only add noise.
+                            if st.ti_check_imports and len(mod_pe) == 0
+                                push(_ic_pending, [mod_alias, mod_path, mod_source, mod_stmts])
                 if tag == "fn"
                     if contains(seen_fns, name)
                         ti_error(st, "duplicate function definition: '" + name + "' was already defined on line " + str(seen_fns[name]), sline)
@@ -20768,7 +20922,275 @@ fn ti_infer_program_named(stmts: list, source_lines: list, filename: string) -> 
                         _dpi = _dpi + 1
         st.ti_fn_param_types[d_fn_name] = _dpst
     ti_check_bounds(st)
+    // C-06c: opt-in post-pass -- infer every cleanly-parsed imported module's function bodies and
+    // report their errors, naming the module. `_ic_pending` is empty (and this is a no-op) unless
+    // NOVA_CHECK_IMPORTS=1; see ti_check_imported_bodies for the full contract.
+    if st.ti_check_imports
+        ti_check_imported_bodies(st, _ic_pending)
     st
+
+// C-06c: NOVA_CHECK_IMPORTS=1 opt-in diagnostic -- infer each imported module's function BODIES
+// (not just their signatures) and report any type errors found, naming the module. Historically,
+// ti_infer_program_named (above) registered an imported fn's SIGNATURE only (param/return types
+// read off its own annotations) and never walked its body -- a type error inside a dependency was
+// invisible until that file was compiled standalone. This closes that gap, but strictly behind the
+// flag: st.ti_check_imports is false unless NOVA_CHECK_IMPORTS=1 (see ti_new_named), and every
+// caller above gates BOTH the collection of `pending` and this call on that same flag -- so with
+// the flag unset, `pending` is always [], this function is never invoked, and behavior is BYTE
+// IDENTICAL to before this change.
+//
+// Isolation, precisely: runs as a POST-PASS, after ti_infer_program_named's own two loops have
+// finished -- i.e. after EVERY import's signature (not just this one's) is already registered, so
+// a module that references another (peer) imported module's exports resolves regardless of import
+// order. Each module gets its own pushed/popped ti_scope frame: first every one of the module's OWN
+// top-level fns (public AND private/underscore-prefixed -- a public fn calling a private same-
+// module helper is the common case, and a private helper gets NO signature at all on the normal
+// signature-only path above, which would otherwise make body-checking flood on spurious "unknown
+// identifier" noise) is pre-registered with fresh type vars, mirroring the exact fresh-var pre-scan
+// ti_infer_program_named itself runs for the main file's own top-level fns. Then each is run through
+// the SAME ti_infer_stmt("fn") path a same-file function goes through -- so intra-module forward /
+// mutually-recursive calls resolve via the pre-scan, and every check that path already does (arg
+// arity, field access, return-vs-signature agreement, ...) applies identically. ti_filename /
+// ti_source_lines are swapped to the MODULE's own file + text for the duration (and every new
+// ti_errors entry is additionally prefixed identifying the module by alias+path), so an error's
+// "--> file:line" + source snippet name the true module, not the importing file. Both fields are
+// restored, and the module's scope frame is popped, before moving to the next pending module.
+//
+// KNOWN, ACCEPTED CAVEATS of this diagnostic (by design -- not oversights):
+//  1. ti_infer_stmt's "fn" path also (re-)writes a handful of bare-name-keyed dicts codegen reads
+//     (ti_fn_types, ti_min_arity, ti_fn_pnames, ti_variadic, ti_fn_bounds). Those dicts are NOT
+//     scope-restricted like ti_scope is, so re-running that path here can leave a checked import's
+//     re-derived value sitting in one of those slots (harmless: it's recomputed from the SAME
+//     annotations, so it agrees with the original), or newly populate one for a previously-
+//     unregistered private helper. The only failure mode is two DIFFERENT modules (or a module and
+//     the main file) sharing an identical bare PRIVATE helper name, where the last one checked would
+//     leave its value in that shared slot. The transitive registration described below has the same
+//     property, for the same reason. This is exactly why NOVA_CHECK_IMPORTS is an AUDIT tool (run
+//     it, read st.ti_errors, fix the source, then compile normally) and not a mode also meant to
+//     hand back a trustworthy compiled binary from the SAME run.
+//  2. Trait-bound conformance (ti_check_bounds) is NOT re-run for bounds collected during this pass
+//     -- ti_check_bounds drains st.ti_bound_checks, which already ran (above) before this pass adds
+//     to it; calling it again would re-report the main file's own bounds a second time. A generic
+//     imported fn's bound violations are therefore not caught by this flag (a narrower, separate gap
+//     than the one this task closes).
+//  3. A private (underscore-prefixed) STRUCT TYPE defined in an imported module is not pre-
+//     registered here (the signature-only pass above only registers non-underscore struct types),
+//     so a function body that constructs or field-accesses one will report a spurious error. Private
+//     helper FUNCTIONS (the common case) are handled; private helper TYPES are not, in this version.
+//  4. TRANSITIVE imports (a checked module's own `import` statements) are handled, but by a
+//     DELIBERATELY MINIMAL recursive mirror of the direct-import registration above (see
+//     _ic_register_module): fn signatures (with simple generics), struct/enum field maps and
+//     constructors, and the dunder Type__method table -- enough for identifiers to RESOLVE and
+//     basic types to unify -- but NOT arity tracking (ti_min_arity/ti_fn_pnames/ti_variadic) or
+//     named-argument reordering. Without this, checking almost any real module would flood with
+//     spurious "unknown identifier" errors for its own dependencies' exports (this corpus has 600+
+//     files that use `import`, so a module with no further imports of its own is the exception, not
+//     the rule) -- that noise would drown out the genuine type errors this flag exists to find. A
+//     transitive import that itself fails to parse is silently left unregistered (not surfaced as
+//     an error): C-06c's contract is to report errors IN THE DIRECTLY-imported module, not to
+//     recursively audit the whole dependency graph.
+fn ti_check_imported_bodies(st: TiState, pending: list)
+    // Shared outer frame: transitive-closure signatures for every module reachable from ANY
+    // pending module, INCLUDING the pending modules' own signatures in the same simplified form
+    // (so two PEER pending modules that cross-reference each other also resolve). Popped once, at
+    // the very end, after every pending module's own more-precise body-check (below) has run --
+    // ti_lookup searches innermost-first, so while a module's OWN body is being checked (in the
+    // inner frame pushed below), its OWN names resolve to ITS precise pass-1/pass-2 treatment, not
+    // to this shared/approximate one; only OTHER (peer or transitive) names fall through to it.
+    ti_push_scope(st)
+    let _ic_visited = {}
+    for _ic0 in pending
+        _ic_register_module(st, _ic0[1], _ic_visited)
+    for _ic in pending
+        let _ic_alias = _ic[0]
+        let _ic_path = _ic[1]
+        let _ic_source = _ic[2]
+        let _ic_stmts = _ic[3]
+        let _ic_saved_filename = st.ti_filename
+        let _ic_saved_lines = st.ti_source_lines
+        st.ti_filename = _ic_path
+        st.ti_source_lines = split(_ic_source, "\n")
+        let _ic_err_before = len(st.ti_errors)
+        ti_push_scope(st)
+        // Pass 1: fresh-var pre-scan of EVERY top-level fn in this module (public and private
+        // alike, "main" excluded) -- mirrors the main-file pre-scan in ti_infer_program_named so
+        // forward / mutually-recursive intra-module calls resolve before pass 2 walks bodies.
+        for _ic_s in _ic_stmts
+            match _ic_s
+                Stmt(_ic_tag, _ic_name, _ic_expr, _ic_body, _ic_params, _ic_eb, _ic_ann, _ic_sl) =>
+                    if _ic_tag == "fn" and _ic_name != "main"
+                        let _ic_pts = []
+                        for _ic_p in _ic_params
+                            push(_ic_pts, ti_fresh(st))
+                        let _ic_rv = ti_fresh(st)
+                        ti_define(st, _ic_name, ti_mono(nt_fn(_ic_pts, _ic_rv)))
+        // Pass 2: real inference. ti_infer_stmt's own "fn" handling reads this Stmt's real
+        // annotations, unifies against the pass-1 fresh placeholder, walks the body (reporting
+        // every mismatch it finds via ti_error/ti_error_full, which read the swapped
+        // ti_filename/ti_source_lines above), and re-defines the name with its resolved type --
+        // all confined to the frame pushed above.
+        for _ic_s2 in _ic_stmts
+            match _ic_s2
+                Stmt(_ic_tag2, _ic_name2, _ic_expr2, _ic_body2, _ic_params2, _ic_eb2, _ic_ann2, _ic_sl2) =>
+                    if _ic_tag2 == "fn" and _ic_name2 != "main"
+                        ti_infer_stmt(st, _ic_s2)
+        ti_pop_scope(st)
+        st.ti_filename = _ic_saved_filename
+        st.ti_source_lines = _ic_saved_lines
+        // Prefix every error this module's body-check produced with an explicit module attribution,
+        // matching the existing "module '<alias>' ... failed to parse" convention used above for
+        // import parse errors -- the file+line inside the message already names the real module
+        // file (via the swap above); this makes the ATTRIBUTION (which pass found it, and why)
+        // explicit too, so it reads as a NOVA_CHECK_IMPORTS finding rather than a normal compile error.
+        let _ic_i = _ic_err_before
+        while _ic_i < len(st.ti_errors)
+            st.ti_errors[_ic_i] = "note: NOVA_CHECK_IMPORTS found an error while checking the body of imported module '" + _ic_alias + "' (" + _ic_path + "):\n" + st.ti_errors[_ic_i]
+            _ic_i = _ic_i + 1
+    ti_pop_scope(st)
+
+// C-06c helper for ti_check_imported_bodies: recursively registers a module's fn/struct/enum
+// signatures (a DELIBERATELY MINIMAL mirror of the direct-import registration in
+// ti_infer_program_named -- see caveat 4 above) for every module reachable via a chain of
+// `import` statements starting at `mod_path`, INCLUDING `mod_path` itself. `visited` (path -> 1)
+// is shared across the whole ti_check_imported_bodies call: it prevents re-processing a module
+// reached more than once (a diamond dependency, or two pending modules sharing a common import)
+// and terminates a circular import chain. Registers directly into the CURRENT top ti_scope frame
+// (the shared outer frame ti_check_imported_bodies pushes) -- never pushes/pops one of its own.
+//
+// Deliberately narrower than the direct-import path: no L11 duplicate-export collision check, no
+// ti_min_arity / ti_fn_pnames / ti_variadic (arity tracking), no named-argument reordering support.
+// None of those are needed for a NAME to RESOLVE or a basic type to UNIFY, which is this helper's
+// only job; skipping them keeps a hand-written recursive mirror small enough to reason about.
+fn _ic_register_module(st: TiState, mod_path: string, visited: dict)
+    if contains(visited, mod_path)
+        return
+    visited[mod_path] = 1
+    let _icr_source = read_file(mod_path)
+    if len(_icr_source) == 0
+        return
+    let _icr_tokens = tokenize_file(_icr_source, mod_path)
+    let _icr_pe = []
+    let _icr_stmts = parse_program(_icr_tokens, _icr_pe)
+    if len(_icr_pe) > 0
+        // A broken transitive import: nothing usable to register. Left unresolved rather than
+        // registered from a partial/garbage AST -- see caveat 4 above.
+        return
+    let _icr_base_dir = path_dir(mod_path)
+    // Recurse into THIS module's own imports FIRST, so its own signatures (registered below) can
+    // reference them.
+    for _icr_is in _icr_stmts
+        match _icr_is
+            Stmt(_icr_is_tag, _icr_is_name, _icr_is_expr, _icr_is_body, _icr_is_params, _icr_is_eb, _icr_is_ann, _icr_is_sl) =>
+                if _icr_is_tag == "import"
+                    let _icr_sub = resolve_module_file(_icr_is_name, _icr_base_dir)
+                    if _icr_sub != ""
+                        _ic_register_module(st, _icr_sub, visited)
+    for _icr_ms in _icr_stmts
+        match _icr_ms
+            Stmt(_icr_mtag, _icr_mname, _icr_mexpr, _icr_mbody, _icr_mparams, _icr_meb, _icr_man, _icr_msl) =>
+                if _icr_mtag == "fn" and len(_icr_mname) > 0 and _icr_mname != "main"
+                    let _icr_gnames = ti_extract_generics(_icr_man)
+                    let _icr_gmap = {}
+                    for _icr_gn in _icr_gnames
+                        _icr_gmap[_icr_gn] = ti_fresh(st)
+                    let _icr_ptypes = []
+                    for _icr_p in _icr_mparams
+                        match _icr_p
+                            Param(_icr_pn, _icr_pt, _icr_pd) =>
+                                if _icr_pt != "" and _icr_pt != "any"
+                                    push(_icr_ptypes, ti_ann_to_type_g(st, _icr_pt, _icr_gmap))
+                                else
+                                    push(_icr_ptypes, nt_any())
+                    let _icr_rett = nt_any()
+                    match _icr_mexpr
+                        Expr(_icr_mrt, _icr_mrv, _icr_mrn, _icr_mrc, _icr_mrf, _icr_mrl) =>
+                            if _icr_mrt == "rettype" and _icr_mrv != "" and _icr_mrv != "any"
+                                _icr_rett = ti_ann_to_type_g(st, _icr_mrv, _icr_gmap)
+                    let _icr_ftype = nt_fn(_icr_ptypes, _icr_rett)
+                    if len(_icr_gnames) > 0
+                        ti_define(st, _icr_mname, ti_generalize(st, ti_zonk(st, _icr_ftype)))
+                    else
+                        ti_define(st, _icr_mname, ti_mono(_icr_ftype))
+                    let _icr_dunder = find(_icr_mname, "__")
+                    if _icr_dunder > 0
+                        let _icr_tname = slice(_icr_mname, 0, _icr_dunder)
+                        let _icr_meth = slice(_icr_mname, _icr_dunder + 2, len(_icr_mname))
+                        if not contains(st.ti_type_methods, _icr_tname)
+                            st.ti_type_methods[_icr_tname] = []
+                        if not list_contains(st.ti_type_methods[_icr_tname], _icr_meth)
+                            push(st.ti_type_methods[_icr_tname], _icr_meth)
+                if _icr_mtag == "enum"
+                    let _icr_vnames = []
+                    for _icr_variant in _icr_mbody
+                        match _icr_variant
+                            Stmt(_icr_vtag, _icr_vname, _icr_vexpr, _icr_vbody, _icr_vparams, _icr_velse, _icr_vann, _icr_vln) =>
+                                if _icr_vtag == "type"
+                                    push(_icr_vnames, _icr_vname)
+                                    st.ti_variant_enum[_icr_vname] = _icr_mname
+                                    let _icr_vptypes = []
+                                    for _icr_vp in _icr_vparams
+                                        match _icr_vp
+                                            Param(_icr_vpn, _icr_vpt, _icr_vpd) =>
+                                                push(_icr_vptypes, _icr_vpt)
+                                    st.ti_variant_ptypes[_icr_vname] = _icr_vptypes
+                                    let _icr_vfmap = {}
+                                    for _icr_vp2 in _icr_vparams
+                                        match _icr_vp2
+                                            Param(_icr_vpn2, _icr_vpt2, _icr_vpd2) =>
+                                                _icr_vfmap[_icr_vpn2] = ti_ann_to_type_g(st, _icr_vpt2, {})
+                                    st.ti_structs[_icr_vname] = _icr_vfmap
+                                    let _icr_vftypes = []
+                                    for _icr_vp3 in _icr_vparams
+                                        match _icr_vp3
+                                            Param(_icr_vpn3, _icr_vpt3, _icr_vpd3) =>
+                                                push(_icr_vftypes, ti_ann_to_type_g(st, _icr_vpt3, {}))
+                                    let _icr_vctor = nt_fn(_icr_vftypes, nt_struct(_icr_mname))
+                                    ti_define(st, _icr_vname, ti_mono(_icr_vctor))
+                    st.ti_enum_variants[_icr_mname] = _icr_vnames
+                if _icr_mtag == "type" and len(_icr_mname) > 0
+                    let _icr_gnames2 = ti_extract_generics(_icr_man)
+                    let _icr_gmap2 = {}
+                    for _icr_gn2 in _icr_gnames2
+                        _icr_gmap2[_icr_gn2] = ti_fresh(st)
+                    let _icr_fmap = {}
+                    for _icr_p2 in _icr_mparams
+                        match _icr_p2
+                            Param(_icr_pn2, _icr_pt2, _icr_pd2) =>
+                                _icr_fmap[_icr_pn2] = ti_ann_to_type_g(st, _icr_pt2, _icr_gmap2)
+                    st.ti_structs[_icr_mname] = _icr_fmap
+                    let _icr_ftypes2 = []
+                    for _icr_p3 in _icr_mparams
+                        match _icr_p3
+                            Param(_icr_pn3, _icr_pt3, _icr_pd3) =>
+                                push(_icr_ftypes2, ti_ann_to_type_g(st, _icr_pt3, _icr_gmap2))
+                    let _icr_ctor = nt_fn(_icr_ftypes2, nt_struct(_icr_mname))
+                    if len(_icr_gnames2) > 0
+                        ti_define(st, _icr_mname, ti_generalize(st, ti_zonk(st, _icr_ctor)))
+                    else
+                        ti_define(st, _icr_mname, ti_mono(_icr_ctor))
+
+// C-22: LSP real-semantics query over an already-inferred TiState's ti_hover_log. Looks for the
+// entry recorded at EXACTLY (line_num, word) -- every logging site above records the real source
+// line the reference/binding sits on, so an exact match is what a real cursor hover/go-to-def
+// query naturally produces. Deliberately does NOT fall back to "nearest line" on a miss: a
+// same-named binding from an unrelated, distant scope would be actively MISLEADING, and the
+// caller (lsp_hover_markdown / lsp_find_definition) already has a solid text-based fallback for
+// exactly this case, so "found=0" is the honest, non-regressing answer for a genuine miss.
+// If a line has more than one matching entry (e.g. `let a = a + a`), the CLOSEST-TO-LAST one
+// wins -- for the overwhelmingly common case (the same name resolving to the same binding
+// several times on one line) this is a no-op; the disambiguation-by-column NOVA's AST doesn't
+// carry is the only case this could matter, and it fails no worse than the old lookup did.
+fn ti_hover_query(st: TiState, word: string, line_num: int) -> dict
+    let result = {}
+    result["found"] = 0
+    result["type"] = "any"
+    result["def_line"] = 0 - 1
+    for entry in st.ti_hover_log
+        if entry[0] == line_num and entry[1] == word
+            result["found"] = 1
+            result["type"] = ti_type_str(ti_apply(st, entry[2]))
+            result["def_line"] = entry[3]
+    result
 
 fn ti_check_bounds(st: TiState)
     for bc in st.ti_bound_checks
@@ -23806,6 +24228,24 @@ fn ir_collect_param_types(all_fns: list, frt: dict, tramp_map: dict, prev_fpt: d
                                                                     if contains(fpt_decl[callee], akey)
                                                                         _is_decl = true
                                                                 if not _is_decl
+                                                                    // C-23: NOVA_EXPLAIN_BOXING=1 opt-in diagnostic -- this IS the
+                                                                    // generics boxing tax, caught at the exact instant it is paid.
+                                                                    // A generic fn's param was concretely typed ('float'/'int'/...)
+                                                                    // from one call site, then a DIFFERENT concrete type showed up at
+                                                                    // another call site, so the param is widened to `any` for EVERY
+                                                                    // caller -- the ones that already matched included. From here on
+                                                                    // every argument into this param boxes (nova_rt_box_float) and
+                                                                    // every read unboxes (nova_rt_unbox), for the life of the param.
+                                                                    // Gated on the OLD value not already being "any" so a 6-pass
+                                                                    // fixpoint (see the driver loop below) reports each transition
+                                                                    // exactly ONCE, not once per re-confirming pass. Mirrors the
+                                                                    // NOVA_EXPLAIN_ANY idiom (ti_explain_any_at): unset/non-"1" is a
+                                                                    // complete no-op (no env() side effect beyond the lookup, no
+                                                                    // write_raw call, no change to fpt/frt/emitted IR either way) --
+                                                                    // this is purely an observation of a decision already made by
+                                                                    // the unchanged code below it, never an input to that decision.
+                                                                    if fpt[callee][akey] != "any" and env("NOVA_EXPLAIN_BOXING") == "1"
+                                                                        write_raw("[boxing] " + callee + "() param " + akey + " at line " + str(iline) + ": call-site type '" + atype + "' conflicts with '" + fpt[callee][akey] + "' from an earlier call site -- parameter forced to `any` (boxed) for ALL callers of " + callee + "() (NOVA_EXPLAIN_BOXING=1 diagnostic; does not affect compilation)\n")
                                                                     fpt[callee][akey] = "any"
                                                         else
                                                             fpt[callee][akey] = atype
@@ -23841,6 +24281,18 @@ fn ir_collect_param_types(all_fns: list, frt: dict, tramp_map: dict, prev_fpt: d
                                                             let _lk = str(_ncap)
                                                             if contains(fpt[_lname], _lk)
                                                                 if fpt[_lname][_lk] != _ek
+                                                                    // C-23: NOVA_EXPLAIN_BOXING=1 -- same collapse as above, for the
+                                                                    // OTHER generics tax path: an inline lambda passed to map()/
+                                                                    // filter() over a statically-typed list (S5 HOF mono, #14 above)
+                                                                    // gets its param specialized to the list's element kind IF that
+                                                                    // kind is the same everywhere the lambda is used. The moment a
+                                                                    // second call site feeds a different element kind, the lambda
+                                                                    // body is forced back to `any` for every call site -- the fast
+                                                                    // fmul/fadd path this comment block exists to explain reverts to
+                                                                    // nova_rt_mul/nova_rt_add's runtime type dispatch everywhere.
+                                                                    // Same one-shot-per-transition gating as the param-conflict site.
+                                                                    if fpt[_lname][_lk] != "any" and env("NOVA_EXPLAIN_BOXING") == "1"
+                                                                        write_raw("[boxing] map/filter lambda at line " + str(iline) + ": element kind '" + _ek + "' conflicts with '" + fpt[_lname][_lk] + "' from another call site -- lambda body forced to `any` (boxed elements) for ALL call sites (NOVA_EXPLAIN_BOXING=1 diagnostic; does not affect compilation)\n")
                                                                     fpt[_lname][_lk] = "any"
                                                             else
                                                                 fpt[_lname][_lk] = _ek
@@ -26776,8 +27228,16 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     // Split source into lines for error display
     let source_lines = split(source, "\n")
 
+    // C-21: per-COMPILATION cache of already-parsed imported modules, keyed by RESOLVED module
+    // path. Populated below by ti_infer_program_named's signature-extraction pass (one entry per
+    // module the entry file imports DIRECTLY) and consumed by resolve_and_compile_imports /
+    // compile_module_ir below, which previously re-tokenized + re-parsed every one of those same
+    // files from scratch. See ti_infer_program_named's own comment for why a cache HIT is only
+    // ever produced from an unmutated parse.
+    let mod_parse_cache = {}
+
     // AST-level type inference (Hindley-Milner)
-    let ti_state = ti_infer_program_named(stmts, source_lines, filename)
+    let ti_state = ti_infer_program_named(stmts, source_lines, filename, mod_parse_cache)
     // Non-fatal diagnostics (e.g. W2001 SQL portability lint) print regardless of error outcome,
     // and never affect the exit code -- a warning must never break a build.
     if len(ti_state.ti_warnings) > 0
@@ -26829,7 +27289,8 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
         e.ire_dbg_instr_enabled = 1
 
     // Resolve and compile imported modules
-    let import_ir_fns = resolve_and_compile_imports(b, stmts, base_dir)
+    // C-21: mod_parse_cache carries forward whatever ti_infer_program_named already parsed above.
+    let import_ir_fns = resolve_and_compile_imports(b, stmts, base_dir, mod_parse_cache)
 
     // Separate functions, types, and top-level statements
     let functions = []
@@ -30058,19 +30519,30 @@ fn resolve_module_file(name: string, base_dir: string) -> string
             return candidate
     return ""
 
-fn compile_module_ir(b: IrBuilder, mod_source: string, mod_name: string, visited: dict, mod_base_dir: string) -> list
-    let tokens = tokenize_file(mod_source, mod_name)
-    let _mpe = []
-    let stmts = parse_program(tokens, _mpe)
-    // C-06(a): _mpe was collected here and NEVER READ -- a syntax error in an imported module's
-    // OWN source silently dropped its functions from codegen, surfacing later as an unrelated
-    // link error. Mirror the top-level parse-error idiom (resolve_and_compile_imports / the
-    // top-level nova_compile_file path): print every message, then a fatal exit(1).
-    if len(_mpe) > 0
-        for _mod_perr in _mpe
-            print("module '" + mod_name + "': " + _mod_perr)
-        print("compilation failed: " + str(len(_mpe)) + " error(s) in module '" + mod_name + "'")
-        exit(1)
+fn compile_module_ir(b: IrBuilder, mod_source: string, mod_name: string, visited: dict, mod_base_dir: string, mod_path: string, parse_cache: dict) -> list
+    // C-21: reuse a cache entry for this RESOLVED path (populated either by
+    // ti_infer_program_named's signature-extraction pass for a module the entry file imports
+    // DIRECTLY, or by an earlier call to this very function for a diamond-shaped import graph --
+    // either producer stores only a CLEAN, never-mutated parse; see ti_infer_program_named's
+    // comment for why NOVA_CHECK_IMPORTS=1 disables writes to this cache entirely). A MISS parses
+    // exactly as before and, on success, stores the result for the next consumer to find.
+    let stmts = []
+    if contains(parse_cache, mod_path)
+        stmts = parse_cache[mod_path]
+    else
+        let tokens = tokenize_file(mod_source, mod_name)
+        let _mpe = []
+        stmts = parse_program(tokens, _mpe)
+        // C-06(a): _mpe was collected here and NEVER READ -- a syntax error in an imported module's
+        // OWN source silently dropped its functions from codegen, surfacing later as an unrelated
+        // link error. Mirror the top-level parse-error idiom (resolve_and_compile_imports / the
+        // top-level nova_compile_file path): print every message, then a fatal exit(1).
+        if len(_mpe) > 0
+            for _mod_perr in _mpe
+                print("module '" + mod_name + "': " + _mod_perr)
+            print("compilation failed: " + str(len(_mpe)) + " error(s) in module '" + mod_name + "'")
+            exit(1)
+        parse_cache[mod_path] = stmts
     let transitive_fns = []
     for s in stmts
         match s
@@ -30086,7 +30558,7 @@ fn compile_module_ir(b: IrBuilder, mod_source: string, mod_name: string, visited
                         if sub_path != ""
                             let sub_source = read_file(sub_path)
                             let sub_dir = path_dir(sub_path)
-                            let sub_fns = compile_module_ir(b, sub_source, sub_alias, visited, sub_dir)
+                            let sub_fns = compile_module_ir(b, sub_source, sub_alias, visited, sub_dir, sub_path, parse_cache)
                             for sf in sub_fns
                                 push(transitive_fns, sf)
                         else
@@ -30330,7 +30802,7 @@ fn compile_module_ir(b: IrBuilder, mod_source: string, mod_name: string, visited
         push(ir_fns, tf)
     ir_fns
 
-fn resolve_and_compile_imports(b: IrBuilder, stmts: list, base_dir: string) -> list
+fn resolve_and_compile_imports(b: IrBuilder, stmts: list, base_dir: string, parse_cache: dict) -> list
     let all_ir_fns = []
     let visited = {}
     for s in stmts
@@ -30349,7 +30821,7 @@ fn resolve_and_compile_imports(b: IrBuilder, stmts: list, base_dir: string) -> l
                             exit(1)
                         let mod_source = read_file(mod_path)
                         let mod_dir = path_dir(mod_path)
-                        let mod_fns = compile_module_ir(b, mod_source, alias, visited, mod_dir)
+                        let mod_fns = compile_module_ir(b, mod_source, alias, visited, mod_dir, mod_path, parse_cache)
                         for mf in mod_fns
                             push(all_ir_fns, mf)
                     else
@@ -30469,7 +30941,8 @@ fn nova_check_file(path: string) -> int
         print(path + ": parse failed (" + str(len(parse_errors)) + " error(s))")
         return len(parse_errors)
     let source_lines = split(source, "\n")
-    let ti_state = ti_infer_program_named(stmts, source_lines, path)
+    // C-21: no codegen counterpart on this parse-and-check-only path, so a throwaway cache dict.
+    let ti_state = ti_infer_program_named(stmts, source_lines, path, {})
     // Non-fatal diagnostics print regardless of error outcome and never affect the return code.
     if len(ti_state.ti_warnings) > 0
         for wterr in ti_state.ti_warnings
@@ -32644,6 +33117,38 @@ fn lsp_escape_json(s: string) -> string
         i = i + 1
     out
 
+// C-22: shared tokenize+parse+infer for the LSP's real-semantics hover/go-to-def path. Mirrors
+// lsp_collect_diagnostics's own tokenize/parse/infer exactly (same fresh-TiState-per-call
+// contract) -- run once per REQUEST rather than cached per open document. A persistent
+// per-document TiState would need invalidation wired into didChange/didOpen/didClose, which is a
+// materially larger change; re-running inference once for a single hover/definition request is
+// the documented acceptable fallback and keeps this change contained to the read-only query path.
+fn lsp_infer_for_request(docs: dict, uri: string) -> TiState
+    let source = docs[uri]
+    let filename = lsp_uri_to_path(uri)
+    let tokens = tokenize(source)
+    let parse_errors = []
+    let stmts = parse_program(tokens, parse_errors)
+    let source_lines = split(source, "\n")
+    // C-21: no codegen counterpart on this request-scoped inference-only path.
+    ti_infer_program_named(stmts, source_lines, filename, {})
+
+// C-22: true iff the REAL lexer produced an IDENT token with exactly this value on exactly this
+// source line -- i.e. the cursor's word is a genuine identifier occurrence, not text that merely
+// LOOKS like `word` because the cursor landed inside a string literal or a comment. The lexer
+// discards comments before tokenizing and represents an entire string literal as one STR token
+// (see tokenize(), ~line 507's `Token("IDENT", word, line, start_col)` vs. the string-literal
+// path), so neither can ever produce a matching IDENT here. This is what makes it safe to trust
+// an exact (line, word) hit from ti_hover_log -- the AST carries no column, so line+text alone
+// could otherwise coincidentally match a string/comment on the same line as a real identifier.
+fn _lsp_is_real_ident(tokens: list, word: string, line_num: int) -> bool
+    for t in tokens
+        match t
+            Token(tk, tv2, tl, tc) =>
+                if tk == "IDENT" and tv2 == word and tl == line_num
+                    return true
+    false
+
 fn lsp_collect_diagnostics(source: string, filename: string) -> list
     let diags = []
     let tokens = tokenize(source)
@@ -32675,7 +33180,8 @@ fn lsp_collect_diagnostics(source: string, filename: string) -> list
                         pe_col = 0
         push(diags, [pe_line, pe_col, lsp_escape_json(pe), 1, pe_col + 1])
     let source_lines = split(source, "\n")
-    let ti_state = ti_infer_program_named(stmts, source_lines, filename)
+    // C-21: no codegen counterpart on this diagnostics-only path.
+    let ti_state = ti_infer_program_named(stmts, source_lines, filename, {})
     for te in ti_state.ti_errors
         let te_line = 0
         let arrow_idx = find(te, "--> ")
@@ -32803,9 +33309,25 @@ fn lsp_infer_type_hint(docs: dict, uri: string, word: string) -> string
         i = i + 1
     ""
 
-fn lsp_find_definition(docs: dict, uri: string, word: string) -> int
+// C-22: line_num is the cursor's 0-based LSP source line, or -1 when there is no real cursor
+// context for this lookup (e.g. lsp_find_in_imports resolving a word in a DIFFERENT file's
+// top-level exports). When >= 0, a real (inference-backed) definition site is tried FIRST: it is
+// the only way to correctly find a local/param/for-var/lambda-param/match-binder, and it respects
+// shadowing, which the text scan below cannot (it matches the first same-named TOP-LEVEL
+// declaration by prefix, wherever it happens to sit in the file, so a local that shadows a
+// top-level name of the same word previously jumped to the wrong site). On any miss (not found,
+// or a binding with no recorded def line) this falls through to the exact same text scan as
+// before, so it can never be worse than the prior behavior.
+fn lsp_find_definition(docs: dict, uri: string, word: string, line_num: int) -> int
     if word == "" or not contains(docs, uri)
         return -1
+    if line_num >= 0
+        let _gd_ti = lsp_infer_for_request(docs, uri)
+        let _gd_hq = ti_hover_query(_gd_ti, word, line_num + 1)
+        // C-22: require a REAL token match too (never resolve inside a string literal or a
+        // comment) -- see _lsp_is_real_ident.
+        if _gd_hq["found"] == 1 and _gd_hq["def_line"] >= 1 and _lsp_is_real_ident(tokenize(docs[uri]), word, line_num + 1)
+            return _gd_hq["def_line"] - 1
     let source = docs[uri]
     let lines = split(source, "\n")
     let i = 0
@@ -32872,7 +33394,8 @@ fn lsp_find_in_imports(docs: dict, uri: string, word: string) -> dict
         let mod_docs = {}
         let mod_uri = "file:///" + file_path
         mod_docs[mod_uri] = content
-        let found_line = lsp_find_definition(mod_docs, mod_uri, word)
+        // C-22: -1 -- no cursor context in a DIFFERENT file's top-level exports; text-scan only.
+        let found_line = lsp_find_definition(mod_docs, mod_uri, word, 0 - 1)
         if found_line >= 0
             let result = {}
             result["found"] = 1
@@ -33985,7 +34508,9 @@ fn lsp_build_keyword_docs() -> dict
 // ── Rich hover info — returns markdown hover text with full context:
 // struct fields, enum variants, function signatures, builtin docs,
 // keyword explanations, and field type info for dot-access. ──
-fn lsp_hover_markdown(docs: dict, uri: string, word: string, is_dot: int, receiver: string, builtin_docs: dict, keyword_docs: dict, builtin_set: dict) -> string
+// C-22: line_num is the cursor's 0-based LSP source line, threaded through so a plain (non-dot)
+// identifier can be resolved against the REAL inferred type before falling back to the text scan.
+fn lsp_hover_markdown(docs: dict, uri: string, word: string, line_num: int, is_dot: int, receiver: string, builtin_docs: dict, keyword_docs: dict, builtin_set: dict) -> string
     if contains(keyword_docs, word)
         return keyword_docs[word]
     if contains(builtin_set, word)
@@ -34022,6 +34547,20 @@ fn lsp_hover_markdown(docs: dict, uri: string, word: string, is_dot: int, receiv
                         return mfi + "\n*(from " + module_name + ")*"
     if not contains(docs, uri)
         return ""
+    // C-22: for a plain (non-dot) identifier, try the REAL inferred type before the text scan
+    // below. This is the only way to get a correct type for a local/param/for-var/lambda-param/
+    // match-binder -- the text scan below only recognizes TOP-LEVEL fn/type/enum/trait/let/const
+    // declarations by line prefix, and even for those a `let`/`const` hover today only echoes the
+    // raw source line, never an actual type. On a miss (found=0 -- e.g. the query line is blank,
+    // a comment, or a construct inference never visits) this falls through to the exact same text
+    // scan as before, so hover can never get WORSE than it was.
+    if is_dot == 0
+        let _hv_ti = lsp_infer_for_request(docs, uri)
+        let _hv_hq = ti_hover_query(_hv_ti, word, line_num + 1)
+        // C-22: require a REAL token match too (never resolve inside a string literal or a
+        // comment) -- see _lsp_is_real_ident.
+        if _hv_hq["found"] == 1 and _lsp_is_real_ident(tokenize(docs[uri]), word, line_num + 1)
+            return "```nova\n" + word + " : " + _hv_hq["type"] + "\n```"
     let source = docs[uri]
     let lines = split(source, "\n")
     let i = 0
@@ -34206,7 +34745,9 @@ fn lsp_server_main()
                 let h_is_dot = hctx["is_dot"]
                 let h_receiver = hctx["receiver"]
                 if hword != ""
-                    let hover_md = lsp_hover_markdown(docs, huri, hword, h_is_dot, h_receiver, builtin_docs, keyword_docs, builtin_set)
+                    // C-22: hline threads the cursor's real source line through to the
+                    // inference-backed lookup inside lsp_hover_markdown.
+                    let hover_md = lsp_hover_markdown(docs, huri, hword, hline, h_is_dot, h_receiver, builtin_docs, keyword_docs, builtin_set)
                     if hover_md != ""
                         lsp_respond(id, "\{\"contents\":\{\"kind\":\"markdown\",\"value\":\"" + lsp_escape_json(hover_md) + "\"\}\}")
                     else
@@ -34236,7 +34777,14 @@ fn lsp_server_main()
                     if fdef >= 0
                         ddef = fdef
                 if ddef < 0
-                    ddef = lsp_find_definition(docs, duri, dword)
+                    // C-22: real-inference cursor context only for a plain (non-dot) identifier --
+                    // `dword` under a dot is a field/method name, not a scope-resolvable local, so
+                    // passing a real line there could coincidentally match an unrelated same-named
+                    // local elsewhere; -1 keeps that path exactly as it was (text scan only).
+                    let _gd_line_ctx = 0 - 1
+                    if d_is_dot == 0
+                        _gd_line_ctx = dline
+                    ddef = lsp_find_definition(docs, duri, dword, _gd_line_ctx)
                 if ddef >= 0
                     let dloc = "\{\"uri\":\"" + lsp_escape_json(duri) + "\",\"range\":\{\"start\":\{\"line\":" + str(ddef) + ",\"character\":0\},\"end\":\{\"line\":" + str(ddef) + ",\"character\":0\}\}\}"
                     lsp_respond(id, dloc)

@@ -147,6 +147,16 @@ typedef struct {
     int64_t error_flag;
     int64_t error_msg;
     int64_t is_result;
+    /* N-02: 1 iff error_msg is a raw Err/None PAYLOAD (any concrete E: int, struct, list,
+       dict, bytes, bool -- copied verbatim by nova_rt_try_unwrap_value from the Result's
+       own value slot), 0 iff error_msg is a genuine malloc'd C-string message (nova_set_error /
+       nova_rt_wrap_error_context / the `error(msg: string)` builtin -- all three are statically
+       typed as producing text). nova_rt_take_error_msg and nova_rt_wrap_error_context consult
+       this to decide whether error_msg may be strlen'd/dereferenced as text at all: a raw i64
+       payload is not text, and treating it as text is exactly the CVE-class bug this closes
+       (strlen on a non-pointer int segfaults; strlen on a struct pointer over-reads its fields
+       as if they were bytes). Consumed (reset to 0) alongside error_msg wherever that is. */
+    int error_is_raw;
     jmp_buf fault_buf;      /* Stage 0b: per-task fault boundary (was __thread nova_fault_buf) */
     int     fault_active;
     int     crashed;
@@ -234,17 +244,29 @@ static int nova_is_readable_str(const void* ptr);
 int64_t nova_rt_take_error_msg(void) {
     NovaTaskState* t = nova_cur();
     int64_t m = t->error_msg;
+    int was_raw = t->error_is_raw;   /* N-02: consult BEFORE clearing, same discipline as m */
     t->error_msg = 0;
+    t->error_is_raw = 0;
     if (!m) return 0;
-    /* t->error_msg is either:
+    /* t->error_msg is one of:
        (a) a raw malloc C-string set by nova_set_error or nova_rt_wrap_error_context
-       (b) a fat string set by nova_rt_try_unwrap_value (from the result value itself)
-       Either way, wrap in a fat string for safe user-code access. We do NOT free (a)
-       here since nova_set_error may still hold the same pointer; (b) is RC-managed. */
+       (b) a fat/literal string set by nova_rt_try_unwrap_value when E is (or happens to
+           produce) a genuine NOVA string (the ordinary `Err("message")` case)
+       (c) N-02: a raw, non-string Err/None PAYLOAD of a concrete non-string E (int,
+           struct, list, dict, bytes, bool) copied verbatim by nova_rt_try_unwrap_value.
+           The compiler's type checker (C-24) binds `catch e` to this real E type when it
+           is concrete, so the caller already expects to consume this i64 as that type --
+           NOT as text. Treating it as text was the bug: strlen on a small-int payload
+           (e.g. Err(500)) dereferences an unmapped address and segfaults, and strlen on a
+           struct/list/dict pointer reads its fields as raw bytes -- a heap-buffer overread
+           whose length is whatever byte pattern happens to live there. */
     if (nova_is_readable_str((const void*)(uintptr_t)m)) {
-        return m;  /* already a tagged fat/literal string — use as-is */
+        return m;  /* already a tagged fat/literal string — use as-is (covers (b)) */
     }
-    /* raw malloc string: wrap in a fat string copy (the raw buffer leaks, but that is
+    if (was_raw) {
+        return m;  /* N-02: non-string payload -- hand back the exact value UNCHANGED, never strlen'd */
+    }
+    /* raw malloc string (a): wrap in a fat string copy (the raw buffer leaks, but that is
        acceptable — the alternative is crashing on literal/fat pointers that aren't malloc). */
     return (int64_t)(uintptr_t)nova_fat_str_create((const char*)(uintptr_t)m, strlen((const char*)(uintptr_t)m));
 }
@@ -256,10 +278,11 @@ static void nova_set_error(const char* msg) {
     }
     size_t len = strlen(msg);
     char* m = malloc(len + 1);
-    if (!m) { t->error_flag = 1; t->error_msg = 0; return; }
+    if (!m) { t->error_flag = 1; t->error_msg = 0; t->error_is_raw = 0; return; }
     memcpy(m, msg, len + 1);
     t->error_flag = 1;
     t->error_msg = (int64_t)(uintptr_t)m;
+    t->error_is_raw = 0;   /* N-02: this is always a genuine malloc'd C-string message */
 }
 
 /* ── Crash isolation: per-spawned-Process fault boundary ──────────────────────
@@ -7661,7 +7684,15 @@ int64_t nova_rt_term_encode(int64_t val) {
     NovaTermBuf b; b.buf = NULL; b.len = 0; b.cap = 0;
     term_encode_value(&b, val, 0);
     int64_t bytes = nova_rt_bytes_create((int64_t)b.len);
-    for (size_t i = 0; i < b.len; i++) nova_rt_bytes_set(bytes, (int64_t)i, (int64_t)b.buf[i]);
+    /* R-24: was one nova_rt_bytes_set call per byte -- a tag+bounds check per byte, i.e. 8M
+       calls to move an 8MB message. `bytes` was just freshly allocated above by bytes_create
+       with cap==size==b.len and owner==0 (never a view), so its backing buffer is exactly
+       b.len bytes of writable storage -- a single bulk memcpy does what the per-byte loop did,
+       minus the per-byte overhead. If the allocation itself failed, bytes_create already reset
+       size/cap to 0 and data may be NULL (mirrors the old code, where every bytes_set would
+       have silently no-op'd on the index>=size bounds check). */
+    NovaBytes* nb = (NovaBytes*)(uintptr_t)bytes;
+    if (nb && nb->data && b.len > 0) memcpy(nb->data, b.buf, b.len);
     free(b.buf);
     return bytes;
 }
@@ -7737,7 +7768,17 @@ int64_t nova_rt_term_decode(int64_t bytes) {
     if (n < 0) n = 0;
     unsigned char* buf = (unsigned char*)malloc((size_t)(n > 0 ? n : 1));
     if (!buf) return 0;
-    for (int64_t i = 0; i < n; i++) buf[i] = (unsigned char)nova_rt_bytes_get(bytes, i);
+    /* R-24: was one nova_rt_bytes_get call per byte (tag+bounds check per byte). Bulk memcpy
+       from the underlying buffer once the handle is confirmed to be a real NOVA_MEM_BYTES
+       object; otherwise fall through to the original per-byte loop, which on a bad handle
+       degrades to filling `buf` with zeros exactly as before (each bytes_get rejects the
+       wrong tag and returns 0) -- never a behavior change, only a speedup on the common path. */
+    if (n > 0 && nova_mem_find_tag((void*)(uintptr_t)bytes) == NOVA_MEM_BYTES) {
+        NovaBytes* nb = (NovaBytes*)(uintptr_t)bytes;
+        if (nb->data) memcpy(buf, nb->data, (size_t)n);
+    } else {
+        for (int64_t i = 0; i < n; i++) buf[i] = (unsigned char)nova_rt_bytes_get(bytes, i);
+    }
     NovaTermRd r; r.p = buf; r.len = (size_t)n; r.pos = 0;
     int64_t v = term_decode_value(&r, 0);
     free(buf);
@@ -10447,6 +10488,13 @@ typedef struct NovaIOWaiter {
     int                 exclusive;    /* S-b: 1 iff a tcp_accept park at N>1. The poller wakes only ONE
                                          exclusive waiter per ready fd per round (wake-one), so N acceptors on
                                          one shared listener don't thundering-herd. calloc zero-inits otherwise. */
+    int                 poll_idx;     /* R-21: POSIX poll()-backend only. Transient per-round index into the
+                                         nova_sched_poll_io() pollfd[] array built this round; -1 = not part of
+                                         the current round (park happened while poll() was blocked, or the
+                                         array couldn't be allocated). ONLY nova_sched_poll_io touches this
+                                         field, and it is never invoked concurrently with itself (N=1: the
+                                         lone carrier; N>1: the sole single-poller thread), so no extra lock
+                                         is needed beyond the ones already taken to touch the waiter list. */
     struct NovaIOWaiter* next;
 } NovaIOWaiter;
 
@@ -10999,6 +11047,7 @@ static void nova_sched_park_io_ex(int64_t fd, int events, int is_listener, int e
     w->events = events;
     w->is_listener = is_listener;   /* N1-exit: only tcp_accept passes 1 */
     w->exclusive = exclusive;       /* S-b: only tcp_accept at N>1 passes 1 (wake-one) */
+    w->poll_idx = -1;   /* R-21: explicit, never rely on calloc's 0 (which would alias a real pollfd slot) */
     nova_sched_lock();
     t->status = 2;   /* Stage 3a: PARKED — set INSIDE the publish lock, BEFORE the waiter is visible in
                         nova_io_waiters, so a poll-scan on another carrier never sees the waiter with a
@@ -11055,6 +11104,7 @@ static void nova_sched_park_io_timeout(int64_t fd, int events, int64_t timeout_m
     w->task = t;
     w->fd = fd;
     w->events = events;
+    w->poll_idx = -1;   /* R-21: explicit, never rely on calloc's 0 (which would alias a real pollfd slot) */
     /* +1 so a sub-ms remainder still parks for at least the requested time (now_ms floors to whole ms). */
     w->deadline_ms = (timeout_ms > 0) ? (nova_sched_now_ms() + timeout_ms + 1) : 0;
     nova_sched_lock();
@@ -11106,10 +11156,25 @@ static void nova_sched_park_sleep(int64_t ms) {
     nova_rt_fiber_yield();
 }
 
-/* Poll all I/O waiters via select() with a timeout; re-enqueue those whose
-   FDs are ready. Returns the count of tasks woken. */
+#ifndef _WIN32
+/* R-21: fallback so the POSIX poll()-backend below compiles even against a libc/shim whose
+   <poll.h> doesn't define POLLNVAL (the wasm freestanding shim is exactly such a case: it hand-
+   declares struct pollfd + POLLIN/POLLOUT/POLLERR/POLLHUP but not POLLNVAL). 0 is a safe no-op
+   value here -- it just means "this bit can never be observed", which is already true on a target
+   with no real poll(). Mirrors the existing MAP_ANONYMOUS/MAP_NORESERVE fallback pattern above. */
+#ifndef POLLNVAL
+#define POLLNVAL 0
+#endif
+#endif
+
+/* Poll all I/O waiters with a timeout; re-enqueue those whose FDs are ready. Returns the count of
+   tasks woken. Windows: select() (WSAPoll has known bugs -- see elsewhere in this file -- and the
+   4096-wide FD_SETSIZE #define above already lifts Windows' fd_set cap, which is a resizable array
+   there, not a fixed bitmap). POSIX: poll() (R-21) -- no FD_SETSIZE ceiling at all, so no over-limit
+   guard/degrade-hack is needed on this path; see the milestone-1 writeup for the full rationale. */
 static int nova_sched_poll_io(int timeout_ms) {
     if (!nova_io_waiters) return 0;
+#ifdef _WIN32
     fd_set rfds, wfds, efds;
     FD_ZERO(&rfds);
     FD_ZERO(&wfds);
@@ -11234,6 +11299,110 @@ static int nova_sched_poll_io(int timeout_ms) {
     }
     nova_sched_unlock();
     return woken;
+#else
+    /* R-21: POSIX poll()-backend. No FD_SETSIZE ceiling -- poll()'s pollfd[] array has no fixed max
+       size, so every waiter gets a real array slot and a real revents answer, however many there are.
+       This removes the select()-path's FD_SETSIZE guard/over-limit degrade-hack (the 1ms busy-cap that
+       force-woke every over-limit waiter every round) entirely: that logic simply does not exist here. */
+    nova_sched_lock();
+    /* Shorten the poll() wait to the nearest waiter deadline, exactly mirroring the select()-path logic
+       above (kept in lock-step with it; see its comments for the fairness/#19 rationale). */
+    {
+        int64_t now_d = nova_sched_now_ms();
+        for (NovaIOWaiter* w = nova_io_waiters; w; w = w->next) {
+            if (w->deadline_ms > 0) {
+                int64_t rem = w->deadline_ms - now_d;
+                if (rem < 0) rem = 0;
+                if (rem < (int64_t)timeout_ms) timeout_ms = (int)rem;
+            }
+        }
+        for (NovaSleepWaiter* s = nova_sleep_waiters; s; s = s->next) {
+            int64_t rem = s->wake_time_ms - now_d;
+            if (rem < 0) rem = 0;
+            if (rem < (int64_t)timeout_ms) timeout_ms = (int)rem;
+        }
+    }
+    /* Build one pollfd entry PER WAITER (no dedup needed: POSIX poll() evaluates each array entry
+       independently against ITS OWN requested events, so N acceptors parked on one shared listener --
+       or a read waiter and a write waiter on the same fd -- each get their own correct revents; this
+       is standard, portable behavior, not an implementation quirk). Record each waiter's array slot in
+       its transient poll_idx so the post-poll() rescan can find its result even though the waiter list
+       may have changed shape (new parks via nova_sched_park_io_ex/_timeout, or a concurrent
+       nova_rt_tcp_close unlinking a waiter) while we were unlocked and blocked in poll() -- the old
+       select() path got this for free via direct fd-indexed FD_ISSET; poll()'s array has no such
+       addressing, so we carry the mapping explicitly instead. poll_idx is touched ONLY here, and this
+       function is never invoked concurrently with itself (N=1: the lone carrier calls it; N>1: only the
+       dedicated single-poller thread does), so no additional lock is needed beyond the ones already
+       taken to touch the waiter list itself. */
+    int nfds = 0;
+    for (NovaIOWaiter* w = nova_io_waiters; w; w = w->next) { w->poll_idx = -1; nfds++; }
+    struct pollfd* pfds = (struct pollfd*)calloc((size_t)nfds, sizeof(struct pollfd));
+    if (!pfds) nfds = 0;   /* OOM this round: skip the syscall; deadline-expired waiters below still wake */
+    if (pfds) {
+        int i = 0;
+        for (NovaIOWaiter* w = nova_io_waiters; w; w = w->next) {
+            short ev = 0;
+            if (w->events & NOVA_POLL_READ)  ev |= POLLIN;
+            /* A non-blocking connect parks on POLL_WRITE: POLLOUT fires on both success AND failure --
+               the caller distinguishes them via getsockopt(SO_ERROR) afterward, exactly as the select()-
+               path's writefds comment above already documents (same semantics, different syscall). */
+            if (w->events & NOVA_POLL_WRITE) ev |= POLLOUT;
+            pfds[i].fd = (int)w->fd;
+            pfds[i].events = ev;
+            pfds[i].revents = 0;
+            w->poll_idx = i;
+            i++;
+        }
+    }
+    nova_sched_unlock();
+
+    if (timeout_ms < 0) timeout_ms = 0;   /* defensive: every call site already clamps to >=0 */
+    poll(pfds, nfds, timeout_ms);
+    /* Return value deliberately unused: every pfds[].revents starts at 0 (calloc) and poll() only EVER
+       SETS bits on fds it actually found something for, never clears/corrupts on a timeout (0) or an
+       interrupted (-1/EINTR) return -- so scanning revents unconditionally below is already correct
+       and needs no n>0 gate (unlike the select()-path's fd_set, poll()'s array isn't left in a
+       spec-ambiguous state on those returns). A 0/-1 return just means every revents reads as still-0,
+       which correctly yields ready=0 for every non-timed-out waiter this round. */
+
+    int64_t now_w = nova_sched_now_ms();
+    int woken = 0;
+    nova_sched_lock();   /* guard nova_io_waiters mutation (Step 1 coarse; Step 2 -> per-carrier) */
+    int64_t excl_woken[16]; int n_excl = 0;   /* S-b: fds that already woke an exclusive waiter THIS round */
+    NovaIOWaiter** pp = &nova_io_waiters;
+    while (*pp) {
+        NovaIOWaiter* w = *pp;
+        int ready = 0;
+        if (pfds && w->poll_idx >= 0 && w->poll_idx < nfds) {
+            short re = pfds[w->poll_idx].revents;
+            if ((w->events & NOVA_POLL_READ)  && (re & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) ready = 1;
+            if ((w->events & NOVA_POLL_WRITE) && (re & (POLLOUT | POLLERR | POLLHUP | POLLNVAL))) ready = 1;
+        }
+        int timed_out = (w->deadline_ms > 0 && now_w >= w->deadline_ms);
+        /* timed park: wake (as a timeout) if the deadline has passed, regardless of fd readiness */
+        if (!ready && timed_out) ready = 1;
+        /* S-b WAKE-ONE: identical dedup logic to the select() path above -- see its comments. */
+        if (ready && w->exclusive && !timed_out) {
+            int already = 0;
+            for (int k = 0; k < n_excl; k++) if (excl_woken[k] == w->fd) { already = 1; break; }
+            if (already) ready = 0;                      /* another acceptor on this fd already woke -> stay parked */
+            else if (n_excl < 16) excl_woken[n_excl++] = w->fd;
+        }
+        if (ready) {
+            *pp = w->next;
+            w->task->status = 0;
+            if (g_carrier_count > 1) nova_f1_wait_committed(w->task);   /* R-16: bounded spin, then yield */
+            nova_sched_enqueue_task(w->task);   /* PINNING: route to the task's HOME carrier */
+            free(w);
+            woken++;
+        } else {
+            pp = &w->next;
+        }
+    }
+    nova_sched_unlock();
+    free(pfds);
+    return woken;
+#endif
 }
 
 /* Any pending I/O waiter with a deadline (a timed park)? Such a waiter WILL wake when its timeout fires,
@@ -18376,20 +18545,67 @@ static int nova_http_recv_should_retry(NOVA_SOCKET client, int n) {
     return nova_rt_tcp_wait_readable((int64_t)client, 30000) > 0;
 }
 
-/* Read an HTTP request from an already-connected client socket. Returns the
-   raw request bytes (headers + body, up to Content-Length). Empty string on
-   connection error. Used by multi-threaded HTTP servers — accept first, then
-   spawn a worker that reads + parses + responds on a different thread. */
-int64_t nova_rt_http_read_request(int64_t client_val) {
-    NOVA_SOCKET client = (NOVA_SOCKET)client_val;
+/* R-25: hard ceiling on a single buffered HTTP request (headers + body). Below this, the
+   request buffer grows to fit; at/above it, reading stops and the truncation is logged (see
+   nova_http_read_raw) rather than silently handed to the caller as if it were the whole
+   request. Generous enough for any reasonable upload while still bounding a malicious/
+   runaway client's memory footprint. */
+#define NOVA_HTTP_MAX_REQUEST ((size_t)512 * 1024 * 1024)
+
+/* Case-insensitive substring search bounded to `hay_len` bytes of `hay` (does NOT require
+   `hay` to be NUL-terminated at hay_len, only within its allocation). HTTP header field
+   names are case-insensitive per RFC 7230 sec 3.2 -- "Content-Length:" and "content-length:"
+   and "CONTENT-LENGTH:" all mean the same header -- but the original code only matched two
+   exact-case spellings via plain (case-sensitive) strstr, so any other casing silently
+   left content_length at 0 and truncated the body read at the end of headers. */
+static const char* nova_stristr_n(const char* hay, size_t hay_len, const char* needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0 || nlen > hay_len) return NULL;
+    for (size_t off = 0; off + nlen <= hay_len; off++) {
+        size_t i = 0;
+        while (i < nlen && (char)tolower((unsigned char)hay[off + i]) == (char)tolower((unsigned char)needle[i])) i++;
+        if (i == nlen) return hay + off;
+    }
+    return NULL;
+}
+
+/* R-25: read one HTTP request (headers + body) off `client` into a growable heap buffer.
+   Previously both http_read_request and http_accept_raw hardcoded a 64KB buffer and simply
+   stopped reading -- silently handing back a truncated request -- the instant it filled, with
+   no error and no 413. Now the buffer doubles to fit any declared Content-Length up to
+   NOVA_HTTP_MAX_REQUEST; only a request at/beyond that hard ceiling is truncated, and that
+   case is reported loudly via stderr (the `level=WARN` convention already used elsewhere in
+   this runtime) rather than silently. It is NOT reported through the task error-flag/Result
+   channel: nova_rt_http_read_request/http_accept_raw are typed as plain string / list<any>,
+   not Result, so the compiler never emits an is_error check after calling them -- setting the
+   flag here would go unread by THIS call and could instead be wrongly consumed by an unrelated
+   LATER `?`/catch in the same task, turning a truncated-request warning into a spurious failure
+   somewhere else entirely. Content-Length matching is case-INSENSITIVE (RFC 7230 sec 3.2) and
+   bounded to the header block only (never the body, so a body that happens to contain the text
+   "content-length:" can't spoof it); the numeric value is parsed digit-by-digit (never atol,
+   which happily accepts a leading '-' and turns a negative length into a huge size_t once cast)
+   and clamped to NOVA_HTTP_MAX_REQUEST rather than trusted verbatim. Returns a malloc'd buffer
+   (caller frees) and always sets *out_len; returns NULL only on the initial allocation failure. */
+static char* nova_http_read_raw(NOVA_SOCKET client, size_t* out_len) {
     size_t cap = 65536;
     char* buf = (char*)malloc(cap);
-    if (!buf) return NOVA_LIT("");
+    *out_len = 0;
+    if (!buf) return NULL;
     size_t total = 0;
     int header_done = 0;
     size_t content_length = 0;
     size_t body_start = 0;
-    while (total < cap - 1) {
+    int truncated = 0;
+    for (;;) {
+        if (total >= cap - 1) {
+            if (cap >= NOVA_HTTP_MAX_REQUEST) { truncated = 1; break; }
+            size_t new_cap = cap * 2;
+            if (new_cap > NOVA_HTTP_MAX_REQUEST) new_cap = NOVA_HTTP_MAX_REQUEST;
+            char* grown = (char*)realloc(buf, new_cap);
+            if (!grown) { truncated = 1; break; }  /* OOM growing: keep what we have, report it */
+            buf = grown;
+            cap = new_cap;
+        }
         int n = recv(client, buf + total, (int)(cap - 1 - total), 0);
         if (n < 0) { if (nova_http_recv_should_retry(client, n)) continue; break; }
         if (n == 0) break;                  /* peer half-closed: the request is complete */
@@ -18400,17 +18616,44 @@ int64_t nova_rt_http_read_request(int64_t client_val) {
             if (end) {
                 header_done = 1;
                 body_start = (size_t)(end - buf) + 4;
-                char* cl = strstr(buf, "Content-Length:");
-                if (!cl) cl = strstr(buf, "content-length:");
+                const char* cl = nova_stristr_n(buf, (size_t)(end - buf), "content-length:");
                 if (cl) {
                     cl += 15;
-                    while (*cl == ' ') cl++;
-                    content_length = (size_t)atol(cl);
+                    while (*cl == ' ' || *cl == '\t') cl++;
+                    size_t v = 0; int digits = 0; int overflow = 0;
+                    while (*cl >= '0' && *cl <= '9') {
+                        if (v > NOVA_HTTP_MAX_REQUEST / 10) overflow = 1;
+                        v = v * 10 + (size_t)(*cl - '0');
+                        if (v > NOVA_HTTP_MAX_REQUEST) overflow = 1;
+                        cl++; digits++;
+                    }
+                    /* No digits (garbage/empty value) leaves content_length at 0 -- same
+                       effective outcome as the old atol("garbage") == 0 path. A '-' sign is
+                       simply not a digit, so it also falls into this safe "no body" case
+                       instead of the old atol()-then-cast-to-size_t underflow. */
+                    if (digits > 0) content_length = overflow ? NOVA_HTTP_MAX_REQUEST : v;
                 }
             }
         }
         if (header_done && total - body_start >= content_length) break;
     }
+    if (truncated) {
+        fprintf(stderr, "level=WARN event=http_request_truncated detail=\"request exceeded %zu byte limit\" received=%zu\n",
+                NOVA_HTTP_MAX_REQUEST, total);
+    }
+    *out_len = total;
+    return buf;
+}
+
+/* Read an HTTP request from an already-connected client socket. Returns the
+   raw request bytes (headers + body, up to Content-Length). Empty string on
+   connection error. Used by multi-threaded HTTP servers — accept first, then
+   spawn a worker that reads + parses + responds on a different thread. */
+int64_t nova_rt_http_read_request(int64_t client_val) {
+    NOVA_SOCKET client = (NOVA_SOCKET)client_val;
+    size_t total = 0;
+    char* buf = nova_http_read_raw(client, &total);
+    if (!buf) return NOVA_LIT("");
     char* tracked = (char*)nova_heap_alloc(total + 1, NOVA_MEM_RAW);
     if (tracked) { memcpy(tracked, buf, total); tracked[total] = 0; }
     else { tracked = (char*)""; }
@@ -18424,39 +18667,9 @@ int64_t nova_rt_http_accept_raw(int64_t server_val) {
     NOVA_SOCKET client = (NOVA_SOCKET)nova_rt_tcp_accept(server_val);
     if ((int64_t)client == -1) return nova_rt_list_create();
 
-    /* Read up to 64K — enough for most requests including reasonable bodies */
-    size_t cap = 65536;
-    char* buf = (char*)malloc(cap);
-    if (!buf) { NOVA_CLOSE_SOCKET(client); return nova_rt_list_create(); }
     size_t total = 0;
-    int header_done = 0;
-    size_t content_length = 0;
-    size_t body_start = 0;
-    while (total < cap - 1) {
-        int n = recv(client, buf + total, (int)(cap - 1 - total), 0);
-        if (n < 0) { if (nova_http_recv_should_retry(client, n)) continue; break; }
-        if (n == 0) break;                  /* peer half-closed: the request is complete */
-        total += (size_t)n;
-        buf[total] = 0;
-        if (!header_done) {
-            char* end = strstr(buf, "\r\n\r\n");
-            if (end) {
-                header_done = 1;
-                body_start = (size_t)(end - buf) + 4;
-                /* Look for Content-Length */
-                char* cl = strstr(buf, "Content-Length:");
-                if (!cl) cl = strstr(buf, "content-length:");
-                if (cl) {
-                    cl += 15;
-                    while (*cl == ' ') cl++;
-                    content_length = (size_t)atol(cl);
-                }
-            }
-        }
-        if (header_done) {
-            if (total - body_start >= content_length) break;
-        }
-    }
+    char* buf = nova_http_read_raw(client, &total);
+    if (!buf) { NOVA_CLOSE_SOCKET(client); return nova_rt_list_create(); }
 
     int64_t list = nova_rt_list_create();
     nova_rt_list_append(list, (int64_t)client);
@@ -20984,6 +21197,12 @@ int64_t nova_rt_try_unwrap_value(int64_t handle) {
         } else {
             t->error_flag = 1;
             t->error_msg = r->value;
+            /* N-02: r->value is the Err/None payload VERBATIM -- whatever concrete E the
+               caller declared (int, struct, list, dict, bytes, bool, string, or None's 0).
+               Only a genuine NOVA string travels safely through the legacy strlen-based
+               take_error_msg/wrap_error_context text path; everything else must be handed
+               back untouched rather than dereferenced as if it were a C string. */
+            t->error_is_raw = nova_is_readable_str((const void*)(uintptr_t)r->value) ? 0 : 1;
             return handle;
         }
     }
@@ -20992,6 +21211,16 @@ int64_t nova_rt_try_unwrap_value(int64_t handle) {
 
 int64_t nova_rt_wrap_error_context(int64_t result_handle, int64_t fn_name, int64_t line_num) {
     NovaTaskState* t = nova_cur();
+    /* N-02: a RAW (non-string) Err/None payload must never reach the strlen below. When
+       error_is_raw is set, error_msg holds a concrete E -- an int, or a pointer to a struct/
+       list -- not text. strlen() on an int segfaults outright; on a struct pointer it
+       over-reads the fields as bytes. That is exactly the CVE-class bug N-02 closes, and
+       this is the one remaining path that could still reach it.
+       There is no meaningful way to prefix "in <fn> at line <n>: " onto a non-text payload
+       without destroying it, so the payload is handed back UNTOUCHED and un-decorated:
+       losing the context string is strictly better than corrupting (or crashing on) the
+       value the catch handler is about to receive. */
+    if (t->error_is_raw) return result_handle;
     const char* old_msg = t->error_msg ? (const char*)(uintptr_t)t->error_msg : NULL;
     if (!old_msg) return result_handle;
     const char* fname   = (const char*)(uintptr_t)fn_name;
@@ -21000,6 +21229,7 @@ int64_t nova_rt_wrap_error_context(int64_t result_handle, int64_t fn_name, int64
     if (!m) return result_handle;
     snprintf(m, needed + 1, "in %s at line %lld: %s", fname, (long long)line_num, old_msg);
     t->error_msg = (int64_t)(uintptr_t)m;
+    t->error_is_raw = 0;   /* N-02: the message is now a genuine malloc'd C-string -- never leave a stale raw flag */
     /* Pack a TAGGED fat string as the result value (not the raw malloc pointer m).
        find_tag on m would misclassify it as a list -> heap-buffer-overflow in any string op on catch e. */
     return nova_result_pack(1, (int64_t)(uintptr_t)nova_fat_str_create(m, strlen(m)));
@@ -27499,7 +27729,17 @@ int64_t nova_rt_ws_send(int64_t ws_fd, int64_t msg_val) {
     NOVA_SOCKET fd = (NOVA_SOCKET)ws_fd;
     if ((int64_t)ws_fd <= 0 || !msg_val) return 0;
     const char* msg = (const char*)(uintptr_t)msg_val;
-    size_t mlen = strlen(msg);
+    /* R-25: was a blind strlen(msg) -- truncates the frame at the first embedded NUL, so any
+       binary payload (or text with a literal NUL) sent a short frame with no error. A FAT_STR
+       handle (the common case: anything built by concatenation, slicing, term_encode, etc.)
+       carries its true byte count in its header independent of NUL bytes in the data -- see
+       NOVA_FAT_LEN, the same field nova_rt_str_len already trusts over strlen -- so use that
+       when the handle is tagged FAT_STR. A RAW/literal C string has no such header; strlen is
+       genuinely its only length, so that path is unchanged (an inherent property of a literal,
+       not a regression introduced here). This makes SEND binary-safe without touching the
+       nova_rt_ws_send signature. */
+    size_t mlen = (nova_mem_find_tag((void*)msg) == NOVA_MEM_FAT_STR)
+                  ? (size_t)NOVA_FAT_LEN(msg) : strlen(msg);
     uint8_t hdr[10]; size_t hl = 0;
     hdr[0] = 0x81; /* FIN + text opcode */
     if (mlen < 126) { hdr[1] = (uint8_t)mlen; hl = 2; }
@@ -27510,30 +27750,95 @@ int64_t nova_rt_ws_send(int64_t ws_fd, int64_t msg_val) {
     return (int64_t)mlen;
 }
 
-/* nova_rt_ws_recv: receive one frame (client->server, masked); returns the text payload. */
+/* nova_rt_ws_recv: receive one (possibly fragmented) message (client->server, masked);
+   returns the payload as a NOVA string.
+
+   R-25 rewrite, in priority order:
+   (1) PING now gets a PONG echo (same payload) before the loop goes back to waiting for the
+       real data frame. A standards-compliant browser/client pings periodically; previously
+       the ping's bytes were parsed as an ordinary (unhandled) opcode with plen consumed but no
+       reply sent -- some peers treat a missed PONG as a dead connection and close it.
+   (2) The CLOSE frame's payload (a 2-byte status code + optional UTF-8 reason -- RFC 6455 sec
+       5.5.1) is now READ off the socket before returning. The old code checked `opcode == 0x8`
+       and returned immediately, BEFORE the shared payload-read step ran -- so those bytes were
+       never consumed and sat in the kernel receive buffer, and the NEXT recv's 2-byte header
+       read got the tail of the close frame instead of a real frame header (stream desync).
+   (3) Fragmented messages (FIN=0) are now accumulated across continuation frames (opcode 0x0)
+       until a frame with FIN=1 arrives, exactly as RFC 6455 sec 5.4 requires; control frames
+       (ping/pong) may still legally interleave between fragments and are handled without
+       disturbing the accumulator.
+   (4) Binary-safe: the final payload is materialized directly via nova_fat_str_create(buf, len)
+       using the exact accumulated byte count, instead of routing through nova_rt_create_string
+       (which re-strlens a C pointer and silently truncates at the first embedded NUL -- see the
+       matching fix in nova_rt_ws_send above). No signature change was needed for any of this.
+
+   The 16MB guard from the original code is now enforced on the CUMULATIVE accumulated size
+   (not just one frame), closing an unbounded-memory path a peer could otherwise open by
+   sending many small fragments instead of one big frame. */
 int64_t nova_rt_ws_recv(int64_t ws_fd, int64_t max_bytes) {
     NOVA_SOCKET fd = (NOVA_SOCKET)ws_fd;
     (void)max_bytes;
     if ((int64_t)ws_fd <= 0) return nova_rt_create_string((void*)"");
-    uint8_t h2[2];
-    if (!nova_recv_exact(fd, (char*)h2, 2)) return nova_rt_create_string((void*)"");
-    int opcode = h2[0] & 0x0f;
-    int masked = (h2[1] & 0x80) != 0;
-    uint64_t plen = h2[1] & 0x7f;
-    if (plen == 126) { uint8_t e[2]; if (!nova_recv_exact(fd,(char*)e,2)) return nova_rt_create_string((void*)""); plen = ((uint64_t)e[0]<<8)|e[1]; }
-    else if (plen == 127) { uint8_t e[8]; if (!nova_recv_exact(fd,(char*)e,8)) return nova_rt_create_string((void*)""); plen = 0; for (int i=0;i<8;i++) plen=(plen<<8)|e[i]; }
-    uint8_t mask[4] = {0,0,0,0};
-    if (masked && !nova_recv_exact(fd, (char*)mask, 4)) return nova_rt_create_string((void*)"");
-    if (opcode == 0x8) return nova_rt_create_string((void*)""); /* close */
-    if (plen > 16u*1024u*1024u) return nova_rt_create_string((void*)""); /* guard */
-    char* payload = (char*)malloc((size_t)plen + 1);
-    if (!payload) return nova_rt_create_string((void*)"");
-    if (plen && !nova_recv_exact(fd, payload, (size_t)plen)) { free(payload); return nova_rt_create_string((void*)""); }
-    if (masked) for (uint64_t i = 0; i < plen; i++) payload[i] ^= mask[i & 3];
-    payload[plen] = 0;
-    int64_t res = nova_rt_create_string((void*)payload);
-    free(payload);
-    return res;
+
+    char* acc = NULL;      /* bytes of the in-progress (possibly multi-fragment) message */
+    size_t acc_len = 0;
+
+    for (;;) {
+        uint8_t h2[2];
+        if (!nova_recv_exact(fd, (char*)h2, 2)) { free(acc); return nova_rt_create_string((void*)""); }
+        int fin = (h2[0] & 0x80) != 0;
+        int opcode = h2[0] & 0x0f;
+        int masked = (h2[1] & 0x80) != 0;
+        uint64_t plen = h2[1] & 0x7f;
+        if (plen == 126) { uint8_t e[2]; if (!nova_recv_exact(fd,(char*)e,2)) { free(acc); return nova_rt_create_string((void*)""); } plen = ((uint64_t)e[0]<<8)|e[1]; }
+        else if (plen == 127) { uint8_t e[8]; if (!nova_recv_exact(fd,(char*)e,8)) { free(acc); return nova_rt_create_string((void*)""); } plen = 0; for (int i=0;i<8;i++) plen=(plen<<8)|e[i]; }
+        uint8_t mask[4] = {0,0,0,0};
+        if (masked && !nova_recv_exact(fd, (char*)mask, 4)) { free(acc); return nova_rt_create_string((void*)""); }
+        /* Guard against a single oversized frame AND against unbounded growth across many
+           small fragments; short-circuits before the subtraction can underflow. */
+        if (plen > 16u*1024u*1024u || acc_len > 16u*1024u*1024u - (size_t)plen) { free(acc); return nova_rt_create_string((void*)""); }
+
+        char* payload = NULL;
+        if (plen) {
+            payload = (char*)malloc((size_t)plen);
+            if (!payload) { free(acc); return nova_rt_create_string((void*)""); }
+            if (!nova_recv_exact(fd, payload, (size_t)plen)) { free(payload); free(acc); return nova_rt_create_string((void*)""); }
+            if (masked) for (uint64_t i = 0; i < plen; i++) payload[i] ^= mask[i & 3];
+        }
+
+        if (opcode == 0x9) {   /* PING -> PONG (same payload), then keep waiting for real data */
+            uint8_t phdr[10]; size_t phl = 0;
+            phdr[0] = 0x8A;   /* FIN + pong opcode */
+            if (plen < 126) { phdr[1] = (uint8_t)plen; phl = 2; }
+            else if (plen < 65536) { phdr[1] = 126; phdr[2] = (uint8_t)(plen >> 8); phdr[3] = (uint8_t)(plen & 0xFF); phl = 4; }
+            else { phdr[1] = 127; for (int i = 0; i < 8; i++) phdr[2+i] = (uint8_t)(((uint64_t)plen) >> (8 * (7 - i))); phl = 10; }
+            nova_send_all(fd, (const char*)phdr, phl);
+            if (plen && payload) nova_send_all(fd, payload, (size_t)plen);
+            free(payload);
+            continue;
+        }
+        if (opcode == 0xA) { free(payload); continue; }   /* PONG: nothing to reply, ignore */
+        if (opcode == 0x8) {                              /* CLOSE: payload now drained above */
+            free(payload); free(acc);
+            return nova_rt_create_string((void*)"");
+        }
+
+        /* TEXT(0x1) / BINARY(0x2) / CONTINUATION(0x0): accumulate into the message buffer. */
+        if (plen) {
+            char* grown = (char*)realloc(acc, acc_len + (size_t)plen);
+            if (!grown) { free(payload); free(acc); return nova_rt_create_string((void*)""); }
+            acc = grown;
+            memcpy(acc + acc_len, payload, (size_t)plen);
+            acc_len += (size_t)plen;
+        }
+        free(payload);
+        if (fin) break;   /* full message assembled (single frame, or last fragment) */
+        /* else FIN=0: loop again for the next continuation frame */
+    }
+
+    char* fat = nova_fat_str_create(acc ? acc : "", acc_len);
+    free(acc);
+    return fat ? (int64_t)(uintptr_t)fat : nova_rt_create_string((void*)"");
 }
 
 /* nova_rt_ws_close: send a close frame, then close the socket. */
