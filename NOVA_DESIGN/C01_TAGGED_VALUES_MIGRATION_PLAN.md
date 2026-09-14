@@ -90,6 +90,19 @@ without untagging silently corrupts. Pure `@repr(C)` marshalling is safe by cons
 `any` field errors as `"?"`), but **a raw FFI address flowing through an `any` container is not
 prevented or even flagged today**.
 
+> ### ⛔ CORRECTION (2026-09-14) — the gap is NOT where this section said
+> This section claimed an `alloc_raw` address "is, to the type system, an ordinary `int`."
+> **Wrong.** `alloc_raw` is registered as `nt_fn([nt_int()], nt_any())` — it already returns
+> `any`, and all `ptr_*` builtins take/return `any`.
+>
+> The REAL gap is `extern fn` returning an **`@opaque`** type. In the extern hoist pass,
+> `if contains(st.ti_opaque_types, erv): ext_ret_t = nt_int()` — so an opaque FFI handle is
+> typed as a **plain concrete int**, indistinguishable from any other integer. That is the
+> realistic pattern (`sqlitex.nova`'s `DbHandle`/`StmtHandle`), not `alloc_raw`.
+> ✅ Lint **W1004** now warns on the direct-assignment case (warning only, never an error).
+> Known false negatives, by design: an intermediate local breaks the chain; cross-module
+> opaque externs are not tracked; `any`-param and `list<any>` widen points not covered.
+
 Order of breakage: (a) FFI-pointer-in-`any` — silent, hardest to detect; (b) `any`-typed dict
 keys hashing differently tagged vs untagged, silently splitting one key into two;
 (c) a partially-tagging compiler against a *partially*-tag-aware runtime — which is exactly why
@@ -103,11 +116,38 @@ Stage 1 below puts FULL runtime tolerance strictly before ANY tag emission.
 **number that does not exist today**: how often `find_tag` runs on a genuinely ambiguous value
 across the KAT corpus and the bootstrap. Decide hot-path vs rare-path with data. *Small, no risk.*
 
-**Stage 1 — Runtime tag-TOLERANT, emitting nothing.** In `nova_rt_add/sub/mul/div/mod/neg/cmp/
-eq/truthy`, `dict_keyhash`/`keymatch`, print/json: `if (val & 1)` → treat as tagged 63-bit int,
-skip `find_tag`. **Nothing emits tags yet, so the branch is never taken** — observably a no-op,
-verify byte-identical. Add unused `NOVA_BOX_INT`. *This is the stage that converts a flag-day
-into two independently gated halves.* Medium; hot functions, so re-verify GATE 4/5 for branch cost.
+**Stage 1 — Runtime tag-TOLERANT, emitting nothing.** ✅ IMPLEMENTED 2026-09-14, behind a
+COMPILE-TIME GATE. In `nova_rt_add/sub/mul/div/mod/neg/cmp/eq/truthy`, `dict_keyhash`/
+`keymatch`, `any_to_str`/`elem_to_str`/json: `if (NOVA_TAGS_ACTIVE && (val & 1))` → treat as a
+tagged 63-bit int, skip `find_tag`. Added `NOVA_BOX_INT` + `nova_rt_box_int` (unused this pass).
+
+> ### ⛔ CORRECTION — THIS STAGE'S ORIGINAL PREMISE WAS WRONG
+> This plan originally claimed the tolerance branch would be "observably a no-op, because
+> nothing emits tags yet." **That is FALSE, and it was caught by testing rather than reasoning.**
+>
+> Integers in an `any` slot are stored **RAW and UNTAGGED today** (only bool/float/null are
+> boxed). So roughly **half of all existing `any`-ints are already ODD** and would be
+> misinterpreted by a bare `val & 1` check as a Stage-2 tagged value — and silently corrupted.
+>
+> **Proven empirically, not argued:** flipping the gate to `1` made the EXISTING oracle
+> `int_ptr_soundness_repro.nova` fail — checksum `16787058750000` → `7995248240000`. It also
+> corrupted the new golden file's own counter cell via cascading wrong-value propagation. The
+> branch is live code, not an inert stub.
+>
+> **Consequence for the plan — the Stage 1 → Stage 2 ordering does NOT de-risk what it claimed.**
+> "Make the runtime tolerant first" only works if tolerance is inert while untagged values flow,
+> and it is not: bit 0 is not a free discriminator while raw ints occupy it. Therefore:
+> - `NOVA_TAGS_ACTIVE` **MUST STAY 0** until Stage 2 tags EVERY producer.
+> - Stage 2 cannot be incrementally sub-staged G1-G6 *at runtime* the way the float overhaul was
+>   — a partially-tagged program mixes tagged and raw ints in the same `any` slots, which is
+>   exactly the corruption above. Sub-stage the EDITING, but flip the gate only once, atomically,
+>   when every widen point tags.
+> - The flag day is therefore **not avoidable via tolerance**. It is only avoidable by choosing a
+>   discriminator that raw ints cannot already occupy (e.g. boxing every `any`-int like floats
+>   already are, at a heap-allocation cost) — which is a real design fork to decide BEFORE Stage 2.
+>
+> The gate makes this safe to have in-tree: `NOVA_TAGS_ACTIVE` is a compile-time constant, so C
+> short-circuits `&&` and the block is provably dead — reconverge stays byte-identical.
 
 **Stage 2 — Emit tags at widen points only, sub-staged G1-G6** (reuse
 `VALUE_MODEL_OVERHAUL.md` §2b's existing catalogue — same erasure boundary). Tag on write

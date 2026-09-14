@@ -1,0 +1,165 @@
+// C-01 Stage 0 oracle extension (NOVA_DESIGN/C01_TAGGED_VALUES_MIGRATION_PLAN.md).
+//
+// int_ptr_soundness_repro.nova already proves 10^6 dynamic-arithmetic `any` ops resist the
+// int/pointer address-sniffing hazard via ONE deterministic checksum. This file is the
+// companion DIFFERENTIAL oracle -- same shape as value_model_golden.nova (the sibling
+// int/float boxing oracle for VALUE_MODEL_OVERHAUL.md) -- but for the int/POINTER hazard: it
+// asserts an EXACT value at every distinct `any`-widen point the language exposes, for a
+// matrix of representative ints spanning small, negative, and the +-2^62 boundary Stage 2's
+// tag/box split will use. A PASS here is the BASELINE Stage 1 (and later Stage 2) must never
+// regress -- run it before AND after every C-01 stage lands.
+//
+// Prints PASS/FAIL per check, an attempted=N expected=N line (a bare pass count cannot tell
+// "everything passed" from "the loop silently ran zero times" -- see
+// reference_crlf_in_worklist_silently_skips_every_iteration.md), and exits non-zero on ANY
+// failure: a functional mismatch OR an attempted/expected count mismatch.
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded, not derived: this is the "did every check actually run" tripwire. Update it
+// deliberately if you add/remove a check below -- a silent drift here is the whole point of
+// the guard (see EXPECTED_CHECKS' use in main()).
+let EXPECTED_CHECKS = 145
+
+fn eqi(label: string, got: int, want: int)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + str(got) + " want=" + str(want))
+        g_fail[0] = g_fail[0] + 1
+
+fn eqs(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=[" + got + "] want=[" + want + "]")
+        g_fail[0] = g_fail[0] + 1
+
+fn eqb(label: string, got: bool, want: bool)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + str(got) + " want=" + str(want))
+        g_fail[0] = g_fail[0] + 1
+
+// ── widen-point helpers ──────────────────────────────────────────────────────
+
+// 1. fn returning any -- the widen happens at THIS function's return.
+fn ret_any(x: int) -> any
+    x
+
+// unwrap: any -> int narrow at the return boundary (used to read every any-typed
+// probe value back out as a concrete int for eqi()).
+fn take_any(x: any) -> int
+    x
+
+// 4. closure capture -- `base` is captured by reference as an `any`-typed free
+// variable; invoking the closure later exercises the captured value through
+// dynamic (`any`) addition, so a mis-tagged capture shows up as a WRONG SUM,
+// not just a dangling/garbage pointer.
+fn make_adder(base: any)
+    let f = fn(y) base + y
+    f
+
+fn main()
+    let vals: list<int> = [0, 1, 7, -7, -123456789,
+                            4611686018427387903, 4611686018427387904,
+                            -4611686018427387904, -4611686018427387903,
+                            9223372036854775807]
+    let names: list<string> = ["zero", "one", "small", "neg_small", "neg_med",
+                                "bound_hi_2p62_minus1", "bound_hi_2p62",
+                                "bound_lo_neg2p62", "bound_lo_neg2p62_plus1",
+                                "int64_max"]
+
+    let i = 0
+    while i < len(vals)
+        let v = vals[i]
+        let nm = names[i]
+
+        // 1. fn returning any
+        eqi(nm + ".ret_any", take_any(ret_any(v)), v)
+
+        // 2. any param (widen at the call boundary into take_any's `x: any`)
+        eqi(nm + ".any_param", take_any(v), v)
+
+        // 3. any local
+        let loc: any = v
+        eqi(nm + ".any_local", take_any(loc), v)
+
+        // 4. closure capture
+        let adder = make_adder(v)
+        eqi(nm + ".closure_capture", adder(0), v)
+        eqi(nm + ".closure_capture_add1", adder(1), v + 1)
+
+        // 5. channel send/recv
+        let ch = channel()
+        send(ch, v)
+        eqi(nm + ".channel", recv(ch), v)
+
+        // 6. list<any> storage (explicit any element type -- forces dynamic storage
+        //    regardless of what a homogeneous-list inference might otherwise pick)
+        let lst: list<any> = [v, "sentinel-" + nm]
+        eqi(nm + ".list_any.elem0", lst[0], v)
+        eqs(nm + ".list_any.elem1_untouched", lst[1], "sentinel-" + nm)
+
+        // 7. dict<any,any> storage (VALUE side; explicit any,any so a homogeneous
+        //    dict can't dodge dynamic storage either)
+        let dv: dict<any, any> = {}
+        dv["k"] = v
+        dv["other"] = "x"
+        eqi(nm + ".dict_any.value", dv["k"], v)
+
+        // arithmetic THROUGH any -- the highest-risk surface (nova_rt_add/sub/neg).
+        // `lst[0]` is any-typed (read back from the heterogeneous list above), so
+        // each operation below dispatches dynamically exactly like
+        // int_ptr_soundness_repro.nova's `x+i`.
+        eqi(nm + ".arith.add1", lst[0] + 1, v + 1)
+        eqi(nm + ".arith.sub1", lst[0] - 1, v - 1)
+        eqi(nm + ".arith.neg", 0 - lst[0], 0 - v)
+
+        // truthiness through any (nova_rt_truthy) -- 0 must be falsy, everything
+        // else truthy. `lst[0]` is any-typed so `if lst[0]` dispatches dynamically
+        // (a statically-typed int condition never reaches nova_rt_truthy at all).
+        let is_truthy = false
+        if lst[0]
+            is_truthy = true
+        eqb(nm + ".truthy", is_truthy, v != 0)
+
+        i = i + 1
+
+    // 8. any-typed DICT KEY: one shared dict keyed by every representative int
+    // (explicit `any` key type), proving nova_dict_keyhash/keymatch neither
+    // collide nor misclassify any of them -- including negative keys and the
+    // +-2^62 boundary values.
+    let kd: dict<any, string> = {}
+    let j = 0
+    while j < len(vals)
+        kd[vals[j]] = names[j]
+        j = j + 1
+    let k = 0
+    while k < len(vals)
+        eqs("dict_key." + names[k], kd[vals[k]], names[k])
+        k = k + 1
+    eqi("dict_key.size_no_collisions", len(kd.keys()), len(vals))
+
+    // ordering through any (nova_rt_cmp / lt / gt / le / ge), spanning the
+    // +-2^62 boundary specifically.
+    let neg_val: any = -4611686018427387904
+    let pos_val: any = 4611686018427387904
+    eqb("cmp.neg_lt_pos", neg_val < pos_val, true)
+    eqb("cmp.pos_gt_neg", pos_val > neg_val, true)
+    eqb("cmp.self_eq", pos_val == 4611686018427387904, true)
+    eqb("cmp.self_le", pos_val <= 4611686018427387904, true)
+
+    print("")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_total[0] != EXPECTED_CHECKS
+        print("value_model_ptr_golden FAIL: attempted/expected COUNT MISMATCH (a worklist silently skipped iterations? see reference_crlf_in_worklist_silently_skips_every_iteration.md)")
+        exit(1)
+    if g_fail[0] > 0
+        print("value_model_ptr_golden FAIL: " + str(g_fail[0]) + " check(s) failed")
+        exit(1)
+    print("value_model_ptr_golden PASS")

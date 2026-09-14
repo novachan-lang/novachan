@@ -1517,6 +1517,31 @@ static char     nova_int_str_cache[10000][NOVA_INTSTR_STRIDE] NOVA_ALIGN8;
 static uint64_t nova_int_str_cache_hash[10000];
 static int      nova_int_str_cache_inited;
 
+/* C-01-S0: find_tag ambiguity counter (NOVA_DESIGN/C01_TAGGED_VALUES_MIGRATION_PLAN.md §6).
+   Counts every i64 operand that survives find_tag's cheap structural screen -- in-range, OA-owned,
+   past the min-offset floor, 8-byte aligned (and, on Windows, past the IsBadReadPtr/heap-base
+   guard) -- WITHOUT YET being confirmed by the RC-magic/structural-bounds checks further down.
+   That is "plausibly an object" with no decisive evidence yet, which is the number that does not
+   exist today: how often find_tag actually reaches genuine ambiguity across the KAT corpus and the
+   bootstrap, which is exactly the data Stage 2's hot-path-vs-rare-path call needs.
+   g_findtag_diag_on is resolved ONCE from getenv("NOVA_FINDTAG_AMBIGUITY_STATS") in nova_rt_init
+   (same getenv-once-at-startup pattern as NOVA_SCHED_RECLAIM_TASK a few lines below it there; same
+   "any value turns it on" semantics as NOVA_HEAP_PROFILE) -- so a run with the flag unset pays one
+   already-resident static-int test on find_tag's hot path and prints nothing (no atexit ever
+   registered): output-identical to today. The tally itself is ALSO gated behind the flag, unlike
+   the heap profiler's unconditional per-allocation tally: find_tag is far hotter than
+   nova_heap_alloc (every dynamic arithmetic/comparison/dict/string-discrimination op reaches it,
+   not just every allocation), so an always-on counter would tax every program to serve a
+   rarely-requested diagnostic. Not atomic -- a diagnostic-only counter, same precedent as
+   nova_rc_inc_count/nova_rc_dec_count ("debug-only stat" -- approximately right is enough). */
+static int64_t g_findtag_ambiguous_count = 0;
+static int     g_findtag_diag_on = 0;
+static void nova_findtag_ambiguity_dump(void) {
+    fprintf(stderr, "=== NOVA find_tag ambiguity stats ===\n");
+    fprintf(stderr, "  ambiguous (plausible-object, unconfirmed) probes: %lld\n",
+            (long long)g_findtag_ambiguous_count);
+}
+
 static NovaMemTag nova_mem_find_tag(void* ptr) {
     if (!ptr) return (NovaMemTag)-1;
     uintptr_t addr = (uintptr_t)ptr;
@@ -1622,6 +1647,12 @@ static NovaMemTag nova_mem_find_tag(void* ptr) {
         return (NovaMemTag)-1;
     }
 #endif
+    /* C-01-S0: everything above is a cheap structural screen (range/ownership/offset/alignment);
+       everything below is the decisive RC-magic + structural-bounds confirmation. A value that
+       reaches this line has passed every "plausibly an object" test without yet being confirmed
+       -- exactly the ambiguity this counter exists to measure. See its declaration for why the
+       tally itself, not just the report, stays behind the flag. */
+    if (g_findtag_diag_on) g_findtag_ambiguous_count++;
     if (!NOVA_RC_VALID(ptr)) return (NovaMemTag)-1;
     /* A live object reachable as an operand always carries a positive reference
        count (every allocator path initializes rc=1). A stray integer that happens
@@ -1707,6 +1738,12 @@ typedef struct { int64_t kind; int64_t payload; } NovaBox;
 #define NOVA_BOX_BOOL  0
 #define NOVA_BOX_FLOAT 1
 #define NOVA_BOX_NULL  2   /* JSON-native value model: first-class null (singleton oddball) */
+/* C-01-S1: escape hatch for an int that does NOT fit the future 63-bit tagged range
+   [-2^62, 2^62-1] (NOVA_DESIGN/C01_TAGGED_VALUES_MIGRATION_PLAN.md §3/§5). Mirrors
+   NOVA_BOX_FLOAT exactly. UNUSED this pass -- nothing tags an int yet, so nothing ever
+   produces this kind; declared+implemented now (nova_rt_box_int, beside nova_rt_box_float
+   below) purely so Stage 2 is additive at each widen point instead of another design pass. */
+#define NOVA_BOX_INT   3
 
 /* Track the address range of allocated boxes. This makes the box check a cheap
    range comparison: any value outside [g_box_lo, g_box_hi] is definitely not a box
@@ -1752,6 +1789,16 @@ int64_t nova_rt_box_float(int64_t bits) {
     NovaBox* b = (NovaBox*)nova_heap_alloc(sizeof(NovaBox), NOVA_MEM_BOX);
     if (!b) return 0;
     b->kind = NOVA_BOX_FLOAT; b->payload = bits;
+    nova_box_track((uintptr_t)b);
+    return (int64_t)(uintptr_t)b;
+}
+/* C-01-S1: box an int that doesn't fit the 63-bit tagged range. Mirrors nova_rt_box_float
+   exactly. UNUSED this pass -- see NOVA_BOX_INT's declaration. */
+int64_t nova_rt_box_int(int64_t v) {
+    if (nova_is_box(v)) return v;
+    NovaBox* b = (NovaBox*)nova_heap_alloc(sizeof(NovaBox), NOVA_MEM_BOX);
+    if (!b) return 0;
+    b->kind = NOVA_BOX_INT; b->payload = v;
     nova_box_track((uintptr_t)b);
     return (int64_t)(uintptr_t)b;
 }
@@ -1812,6 +1859,56 @@ NOVA_NOINLINE static int64_t nova_rt_unbox_slow(int64_t handle) {
 int64_t nova_rt_unbox(int64_t handle) {
     if (nova_unbox_cannot_be_box(handle)) return handle;
     return nova_rt_unbox_slow(handle);
+}
+
+/* ── C-01 Stage 1: tag-tolerant runtime scaffold (emits NOTHING) ──────────────────────────
+   NOVA_DESIGN/C01_TAGGED_VALUES_MIGRATION_PLAN.md Stages 1-2. Convention (Stage 2, once live):
+   a 63-bit-range int `n` stored in an `any` slot is represented as the ODD i64 (n<<1)|1 --
+   exactly nova_task_encode's existing PID trick (~line 11668: `(gen<<N)|(slot<<1)|1`), generalised
+   from the narrow scheduler-handle space to ordinary integers. An `n` outside [-2^62, 2^62-1]
+   cannot be tagged and must be boxed instead (NOVA_BOX_INT, above) -- Stage 2's job, not this one's.
+
+   ⛔ NOVA_TAGS_ACTIVE MUST STAY 0 IN THIS COMMIT. Every dynamic int in an `any` slot is stored
+   RAW and UNTAGGED today ("int stays raw" -- only bool/float/null are boxed, see the comment
+   above NovaBox), so an ORDINARY, perfectly legal odd integer (5, -3, 16787058750000's many odd
+   partial sums, ...) flows through nova_rt_add/cmp/eq/etc. constantly --
+   int_ptr_soundness_repro.nova's `x+i` terms are half odd by construction. A bare, ungated
+   `if (val & 1)` would misinterpret every one of those as a Stage-2 tagged encoding (decoding
+   plain 5 as 5>>1==2) and corrupt exactly the arithmetic this migration exists to make sound --
+   the opposite of a no-op, and an instant oracle failure. Gating every new branch behind this
+   compile-time-constant-false is what makes them PROVABLY dead (the optimizer folds
+   `NOVA_TAGS_ACTIVE && (val & 1)` to `0` and removes the block) rather than merely "untested" --
+   matching the plan's "gated halves" framing: Stage 1 builds the (inert) mechanism, Stage 2 flips
+   this the SAME DAY the compiler starts emitting (n<<1)|1 at every any-widen point and STOPS
+   handing raw ints to these functions. Flipping it without that compiler-side change is the
+   flag-day this staging exists to avoid -- do not flip it here. */
+#define NOVA_TAGS_ACTIVE 0
+
+/* Decode a tagged 63-bit int. `>>` on a negative int64_t is technically implementation-defined
+   by the C standard, but ARITHMETIC (sign-extending) on every compiler this runtime ships with --
+   GCC, Clang, and MSVC all document signed right-shift as arithmetic for two's-complement types,
+   and C23 has since standardised it outright -- so decode(encode(n)) round-trips the FULL signed
+   range including negative n: encode(-1)=(-1<<1)|1=-1 (all-ones), decode(-1)=-1>>1=-1 (arithmetic
+   shift of all-ones stays all-ones); encode(-2)=-4|1=-3, decode(-3)=-3>>1=-2. Verified across the
+   +-2^62 boundary and negative values in value_model_ptr_golden.nova. */
+static inline int64_t nova_tag_decode(int64_t tagged) { return tagged >> 1; }
+/* Encode: the inverse of decode, valid only for n in [-2^62, 2^62-1] -- outside that range the
+   shift loses the top bit and Stage 2 must box (NOVA_BOX_INT) instead of tagging. UNUSED this
+   pass (nothing calls it yet -- Stage 2 decides tag-vs-box at each widen point); provided
+   alongside decode so the pair is complete and Stage 2 is additive, not another design pass. */
+static inline int64_t nova_tag_encode(int64_t n) { return (n << 1) | 1; }
+
+/* Shared int finalizer: nova_rt_hash's plain-int tail (below, ~line 19444+) and
+   nova_dict_keyhash's C-01-S1 tagged-int fast path both need the IDENTICAL mix so a value
+   hashes the same regardless of which caller reached it -- factored once here instead of
+   duplicated, so there is no risk of the two drifting apart (murmur3 fmix64). */
+static inline uint64_t nova_int_hash_mix(uint64_t h) {
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    h *= 0xc4ceb9fe1a85ec53ULL;
+    h ^= h >> 33;
+    return h;
 }
 
 /* Lazily mint the three immortal singleton oddball cells (null / true / false). Reuses
@@ -5691,9 +5788,26 @@ int64_t nova_rt_hash(int64_t val);   /* fwd decl: canonical structural hash (def
    string path costs at most one extra find_tag (on the stored key) per hash-bucket hit. */
 static inline uint64_t nova_dict_keyhash(int64_t key, int key_is_str) {
     if (key_is_str) return nova_dict_hash_key((const char*)(uintptr_t)key);
+    /* C-01-S1: a confirmed tagged int hashes on its own bits directly via the SAME finalizer
+       nova_rt_hash's plain-int tail uses (nova_int_hash_mix, declared ~line 1815) -- skips
+       nova_rt_hash's unbox+find_tag chain entirely (gated -- see NOVA_TAGS_ACTIVE). This is
+       sound without decoding first: encoding is a deterministic bijection, so two keys equal
+       after decoding are equal before it too, and nova_dict_keymatch's nova_rt_eq compares raw
+       i64 equality either way (see nova_rt_eq's own C-01-S1 comment) -- consistency between hash
+       and match is what correctness requires, and both sides agree on which representation they
+       use. nova_rt_hash itself is UNCHANGED and already handles a plain (untagged) odd int
+       correctly today via its default int path -- this is a perf skip, not a correctness fix. */
+    if (NOVA_TAGS_ACTIVE && (key & 1)) return nova_int_hash_mix((uint64_t)key);
     return (uint64_t)nova_rt_hash(key);
 }
 static inline int nova_dict_keymatch(int64_t stored, int64_t probe, int probe_is_str) {
+    /* C-01-S1: a confirmed tagged probe key is definitionally not a string -- skip
+       nova_is_readable_str's alignment-reject dance on it (gated -- see NOVA_TAGS_ACTIVE) and
+       match only a `stored` that is ALSO not a readable string, via nova_rt_eq's raw i64
+       comparison (sound per its own C-01-S1 comment: equal tagged bit patterns <=> equal
+       decoded values). */
+    if (NOVA_TAGS_ACTIVE && !probe_is_str && (probe & 1))
+        return (!nova_is_readable_str((const void*)(uintptr_t)stored)) && nova_rt_eq(stored, probe) ? 1 : 0;
     int stored_is_str = nova_is_readable_str((const void*)(uintptr_t)stored);
     if (probe_is_str != stored_is_str) return 0;  /* string vs non-string: never equal, never cross-compared */
     if (probe_is_str) {
@@ -7269,6 +7383,15 @@ static void json_stringify_value(JsonBuf* b, int64_t val, int depth) {
        that corrupted every integer 0 in JSON. A genuine null/bool needs the tagged
        value model (see IMPLEMENTATION_AUDIT.md CRITICAL FINDING #1). */
 
+    /* C-01-S1: a confirmed tagged int renders straight from its decoded value, skipping
+       find_tag entirely (gated -- see NOVA_TAGS_ACTIVE). Matches the "bare value renders as
+       integer" tail below, just without asking find_tag a question already answered by parity. */
+    if (NOVA_TAGS_ACTIVE && (val & 1)) {
+        char nbuf[32];
+        snprintf(nbuf, sizeof(nbuf), "%lld", (long long)nova_tag_decode(val));
+        jbuf_append(b, nbuf, (int64_t)strlen(nbuf));
+        return;
+    }
     void* ptr = (void*)(uintptr_t)val;
     NovaMemTag tag = nova_mem_find_tag(ptr);
     if (tag == NOVA_MEM_BOX) {
@@ -7432,6 +7555,14 @@ static void jbuf_newline_indent(JsonBuf* b, int indent) {
 static void json_pretty_value(JsonBuf* b, int64_t val, int depth, int indent) {
     if (depth > 32) { jbuf_append(b, "null", 4); return; }
 
+    /* C-01-S1: see json_stringify_value's identical fast path -- kept consistent so pretty and
+       compact JSON never disagree on a tagged int (gated off -- see NOVA_TAGS_ACTIVE). */
+    if (NOVA_TAGS_ACTIVE && (val & 1)) {
+        char nbuf[32];
+        snprintf(nbuf, sizeof(nbuf), "%lld", (long long)nova_tag_decode(val));
+        jbuf_append(b, nbuf, (int64_t)strlen(nbuf));
+        return;
+    }
     void* ptr = (void*)(uintptr_t)val;
     NovaMemTag tag = nova_mem_find_tag(ptr);
     if (tag == NOVA_MEM_BOX) {
@@ -7791,6 +7922,11 @@ int64_t nova_rt_create_string(void* cstr_ptr); /* forward decl (defined later) *
 static int64_t nova_struct_to_str(int64_t val); /* RTTI struct show, defined below */
 int64_t nova_rt_any_to_str(int64_t val) {
     if (val == 0) return nova_rt_int_to_str(0);
+    /* C-01-S1: a confirmed tagged int renders straight from its decoded value, skipping
+       find_tag entirely (gated -- see NOVA_TAGS_ACTIVE). Matches the default-case behavior
+       below (a raw scalar in `any` is unambiguously an int), just without asking find_tag a
+       question already answered by parity. */
+    if (NOVA_TAGS_ACTIVE && (val & 1)) return nova_rt_int_to_str(nova_tag_decode(val));
     void* ptr = (void*)(uintptr_t)val;
     NovaMemTag tag = nova_mem_find_tag(ptr);
     switch (tag) {
@@ -7836,6 +7972,8 @@ int64_t nova_rt_any_to_str(int64_t val) {
    rarer case of an unboxed float pulled out of a collection and printed directly. */
 int64_t nova_rt_elem_to_str(int64_t val) {
     if (val == 0) return nova_rt_int_to_str(0);
+    /* C-01-S1: see nova_rt_any_to_str's identical fast path (gated -- see NOVA_TAGS_ACTIVE). */
+    if (NOVA_TAGS_ACTIVE && (val & 1)) return nova_rt_int_to_str(nova_tag_decode(val));
     void* ptr = (void*)(uintptr_t)val;
     NovaMemTag tag = nova_mem_find_tag(ptr);
     if (tag == NOVA_MEM_BOX) {
@@ -8031,6 +8169,12 @@ static inline int nova_is_likely_float(int64_t v) {
 }
 
 static inline double nova_to_double(int64_t v) {
+    /* C-01-S1: a confirmed tagged int decodes to its real value BEFORE anything below inspects
+       its bits (gated -- see NOVA_TAGS_ACTIVE). This one line is what makes a MIXED tagged-int
+       vs boxed-float operation (e.g. add/sub/cmp/eq between an any-int and an any-float) correct
+       once Stage 2 lands: every caller below (nova_rt_add/sub/mul/div/mod/neg, nova_rt_eq) routes
+       its float-path coercion through this function. */
+    if (NOVA_TAGS_ACTIVE && (v & 1)) return (double)nova_tag_decode(v);
     if (nova_is_box(v)) {
         NovaBox* bx = (NovaBox*)(uintptr_t)v;
         if (bx->kind == NOVA_BOX_FLOAT) { double d; memcpy(&d, &bx->payload, 8); return d; }
@@ -8067,15 +8211,26 @@ int64_t nova_rt_add(int64_t a, int64_t b) {
     /* 1.6: absence coerces to the number zero (see the NULL VALUE MODEL note).
        Without this, `d["missing"] + 1` computes on a heap POINTER. */
     a = nova_null0(a); b = nova_null0(b);
+    /* C-01-S1: gated tag-tolerant fast path -- see NOVA_TAGS_ACTIVE's comment for why this MUST
+       stay inert until Stage 2. A confirmed tagged int can never be a string/bytes/list/dict/
+       struct (every one of those is a real heap pointer, unconditionally EVEN), so ta/tb are set
+       straight to "not managed" without paying for find_tag's ownership/alignment/RC-magic chain
+       -- which already, today, answers -1 for any odd value via the alignment reject alone; this
+       just stops asking. Decoding a/b right after means every line below is UNMODIFIED and runs
+       on the real integer value exactly as it does for an ordinary (untagged) int today. */
+    int a_tag = NOVA_TAGS_ACTIVE && (a & 1);
+    int b_tag = NOVA_TAGS_ACTIVE && (b & 1);
     void* pa = (void*)(uintptr_t)a;
     void* pb = (void*)(uintptr_t)b;
-    NovaMemTag ta = nova_mem_find_tag(pa);
-    NovaMemTag tb = nova_mem_find_tag(pb);
+    NovaMemTag ta = a_tag ? (NovaMemTag)-1 : nova_mem_find_tag(pa);
+    NovaMemTag tb = b_tag ? (NovaMemTag)-1 : nova_mem_find_tag(pb);
+    if (a_tag) a = nova_tag_decode(a);
+    if (b_tag) b = nova_tag_decode(b);
     if (ta == NOVA_MEM_BYTES || tb == NOVA_MEM_BYTES)
         nova_panic("'+' is not defined for bytes");
-    int a_is_str = (ta == NOVA_MEM_RAW || ta == NOVA_MEM_FAT_STR ||
+    int a_is_str = !a_tag && (ta == NOVA_MEM_RAW || ta == NOVA_MEM_FAT_STR ||
                     ((uint64_t)a > 0x10000 && ta == (NovaMemTag)-1 && nova_is_readable_str(pa)));
-    int b_is_str = (tb == NOVA_MEM_RAW || tb == NOVA_MEM_FAT_STR ||
+    int b_is_str = !b_tag && (tb == NOVA_MEM_RAW || tb == NOVA_MEM_FAT_STR ||
                     ((uint64_t)b > 0x10000 && tb == (NovaMemTag)-1 && nova_is_readable_str(pb)));
     if (a_is_str || b_is_str)
         return nova_rt_str_concat_safe(a, b);
@@ -8088,6 +8243,10 @@ int64_t nova_rt_sub(int64_t a, int64_t b) {
     /* 1.6: absence coerces to the number zero (see the NULL VALUE MODEL note).
        Without this, `d["missing"] + 1` computes on a heap POINTER. */
     a = nova_null0(a); b = nova_null0(b);
+    /* C-01-S1: sub never called find_tag directly -- only decode is needed here (gated -- see
+       NOVA_TAGS_ACTIVE), so nova_is_likely_float/nova_to_double below see the real value. */
+    if (NOVA_TAGS_ACTIVE && (a & 1)) a = nova_tag_decode(a);
+    if (NOVA_TAGS_ACTIVE && (b & 1)) b = nova_tag_decode(b);
     if (nova_is_likely_float(a) || nova_is_likely_float(b))
         return nova_rt_box_float(nova_from_double(nova_to_double(a) - nova_to_double(b)));
     return (int64_t)((uint64_t)a - (uint64_t)b);   /* wraps; see the note above nova_rt_add */
@@ -8097,15 +8256,22 @@ int64_t nova_rt_mul(int64_t a, int64_t b) {
     /* 1.6: absence coerces to the number zero (see the NULL VALUE MODEL note).
        Without this, `d["missing"] + 1` computes on a heap POINTER. */
     a = nova_null0(a); b = nova_null0(b);
+    /* C-01-S1: see nova_rt_add's comment -- identical gated skip-find_tag + immediate-decode
+       pattern. Decoding before the repeat()/list_repeat() calls matters too: those expect a
+       real count, not a tagged bit pattern. */
+    int a_tag = NOVA_TAGS_ACTIVE && (a & 1);
+    int b_tag = NOVA_TAGS_ACTIVE && (b & 1);
     void* pa = (void*)(uintptr_t)a;
     void* pb = (void*)(uintptr_t)b;
-    NovaMemTag ta = nova_mem_find_tag(pa);
-    NovaMemTag tb = nova_mem_find_tag(pb);
+    NovaMemTag ta = a_tag ? (NovaMemTag)-1 : nova_mem_find_tag(pa);
+    NovaMemTag tb = b_tag ? (NovaMemTag)-1 : nova_mem_find_tag(pb);
+    if (a_tag) a = nova_tag_decode(a);
+    if (b_tag) b = nova_tag_decode(b);
     if (ta == NOVA_MEM_BYTES || tb == NOVA_MEM_BYTES)
         nova_panic("'*' is not defined for bytes");
-    int a_is_str = (ta == NOVA_MEM_RAW || ta == NOVA_MEM_FAT_STR ||
+    int a_is_str = !a_tag && (ta == NOVA_MEM_RAW || ta == NOVA_MEM_FAT_STR ||
                     ((uint64_t)a > 0x10000 && ta == (NovaMemTag)-1 && nova_is_readable_str(pa)));
-    int b_is_str = (tb == NOVA_MEM_RAW || tb == NOVA_MEM_FAT_STR ||
+    int b_is_str = !b_tag && (tb == NOVA_MEM_RAW || tb == NOVA_MEM_FAT_STR ||
                     ((uint64_t)b > 0x10000 && tb == (NovaMemTag)-1 && nova_is_readable_str(pb)));
     if (a_is_str && !b_is_str)
         return nova_rt_repeat(a, b);
@@ -8124,6 +8290,9 @@ int64_t nova_rt_div(int64_t a, int64_t b) {
     /* 1.6: absence coerces to the number zero (see the NULL VALUE MODEL note).
        Without this, `d["missing"] + 1` computes on a heap POINTER. */
     a = nova_null0(a); b = nova_null0(b);
+    /* C-01-S1: gated decode (see NOVA_TAGS_ACTIVE) -- div never called find_tag directly. */
+    if (NOVA_TAGS_ACTIVE && (a & 1)) a = nova_tag_decode(a);
+    if (NOVA_TAGS_ACTIVE && (b & 1)) b = nova_tag_decode(b);
     if (nova_is_likely_float(a) || nova_is_likely_float(b))
         return nova_rt_box_float(nova_from_double(nova_to_double(a) / nova_to_double(b)));
     if (b == 0) return 0;                                 /* CORE_GAP 0.2: x/0 is defined 0, never UB */
@@ -8138,6 +8307,9 @@ int64_t nova_rt_mod(int64_t a, int64_t b) {
     /* 1.6: absence coerces to the number zero (see the NULL VALUE MODEL note).
        Without this, `d["missing"] + 1` computes on a heap POINTER. */
     a = nova_null0(a); b = nova_null0(b);
+    /* C-01-S1: gated decode (see NOVA_TAGS_ACTIVE) -- mod never called find_tag directly. */
+    if (NOVA_TAGS_ACTIVE && (a & 1)) a = nova_tag_decode(a);
+    if (NOVA_TAGS_ACTIVE && (b & 1)) b = nova_tag_decode(b);
     if (nova_is_likely_float(a) || nova_is_likely_float(b))
         return nova_rt_box_float(nova_from_double(fmod(nova_to_double(a), nova_to_double(b))));
     if (b == 0) return 0;
@@ -8150,6 +8322,8 @@ int64_t nova_rt_mod(int64_t a, int64_t b) {
    wrap for INT64_MIN (matching the old `sub i64 0, x`, which also wrapped). */
 int64_t nova_rt_neg(int64_t a) {
     a = nova_null0(a);   /* 1.6: -null == 0, see the NULL VALUE MODEL note */
+    /* C-01-S1: gated decode (see NOVA_TAGS_ACTIVE) -- neg never called find_tag directly. */
+    if (NOVA_TAGS_ACTIVE && (a & 1)) a = nova_tag_decode(a);
     if (nova_is_likely_float(a))
         return nova_rt_box_float(nova_from_double(-nova_to_double(a)));
     return (int64_t)(0ULL - (uint64_t)a);
@@ -8163,6 +8337,9 @@ int64_t nova_rt_neg(int64_t a) {
    the raw icmp and never reach here. Boxed float -> d != 0.0; other boxed kinds ->
    truthy (non-null, unchanged semantics); raw int -> v != 0. */
 int64_t nova_rt_truthy(int64_t v) {
+    /* C-01-S1: a tagged 0 is the odd bit pattern 1 (encode(0)=(0<<1)|1=1) -- truthy on the RAW
+       tag bits would misreport it as true. Decode before testing (gated -- see NOVA_TAGS_ACTIVE). */
+    if (NOVA_TAGS_ACTIVE && (v & 1)) return nova_tag_decode(v) != 0 ? 1 : 0;
     if (nova_is_box(v)) {
         NovaBox* bx = (NovaBox*)(uintptr_t)v;
         if (bx->kind == NOVA_BOX_FLOAT) { double d; memcpy(&d, &bx->payload, 8); return d != 0.0 ? 1 : 0; }
@@ -8194,6 +8371,9 @@ int64_t nova_rt_print_float(int64_t bits) {
    Statically-typed int/float/str comparisons use icmp/fcmp/strcmp directly and
    never reach here. See NOVA_DESIGN/VALUE_MODEL_OVERHAUL.md. */
 static inline double nova_cmp_f(int64_t v) {
+    /* C-01-S1: see nova_to_double's identical guard -- makes a mixed tagged-int vs
+       boxed-float ORDERING comparison correct once Stage 2 lands (gated off today). */
+    if (NOVA_TAGS_ACTIVE && (v & 1)) return (double)nova_tag_decode(v);
     if (nova_is_box(v)) {
         NovaBox* bx = (NovaBox*)(uintptr_t)v;
         if (bx->kind == NOVA_BOX_FLOAT) { double d; memcpy(&d, &bx->payload, 8); return d; }
@@ -8204,27 +8384,42 @@ static inline double nova_cmp_f(int64_t v) {
     double d; memcpy(&d, &v, 8); return d;
 }
 static int nova_rt_cmp(int64_t a, int64_t b) {
+    /* C-01-S1: both operands confirmed tagged ints -- pure numeric compare, no find_tag on
+       either side (gated -- see NOVA_TAGS_ACTIVE). A MIXED tagged-int vs float-box comparison
+       still goes through the af/bf branch just below correctly, because nova_cmp_f now decodes
+       a tagged operand itself -- see its own C-01-S1 comment. */
+    if (NOVA_TAGS_ACTIVE && (a & 1) && (b & 1)) {
+        int64_t da = nova_tag_decode(a), db = nova_tag_decode(b);
+        return (da < db) ? -1 : ((da > db) ? 1 : 0);
+    }
     int af = nova_is_box(a) && ((NovaBox*)(uintptr_t)a)->kind == NOVA_BOX_FLOAT;
     int bf = nova_is_box(b) && ((NovaBox*)(uintptr_t)b)->kind == NOVA_BOX_FLOAT;
     if (af || bf) {
         double da = nova_cmp_f(a), db = nova_cmp_f(b);
         return (da < db) ? -1 : ((da > db) ? 1 : 0);
     }
+    /* A confirmed tagged operand (exactly one side, since the both-tagged case already
+       returned above) skips find_tag entirely -- it can never be a string/bytes -- and is
+       decoded before the final unbox+numeric-compare fallback. */
+    int a_tag = NOVA_TAGS_ACTIVE && (a & 1);
+    int b_tag = NOVA_TAGS_ACTIVE && (b & 1);
     void* pa = (void*)(uintptr_t)a;
     void* pb = (void*)(uintptr_t)b;
-    NovaMemTag ta = nova_mem_find_tag(pa);
-    NovaMemTag tb = nova_mem_find_tag(pb);
+    NovaMemTag ta = a_tag ? (NovaMemTag)-1 : nova_mem_find_tag(pa);
+    NovaMemTag tb = b_tag ? (NovaMemTag)-1 : nova_mem_find_tag(pb);
     if (ta == NOVA_MEM_BYTES || tb == NOVA_MEM_BYTES)
         nova_panic("comparison is not defined for bytes");  /* else < / sort would order by heap address */
-    int a_str = (ta == NOVA_MEM_RAW || ta == NOVA_MEM_FAT_STR ||
+    int a_str = !a_tag && (ta == NOVA_MEM_RAW || ta == NOVA_MEM_FAT_STR ||
                  ((uint64_t)a > 0x10000 && ta == (NovaMemTag)-1 && nova_is_readable_str(pa)));
-    int b_str = (tb == NOVA_MEM_RAW || tb == NOVA_MEM_FAT_STR ||
+    int b_str = !b_tag && (tb == NOVA_MEM_RAW || tb == NOVA_MEM_FAT_STR ||
                  ((uint64_t)b > 0x10000 && tb == (NovaMemTag)-1 && nova_is_readable_str(pb)));
     if (a_str && b_str) {
         int c = strcmp((const char*)pa, (const char*)pb);
         return (c < 0) ? -1 : ((c > 0) ? 1 : 0);
     }
-    int64_t ua = nova_rt_unbox(a), ub = nova_rt_unbox(b);  /* bool->0/1, int passthrough */
+    int64_t va = a_tag ? nova_tag_decode(a) : a;
+    int64_t vb = b_tag ? nova_tag_decode(b) : b;
+    int64_t ua = nova_rt_unbox(va), ub = nova_rt_unbox(vb);  /* bool->0/1, int passthrough */
     return (ua < ub) ? -1 : ((ua > ub) ? 1 : 0);
 }
 int64_t nova_rt_lt(int64_t a, int64_t b) { return nova_rt_cmp(a, b) <  0 ? 1 : 0; }
@@ -8234,6 +8429,22 @@ int64_t nova_rt_ge(int64_t a, int64_t b) { return nova_rt_cmp(a, b) >= 0 ? 1 : 0
 
 
 int64_t nova_rt_eq(int64_t a, int64_t b) {
+    /* C-01-S1: gated tag-tolerant fast path (see NOVA_TAGS_ACTIVE) -- deliberately confined to
+       its own self-contained block instead of threading tagged/decoded state through the rest
+       of this function's null/string/bytes/list/dict/struct machinery below. That confinement is
+       SOUND, not just convenient: a confirmed tagged int (val&1) can NEVER be a null box, a
+       bool/float box, a string, bytes, a list, a dict, or a struct -- every one of those is a
+       real heap pointer, unconditionally EVEN -- so the ONLY two things it can be structurally
+       equal to are another tagged int (compare decoded values) or a float box holding the same
+       numeric value (numeric compare via nova_to_double, which now decodes a tagged operand
+       itself). Every other pairing is definitively unequal. */
+    if (NOVA_TAGS_ACTIVE && ((a & 1) || (b & 1))) {
+        if ((a & 1) && (b & 1)) return nova_tag_decode(a) == nova_tag_decode(b) ? 1 : 0;
+        int64_t other = (a & 1) ? b : a;
+        if (nova_is_box(other) && ((NovaBox*)(uintptr_t)other)->kind == NOVA_BOX_FLOAT)
+            return nova_to_double(a) == nova_to_double(b) ? 1 : 0;
+        return 0;
+    }
     /* 1.6 FIRST-CLASS NULL -- this test MUST come before the unbox below. The null
        cell's payload is 0 (`n->kind = NOVA_BOX_NULL; n->payload = 0`), so unboxing it
        first turns `null` into `0` and makes `null == 0` true, which is exactly the
@@ -13186,6 +13397,13 @@ void nova_rt_init(void) {
        At N>1 the default is flipped ON in the carrier-setup block (validated safe; runs after the carrier
        count is known). Read once, single-threaded, before any carrier spawns. */
     { const char* _rt = getenv("NOVA_SCHED_RECLAIM_TASK"); g_reclaim_task = (_rt && _rt[0] == '1'); }
+    /* C-01-S0: find_tag ambiguity-counter gate. Read ONCE, single-threaded, before any carrier
+       spawns -- same getenv-once pattern as NOVA_SCHED_RECLAIM_TASK immediately above, same
+       "any value turns it on" semantics as NOVA_HEAP_PROFILE. Off by default -> the increment
+       inside nova_mem_find_tag never fires and no atexit is ever registered -> byte-identical
+       to a build without this counter at all. */
+    g_findtag_diag_on = getenv("NOVA_FINDTAG_AMBIGUITY_STATS") ? 1 : 0;
+    if (g_findtag_diag_on) atexit(nova_findtag_ambiguity_dump);
     /* Phase 0c: initialize the file-handle table mutex ONCE here, single-threaded at startup, before any
        worker/carrier thread runs. nova_file_ensure_init then becomes a no-op on every later call, closing
        the TOCTOU where two threads could both pass `if (!nova_file_init)` and double-init the CS. */
@@ -19508,13 +19726,9 @@ int64_t nova_rt_hash(int64_t val) {
         }
         return (int64_t)h;
     }
-    uint64_t h = (uint64_t)val;
-    h ^= h >> 33;
-    h *= 0xff51afd7ed558ccdULL;
-    h ^= h >> 33;
-    h *= 0xc4ceb9fe1a85ec53ULL;
-    h ^= h >> 33;
-    return (int64_t)h;
+    /* C-01-S1: factored into nova_int_hash_mix (declared ~line 1815) so nova_dict_keyhash's
+       tagged-int fast path uses the IDENTICAL finalizer -- pure refactor, same bits out. */
+    return (int64_t)nova_int_hash_mix((uint64_t)val);
 }
 
 int64_t nova_rt_flatten(int64_t handle) {

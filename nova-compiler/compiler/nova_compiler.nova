@@ -15709,6 +15709,12 @@ type TiState
                                     // BODIES (not just signatures) as a post-pass; see
                                     // ti_check_imported_bodies. OFF (default) = zero behavior change
                                     // (historical signature-only path).
+    ti_ptr_extern_fns: dict        // C-01-S3: same-file `extern fn` names whose declared return type
+                                    // names an `@opaque` type -- i.e. the return value is a RAW FFI
+                                    // POINTER that the type checker otherwise types as an ordinary
+                                    // `int` (see the extern_fn hoist branch below). Used only by the
+                                    // W1004 pointer-into-`any` lint -- read-only diagnostic, never
+                                    // consulted by unification/codegen.
 
 // ── NType constructors ───────────────────────────────────────────────────────
 
@@ -15899,7 +15905,7 @@ fn ti_new_named(source_lines: list, filename: string) -> TiState
     let _ti_check_imports = len(_ti_check_imports_env) > 0 and _ti_check_imports_env[0] == "1"
     // C-22: trailing [{}], [] are ti_def_scope (starts with one empty frame, matching ti_scope's
     // initial [{}]) and ti_hover_log (starts empty, grows only via ti_define_at / the ident-use log).
-    TiState(1, {}, [], [], [], [{}], {}, {}, nt_unit(), "", stdlib, 0, false, _ti_strict, source_lines, {}, {}, {}, filename, {}, {}, {}, {}, {}, {}, [], {}, 0, 0, {}, {}, {}, {}, [], {}, {}, {}, {}, false, [], {}, {}, {}, {}, {}, {}, {}, _ti_explain_any, [{}], [], _ti_check_imports)
+    TiState(1, {}, [], [], [], [{}], {}, {}, nt_unit(), "", stdlib, 0, false, _ti_strict, source_lines, {}, {}, {}, filename, {}, {}, {}, {}, {}, {}, [], {}, 0, 0, {}, {}, {}, {}, [], {}, {}, {}, {}, false, [], {}, {}, {}, {}, {}, {}, {}, _ti_explain_any, [{}], [], _ti_check_imports, {})
 
 fn ti_fresh(st: TiState) -> NType
     let vid = st.ti_next_id
@@ -16157,6 +16163,25 @@ fn ti_warn_full(st: TiState, code: string, msg: string, line: int, help: string)
 fn ti_explain_any_at(st: TiState, line: int, reason: string)
     if st.ti_explain_any
         ti_warn_full(st, "ANY000", "type checker widened to `any` here -- " + reason, line, "diagnostic only (NOVA_EXPLAIN_ANY=1); does not affect compilation")
+
+// C-01-S3 (see NOVA_DESIGN/C01_TAGGED_VALUES_MIGRATION_PLAN.md §4): is `e` a DIRECT call to a
+// known raw-FFI-pointer source? NOVA has no distinct `ptr` type -- `alloc_raw`/`ptr_add`/
+// `null_ptr`/`cstr_of` and an @opaque-returning `extern fn` all produce a bare machine address
+// that the type checker types exactly like an ordinary int/any. Deliberately SYNTACTIC (a direct
+// call expression only, no dataflow through intermediate locals) -- see the W1004 lint at the
+// "assign" handler for why: full taint-tracking would require threading a marker through every
+// unify/bind path, which is far more invasive than a warning-only lint justifies. Under-reports
+// (e.g. `let raw = alloc_raw(8) \n let p: any = raw` is NOT caught) by design -- a missed case
+// here is silent, a false positive is a lint developers learn to ignore.
+fn _ti_is_ptr_source_call(st: TiState, e: Expr) -> bool
+    match e
+        Expr(et, ev, en, ec, ef, el) =>
+            if et == "call"
+                if ev == "alloc_raw" or ev == "ptr_add" or ev == "null_ptr" or ev == "cstr_of"
+                    return true
+                if contains(st.ti_ptr_extern_fns, ev)
+                    return true
+    false
 
 fn ti_error(st: TiState, msg: string, line: int)
     let code = "E1000"
@@ -19593,6 +19618,16 @@ fn ti_infer_stmt_inner(st: TiState, stmt: Stmt) -> NType
                                     if la_ann.kind == "bool" and (expr.tag == "int" or expr.tag == "float")
                                         ti_error(st, "type mismatch: expected bool, found a numeric literal (bool must be `true` or `false`, not a number)", sline)
                                     ti_constrain(st, la_ann, rhs, sline)
+                                    // C-01-S3 (NOVA_DESIGN/C01_TAGGED_VALUES_MIGRATION_PLAN.md §4): a raw
+                                    // FFI pointer (alloc_raw/ptr_add/null_ptr/cstr_of, or an @opaque-returning
+                                    // extern fn) stored directly into an explicit `any` slot is exactly the
+                                    // gap the tagged-value migration's Stage 3 has to close BEFORE the
+                                    // container widen-point sub-stage lands -- under the eventual tagging
+                                    // scheme this address would be tagged as a plain int and corrupted on
+                                    // its next ptr_read/ptr_write. WARNING only (never rejects working code):
+                                    // narrow syntactic check, no dataflow -- see _ti_is_ptr_source_call.
+                                    if (la_pty == "any" or la_pty == "Any") and _ti_is_ptr_source_call(st, expr)
+                                        ti_warn_full(st, "W1004", "a raw FFI pointer (from '" + expr.value + "') is being stored in an `any` slot -- NOVA has no distinct pointer type yet, so this value is indistinguishable from an ordinary int once it's in `any`", sline, "keep this value in a concretely-typed (non-`any`) local, or only ever pass it back through ptr_read/ptr_write/free_raw, never through an `any`-typed container or parameter")
                                     // ORM: the annotation names the target STRUCT and the call carries the
                                     // SQL literal, so a mistyped column is catchable HERE -- at compile
                                     // time, with no live database. See _orm_verify_typed_read.
@@ -20776,6 +20811,12 @@ fn ti_infer_program_named(stmts: list, source_lines: list, filename: string, mod
                             if ert == "rettype"
                                 if contains(st.ti_opaque_types, erv)
                                     ext_ret_t = nt_int()
+                                    // C-01-S3: this extern fn's return annotation names an @opaque
+                                    // type, so ext_ret_t above is a RAW POINTER wearing a plain `int`
+                                    // type -- exactly the gap C01_TAGGED_VALUES_MIGRATION_PLAN.md §4
+                                    // describes. Remember the name so the W1004 lint (see the "assign"
+                                    // handler) can flag it if it's later funneled into an `any` slot.
+                                    st.ti_ptr_extern_fns[name] = 1
                                 else
                                     ext_ret_t = ti_ann_to_type_g(st, erv, {})
                     ti_define(st, name, ti_mono(nt_fn(ext_param_types, ext_ret_t)))
