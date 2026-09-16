@@ -88,6 +88,11 @@
                          and the pre-existing include sat ~2500 lines AFTER the fiber code */
 #include <fcntl.h>
 #include <poll.h>        /* green-TLS non-task readiness wait; poll() has no FD_SETSIZE ceiling */
+#ifdef __linux__
+#include <sys/epoll.h>   /* R-21-EPOLL: netpoller backend below (nova_sched_poll_io_epoll). Linux-only --
+                             Darwin/BSD have kqueue instead and do not ship this header at all (see the
+                             identical guard on the OTHER <sys/epoll.h> include further down this file). */
+#endif
 #include <dirent.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -10729,6 +10734,141 @@ static volatile int64_t nova_sched_live = 0;
 static NovaIOWaiter* nova_io_waiters = NULL;
 static NovaSleepWaiter* nova_sleep_waiters = NULL;
 
+#ifdef __linux__
+/* R-21-EPOLL (milestone 2): a refcounted per-fd epoll interest map, kept in sync with
+   nova_io_waiters at every one of its mutation sites -- grepped exhaustively: nova_io_waiters is
+   touched ONLY by nova_sched_park_io_ex (add a waiter), nova_sched_park_io_timeout (add a waiter),
+   the wake-scan inside nova_sched_poll_io/_epoll (remove a waiter it just woke), and
+   nova_rt_tcp_close (remove every waiter on a closed fd). All four run with nova_sched_lock held
+   (already true today for the first three; tcp_close already takes it too), and nova_sched_poll_io
+   itself is NEVER invoked concurrently with itself (N=1: the lone carrier calls it inline; N>1:
+   g_single_poller_mode is unconditionally 1, so ONE dedicated poller thread owns it -- see
+   nova_rt_main_dispatch). So a SINGLE existing lock is sufficient to keep this map exactly in sync
+   with nova_io_waiters; no new lock is introduced.
+
+   A refcounted map (not a flag, not one epoll_ctl per waiter) is required because the SAME fd can
+   have MULTIPLE independent waiters: the `exclusive` acceptor fan-out parks N tasks on one shared
+   listener, and a plain read waiter + a plain write waiter can coexist on one connection fd. Without
+   refcounting, the 2nd waiter's ADD would fail EEXIST, and either waiter's removal would DEL the
+   fd out from under its sibling. Each interest node tracks read_refs/write_refs independently;
+   epoll_ctl is issued only on a 0->1 transition (ADD), a mask change (MOD), or the last-interest-
+   gone transition (DEL) -- so registration cost is O(distinct fds), not O(waiters).
+
+   g_epoll_fd < 0 means "epoll unavailable for the rest of THIS process": either epoll_create1
+   failed at startup, or epoll_ctl failed unexpectedly at runtime (e.g. ENOSPC against
+   fs.epoll.max_user_watches under an extreme connection count) and nova_epoll_disable() below
+   permanently abandons epoll. Every call site checks this and falls through to (or returns a
+   sentinel that makes the caller fall through to) the already-proven poll()-backend, which reads
+   nova_io_waiters directly and has NO dependency on this map -- so a waiter is never left
+   registered nowhere: it is unaffected in nova_io_waiters, which poll() rebuilds from scratch every
+   round regardless of epoll's state. A lost wakeup would be strictly worse than the scaling limit
+   epoll exists to lift, so any doubt about epoll's own health degrades to poll(), never to a hang. */
+typedef struct NovaEpollInterest {
+    int64_t fd;
+    int read_refs;
+    int write_refs;
+    struct NovaEpollInterest* next;
+} NovaEpollInterest;
+
+static int g_epoll_fd = -1;
+static int g_epoll_init_tried = 0;
+static NovaEpollInterest* g_epoll_interest = NULL;
+
+/* Permanently abandon epoll for the rest of the process (see the block comment above). Must be
+   called with nova_sched_lock already held (every caller holds it). */
+static void nova_epoll_disable(void) {
+    if (g_epoll_fd >= 0) close(g_epoll_fd);
+    g_epoll_fd = -1;
+    g_epoll_init_tried = 1;   /* nova_epoll_ensure must NOT retry -- a flapping epfd would let some
+                                  waiters register against instance A and others against a fresh
+                                  instance B, splitting one logical interest set across two kernel
+                                  objects. Disable is final. */
+    NovaEpollInterest* e = g_epoll_interest;
+    while (e) { NovaEpollInterest* n = e->next; free(e); e = n; }
+    g_epoll_interest = NULL;
+}
+
+/* Lazily create the epoll instance. Returns the fd, or -1 if unavailable (never created, or
+   disabled after a runtime failure -- see nova_epoll_disable). Must be called with
+   nova_sched_lock already held. */
+static int nova_epoll_ensure(void) {
+    if (!g_epoll_init_tried) {
+        g_epoll_init_tried = 1;
+        g_epoll_fd = epoll_create1(0);
+    }
+    return g_epoll_fd;
+}
+
+static NovaEpollInterest* nova_epoll_find(int64_t fd) {
+    for (NovaEpollInterest* e = g_epoll_interest; e; e = e->next) if (e->fd == fd) return e;
+    return NULL;
+}
+
+/* Register interest for `events` (NOVA_POLL_READ/_WRITE) on `fd`: bumps the refcount(s) and issues
+   epoll_ctl ADD (first interest on this fd) or MOD (the combined mask grew) -- or nothing at all if
+   the mask is unchanged (e.g. a 2nd read waiter arriving on an fd that already has one: read_refs
+   goes 1->2, EPOLLIN was already set, no syscall needed). Called from nova_sched_park_io_ex and
+   nova_sched_park_io_timeout, both already under nova_sched_lock. A failure disables epoll for the
+   rest of the process (see nova_epoll_disable) instead of leaving this waiter registered nowhere
+   and unreachable -- the poll()-backend that takes over reads nova_io_waiters directly, so the
+   waiter this call was registering for is still woken correctly, just via the other backend. */
+static void nova_epoll_add_interest(int64_t fd, int events) {
+    if (nova_epoll_ensure() < 0) return;   /* epoll unavailable -- the poll()-backend covers this waiter instead */
+    NovaEpollInterest* e = nova_epoll_find(fd);
+    if (!e) {
+        e = (NovaEpollInterest*)calloc(1, sizeof(NovaEpollInterest));
+        if (!e) { nova_epoll_disable(); return; }   /* OOM: fall back rather than track interest wrong */
+        e->fd = fd;
+        e->next = g_epoll_interest;
+        g_epoll_interest = e;
+    }
+    int was_empty = (e->read_refs == 0 && e->write_refs == 0);
+    int old_mask = (e->read_refs > 0 ? EPOLLIN : 0) | (e->write_refs > 0 ? EPOLLOUT : 0);
+    if (events & NOVA_POLL_READ)  e->read_refs++;
+    if (events & NOVA_POLL_WRITE) e->write_refs++;
+    int new_mask = (e->read_refs > 0 ? EPOLLIN : 0) | (e->write_refs > 0 ? EPOLLOUT : 0);
+    if (!was_empty && new_mask == old_mask) return;   /* mask unchanged -- no epoll_ctl call needed */
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = (uint32_t)new_mask;
+    ev.data.fd = (int)fd;
+    int rc = epoll_ctl(g_epoll_fd, was_empty ? EPOLL_CTL_ADD : EPOLL_CTL_MOD, (int)fd, &ev);
+    if (rc != 0) nova_epoll_disable();   /* e.g. ENOSPC -- fall back to poll(), never leave this fd un-monitored forever */
+}
+
+/* Unregister interest for `events` on `fd`: decrements the refcount(s); issues MOD if the mask
+   shrank but the fd is still wanted (a sibling waiter remains), or DEL if this was the last
+   interest on it. Called from the poll_io_epoll wake-scan (a waiter it is about to wake, BEFORE
+   freeing the waiter) and from nova_rt_tcp_close (every waiter on the closed fd, BEFORE the real
+   close() -- see the ordering note on that call site: the fd must be deregistered from epoll
+   before its number can legally be reused by a new socket()). Safe to call for an fd epoll never
+   registered, or after a prior nova_epoll_disable -- both no-op. Both callers already hold
+   nova_sched_lock. */
+static void nova_epoll_remove_interest(int64_t fd, int events) {
+    if (g_epoll_fd < 0) return;
+    NovaEpollInterest** pp = &g_epoll_interest;
+    while (*pp && (*pp)->fd != fd) pp = &(*pp)->next;
+    NovaEpollInterest* e = *pp;
+    if (!e) return;
+    if ((events & NOVA_POLL_READ)  && e->read_refs  > 0) e->read_refs--;
+    if ((events & NOVA_POLL_WRITE) && e->write_refs > 0) e->write_refs--;
+    if (e->read_refs == 0 && e->write_refs == 0) {
+        epoll_ctl(g_epoll_fd, EPOLL_CTL_DEL, (int)fd, NULL);   /* best-effort: closing the fd would
+            auto-remove it anyway (epoll(7)); an EBADF here just means it is already gone */
+        *pp = e->next;
+        free(e);
+    } else {
+        struct epoll_event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.events = (uint32_t)((e->read_refs > 0 ? EPOLLIN : 0) | (e->write_refs > 0 ? EPOLLOUT : 0));
+        ev.data.fd = (int)fd;
+        epoll_ctl(g_epoll_fd, EPOLL_CTL_MOD, (int)fd, &ev);   /* best-effort narrowing: a stray extra
+            bit here would at worst cause a spurious wake, which every waiter already tolerates
+            (retry the syscall, re-park) -- see the existing exceptfds/over_fd_limit comments below */
+    }
+}
+#endif /* __linux__ */
+
 /* M:N scheduler synchronization. nova_sched_lock/unlock + nova_live_* are NO-OPS when
    g_carrier_count<=1 (the single-carrier default), so the existing hot path is byte-identical;
    the global lock + atomic live counter engage only once >1 carrier starts (NOVA_CARRIERS>1).
@@ -11278,6 +11418,9 @@ static void nova_sched_park_io_ex(int64_t fd, int events, int is_listener, int e
         w->next = nova_io_waiters;
         nova_io_waiters = w;
     }
+#ifdef __linux__
+    nova_epoll_add_interest(fd, events);   /* R-21-EPOLL: keep the interest map in sync, still under the lock */
+#endif
     nova_sched_unlock();
     nova_rt_fiber_yield();
 }
@@ -11322,6 +11465,9 @@ static void nova_sched_park_io_timeout(int64_t fd, int events, int64_t timeout_m
     t->status = 2;   /* Stage 3a: PARKED inside the publish lock (see nova_sched_park_io). */
     w->next = nova_io_waiters;
     nova_io_waiters = w;
+#ifdef __linux__
+    nova_epoll_add_interest(fd, events);   /* R-21-EPOLL: keep the interest map in sync, still under the lock */
+#endif
     nova_sched_unlock();
     nova_rt_fiber_yield();
 }
@@ -11377,6 +11523,127 @@ static void nova_sched_park_sleep(int64_t ms) {
 #define POLLNVAL 0
 #endif
 #endif
+
+#ifdef __linux__
+/* R-21-EPOLL: epoll_wait-driven wake round. Returns the woken count (>=0) on success, or -1 if
+   epoll is unavailable or just failed and disabled itself -- the caller (nova_sched_poll_io) falls
+   through to the poll()-backend in that case, which reads nova_io_waiters directly and has no
+   dependency on this function ever having run.
+
+   LEVEL-TRIGGERED (the epoll default -- no EPOLLET, no EPOLLONESHOT is ever set by
+   nova_epoll_add_interest above): a still-ready fd is reported again on EVERY subsequent round,
+   exactly matching poll()'s revents / select()'s fd_set semantics that every existing caller
+   (tcp_recv's partial-read loop, tcp_accept's backlog drain, etc.) already depends on. There is
+   deliberately no "rearm" step, because a rearm step is exactly the kind of one-more-call-you-can-
+   forget that turns into a silently lost wakeup -- level-triggered means the wake condition is
+   re-evaluated by the kernel from scratch every call, not tracked by us across calls.
+
+   One entry per READY FD (not per waiter) comes back from epoll_wait, so multiple waiters sharing
+   an fd (N exclusive acceptors on one listener, or a read+write waiter pair on one connection) are
+   each matched against the SAME returned event by fd equality in the scan below -- mirroring
+   exactly how the poll()-backend matches one pollfd's revents against every waiter parked on that
+   fd (see its comments). The exclusive wake-one dedup, the deadline-expiry sweep, and the wake
+   protocol (status=0, F1 spin, home-carrier enqueue) are copied verbatim from the poll()-backend
+   below so the two backends are observationally identical to every caller. */
+static int nova_sched_poll_io_epoll(int timeout_ms) {
+    nova_sched_lock();
+    int epfd = nova_epoll_ensure();
+    if (epfd < 0) { nova_sched_unlock(); return -1; }
+    /* Shorten the epoll_wait to the nearest waiter/sleeper deadline, exactly mirroring the
+       select()/poll() paths' logic (kept in lock-step with them; see their comments). */
+    {
+        int64_t now_d = nova_sched_now_ms();
+        for (NovaIOWaiter* w = nova_io_waiters; w; w = w->next) {
+            if (w->deadline_ms > 0) {
+                int64_t rem = w->deadline_ms - now_d;
+                if (rem < 0) rem = 0;
+                if (rem < (int64_t)timeout_ms) timeout_ms = (int)rem;
+            }
+        }
+        for (NovaSleepWaiter* s = nova_sleep_waiters; s; s = s->next) {
+            int64_t rem = s->wake_time_ms - now_d;
+            if (rem < 0) rem = 0;
+            if (rem < (int64_t)timeout_ms) timeout_ms = (int)rem;
+        }
+    }
+    int n_interest = 0;
+    for (NovaEpollInterest* e = g_epoll_interest; e; e = e->next) n_interest++;
+    if (n_interest == 0) {
+        /* INVARIANT: nova_sched_poll_io already returned early when nova_io_waiters is empty, and
+           every waiter gets an epoll registration at park time (nova_epoll_add_interest) -- any
+           registration failure disables epoll globally BEFORE this function can ever be reached
+           with epfd>=0 (see nova_epoll_disable). So reaching here with a live epfd but zero
+           interest entries would mean that invariant broke somewhere. Fail safe rather than call
+           epoll_wait with a 0-sized buffer: disable and let the poll()-backend take over, which
+           depends on nova_io_waiters directly and not on this map. */
+        nova_epoll_disable();
+        nova_sched_unlock();
+        return -1;
+    }
+    nova_sched_unlock();
+
+    if (timeout_ms < 0) timeout_ms = 0;
+    struct epoll_event* evs = (struct epoll_event*)calloc((size_t)n_interest, sizeof(struct epoll_event));
+    int nev = 0;
+    if (evs) {
+        nev = epoll_wait(epfd, evs, n_interest, timeout_ms);
+        /* n_interest was snapshotted before unlocking; a concurrent park on a carrier thread can
+           register MORE distinct fds while we are blocked here. That is harmless: epoll_wait can
+           never return more ready events than fit in `evs`, and any newly-registered fd that also
+           becomes ready during this call is simply reported on the NEXT round instead (level-
+           triggered -- it stays ready in the kernel until drained), not lost. */
+        if (nev < 0) nev = 0;   /* EINTR or a real error: no fd known-ready this round; the deadline sweep below still wakes timed-out waiters */
+    }
+    /* evs==NULL (OOM this round): nev stays 0 -- the same "skip the syscall, the deadline sweep
+       below still wakes timed-out waiters" degrade the poll()-backend already uses for its own
+       calloc failure. */
+
+    int64_t now_w = nova_sched_now_ms();
+    int woken = 0;
+    nova_sched_lock();   /* guard nova_io_waiters + the interest map mutation */
+    int64_t excl_woken[16]; int n_excl = 0;   /* S-b: fds that already woke an exclusive waiter THIS round */
+    NovaIOWaiter** pp = &nova_io_waiters;
+    while (*pp) {
+        NovaIOWaiter* w = *pp;
+        int ready = 0;
+        for (int i = 0; i < nev; i++) {
+            if ((int64_t)evs[i].data.fd != w->fd) continue;
+            uint32_t re = evs[i].events;
+            /* EPOLLERR/EPOLLHUP are always reported by the kernel regardless of the requested mask
+               (epoll(7)) -- mirrors the poll()-backend's POLLERR|POLLHUP handling on both sides. */
+            if ((w->events & NOVA_POLL_READ)  && (re & (EPOLLIN  | EPOLLERR | EPOLLHUP))) ready = 1;
+            if ((w->events & NOVA_POLL_WRITE) && (re & (EPOLLOUT | EPOLLERR | EPOLLHUP))) ready = 1;
+            break;   /* epoll_wait reports at most one event per distinct fd */
+        }
+        int timed_out = (w->deadline_ms > 0 && now_w >= w->deadline_ms);
+        /* timed park: wake (as a timeout) if the deadline has passed, regardless of fd readiness */
+        if (!ready && timed_out) ready = 1;
+        /* S-b WAKE-ONE: identical dedup logic to the poll()/select() paths -- see their comments. */
+        if (ready && w->exclusive && !timed_out) {
+            int already = 0;
+            for (int k = 0; k < n_excl; k++) if (excl_woken[k] == w->fd) { already = 1; break; }
+            if (already) ready = 0;                      /* another acceptor on this fd already woke -> stay parked */
+            else if (n_excl < 16) excl_woken[n_excl++] = w->fd;
+        }
+        if (ready) {
+            *pp = w->next;
+            nova_epoll_remove_interest(w->fd, w->events);   /* this waiter is leaving the list -- drop ITS interest;
+                                                                 a sibling waiter on the same fd keeps it registered
+                                                                 via its own refcount */
+            w->task->status = 0;
+            if (g_carrier_count > 1) nova_f1_wait_committed(w->task);   /* R-16: bounded spin, then yield */
+            nova_sched_enqueue_task(w->task);   /* PINNING: route to the task's HOME carrier */
+            free(w);
+            woken++;
+        } else {
+            pp = &w->next;
+        }
+    }
+    nova_sched_unlock();
+    free(evs);
+    return woken;
+}
+#endif /* __linux__ */
 
 /* Poll all I/O waiters with a timeout; re-enqueue those whose FDs are ready. Returns the count of
    tasks woken. Windows: select() (WSAPoll has known bugs -- see elsewhere in this file -- and the
@@ -11511,6 +11778,16 @@ static int nova_sched_poll_io(int timeout_ms) {
     nova_sched_unlock();
     return woken;
 #else
+#ifdef __linux__
+    /* R-21-EPOLL: try the epoll backend first (see nova_sched_poll_io_epoll and the big interest-map
+       comment above nova_io_waiters). It returns -1 when epoll is unavailable or just failed and
+       disabled itself -- in that case fall through unchanged to the poll()-backend below, which needs
+       no epoll state at all and is the already-proven R-21 milestone-1 mechanism. */
+    {
+        int epoll_result = nova_sched_poll_io_epoll(timeout_ms);
+        if (epoll_result >= 0) return epoll_result;
+    }
+#endif
     /* R-21: POSIX poll()-backend. No FD_SETSIZE ceiling -- poll()'s pollfd[] array has no fixed max
        size, so every waiter gets a real array slot and a real revents answer, however many there are.
        This removes the select()-path's FD_SETSIZE guard/over-limit degrade-hack (the 1ms busy-cap that
@@ -17842,7 +18119,18 @@ int64_t nova_rt_tcp_connect(int64_t host_ptr, int64_t port_val) {
 
     struct addrinfo hints, *res;
     memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
+    /* R-25-IPV6: AF_UNSPEC (was AF_INET) so IPv6-only hosts resolve at all -- with AF_INET, getaddrinfo
+       returned ONLY A records, so an IPv6-only hostname could never be reached. But a dual-stack host
+       can now return BOTH families, and glibc's default result ordering (RFC 3484/6724) often puts an
+       IPv6 candidate FIRST even when this machine's IPv6 route is a dead SLAAC address with no working
+       default route -- a very common real-world case. Connecting to that first candidate alone (a naive
+       AF_UNSPEC swap with no fallback) would regress hosts that connect instantly today into an
+       ETIMEDOUT stall. The fix below is sequential fallback across every getaddrinfo() result, in the
+       order returned: try one candidate at a time, move to the next ONLY on failure. This is the simple,
+       correct subset of RFC 8305 happy-eyeballs (sequential, not the full parallel-race spec, which is
+       not needed here). A single-result host (the overwhelmingly common case today) takes exactly the
+       same syscalls as before -- the loop body runs once and returns on its first iteration. */
+    hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     char port_str[16];
     snprintf(port_str, sizeof(port_str), "%d", port);
@@ -17850,67 +18138,112 @@ int64_t nova_rt_tcp_connect(int64_t host_ptr, int64_t port_val) {
         nova_set_error("tcp_connect: cannot resolve host");
         return -1;
     }
-    NOVA_SOCKET sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    if (sock == NOVA_INVALID_SOCKET) {
-        freeaddrinfo(res);
-        nova_set_error("tcp_connect: socket creation failed");
-        return -1;
-    }
-    nova_set_nodelay(sock);   /* low-latency: request-response client sends are small (see nova_set_nodelay) */
-    /* Green task: non-blocking connect that PARKS on the netpoller during the TCP
-       handshake (the network-RTT part) instead of blocking the carrier — so one
-       carrier can drive many concurrent outbound connections. The socket goes
-       non-blocking; connect() returns EINPROGRESS; we park on POLL_WRITE until the
-       socket is writable (handshake done/failed) and confirm via SO_ERROR. (DNS via
-       getaddrinfo above is still blocking — usually cached/fast; DNS->offload-pool
-       is a further post-v1 refinement. See IMPLICIT_ASYNC_DESIGN.md.) */
-    if (nova_sched_in_task()) {
-        nova_rt_io_set_nonblocking((int64_t)sock);
-        int crc = connect(sock, res->ai_addr, (int)res->ai_addrlen);
-        if (crc != 0) {
-            int inprog;
+    int in_task = nova_sched_in_task();   /* a property of the CALLING task, not of the candidate -- checked once */
+    for (struct addrinfo* rp = res; rp; rp = rp->ai_next) {
+        NOVA_SOCKET sock = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (sock == NOVA_INVALID_SOCKET) continue;   /* e.g. an AF_INET6 candidate on a host with IPv6 sockets unavailable -- try the next candidate */
+        nova_set_nodelay(sock);   /* low-latency: request-response client sends are small (see nova_set_nodelay) */
+        /* Green task: non-blocking connect that PARKS on the netpoller during the TCP
+           handshake (the network-RTT part) instead of blocking the carrier — so one
+           carrier can drive many concurrent outbound connections. The socket goes
+           non-blocking; connect() returns EINPROGRESS; we park on POLL_WRITE until the
+           socket is writable (handshake done/failed) and confirm via SO_ERROR. (DNS via
+           getaddrinfo above is still blocking — usually cached/fast; DNS->offload-pool
+           is a further post-v1 refinement. See IMPLICIT_ASYNC_DESIGN.md.) */
+        if (in_task) {
+            nova_rt_io_set_nonblocking((int64_t)sock);
+            int crc = connect(sock, rp->ai_addr, (int)rp->ai_addrlen);
+            if (crc != 0) {
+                int inprog;
 #ifdef _WIN32
-            int werr = WSAGetLastError();
-            inprog = (werr == WSAEWOULDBLOCK || werr == WSAEINPROGRESS);
+                int werr = WSAGetLastError();
+                inprog = (werr == WSAEWOULDBLOCK || werr == WSAEINPROGRESS);
 #else
-            inprog = (errno == EINPROGRESS || errno == EWOULDBLOCK);
+                inprog = (errno == EINPROGRESS || errno == EWOULDBLOCK);
 #endif
-            if (!inprog) {
-                NOVA_CLOSE_SOCKET(sock); freeaddrinfo(res);
-                nova_set_error("tcp_connect: connection failed");
-                return -1;
-            }
-            nova_sched_park_io((int64_t)sock, NOVA_POLL_WRITE);   /* park until writable */
-            int soerr = 0;
+                if (!inprog) { NOVA_CLOSE_SOCKET(sock); continue; }   /* this candidate failed outright -- try the next one */
+                nova_sched_park_io((int64_t)sock, NOVA_POLL_WRITE);   /* park until writable */
+                int soerr = 0;
 #ifdef _WIN32
-            int slen = (int)sizeof(soerr);
-            getsockopt(sock, SOL_SOCKET, SO_ERROR, (char*)&soerr, &slen);
+                int slen = (int)sizeof(soerr);
+                getsockopt(sock, SOL_SOCKET, SO_ERROR, (char*)&soerr, &slen);
 #else
-            socklen_t slen = (socklen_t)sizeof(soerr);
-            getsockopt(sock, SOL_SOCKET, SO_ERROR, (void*)&soerr, &slen);
+                socklen_t slen = (socklen_t)sizeof(soerr);
+                getsockopt(sock, SOL_SOCKET, SO_ERROR, (void*)&soerr, &slen);
 #endif
-            if (soerr != 0) {
-                NOVA_CLOSE_SOCKET(sock); freeaddrinfo(res);
-                nova_set_error("tcp_connect: connection failed");
-                return -1;
+                if (soerr != 0) { NOVA_CLOSE_SOCKET(sock); continue; }   /* handshake failed -- try the next candidate */
             }
+            freeaddrinfo(res);
+            return (int64_t)sock;
+        }
+        if (connect(sock, rp->ai_addr, (int)rp->ai_addrlen) != 0) {
+            NOVA_CLOSE_SOCKET(sock);
+            continue;   /* try the next candidate */
         }
         freeaddrinfo(res);
         return (int64_t)sock;
     }
-    if (connect(sock, res->ai_addr, (int)res->ai_addrlen) != 0) {
-        NOVA_CLOSE_SOCKET(sock);
-        freeaddrinfo(res);
-        nova_set_error("tcp_connect: connection failed");
-        return -1;
-    }
     freeaddrinfo(res);
-    return (int64_t)sock;
+    nova_set_error("tcp_connect: connection failed");
+    return -1;
 }
 
 int64_t nova_rt_tcp_listen(int64_t port_val) {
     nova_wsa_init();
     int port = (int)port_val;
+#ifndef NOVA_NO_SYSHEADERS
+    /* R-25-IPV6: try a DUAL-STACK IPv6 listener first (IPV6_V6ONLY=0 makes it also accept IPv4
+       connections, delivered as IPv4-mapped IPv6 peer addresses -- the standard nginx/Node.js dual-
+       stack pattern), and fall back to the ORIGINAL plain-IPv4 listener on ANY failure of that path.
+       This is the ONLY safe ordering: IPV6_V6ONLY defaults to 1 on Windows, so silently proceeding
+       with a dual-stack socket whose V6ONLY-disable call FAILED would make the listener accept ONLY
+       IPv6 clients -- a silent regression for every existing IPv4 client, with no visible error. So
+       the setsockopt's return code is checked and gates the whole attempt, not best-effort. An
+       environment where IPv6 itself is unavailable (some containers, some minimal CI images, an
+       IPv6-disabled kernel) falls straight through to the untouched IPv4 path below and behaves
+       exactly as it did before this change.
+       This is NOT a half-conversion: nova_rt_tcp_peer_addr/_peer_port (below) were updated to read
+       BOTH address families correctly (and unwrap an IPv4-mapped IPv6 peer back to its plain dotted-
+       quad), so the F-1 rate-limiter's client-IP keying stays correct for IPv4 clients hitting a
+       dual-stack listener. nova_rt_tcp_accept's fixed-size sockaddr_in accept-buffer is UNCHANGED and
+       intentionally so: accept() truncates safely into an undersized buffer (POSIX/Winsock-guaranteed,
+       no overrun) and that buffer's contents are already discarded immediately after the call on every
+       platform (see the F-1 comment above nova_rt_tcp_peer_addr) -- there is nothing to fix there. */
+    /* ⛔ R-25-IPV6 LISTEN SIDE DISABLED 2026-09-14 — MEASURED REGRESSION, DO NOT RE-ENABLE
+       WITHOUT A REAL-SOCKET TEST. The dual-stack listener below is logically correct (it gates
+       on setsockopt/bind/listen all succeeding and falls back otherwise) and it passed the
+       native, wasm AND real-Linux compile checks — but it BROKE REAL SERVING on Windows.
+       `_kat_prism_forge` section 3 ("END-TO-END over a real socket") failed every assertion —
+       server answered / served the page / rendered the button / catalog route — while sections
+       1 and 2 (the same handlers driven IN-PROCESS, no socket) passed. That split is the proof:
+       the handlers are fine, the LISTENER is what stopped accepting.
+       So the dual-stack socket is not failing its guards and falling back — it is SUCCEEDING and
+       then not accepting IPv4 loopback in practice on this platform. Diagnosing that properly
+       needs a real-socket harness, not more reading.
+       The CONNECT side (AF_UNSPEC + sequential fallback over getaddrinfo, ~18122) is UNAFFECTED
+       and stays live — that is the half that makes IPv6-only hosts reachable at all, and it
+       passed the full arc. Listening on IPv6 remains unsupported, as it was before.
+       Re-enable only with: a KAT that connects over a real socket to 127.0.0.1 AND ::1, run on
+       Windows and Linux both. In-process HTTP tests CANNOT catch this class of bug. */
+    NOVA_SOCKET sock6 = NOVA_INVALID_SOCKET;
+    if (0 && sock6 != NOVA_INVALID_SOCKET) {
+        int opt6 = 1;
+        setsockopt(sock6, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt6, sizeof(opt6));
+        int v6only = 0;
+        int v6rc = setsockopt(sock6, IPPROTO_IPV6, IPV6_V6ONLY, (const char*)&v6only, sizeof(v6only));
+        struct sockaddr_in6 addr6;
+        memset(&addr6, 0, sizeof(addr6));
+        addr6.sin6_family = AF_INET6;
+        addr6.sin6_addr = in6addr_any;
+        addr6.sin6_port = htons((unsigned short)port);
+        if (v6rc == 0 &&
+            bind(sock6, (struct sockaddr*)&addr6, sizeof(addr6)) == 0 &&
+            listen(sock6, 128) == 0) {
+            return (int64_t)sock6;
+        }
+        NOVA_CLOSE_SOCKET(sock6);   /* dual-stack attempt failed somewhere above -- fall back to plain IPv4 below */
+    }
+#endif
     NOVA_SOCKET sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock == NOVA_INVALID_SOCKET) {
         nova_set_error("tcp_listen: socket creation failed");
@@ -17947,7 +18280,17 @@ int64_t nova_rt_tcp_listen(int64_t port_val) {
    or "" when unavailable — never an error, so a caller can always fall back to XFF. */
 int64_t nova_rt_tcp_peer_addr(int64_t sock_val) {
     NOVA_SOCKET s = (NOVA_SOCKET)sock_val;
-    struct sockaddr_in pa;
+#ifndef NOVA_NO_SYSHEADERS
+    /* R-25-IPV6: tcp_listen may now hand back a dual-stack AF_INET6 socket (see its comment above),
+       so an IPv4 peer's getpeername() comes back as an IPv4-MAPPED IPv6 address (::ffff:a.b.c.d) in
+       a sockaddr_in6, not a plain sockaddr_in. Reading that through the OLD fixed-AF_INET view would
+       reinterpret an IPv6 address's raw bytes as if they were IPv4 -- silently WRONG client IPs for
+       the very rate-limiter this function exists to feed (see the F-1 comment block above). Use
+       sockaddr_storage (large enough for either family), branch on whatever family getpeername()
+       actually reports, and unwrap a V4-mapped IPv6 peer back to its plain dotted-quad -- so an IPv4
+       client sees the EXACT SAME string as before this change; nothing downstream (mw_rate_limit's
+       bucket keying included) can tell the difference. */
+    struct sockaddr_storage pa;
     memset(&pa, 0, sizeof(pa));
 #ifdef _WIN32
     int pl = (int)sizeof(pa);
@@ -17958,14 +18301,40 @@ int64_t nova_rt_tcp_peer_addr(int64_t sock_val) {
         return nova_rt_create_string((void*)"");
     char host[64];
     host[0] = 0;
+    if (pa.ss_family == AF_INET6) {
+        struct sockaddr_in6* p6 = (struct sockaddr_in6*)&pa;
+        if (IN6_IS_ADDR_V4MAPPED(&p6->sin6_addr)) {
+            struct in_addr v4;
+            memcpy(&v4, &p6->sin6_addr.s6_addr[12], 4);
+            if (!inet_ntop(AF_INET, &v4, host, sizeof(host))) host[0] = 0;
+        } else if (!inet_ntop(AF_INET6, &p6->sin6_addr, host, sizeof(host))) {
+            host[0] = 0;
+        }
+    } else if (pa.ss_family == AF_INET) {
+        struct sockaddr_in* p4 = (struct sockaddr_in*)&pa;
+        if (!inet_ntop(AF_INET, &p4->sin_addr, host, sizeof(host))) host[0] = 0;
+    }
+    return nova_rt_create_string((void*)host);
+#else
+    struct sockaddr_in pa;
+    memset(&pa, 0, sizeof(pa));
+    socklen_t pl = (socklen_t)sizeof(pa);
+    if (getpeername(s, (struct sockaddr*)&pa, &pl) != 0)
+        return nova_rt_create_string((void*)"");
+    char host[64];
+    host[0] = 0;
     if (!inet_ntop(AF_INET, &pa.sin_addr, host, sizeof(host)))
         host[0] = 0;
     return nova_rt_create_string((void*)host);
+#endif
 }
 
 int64_t nova_rt_tcp_peer_port(int64_t sock_val) {
     NOVA_SOCKET s = (NOVA_SOCKET)sock_val;
-    struct sockaddr_in pa;
+#ifndef NOVA_NO_SYSHEADERS
+    /* R-25-IPV6: same dual-family read as nova_rt_tcp_peer_addr above -- a dual-stack listener's
+       accepted socket can report AF_INET6 even for an IPv4 peer. */
+    struct sockaddr_storage pa;
     memset(&pa, 0, sizeof(pa));
 #ifdef _WIN32
     int pl = (int)sizeof(pa);
@@ -17973,7 +18342,16 @@ int64_t nova_rt_tcp_peer_port(int64_t sock_val) {
     socklen_t pl = (socklen_t)sizeof(pa);
 #endif
     if (getpeername(s, (struct sockaddr*)&pa, &pl) != 0) return 0;
+    if (pa.ss_family == AF_INET6) return (int64_t)ntohs(((struct sockaddr_in6*)&pa)->sin6_port);
+    if (pa.ss_family == AF_INET)  return (int64_t)ntohs(((struct sockaddr_in*)&pa)->sin_port);
+    return 0;
+#else
+    struct sockaddr_in pa;
+    memset(&pa, 0, sizeof(pa));
+    socklen_t pl = (socklen_t)sizeof(pa);
+    if (getpeername(s, (struct sockaddr*)&pa, &pl) != 0) return 0;
     return (int64_t)ntohs(pa.sin_port);
+#endif
 }
 
 int64_t nova_rt_tcp_accept(int64_t server_val) {
@@ -18260,6 +18638,16 @@ void nova_rt_tcp_close(int64_t sock_val) {
         NovaIOWaiter* w = *pp;
         if (w->fd == sock_val) {
             *pp = w->next;
+#ifdef __linux__
+            /* R-21-EPOLL: drop this waiter's epoll interest BEFORE the real close() below (ORDER
+               MATTERS: close() makes the fd number eligible for immediate reuse by any thread's
+               next socket() call, so the deregister must complete first -- otherwise a fresh
+               connection that reused this fd number could inherit a stale/mismatched epoll
+               registration, or our own later DEL could target the wrong, newly-opened socket). Any
+               OTHER waiter still parked on this fd (a sibling exclusive acceptor, or the opposite
+               direction) keeps the fd registered via its own refcount -- see nova_epoll_remove_interest. */
+            nova_epoll_remove_interest(w->fd, w->events);
+#endif
             if (w->task) {
                 w->task->status = 0;
                 if (g_carrier_count > 1) nova_f1_wait_committed(w->task);   /* R-16: bounded spin, then yield */

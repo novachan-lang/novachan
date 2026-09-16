@@ -92,6 +92,41 @@ backoff · R-19 futures leak.
   behind "a float shows as a bit pattern" — so only floats got `DW_ATE_float`.
   `NOVA_DWARF_VARS`-off output stays byte-identical (CI gates exactly this).
 
+### ⛔ R-22 ATTEMPTED AND REVERTED (arc 13, 2026-09-14) — read before retrying
+
+Per-carrier allocation magazines were fully implemented — all four pieces, including the
+thread-exit handoff (`FlsAlloc` callback on Windows / `pthread_key_create` destructor on
+POSIX → `nova_oa_mag_reclaim`) that was the reason this was deferred in the first place.
+Both targets compiled clean. Reconverge passed byte-identical.
+
+**It still FAILED the N>1 gate, and not marginally:**
+```
+FAIL green_scale_test @ N=4 iter 1,2,3   (3/3 — deterministic)
+FAIL green_scale_test @ N=8 iter 1,2,3   (3/3 — deterministic)
+FAIL showcase_concurrency_test @ N=8 iter 1  (1/3 — intermittent)
+=== N>1 GATE FAILED: 7 problem(s) ===
+```
+
+REVERTED rather than debugged. This is the documented standard for allocator work: a
+subtly broken allocator produces corruption that surfaces weeks later as unrelated bugs,
+so a red N>1 gate is a stop signal, not a puzzle to push through under time pressure.
+
+**What this proves for the next attempt** — and it is worth more than the code was:
+- Compiling clean, reconverging byte-identical, and passing single-threaded tests are ALL
+  insufficient signals for this change. The design review said the hard part was thread-exit
+  handoff; the handoff was implemented and it STILL broke. So the defect is elsewhere —
+  most likely in the alloc/free fast-path interaction with concurrent carriers, or in a
+  block being visible to two magazines at once.
+- 3/3 determinism at N=4 means it reproduces trivially: `green_scale_test` at
+  `NOVA_CARRIERS=4` is the minimal repro. A retry should start there, under ASAN, BEFORE
+  writing any code.
+- The reclaim splice itself was reviewed and looks sound (whole chain spliced under the
+  lock, O(1) per class, `free(m)` pairing plain `malloc`, no recursion into the allocator).
+  Do not assume that is where the bug is.
+
+The 7-step design outline remains valid and is unchanged; what it now also has is a
+**failing test to develop against**, which it did not have before.
+
 ### ⚠ NEW FINDINGS (not in the original 52 — found while fixing, 2026-09-13)
 
 **N-01. A user enum with a variant named `Ok` is SILENTLY MIS-DISPATCHED today.**
