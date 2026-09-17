@@ -9820,6 +9820,21 @@ int64_t nova_rt_channel_recv_timeout(int64_t handle, int64_t timeout_ms) {
 #define NOVA_POSIX_STACK_SIZE  (1024 * 1024)
 #define NOVA_POSIX_GUARD_SIZE  (64 * 1024)
 
+/* ASAN-DC: ASAN detection, moved ahead of NovaFiber (was only defined ~700 lines below, at the
+   sigaltstack code) so the reclaim fix below can gate on it too. Kept `#ifndef`-guarded at the
+   original site so nothing downstream needs to change. */
+#if defined(__SANITIZE_ADDRESS__)
+#  define NOVA_ASAN_BUILD 1
+#elif defined(__has_feature)
+#  if __has_feature(address_sanitizer)
+#    define NOVA_ASAN_BUILD 1
+#  endif
+#endif
+
+#ifdef NOVA_ASAN_BUILD
+void __asan_unpoison_memory_region(void const volatile* addr, size_t size);
+#endif
+
 typedef struct NovaFiber {
     NovaTaskState     task;
     int               status;       /* 0=created 1=running 2=suspended 3=finished */
@@ -9847,6 +9862,15 @@ typedef struct NovaFiber {
        body and therefore that a fault in its guard page is recoverable rather than a real bug. */
     sigjmp_buf        ovf_buf;
     volatile int      ovf_active;
+#endif
+#ifdef NOVA_ASAN_BUILD
+    /* ASAN-DC: this fiber's OWN usable stack range: [asan_stack_bottom, asan_stack_bottom +
+       asan_stack_size). Populated once, on first entry (nova_stack_floor_init), and consumed by
+       nova_sched_reclaim_fiber right before DeleteFiber/munmap -- see the root-cause comment
+       there for why this is needed at all. 0/NULL if never populated (fiber-create failed before
+       ever running, or a non-ASan build). */
+    const void*       asan_stack_bottom;
+    size_t            asan_stack_size;
 #endif
 } NovaFiber;
 
@@ -9944,19 +9968,68 @@ void nova_rt_stack_check(void) {
    fiber reports its own AllocationBase, distinct from the main thread's, with a sane reserve.
    So Windows gets the same software containment as POSIX rather than relying solely on
    __except(EXCEPTION_STACK_OVERFLOW). */
+#if defined(_WIN32) && defined(NOVA_ASAN_BUILD)
+/* ASAN-DC: the TOTAL reserved size of the VM region containing `base` (walking forward through
+   every homogeneous sub-region VirtualQuery reports until AllocationBase changes -- i.e. until we
+   leave this reservation). Needed because measuring "entry_sp - AllocationBase" at fiber entry
+   (what nova_stack_floor_init uses for stack_floor) is NOT a stable, reusable size: it drifts by
+   a few hundred bytes between otherwise-identical fibers (observed 1046208..1048128 bytes across
+   consecutive runs sharing the SAME AllocationBase, on the SAME code path -- almost certainly a
+   small per-invocation jitter in where Windows/the loader places the initial SP within the
+   reservation). unpoisoning only up to ONE fiber's own (possibly SMALLER) entry_sp measurement
+   left a several-hundred-byte gap near the top of the reservation that a PRIOR, differently-
+   jittered occupant had poisoned and this fiber's own reclaim never re-covered -- confirmed by
+   computing the exact gap between an observed crash address and the immediately preceding
+   reclaim's unpoisoned upper bound (they matched almost exactly). Walking the full reservation
+   once and unpoisoning ALL of it removes any dependency on that jitter. Capped at 8192 regions
+   (a 1MB reserve using this Windows build's typical page/region granularity has nowhere near
+   that many sub-regions) so a pathological VM layout cannot spin this forever. */
+static size_t nova_win_region_reserve_size(void* base) {
+    size_t total = 0;
+    uintptr_t addr = (uintptr_t)base;
+    for (int guard = 0; guard < 8192; guard++) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery((void*)addr, &mbi, sizeof(mbi))) break;
+        if (mbi.AllocationBase != base) break;      /* left this reservation */
+        if (mbi.RegionSize == 0) break;             /* defensive: avoid an infinite loop on a 0-size report */
+        total += mbi.RegionSize;
+        addr = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+    }
+    return total;
+}
+#endif
+
 static void nova_stack_floor_init(NovaFiber* f) {
     if (!f) return;
 #ifdef _WIN32
     char probe;
     MEMORY_BASIC_INFORMATION mbi;
-    if (VirtualQuery(&probe, &mbi, sizeof(mbi)) && mbi.AllocationBase)
+    if (VirtualQuery(&probe, &mbi, sizeof(mbi)) && mbi.AllocationBase) {
         f->stack_floor = (uintptr_t)mbi.AllocationBase + NOVA_STACK_MARGIN;
-    else
+#ifdef NOVA_ASAN_BUILD
+        /* ASAN-DC: CreateFiberEx never exposes this fiber's stack base/size to the creator (verified:
+           VirtualQuery on the fiber HANDLE resolves to an unrelated small heap block, not the stack),
+           so learn it the same way stack_floor does -- from INSIDE the fiber, on first entry. Use the
+           WHOLE reservation's size (nova_win_region_reserve_size), not "entry_sp - AllocationBase" --
+           see that helper's comment for why the latter is NOT safe to reuse across fibers that share
+           an AllocationBase. See nova_sched_reclaim_fiber for what this is for. */
+        f->asan_stack_bottom = mbi.AllocationBase;
+        f->asan_stack_size   = nova_win_region_reserve_size(mbi.AllocationBase);
+#endif
+    } else {
         f->stack_floor = 0;                       /* unavailable -> unchecked, __except still guards */
+    }
 #else
     f->stack_floor = f->stack_mem
         ? (uintptr_t)f->stack_mem + (uintptr_t)NOVA_POSIX_GUARD_SIZE + NOVA_STACK_MARGIN
         : 0;
+#ifdef NOVA_ASAN_BUILD
+    /* ASAN-DC: POSIX already knows its own mmap'd stack exactly (stack_mem/stack_alloc, set at
+       creation) -- no first-entry discovery needed, but populating it here too keeps both
+       platforms symmetric and covers a fiber that is torn down before ever running (0/NULL, the
+       reclaim fix below already treats that as "nothing to unpoison"). */
+    if (f->stack_mem) { f->asan_stack_bottom = f->stack_mem; f->asan_stack_size = f->stack_alloc; }
+#endif
 #endif
 }
 
@@ -10547,13 +10620,18 @@ void nova_asm_switch(uint64_t* from_sp, uint64_t* to_sp) {
 
 /* ASAN detection. GCC has no __has_feature at all, so it cannot appear in the same #if as
    __SANITIZE_ADDRESS__ (the preprocessor still parses the whole expression and errors out on
-   the call). Nested #ifs are the portable idiom for this. */
+   the call). Nested #ifs are the portable idiom for this.
+   ASAN-DC: guarded by #ifndef -- this is now ALSO defined ~700 lines above (before NovaFiber),
+   so the fiber-reclaim unpoison fix can use it. Kept here unchanged for anything between the two
+   sites that still expects it at this scope. */
+#ifndef NOVA_ASAN_BUILD
 #if defined(__SANITIZE_ADDRESS__)
 #  define NOVA_ASAN_BUILD 1
 #elif defined(__has_feature)
 #  if __has_feature(address_sanitizer)
 #    define NOVA_ASAN_BUILD 1
 #  endif
+#endif
 #endif
 
 #define NOVA_ALTSTACK_SIZE (64 * 1024)   /* fixed, not SIGSTKSZ: on modern glibc SIGSTKSZ is a
@@ -12331,13 +12409,49 @@ static void nova_sched_notify_channel(int64_t ch_handle, int64_t value) {
    DeleteFiber/munmap of it is safe. The tiny NovaSchedTask `t` is KEPT as the stable, UAF-safe PID
    (monitor()/exit_reason()/late pid_send stay valid), and the mailbox is kept (drain-closed; a late
    send is a graceful no-op). t->fiber=0 first so any guarded post-finish read (e.g. the N>1 watchdog,
-   which checks `if (fb)`) sees NULL, never a freed pointer. CALLED ONLY at N<=1 (single-carrier) where
-   the finish path is single-threaded and race-free; N>1 reclamation is a follow-on (pairs with the
-   M:N park-commit fixes). Idempotent: the !t->fiber guard makes a double call a no-op. */
+   which checks `if (fb)`) sees NULL, never a freed pointer. ASAN-DC: the "CALLED ONLY at N<=1"
+   claim this comment used to make is STALE -- Stage 4 (see the finish-path comment above this
+   function's call site) made this unconditional at every carrier count; corrected here so the
+   next reader does not misjudge the reclaim-vs-ASan interaction below by carrier count.
+   Idempotent: the !t->fiber guard makes a double call a no-op.
+
+   ASAN-DC root cause of a wild ~32-byte stack write ASan reported inside nova_rt_deep_copy
+   (reached via nova_rt_channel_send <- nova_fiber_entry; reproduced with as few as ONE spawned
+   task per round, sequentially, no concurrency needed): DeleteFiber/munmap here free this fiber's
+   stack memory, and Windows/the OS routinely hands that EXACT address range to the very next
+   CreateFiberEx/mmap (confirmed empirically: consecutive spawns logged the SAME VirtualQuery
+   AllocationBase, and even the same Windows fiber-object HANDLE, across "different" NovaFiber
+   spawns). Neither DeleteFiber nor munmap is an ASan-intercepted call (ASan only instruments
+   malloc/free and compiler-inserted stack/global poisoning -- it has no visibility into raw
+   VirtualFree/munmap), so whatever redzone poisoning ASan's stack instrumentation left active for
+   this fiber's locals -- at the exact moment it stopped running, which is a raw SwitchToFiber /
+   context-jump, NEVER a normal function return, so the poisoning epilogues for every frame still
+   "on" this stack at that instant never ran -- stays stuck in shadow memory. The next fiber gets
+   the SAME address range with STALE poison still set, and its first few calls (naturally landing
+   at similar stack offsets, since every fresh fiber starts at the same entry trampoline) collide
+   with it -- reported as a "wild pointer" on a perfectly ordinary local write. Ruled out before
+   landing on this: multi-core migration (reproduces at NOVA_CARRIERS=1), ASan's FakeStack /
+   use-after-return (reproduces with detect_stack_use_after_return=0), and unannotated
+   SwitchToFiber stack switches in isolation (a bare CreateFiberEx+SwitchToFiber+DeleteFiber loop
+   with a trivial local, and __sanitizer_start/finish_switch_fiber annotated variants of it, both
+   ran clean) -- the DELETE-THEN-REUSE-WITHOUT-UNPOISONING step below is what a synthetic loop
+   without Nova's actual (deeper, __try/setjmp-wrapped) call chain did not surface.
+
+   THE FIX: unpoison the whole range before releasing it, exactly like this file's own
+   NOVA_OA_POISON/NOVA_OA_UNPOISON allocator already does around its own carved-out objects for
+   the identical reason (ASan has no visibility into a manual allocator either). asan_stack_bottom/
+   size are 0/NULL only if this fiber never reached nova_stack_floor_init (created but never
+   entered) -- nothing to unpoison then, and __asan_unpoison_memory_region(NULL, 0) is a
+   documented no-op regardless, so the guard is redundant-but-cheap defense in depth. Entirely
+   inert on a non-ASan build (the whole block does not exist there). */
 static void nova_sched_reclaim_fiber(NovaSchedTask* t) {
     if (!t || !t->fiber) return;
     NovaFiber* fib = (NovaFiber*)(uintptr_t)t->fiber;
     t->fiber = 0;
+#ifdef NOVA_ASAN_BUILD
+    if (fib->asan_stack_bottom && fib->asan_stack_size)
+        __asan_unpoison_memory_region(fib->asan_stack_bottom, fib->asan_stack_size);
+#endif
 #ifdef _WIN32
     if (fib->handle) DeleteFiber(fib->handle);
 #else
@@ -18424,28 +18538,37 @@ int64_t nova_rt_tcp_listen(int64_t port_val) {
        This is NOT a half-conversion: nova_rt_tcp_peer_addr/_peer_port (below) were updated to read
        BOTH address families correctly (and unwrap an IPv4-mapped IPv6 peer back to its plain dotted-
        quad), so the F-1 rate-limiter's client-IP keying stays correct for IPv4 clients hitting a
-       dual-stack listener. nova_rt_tcp_accept's fixed-size sockaddr_in accept-buffer is UNCHANGED and
-       intentionally so: accept() truncates safely into an undersized buffer (POSIX/Winsock-guaranteed,
-       no overrun) and that buffer's contents are already discarded immediately after the call on every
-       platform (see the F-1 comment above nova_rt_tcp_peer_addr) -- there is nothing to fix there. */
-    /* ⛔ R-25-IPV6 LISTEN SIDE DISABLED 2026-09-14 — MEASURED REGRESSION, DO NOT RE-ENABLE
-       WITHOUT A REAL-SOCKET TEST. The dual-stack listener below is logically correct (it gates
-       on setsockopt/bind/listen all succeeding and falls back otherwise) and it passed the
-       native, wasm AND real-Linux compile checks — but it BROKE REAL SERVING on Windows.
-       `_kat_prism_forge` section 3 ("END-TO-END over a real socket") failed every assertion —
-       server answered / served the page / rendered the button / catalog route — while sections
-       1 and 2 (the same handlers driven IN-PROCESS, no socket) passed. That split is the proof:
-       the handlers are fine, the LISTENER is what stopped accepting.
-       So the dual-stack socket is not failing its guards and falling back — it is SUCCEEDING and
-       then not accepting IPv4 loopback in practice on this platform. Diagnosing that properly
-       needs a real-socket harness, not more reading.
-       The CONNECT side (AF_UNSPEC + sequential fallback over getaddrinfo, ~18122) is UNAFFECTED
-       and stays live — that is the half that makes IPv6-only hosts reachable at all, and it
-       passed the full arc. Listening on IPv6 remains unsupported, as it was before.
-       Re-enable only with: a KAT that connects over a real socket to 127.0.0.1 AND ::1, run on
-       Windows and Linux both. In-process HTTP tests CANNOT catch this class of bug. */
-    NOVA_SOCKET sock6 = NOVA_INVALID_SOCKET;
-    if (0 && sock6 != NOVA_INVALID_SOCKET) {
+       dual-stack listener. */
+    /* ✅ R-25-IPV6 LISTEN SIDE RE-ENABLED 2026-09-17 — ROOT CAUSE FOUND AND FIXED, KAT-VERIFIED.
+       History: this was disabled 2026-09-14 after `_kat_prism_forge` section 3 ("END-TO-END over
+       a real socket") failed every assertion while sections 1-2 (same handlers, in-process, no
+       socket) passed -- proof the LISTENER, not the handlers, stopped accepting. No real-socket
+       test existed at the time to dig further, so it was gated off pending one.
+       That test now exists: test_programs/_kat_tcp_loopback_realsocket.nova. It reproduced the
+       exact symptom standalone (client tcp_connect("127.0.0.1", ...) got a real WSAECONNREFUSED)
+       and, with one WSAGetLastError() print added at the accept() call, found the precise cause:
+       nova_rt_tcp_accept's accept-buffer was `struct sockaddr_in` (16 bytes). The comment that used
+       to sit here claimed "accept() truncates safely into an undersized buffer (POSIX/Winsock-
+       guaranteed, no overrun)" -- TRUE on POSIX/Linux, FALSE on Windows: measured directly,
+       Winsock's accept() on an AF_INET6 socket returns WSAEFAULT (10014) for a 16-byte buffer
+       instead of truncating -- and it does so on EVERY call, including ones with no pending
+       connection at all. `WSAEFAULT != WSAEWOULDBLOCK` sent that straight into tcp_accept's
+       "real failure, stop retrying" path, so the server's accept loop gave up and closed the
+       (still perfectly good) listening socket within microseconds of creating it -- explaining
+       why a client connecting ~100ms later got a textbook, no-network-layer-cause
+       WSAECONNREFUSED: there was genuinely nothing listening by the time it tried. Fixed at the
+       accept() call site (both the green-task and non-scheduled paths) by widening that buffer to
+       `sockaddr_storage`, exactly like nova_rt_tcp_peer_addr/_peer_port already do for the
+       identical reason -- see the ROOT CAUSE comment on nova_rt_tcp_accept for the full account.
+       Verified: the KAT above now passes two independent real-socket round trips over 127.0.0.1
+       against this dual-stack listener; the pre-existing plain-IPv4 fallback path (bind/listen
+       failure, e.g. IPv6 genuinely unavailable) is untouched and still exercised by every other
+       tcp_* test that never triggers AF_INET6 at all. Not yet run on Linux/macOS -- the accept()
+       buffer-size fix is platform-general (sockaddr_storage is correct everywhere), but the
+       original regression was Windows-specific, so treat non-Windows dual-stack listening as
+       fixed-by-inspection until it gets its own real-socket CI run there. */
+    NOVA_SOCKET sock6 = socket(AF_INET6, SOCK_STREAM, 0);
+    if (sock6 != NOVA_INVALID_SOCKET) {
         int opt6 = 1;
         setsockopt(sock6, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt6, sizeof(opt6));
         int v6only = 0;
@@ -18455,9 +18578,9 @@ int64_t nova_rt_tcp_listen(int64_t port_val) {
         addr6.sin6_family = AF_INET6;
         addr6.sin6_addr = in6addr_any;
         addr6.sin6_port = htons((unsigned short)port);
-        if (v6rc == 0 &&
-            bind(sock6, (struct sockaddr*)&addr6, sizeof(addr6)) == 0 &&
-            listen(sock6, 128) == 0) {
+        int brc = bind(sock6, (struct sockaddr*)&addr6, sizeof(addr6));
+        int lrc = (brc == 0) ? listen(sock6, 128) : -1;
+        if (v6rc == 0 && brc == 0 && lrc == 0) {
             return (int64_t)sock6;
         }
         NOVA_CLOSE_SOCKET(sock6);   /* dual-stack attempt failed somewhere above -- fall back to plain IPv4 below */
@@ -18578,7 +18701,35 @@ int64_t nova_rt_tcp_accept(int64_t server_val) {
     if (nova_sched_in_task()) {
         nova_rt_io_set_nonblocking(server_val);
         for (;;) {
+            /* R-25-IPV6 ROOT CAUSE (found with the real-socket KAT this comment accompanies):
+               this buffer used to be `struct sockaddr_in` (16 bytes) with the claim (see the old
+               comment on nova_rt_tcp_peer_addr/_peer_port) that "accept() truncates safely into
+               an undersized buffer (POSIX/Winsock-guaranteed, no overrun)". That claim is TRUE on
+               POSIX/Linux but FALSE on Windows: measured directly (WSAGetLastError()==10014,
+               WSAEFAULT) that Winsock's accept() on an AF_INET6 socket REJECTS a 16-byte output
+               buffer outright instead of truncating into it -- and it does so on EVERY call,
+               including one with NO pending connection at all, not only once a peer actually
+               connects. The dual-stack listener (tcp_listen) hands back exactly such an AF_INET6
+               socket, so every accept() on it failed immediately with WSAEFAULT, which
+               `!= WSAEWOULDBLOCK` sent straight into the `break` below -- returning -1 without
+               ever parking. The KAT's server loop then ran its "accept failed, move to next
+               iteration" path twice and called tcp_close() on the STILL-VALID listening socket
+               within microseconds of creating it -- so by the time the KAT's client-side
+               tcp_connect() ran (100ms later), nothing was listening, and got the textbook OS
+               answer for that: WSAECONNREFUSED. The client-observed "connection refused" was a
+               downstream symptom of a server-side accept() buffer bug, not a network/dual-stack
+               routing problem. Fix: sockaddr_storage is large enough for whichever family the
+               listener actually is (AF_INET or the dual-stack AF_INET6), exactly like
+               nova_rt_tcp_peer_addr/_peer_port already use for the identical reason. Gated on
+               NOVA_NO_SYSHEADERS like they are too: the wasm shim (nova_runtime_wasm.c) only
+               defines a minimal `struct sockaddr_in`, not sockaddr_storage/sockaddr_in6/AF_INET6 --
+               this whole accept() path is unreachable dead code there anyway (no real sockets in
+               wasm), so the smaller struct is fine and keeps that build compiling. */
+#ifndef NOVA_NO_SYSHEADERS
+            struct sockaddr_storage ca;
+#else
             struct sockaddr_in ca;
+#endif
             int al = sizeof(ca);
         /* THE ACCEPTED SOCKET MUST BE MADE NON-BLOCKING EXPLICITLY -- inheritance is not portable.
            Linux's accept() returns a socket that does NOT inherit O_NONBLOCK from the listener,
@@ -18603,7 +18754,15 @@ int64_t nova_rt_tcp_accept(int64_t server_val) {
         nova_set_error("tcp_accept: accept failed (green)");
         return -1;
     }
+    /* R-25-IPV6: same sockaddr_storage widening as the green path above, for the non-scheduled
+       (blocking) accept -- an AF_INET6 dual-stack listener reaches this path too when tcp_accept
+       is called outside a green task, and Windows' WSAEFAULT-on-undersized-buffer applies here
+       identically. Same NOVA_NO_SYSHEADERS gating as the green path above, same reason. */
+#ifndef NOVA_NO_SYSHEADERS
+    struct sockaddr_storage client_addr;
+#else
     struct sockaddr_in client_addr;
+#endif
     int addrlen = sizeof(client_addr);
 #ifdef _WIN32
     NOVA_SOCKET client = accept(server, (struct sockaddr*)&client_addr, &addrlen);

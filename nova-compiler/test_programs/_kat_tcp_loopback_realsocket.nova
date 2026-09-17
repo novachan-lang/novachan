@@ -1,0 +1,81 @@
+// _kat_tcp_loopback_realsocket.nova
+//
+// R-25-IPV6 regression guard: catches "the listener SUCCEEDS but stops accepting real IPv4
+// loopback connections" -- the exact failure mode that broke `_kat_prism_forge` section 3
+// ("END-TO-END over a real socket") when the dual-stack (AF_INET6 + IPV6_V6ONLY=0) listener
+// was briefly enabled. In-process handler tests (no real socket) cannot catch this class of
+// bug -- see the "R-25-IPV6 LISTEN SIDE DISABLED" comment in nova_runtime.c's tcp_listen.
+//
+// This test starts a REAL tcp_listen() server (a separate green task, its own OS-level
+// listening socket), connects to it as a REAL client over "127.0.0.1" (a genuine socket()
+// + connect() round trip through the OS network stack -- not a function call, not a mock),
+// does TWO independent request/response round trips over TWO separate connections (so a
+// listener that accepts once and then wedges cannot pass), and asserts the exact response
+// bytes each time. Prints attempted=N expected=N (see
+// reference_crlf_in_worklist_silently_skips_every_iteration.md -- a bare pass count cannot
+// distinguish "everything passed" from "the loop silently ran zero times") and exits non-zero
+// on ANY failure: a wrong/missing response, an unreachable server, or a count mismatch.
+
+let g_fail = [0]
+let g_total = [0]
+let EXPECTED_CHECKS = 4
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=[" + got + "] want=[" + want + "]")
+        g_fail[0] = g_fail[0] + 1
+
+let port = 19891
+
+fn run_server(server)
+    // Serve exactly two connections, one per client round trip below, then stop.
+    let i = 0
+    while i < 2
+        let client = tcp_accept(server)
+        let req = tcp_recv(client)
+        tcp_send(client, "PONG:" + req)
+        tcp_close(client)
+        i = i + 1
+    tcp_close(server)
+
+// Real OS listening socket, bound before the client ever tries to connect.
+let server = tcp_listen(port)
+let server_valid = server != 0 and server != -1
+check("server.listen_handle_valid", str(server_valid), "true")
+
+spawn fn()
+    run_server(server)
+
+// Give the server task a moment to reach tcp_accept (mirrors tcp_test.nova's proven pattern).
+sleep(100)
+
+// ── Round trip 1: a real client socket, real connect() to 127.0.0.1, real send/recv ──
+let sock1 = tcp_connect("127.0.0.1", port)
+let sock1_valid = sock1 != 0 and sock1 != -1
+check("conn1.connected", str(sock1_valid), "true")
+tcp_send(sock1, "hello-1")
+let reply1 = tcp_recv(sock1)
+tcp_close(sock1)
+check("conn1.exact_reply", reply1, "PONG:hello-1")
+
+// ── Round trip 2: a SEPARATE new connection, proving the listener didn't wedge after #1 ──
+let sock2 = tcp_connect("127.0.0.1", port)
+tcp_send(sock2, "hello-2")
+let reply2 = tcp_recv(sock2)
+tcp_close(sock2)
+check("conn2.exact_reply", reply2, "PONG:hello-2")
+
+sleep(50)   // let the server task finish its tcp_close(server) before the process ends
+
+print("")
+print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+if g_total[0] != EXPECTED_CHECKS
+    print("_kat_tcp_loopback_realsocket FAIL: attempted/expected COUNT MISMATCH")
+    exit(1)
+if g_fail[0] > 0
+    print("_kat_tcp_loopback_realsocket FAIL: " + str(g_fail[0]) + " check(s) failed")
+    exit(1)
+print("_kat_tcp_loopback_realsocket PASS")
