@@ -149,6 +149,59 @@ tagged 63-bit int, skip `find_tag`. Added `NOVA_BOX_INT` + `nova_rt_box_int` (un
 > The gate makes this safe to have in-tree: `NOVA_TAGS_ACTIVE` is a compile-time constant, so C
 > short-circuits `&&` and the block is provably dead — reconverge stays byte-identical.
 
+> ### ⛔ STAGE 2 ATTEMPT #2 (2026-09-18) — STOPPED AT ENUMERATION, ON PURPOSE
+> A second attempt spent its whole session on Step 1 (derive the producer list from code)
+> and **declined to flip the gate**, because the list could not be certified complete. It
+> edited NOTHING; the tree was already clean. That was the correct call, and here is the
+> evidence it produced — none of which is in any prior document, including this plan:
+>
+> **THERE ARE TWO INDEPENDENT CODEGEN BACKENDS, and they box differently.** `emit`/`cg`
+> drives box insertion through `ir_infer_block` keyed on `fpt`/`ir_reg_type`; `ire_line`
+> does its OWN boxing inline during text emission via a completely different mechanism
+> (e.g. its `eq`/`neq` path keys off `ire_const_float`/`ire_proven_float`, ~25387). So
+> **every producer fix is really TWO independently-reasoned fixes that must agree.** This
+> roughly doubles the true surface versus a single-backend reading, and nothing in the
+> float catalogue warns about it.
+>
+> **New gaps found by reading, not by testing:**
+> - `nova_rt_abs` (~15856): returns `x < 0 ? -x : x` on a raw int. Under `(n<<1)|1`,
+>   negating the TAGGED value is silently wrong by a constant: `-tag(n) = -2n-1` but
+>   `tag(-n) = -2n+1` — off by 2. Not a crash; a quietly wrong answer. Must decode, negate,
+>   re-tag. Not in Stage 1's covered list.
+> - `nova_rt_min`/`max` (~15889): **accidentally SAFE** — they return the winning ARGUMENT
+>   verbatim rather than recomputing, and low-bit tagging is order-preserving, so the raw
+>   comparison still works. Could not have been known without doing the arithmetic.
+> - `nova_rt_term_encode` (~8025, the distributed-channel wire encoder): an ENTIRELY
+>   SEPARATE int-vs-string discriminator (`nova_is_readable_str`), not among the functions
+>   Stage 1 patched. Remote channel payloads would silently corrupt under the gate.
+> - `make_closure` capture (G4) and channel send (G5): **NO box/tag insertion pass exists
+>   at all** — grepped every `make_closure` site, zero insertion logic. A total gap, not a
+>   partial one.
+> - `floor`/`ceil`/`round`/`pow`/`clamp`/`fma` each have ad hoc any-vs-float-vs-int
+>   dispatch, individually unchecked.
+>
+> **Precedent that settles the argument:** the sibling FLOAT boxing effort — same insertion
+> pass — already shipped and then reverted a real corruption caused by ONE missing exclusion
+> condition (`not starts_with(value, "nova_rt_")`, documented inline ~23517-23529), and it
+> was found only by diffing the ENTIRE emitted module, not by the failing assertion's
+> location. This task is one careless edit from reproducing that.
+>
+> **⚠ And the template itself is unverified:** `VALUE_MODEL_OVERHAUL.md` is internally
+> inconsistent about whether the FLOAT G1-G6 work ever shipped (header says "not yet
+> executed"; the runtime asserts in prose that it did). So the catalogue this plan told
+> attempts to build from is not verified ground truth. **Resolve that before Stage 2 again.**
+>
+> **What the next attempt needs FIRST (not optional):**
+> 1. A NOVA-source-level compile-time gate mirroring the C `#define`, so producer edits can
+>    be added and COMMITTED incrementally with the gate off — provably behaviour-neutral,
+>    full-arc verifiable at each step. This is what makes "sub-stage the editing, flip once"
+>    actually achievable without ever holding an inconsistent tree.
+> 2. Audit `ire_line` as a SEPARATE task from `emit`/`cg`. Do not assume parity.
+> 3. Grep every `nova_runtime.c` function taking/returning `int64_t` that touches
+>    `nova_is_box`, `nova_mem_find_tag`, `nova_is_likely_float`, or `nova_is_readable_str`,
+>    and PROVE per-function whether tagging composes — as was done for `min`/`max` vs `abs`.
+>    **That per-function proof is the real bottleneck, not the compiler side.**
+
 > ### ⚠ STAGE 2 ATTEMPTED 2026-09-18 — REVERTED (incomplete, not disproven)
 > An attempt got ~571 insertions in before its agent died mid-debug. It had just discovered
 > it was testing against a **STALE COMPILER BINARY** predating its own `dyn_call` fix. The
