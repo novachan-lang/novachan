@@ -24119,6 +24119,23 @@ fn ir_returns_raw_double(func: IrFunction, frt: dict, fpt: dict, addr_taken: dic
 //                 as RETURN types settle, which dropped a param type mid-propagation.
 fn ir_collect_param_types(all_fns: list, frt: dict, tramp_map: dict, prev_fpt: dict, chg: dict) -> dict
     let fpt = {}
+    // C-23-M1 (prerequisite for monomorphization, Milestone 1: preserve the information,
+    // act on nothing): a PARALLEL, purely-additive record of every call site's concrete
+    // argument type, keyed by (callee-or-lambda, param-index, call-site) -- never merged,
+    // never collapsed. fpt below merges every call site into ONE value per (callee, param)
+    // and collapses it to "any" for ALL callers on the first disagreement (see the C-23
+    // diagnostic further down); that is exactly the information a future monomorphization
+    // pass needs (which concrete instantiations exist and where), and the merge destroys it
+    // before any consumer can see it. cs_hist keeps it WITHOUT changing fpt, frt, or any
+    // codegen decision -- it is read ONLY by the NOVA_EXPLAIN_BOXING=1 diagnostic below, so
+    // emitted IR cannot change. Declared here (outside the per-function loop below, like fpt
+    // itself) so it accumulates across every caller within this ONE call. It is rebuilt fresh
+    // on every call to ir_collect_param_types -- there is no parameter threading a previous
+    // round's cs_hist in, exactly like fpt itself is a fresh `{}` every call -- so it neither
+    // double-counts nor grows unboundedly across the driver's fixpoint rounds (bounded by the
+    // number of qualifying call sites in the program, independent of pass_count).
+    let cs_hist = {}
+    let _cs_seq = 0
     // 3.1: SEED FROM THE DECLARATION FIRST, and treat a declared `float` as AUTHORITATIVE.
     // Everything below derives param types from CALL SITES and collapses any disagreement to
     // "any". That let a single caller passing a boxed/`val` argument degrade the parameter for
@@ -24262,6 +24279,19 @@ fn ir_collect_param_types(all_fns: list, frt: dict, tramp_map: dict, prev_fpt: d
                                                     // which is worse than either alone.
                                                     let _p_is_any = contains(frt, "@anyp@" + callee + "#" + akey)
                                                     if atype != "any" and not _p_is_any
+                                                        // C-23-M1: record this call site's concrete argument type into
+                                                        // cs_hist BEFORE the merge/collapse decision below runs, so the
+                                                        // parallel record captures every instantiation the collapse
+                                                        // would otherwise erase. _cs_seq makes each site's key unique
+                                                        // even when several calls to the same callee/param share a
+                                                        // line. Pure bookkeeping: cs_hist is never read below by fpt,
+                                                        // frt, or any codegen decision -- only by the diagnostic.
+                                                        if not contains(cs_hist, callee)
+                                                            cs_hist[callee] = {}
+                                                        if not contains(cs_hist[callee], akey)
+                                                            cs_hist[callee][akey] = {}
+                                                        _cs_seq = _cs_seq + 1
+                                                        cs_hist[callee][akey][fname + "!" + str(iline) + "!" + str(_cs_seq)] = atype
                                                         if contains(fpt[callee], akey)
                                                             if fpt[callee][akey] != atype
                                                                 let _is_decl = false
@@ -24286,7 +24316,20 @@ fn ir_collect_param_types(all_fns: list, frt: dict, tramp_map: dict, prev_fpt: d
                                                                     // this is purely an observation of a decision already made by
                                                                     // the unchanged code below it, never an input to that decision.
                                                                     if fpt[callee][akey] != "any" and env("NOVA_EXPLAIN_BOXING") == "1"
-                                                                        write_raw("[boxing] " + callee + "() param " + akey + " at line " + str(iline) + ": call-site type '" + atype + "' conflicts with '" + fpt[callee][akey] + "' from an earlier call site -- parameter forced to `any` (boxed) for ALL callers of " + callee + "() (NOVA_EXPLAIN_BOXING=1 diagnostic; does not affect compilation)\n")
+                                                                        // C-23-M1: additionally report the DISTINCT concrete
+                                                                        // instantiations cs_hist has recorded so far this pass for
+                                                                        // this (callee, param) -- the actual input a future
+                                                                        // monomorphization pass needs, not just "this is boxed".
+                                                                        let _distinct = {}
+                                                                        for _sid in keys(cs_hist[callee][akey])
+                                                                            _distinct[cs_hist[callee][akey][_sid]] = 1
+                                                                        let _dlist = ""
+                                                                        for _dt in keys(_distinct)
+                                                                            if _dlist == ""
+                                                                                _dlist = _dt
+                                                                            else
+                                                                                _dlist = _dlist + ", " + _dt
+                                                                        write_raw("[boxing] " + callee + "() param " + akey + " at line " + str(iline) + ": call-site type '" + atype + "' conflicts with '" + fpt[callee][akey] + "' from an earlier call site -- parameter forced to `any` (boxed) for ALL callers of " + callee + "() (NOVA_EXPLAIN_BOXING=1 diagnostic; does not affect compilation) -- " + str(len(keys(_distinct))) + " distinct instantiation(s) seen so far this pass: " + _dlist + "\n")
                                                                     fpt[callee][akey] = "any"
                                                         else
                                                             fpt[callee][akey] = atype
@@ -24317,6 +24360,19 @@ fn ir_collect_param_types(all_fns: list, frt: dict, tramp_map: dict, prev_fpt: d
                                                         else if _lt == "floatlist"
                                                             _ek = "float"
                                                         if _ek != ""
+                                                            // C-23-M1: record this call site's element kind into cs_hist
+                                                            // BEFORE the merge/collapse decision below runs -- same
+                                                            // additive bookkeeping as the normal-call path above, applied
+                                                            // to the HOF map/filter lambda specialization path. _cs_lk
+                                                            // mirrors the _lk computed just below (str(_ncap)); using a
+                                                            // separate name avoids re-declaring _lk before its own `let`.
+                                                            let _cs_lk = str(_ncap)
+                                                            if not contains(cs_hist, _lname)
+                                                                cs_hist[_lname] = {}
+                                                            if not contains(cs_hist[_lname], _cs_lk)
+                                                                cs_hist[_lname][_cs_lk] = {}
+                                                            _cs_seq = _cs_seq + 1
+                                                            cs_hist[_lname][_cs_lk][fname + "!" + str(iline) + "!" + str(_cs_seq)] = _ek
                                                             if not contains(fpt, _lname)
                                                                 fpt[_lname] = {}
                                                             let _lk = str(_ncap)
@@ -24333,7 +24389,20 @@ fn ir_collect_param_types(all_fns: list, frt: dict, tramp_map: dict, prev_fpt: d
                                                                     // nova_rt_mul/nova_rt_add's runtime type dispatch everywhere.
                                                                     // Same one-shot-per-transition gating as the param-conflict site.
                                                                     if fpt[_lname][_lk] != "any" and env("NOVA_EXPLAIN_BOXING") == "1"
-                                                                        write_raw("[boxing] map/filter lambda at line " + str(iline) + ": element kind '" + _ek + "' conflicts with '" + fpt[_lname][_lk] + "' from another call site -- lambda body forced to `any` (boxed elements) for ALL call sites (NOVA_EXPLAIN_BOXING=1 diagnostic; does not affect compilation)\n")
+                                                                        // C-23-M1: additionally report the DISTINCT element kinds
+                                                                        // cs_hist has recorded so far this pass for this lambda
+                                                                        // capture slot -- the actual input a future monomorphization
+                                                                        // pass needs (one specialized body per element kind).
+                                                                        let _distinct = {}
+                                                                        for _sid in keys(cs_hist[_lname][_lk])
+                                                                            _distinct[cs_hist[_lname][_lk][_sid]] = 1
+                                                                        let _dlist = ""
+                                                                        for _dt in keys(_distinct)
+                                                                            if _dlist == ""
+                                                                                _dlist = _dt
+                                                                            else
+                                                                                _dlist = _dlist + ", " + _dt
+                                                                        write_raw("[boxing] map/filter lambda at line " + str(iline) + ": element kind '" + _ek + "' conflicts with '" + fpt[_lname][_lk] + "' from another call site -- lambda body forced to `any` (boxed elements) for ALL call sites (NOVA_EXPLAIN_BOXING=1 diagnostic; does not affect compilation) -- " + str(len(keys(_distinct))) + " distinct element kind(s) seen so far this pass: " + _dlist + "\n")
                                                                     fpt[_lname][_lk] = "any"
                                                             else
                                                                 fpt[_lname][_lk] = _ek
