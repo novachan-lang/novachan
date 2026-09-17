@@ -149,6 +149,23 @@ tagged 63-bit int, skip `find_tag`. Added `NOVA_BOX_INT` + `nova_rt_box_int` (un
 > The gate makes this safe to have in-tree: `NOVA_TAGS_ACTIVE` is a compile-time constant, so C
 > short-circuits `&&` and the block is provably dead — reconverge stays byte-identical.
 
+> ### ⚠ STAGE 2 ATTEMPTED 2026-09-18 — REVERTED (incomplete, not disproven)
+> An attempt got ~571 insertions in before its agent died mid-debug. It had just discovered
+> it was testing against a **STALE COMPILER BINARY** predating its own `dyn_call` fix. The
+> gate was correctly left at `NOVA_TAGS_ACTIVE 0` so nothing was ever active, but the tree
+> held unverified half-tagged work plus env-gated debug prints, so it was **reverted to the
+> last green commit** — a half-tagged tree is exactly what the correction block above says
+> must never exist.
+>
+> **Two lessons for the next attempt, beyond what is already written here:**
+> 1. **Rebuild the COMPILER between edits, not just the runtime.** Stage 2 changes what the
+>    compiler EMITS, so a stale `gen3_test.exe` silently exercises the old behaviour and
+>    every conclusion drawn from it is void. This is what burned the attempt.
+> 2. **`dyn_call` is a widen point that the G1-G6 float catalogue does NOT name** — the
+>    attempt found it independently. So G1-G6 is a STARTING POINT, not the producer list.
+>    The enumeration must be derived from the code, and its completeness is the single
+>    thing standing between this migration and silent corruption.
+
 **Stage 2 — Emit tags at widen points only, sub-staged G1-G6** (reuse
 `VALUE_MODEL_OVERHAUL.md` §2b's existing catalogue — same erasure boundary). Tag on write
 (`(n<<1)|1`, box if it exceeds 63 bits), untag on every read. Gate each sub-stage separately.
