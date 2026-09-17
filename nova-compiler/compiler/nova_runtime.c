@@ -611,6 +611,50 @@ static NovaOaRun* g_oa_runs = NULL;   /* freed multi-arena runs, reusable */
 static void*  g_oa_free_list[NOVA_OA_CLASSES];
 static size_t g_oa_class_size[NOVA_OA_CLASSES];
 
+/* R-22: PER-CARRIER ALLOCATION MAGAZINES (small classes only, indices 0..63).
+   Each OS thread that touches the allocator gets its own small batch of pre-claimed blocks per
+   size class, so the common alloc/free churn on that thread needs the g_oa_lock only once every
+   NOVA_OA_MAG_BATCH operations instead of every single one.
+
+   THREAD-SCOPED, NOT FIBER-SCOPED -- this is the entire design constraint. nova_oa_mag MUST be
+   __declspec(thread)/__thread, exactly like nova_carrier_id and nova_current_fiber a few thousand
+   lines below, because a carrier OS thread runs MANY green-task fibers cooperatively via
+   SwitchToFiber, and the magazine belongs to the real hardware thread, not to whichever fiber
+   happens to be executing at a given moment. This file already carries the proof that the two are
+   NOT interchangeable: nova_rt_stack_check's floor (~line 9705) documents a prior bug from
+   exactly this confusion in the other direction (a __thread value wrongly assumed to describe the
+   CURRENT FIBER, when __thread storage actually belongs to the carrier thread and survives a
+   fiber switch unchanged).
+
+   Windows FlsAlloc/FlsGetValue/FlsSetValue are the OPPOSITE of __declspec(thread): genuinely
+   PER-FIBER (that is the entire point of "Fiber Local Storage"). They are used here ONLY to get an
+   exit-time reclaim callback (pthread_key_create's destructor is the POSIX analogue) -- NEVER as
+   the fast-path accessor. See nova_oa_mag_init and nova_ensure_carrier's call into it below for
+   why the call site matters: FlsSetValue must run while nova_current_fiber is the carrier's own
+   persistent fiber, not a transient green-task fiber, or the reclaim fires at the wrong time (a
+   single task finishing, not the carrier exiting) while the carrier keeps handing out blocks from
+   a magazine that was just spliced back onto the shared free list -- a block visible to two
+   allocations at once. */
+#define NOVA_OA_MAG_CAP   32                        /* per-class local stack capacity */
+#define NOVA_OA_MAG_BATCH (NOVA_OA_MAG_CAP / 2)      /* refill/flush batch size, N/2 */
+
+typedef struct NovaOaMagazine {
+    void* slot[NOVA_OA_SMALL_CLASSES][NOVA_OA_MAG_CAP];
+    int   count[NOVA_OA_SMALL_CLASSES];
+} NovaOaMagazine;
+
+#ifdef _WIN32
+static __declspec(thread) NovaOaMagazine* nova_oa_mag = NULL;
+static DWORD g_oa_mag_fls = 0;   /* set to a real index (or FLS_OUT_OF_INDEXES on failure) in nova_oa_do_init */
+#else
+static __thread NovaOaMagazine* nova_oa_mag = NULL;
+#if !defined(NOVA_FREESTANDING)
+/* wasm/freestanding has no real pthread_key_t (there is exactly one execution context and no
+   thread-exit event to hook), so the destructor-registration key exists only where it can matter. */
+static pthread_key_t g_oa_mag_key;
+#endif
+#endif
+
 static void nova_track_heap_bounds(uintptr_t base_addr, uintptr_t end_addr);
 
 static int nova_oa_ceil_log2(size_t v) {
@@ -619,11 +663,21 @@ static int nova_oa_ceil_log2(size_t v) {
     return n;
 }
 
+#ifdef _WIN32
+static void WINAPI nova_oa_mag_reclaim(void* p);
+#else
+static void nova_oa_mag_reclaim(void* p);
+#endif
+
 static void nova_oa_do_init(void) {
 #ifdef _WIN32
     InitializeCriticalSection(&g_oa_lock);
+    g_oa_mag_fls = FlsAlloc(nova_oa_mag_reclaim);   /* FLS_OUT_OF_INDEXES on failure -- checked before use */
 #else
     pthread_mutex_init(&g_oa_lock, NULL);
+#if !defined(NOVA_FREESTANDING)
+    pthread_key_create(&g_oa_mag_key, nova_oa_mag_reclaim);
+#endif
 #endif
     for (int i = 0; i < NOVA_OA_SMALL_CLASSES; i++) {
         g_oa_free_list[i] = NULL;
@@ -910,9 +964,146 @@ static void* nova_oa_alloc_aligned(size_t size, size_t align, size_t* huge_bytes
     return blk;
 }
 
+/* R-22: reclaim ALL of a magazine's parked blocks back to the shared free lists. Called by the
+   FLS/pthread_key destructor at real OS-thread exit. ONE lock acquisition for the whole struct
+   (not per class): splice each class's local array onto the head of the matching shared free
+   list -- O(1) per class, plus O(blocks) to write each block's link word, which is unavoidable
+   and no more expensive than freeing them individually would have been. */
+static void nova_oa_mag_drain(NovaOaMagazine* m) {
+    if (!m) return;
+    NOVA_OA_LOCK();
+    for (int cls = 0; cls < NOVA_OA_SMALL_CLASSES; cls++) {
+        int n = m->count[cls];
+        for (int i = 0; i < n; i++) {
+            void* blk = m->slot[cls][i];
+            *(void**)blk = g_oa_free_list[cls];
+            g_oa_free_list[cls] = blk;
+        }
+        m->count[cls] = 0;
+    }
+    NOVA_OA_UNLOCK();
+}
+
+#ifdef _WIN32
+static void WINAPI nova_oa_mag_reclaim(void* p) {
+#else
+static void nova_oa_mag_reclaim(void* p) {
+#endif
+    NovaOaMagazine* m = (NovaOaMagazine*)p;
+    if (!m) return;
+    nova_oa_mag_drain(m);
+    free(m);
+    nova_oa_mag = NULL;   /* safe: this callback runs ON the owning (exiting) thread itself */
+}
+
+/* Create this OS thread's magazine and register it for exit-time reclaim. The __declspec(thread)/
+   __thread pointer (nova_oa_mag) is what every fast-path read/write actually uses; FlsSetValue/
+   pthread_setspecific here exist ONLY to get the reclaim callback wired up -- see the big comment
+   on nova_oa_mag's declaration for why calling this while a green-task fiber (rather than the
+   carrier's own fiber, or no fiber at all) is current would be wrong on Windows.
+   Two call sites: nova_ensure_carrier() below (proactive, on the carrier's own fiber, before any
+   task fiber exists on this thread) for every carrier; lazily from nova_oa_alloc/nova_oa_free for
+   every OS thread that never goes through nova_ensure_carrier at all -- an offload/pmap/pfilter/
+   pfor/pool/watchdog/poller worker, or a @cdecl callback on a foreign thread. None of those are
+   ever fiber-converted, so on Windows FLS degrades to ordinary per-thread storage for them (MSDN:
+   the callback fires at ordinary thread exit for a thread never converted to a fiber) -- no trap. */
+static NovaOaMagazine* nova_oa_mag_init(void) {
+    if (nova_oa_mag) return nova_oa_mag;   /* already registered on this OS thread */
+    nova_oa_ensure_init();
+    NovaOaMagazine* m = (NovaOaMagazine*)malloc(sizeof(NovaOaMagazine));
+    if (!m) return NULL;
+    memset(m->count, 0, sizeof(m->count));
+    nova_oa_mag = m;
+#ifdef _WIN32
+    if (g_oa_mag_fls != FLS_OUT_OF_INDEXES) FlsSetValue(g_oa_mag_fls, m);
+#elif !defined(NOVA_FREESTANDING)
+    pthread_setspecific(g_oa_mag_key, m);
+#endif
+    /* Freestanding/wasm: no destructor to register (single execution context, no thread-exit
+       event) -- the magazine simply lives for the module's lifetime, same as every other
+       process-lifetime OA global under NOVA_FREESTANDING. */
+    return m;
+}
+
+/* Batch refill: pull NOVA_OA_MAG_BATCH fresh blocks for `cls` under ONE lock acquisition. Mirrors
+   nova_oa_alloc_aligned's small-class body exactly (freelist pop, else bump-carve from the current
+   arena, else commit a new one) so it stays provably equivalent to the already-proven single-block
+   path -- just looped under one lock instead of re-locking per block. Stops early on OOM (never
+   partial-fails): the caller simply sees fewer blocks than asked for and falls through normally.
+   Each block is POISONED (poison convention identical to the shared free list: the first word is
+   left readable/writable, since flush/drain below write the free-list link there) before being
+   parked, and UNPOISONED again at the moment nova_oa_alloc actually hands it out -- so "poisoned"
+   still means exactly "not currently owned by a live allocation", magazine or not. */
+static void nova_oa_mag_refill(NovaOaMagazine* m, int cls) {
+    size_t csz = g_oa_class_size[cls];
+    NOVA_OA_LOCK();
+    while (m->count[cls] < NOVA_OA_MAG_BATCH) {
+        char* blk;
+        if (g_oa_free_list[cls]) {
+            blk = (char*)g_oa_free_list[cls];
+            g_oa_free_list[cls] = *(void**)blk;
+        } else {
+            size_t need = NOVA_OA_PREFIX + csz;
+            if (g_oa_bump_left < need) {
+                void* base = nova_oa_commit(NOVA_OA_ARENA_SIZE);
+                if (!base) break;   /* OOM: hand back whatever was already collected */
+                g_oa_bump = (char*)base;
+                g_oa_bump_left = NOVA_OA_ARENA_SIZE;
+            }
+            blk = g_oa_bump + NOVA_OA_PREFIX;
+            g_oa_bump += need;
+            g_oa_bump_left -= need;
+        }
+        NOVA_OA_UNPOISON(blk, csz);
+        ((uint32_t*)blk)[-4] = NOVA_OA_MAGIC;
+        ((int32_t*)blk)[-3]  = cls;
+        ((uint64_t*)blk)[-1] = 0;
+        memset(blk, 0, csz);
+        if (csz > sizeof(void*)) NOVA_OA_POISON(blk + sizeof(void*), csz - sizeof(void*));
+        m->slot[cls][m->count[cls]++] = blk;
+    }
+    NOVA_OA_UNLOCK();
+}
+
+/* Batch flush: push up to NOVA_OA_MAG_BATCH blocks for `cls` back to the shared free list under
+   ONE lock acquisition, when the local stack is full. Leaves the other half local so alloc/free
+   churn right at the cap does not thrash the lock on every call. */
+static void nova_oa_mag_flush(NovaOaMagazine* m, int cls) {
+    NOVA_OA_LOCK();
+    int n = NOVA_OA_MAG_BATCH;
+    if (n > m->count[cls]) n = m->count[cls];
+    for (int i = 0; i < n; i++) {
+        void* blk = m->slot[cls][--m->count[cls]];
+        *(void**)blk = g_oa_free_list[cls];
+        g_oa_free_list[cls] = blk;
+    }
+    NOVA_OA_UNLOCK();
+}
+
 /* Returns ZEROED memory, matching the calloc semantics the old paths relied on. */
 static void* nova_oa_alloc(size_t size) {
     nova_oa_ensure_init();
+    /* R-22 fast path: the 64 small classes only, via this OS thread's magazine. Falls through to
+       the locked slow path on ANY doubt -- magazine missing/OOM, or size outside the small-class
+       range -- never guesses. */
+    size_t probe = (size == 0) ? 1 : size;
+    if (probe <= NOVA_OA_SMALL_MAX) {
+        size_t csz = 0;
+        int cls = nova_oa_class_of(probe, &csz);
+        if (cls >= 0 && cls < NOVA_OA_SMALL_CLASSES) {
+            NovaOaMagazine* m = nova_oa_mag ? nova_oa_mag : nova_oa_mag_init();
+            if (m) {
+                if (m->count[cls] == 0) nova_oa_mag_refill(m, cls);
+                if (m->count[cls] > 0) {
+                    void* blk = m->slot[cls][--m->count[cls]];
+                    /* Finalized (magic/class/zeroed) at refill time and untouched since (it sat
+                       poisoned) -- still ZEROED here, matching calloc semantics. */
+                    NOVA_OA_UNPOISON(blk, csz);
+                    return blk;
+                }
+            }
+        }
+    }
     NOVA_OA_LOCK();
     void* p = nova_oa_alloc_aligned(size, 16, NULL);
     NOVA_OA_UNLOCK();
@@ -936,8 +1127,23 @@ static int nova_oa_is_oa_ptr(const void* p) {
 static void nova_oa_free(void* ptr) {
     if (!ptr) return;
     nova_oa_ensure_init();
+    int cls = ((int32_t*)ptr)[-3];   /* header read needs no lock: written once at alloc/refill time */
+    /* R-22 fast path: small classes only, via this OS thread's magazine. Falls through to the
+       locked slow path (unchanged below) for huge/big classes, a corrupt class value, or if the
+       magazine itself could not be created (OOM). */
+    if (cls >= 0 && cls < NOVA_OA_SMALL_CLASSES) {
+        NovaOaMagazine* m = nova_oa_mag ? nova_oa_mag : nova_oa_mag_init();
+        if (m) {
+            if (m->count[cls] >= NOVA_OA_MAG_CAP) nova_oa_mag_flush(m, cls);
+            if (m->count[cls] < NOVA_OA_MAG_CAP) {
+                size_t csz = g_oa_class_size[cls];
+                if (csz > sizeof(void*)) NOVA_OA_POISON((char*)ptr + sizeof(void*), csz - sizeof(void*));
+                m->slot[cls][m->count[cls]++] = ptr;
+                return;
+            }
+        }
+    }
     NOVA_OA_LOCK();
-    int cls = ((int32_t*)ptr)[-3];
     if (cls == NOVA_OA_HUGE_CLASS) {
         /* Arena base is the arena-aligned address at or below ptr (lead < arena size),
            and the span was RECORDED at allocation. Walking adjacent arenas to infer it
@@ -9774,6 +9980,19 @@ static void nova_ensure_carrier(void) {
     nova_carrier_fiber.status = 1;
     nova_carrier_ready = 1;
     nova_current_fiber = &nova_carrier_fiber;
+    /* R-22: register this carrier's allocation magazine WHILE still on the carrier's own
+       persistent fiber identity (nova_current_fiber == &nova_carrier_fiber right here), never
+       lazily from inside a green-task fiber. On Windows this is load-bearing: FlsSetValue binds
+       to the CURRENT FIBER, and a carrier thread runs many short-lived task fibers on top of
+       itself. If registration happened lazily on first allocation instead, that first task's own
+       fiber would own the FLS slot -- and that task finishing and being DeleteFiber'd
+       (nova_sched_reclaim_fiber runs at every carrier count once g_reclaim_task is on, which is
+       the default at N>1) would fire the FLS reclaim callback for THIS CARRIER's still-live
+       magazine at that one task's exit, splicing its blocks back onto the shared free list while
+       the carrier's __declspec(thread) pointer still points at them and keeps handing them out to
+       later tasks -- a block visible to two allocations at once. Calling nova_oa_mag_init() here
+       instead closes that off entirely. */
+    nova_oa_mag_init();
 }
 
 /* ── Windows Fibers ──────────────────────────────────────────────────── */
