@@ -2062,16 +2062,6 @@ static inline int nova_unbox_cannot_be_box(int64_t handle) {
     return ((uintptr_t)handle - base) >= span;
 }
 
-NOVA_NOINLINE static int64_t nova_rt_unbox_slow(int64_t handle) {
-    if (nova_is_box(handle)) return ((NovaBox*)(uintptr_t)handle)->payload;
-    return handle;
-}
-
-int64_t nova_rt_unbox(int64_t handle) {
-    if (nova_unbox_cannot_be_box(handle)) return handle;
-    return nova_rt_unbox_slow(handle);
-}
-
 /* ── C-01 Stage 1: tag-tolerant runtime scaffold (emits NOTHING) ──────────────────────────
    NOVA_DESIGN/C01_TAGGED_VALUES_MIGRATION_PLAN.md Stages 1-2. Convention (Stage 2, once live):
    a 63-bit-range int `n` stored in an `any` slot is represented as the ODD i64 (n<<1)|1 --
@@ -2092,7 +2082,16 @@ int64_t nova_rt_unbox(int64_t handle) {
    matching the plan's "gated halves" framing: Stage 1 builds the (inert) mechanism, Stage 2 flips
    this the SAME DAY the compiler starts emitting (n<<1)|1 at every any-widen point and STOPS
    handing raw ints to these functions. Flipping it without that compiler-side change is the
-   flag-day this staging exists to avoid -- do not flip it here. */
+   flag-day this staging exists to avoid -- do not flip it here.
+
+   C-01-S2-RT: this block used to sit AFTER nova_rt_unbox below (between it and
+   nova_rt_unbox_elem), which is why Stage 1 never gated nova_rt_unbox itself --
+   NOVA_TAGS_ACTIVE/nova_tag_decode did not exist yet at that point in the file.
+   Moved here (before every caller, including nova_rt_unbox/nova_rt_unbox_slow)
+   so the macro and helpers are declared before first use -- C has no forward
+   references for object-like macros or non-prototyped inline functions used in
+   an expression. Purely a reordering; no behaviour changes (NOVA_TAGS_ACTIVE is
+   still 0). */
 #define NOVA_TAGS_ACTIVE 0
 
 /* Decode a tagged 63-bit int. `>>` on a negative int64_t is technically implementation-defined
@@ -2104,10 +2103,44 @@ int64_t nova_rt_unbox(int64_t handle) {
    +-2^62 boundary and negative values in value_model_ptr_golden.nova. */
 static inline int64_t nova_tag_decode(int64_t tagged) { return tagged >> 1; }
 /* Encode: the inverse of decode, valid only for n in [-2^62, 2^62-1] -- outside that range the
-   shift loses the top bit and Stage 2 must box (NOVA_BOX_INT) instead of tagging. UNUSED this
-   pass (nothing calls it yet -- Stage 2 decides tag-vs-box at each widen point); provided
-   alongside decode so the pair is complete and Stage 2 is additive, not another design pass. */
+   shift loses the top bit and Stage 2 must box (NOVA_BOX_INT) instead of tagging. */
 static inline int64_t nova_tag_encode(int64_t n) { return (n << 1) | 1; }
+/* C-01-S2-RT: shared "encode-or-box" tail for the pure-integer arithmetic ops
+   (nova_rt_add/sub/mul/div/mod/neg below). Stage 1 gave each of them decode-IN
+   for tagged operands but never re-tagged the RETURN value, so a pure-int
+   result flowed back into an all-tagged `any` world raw/untagged -- exactly
+   the "even value slips past the tag check" failure C-01 exists to close
+   (NOVA_DESIGN/C01_RUNTIME_TAG_SAFETY_AUDIT.md root cause #3/table item 3).
+   One definition instead of six near-identical copies: tag when n fits the
+   63-bit range nova_tag_encode/decode round-trip ([-2^62, 2^62-1]), else box
+   (mirrors NOVA_BOX_INT's own doc comment above nova_rt_box_int). Every call
+   site is `if (NOVA_TAGS_ACTIVE) return nova_tag_or_box(...);`, so with the
+   gate at 0 this function is provably unreached -- the `if` picks its branch
+   by the literal 0, the same guarantee `&&`'s short-circuit gives every other
+   gated branch in this file. */
+static inline int64_t nova_tag_or_box(int64_t n) {
+    if (n >= -(INT64_C(1) << 62) && n < (INT64_C(1) << 62)) return nova_tag_encode(n);
+    return nova_rt_box_int(n);
+}
+
+NOVA_NOINLINE static int64_t nova_rt_unbox_slow(int64_t handle) {
+    if (nova_is_box(handle)) return ((NovaBox*)(uintptr_t)handle)->payload;
+    return handle;
+}
+
+int64_t nova_rt_unbox(int64_t handle) {
+    /* C-01-S2-RT: root cause #2 (audit finding #8). nova_unbox_cannot_be_box's
+       arena-range pre-check, and nova_is_box's alignment reject inside the
+       slow path, both correctly say "not a box" for a tagged (odd) handle --
+       but neither DECODES it, so a tagged int fell through unchanged
+       (still tagged) instead of returning the real number. Gated dead code
+       while NOVA_TAGS_ACTIVE==0. Fixes the 16 call sites the audit lists
+       (nova_rt_list_get_f, nova_rt_to_f64, nova_rt_hash [safe there anyway,
+       see the audit], nova_rt_format_one's x/o/b specs, ...). */
+    if (NOVA_TAGS_ACTIVE && (handle & 1)) return nova_tag_decode(handle);
+    if (nova_unbox_cannot_be_box(handle)) return handle;
+    return nova_rt_unbox_slow(handle);
+}
 
 /* Shared int finalizer: nova_rt_hash's plain-int tail (below, ~line 19444+) and
    nova_dict_keyhash's C-01-S1 tagged-int fast path both need the IDENTICAL mix so a value
@@ -2178,6 +2211,12 @@ NOVA_NOINLINE static int64_t nova_rt_unbox_elem_slow(int64_t handle) {
 }
 
 int64_t nova_rt_unbox_elem(int64_t handle) {
+    /* C-01-S2-RT: same fix as nova_rt_unbox above (root cause #2, audit
+       finding #9) -- decode a tagged handle before the box pre-check
+       instead of relaying it unchanged. Gated dead code while
+       NOVA_TAGS_ACTIVE==0. Fixes nova_rt_list_get's family, a list-search
+       comparison, and dict value reads (audit-listed call sites). */
+    if (NOVA_TAGS_ACTIVE && (handle & 1)) return nova_tag_decode(handle);
     if (nova_unbox_cannot_be_box(handle)) return handle;   /* see nova_rt_unbox above */
     return nova_rt_unbox_elem_slow(handle);
 }
@@ -2202,6 +2241,18 @@ static int nova_elem_is_float(int64_t elem) {
 }
 
 static double nova_elem_to_double(int64_t elem) {
+    /* C-01-S2-RT: root cause #1 (audit finding #10). A tagged int is ODD, so
+       nova_is_box(elem) already correctly says "not a box" for it (alignment
+       reject) -- but the untagged fallthrough below then bitcasts the RAW
+       tagged bit pattern (2n+1) to a double instead of decoding it first.
+       Gated dead code while NOVA_TAGS_ACTIVE==0 (see its comment ~line 2082):
+       an ordinary odd int (5, -3, ...) is common and must NOT be decoded
+       today. This single guard fixes nova_rt_max/min's mixed-box branch,
+       sum_f/list_min_f/list_max_f, list_sum_float, list_average, and
+       sum_any/list_min_any/list_max_any's mixed-list delegation -- all of
+       which route through this function (root-cause table,
+       NOVA_DESIGN/C01_RUNTIME_TAG_SAFETY_AUDIT.md). */
+    if (NOVA_TAGS_ACTIVE && (elem & 1)) return (double)nova_tag_decode(elem);
     if (nova_is_box(elem)) {
         NovaBox* bx = (NovaBox*)(uintptr_t)elem;
         if (bx->kind == NOVA_BOX_FLOAT) {
@@ -8019,6 +8070,15 @@ static void term_encode_value(NovaTermBuf* b, int64_t val, int depth) {
         unsigned char c = *(unsigned char*)ptr;
         if (c == 0 || (c >= 0x20 && c < 0x7F)) { ntb_str(b, (const char*)ptr); return; }
     }
+    /* C-01-S2-RT: root cause #4 (audit finding #19). Every branch above this point is
+       already tag-safe (nova_mem_find_tag/nova_is_readable_str both reject a tagged, odd
+       `val` via the alignment reject, so a tagged int always falls through to here) -- the
+       actual gap is that this final line serialized the RAW tagged bit pattern (2n+1) onto
+       the wire instead of the real integer n. Decode HERE, not earlier: decoding before the
+       is_readable_str check above would let a decoded (possibly even) value alias a real
+       string address and mis-encode as a string instead of an int. Gated dead code while
+       NOVA_TAGS_ACTIVE==0. */
+    if (NOVA_TAGS_ACTIVE && (val & 1)) val = nova_tag_decode(val);
     ntb_byte(b, NOVA_TT_INT); ntb_svarint(b, val);   /* bare integer */
 }
 
@@ -8062,7 +8122,14 @@ static int64_t ntr_f64(NovaTermRd* r) {
 static int64_t term_decode_value(NovaTermRd* r, int depth) {
     if (depth > 64 || r->pos >= r->len) return 0;
     unsigned char t = ntr_byte(r);
-    if (t == NOVA_TT_INT)   return ntr_svarint(r);
+    if (t == NOVA_TT_INT) {
+        /* C-01-S2-RT: root cause #4, mirror image of term_encode_value's fix (audit
+           finding #20). The wire integer decodes raw/untagged; it must be re-tagged (or
+           boxed if it doesn't fit the 63-bit range) before flowing back into an `any`
+           list/dict/return slot. Gated dead code while NOVA_TAGS_ACTIVE==0. */
+        int64_t v = ntr_svarint(r);
+        return NOVA_TAGS_ACTIVE ? nova_tag_or_box(v) : v;
+    }
     if (t == NOVA_TT_FLOAT) return nova_rt_box_float(ntr_f64(r));
     if (t == NOVA_TT_NULL)  return nova_rt_null();
     if (t == NOVA_TT_BOOL)  return nova_rt_box_bool((int64_t)ntr_byte(r));
@@ -8447,7 +8514,15 @@ int64_t nova_rt_add(int64_t a, int64_t b) {
         return nova_rt_str_concat_safe(a, b);
     if (nova_is_likely_float(a) || nova_is_likely_float(b))
         return nova_rt_box_float(nova_from_double(nova_to_double(a) + nova_to_double(b)));
-    return (int64_t)((uint64_t)a + (uint64_t)b);   /* wraps; see the note above nova_rt_add */
+    {
+        int64_t sum = (int64_t)((uint64_t)a + (uint64_t)b);   /* wraps; see the note above nova_rt_add */
+        /* C-01-S2-RT: root cause #3 (audit finding #2). Stage 1 decoded tagged operands
+           (above) but never re-tagged this pure-int RESULT -- an untagged sum flowing
+           into an all-tagged `any` world is exactly the corruption C-01 exists to
+           prevent. Gated dead code while NOVA_TAGS_ACTIVE==0. */
+        if (NOVA_TAGS_ACTIVE) return nova_tag_or_box(sum);
+        return sum;
+    }
 }
 
 int64_t nova_rt_sub(int64_t a, int64_t b) {
@@ -8460,7 +8535,13 @@ int64_t nova_rt_sub(int64_t a, int64_t b) {
     if (NOVA_TAGS_ACTIVE && (b & 1)) b = nova_tag_decode(b);
     if (nova_is_likely_float(a) || nova_is_likely_float(b))
         return nova_rt_box_float(nova_from_double(nova_to_double(a) - nova_to_double(b)));
-    return (int64_t)((uint64_t)a - (uint64_t)b);   /* wraps; see the note above nova_rt_add */
+    {
+        int64_t diff = (int64_t)((uint64_t)a - (uint64_t)b);   /* wraps; see the note above nova_rt_add */
+        /* C-01-S2-RT: same shape as nova_rt_add's tail above -- re-tag/box the pure-int
+           result (gated dead code while NOVA_TAGS_ACTIVE==0). */
+        if (NOVA_TAGS_ACTIVE) return nova_tag_or_box(diff);
+        return diff;
+    }
 }
 
 int64_t nova_rt_mul(int64_t a, int64_t b) {
@@ -8494,7 +8575,13 @@ int64_t nova_rt_mul(int64_t a, int64_t b) {
         return nova_rt_list_repeat(b, a);
     if (nova_is_likely_float(a) || nova_is_likely_float(b))
         return nova_rt_box_float(nova_from_double(nova_to_double(a) * nova_to_double(b)));
-    return (int64_t)((uint64_t)a * (uint64_t)b);   /* wraps; see the note above nova_rt_add */
+    {
+        int64_t prod = (int64_t)((uint64_t)a * (uint64_t)b);   /* wraps; see the note above nova_rt_add */
+        /* C-01-S2-RT: same shape as nova_rt_add's tail above -- re-tag/box the pure-int
+           result (gated dead code while NOVA_TAGS_ACTIVE==0). */
+        if (NOVA_TAGS_ACTIVE) return nova_tag_or_box(prod);
+        return prod;
+    }
 }
 
 int64_t nova_rt_div(int64_t a, int64_t b) {
@@ -8508,7 +8595,13 @@ int64_t nova_rt_div(int64_t a, int64_t b) {
         return nova_rt_box_float(nova_from_double(nova_to_double(a) / nova_to_double(b)));
     if (b == 0) return 0;                                 /* CORE_GAP 0.2: x/0 is defined 0, never UB */
     if (b == -1) return (int64_t)(0ULL - (uint64_t)a);    /* CORE_GAP 0.2: INT64_MIN/-1 wraps (no sdiv overflow UB) */
-    return a / b;
+    {
+        int64_t q = a / b;
+        /* C-01-S2-RT: same shape as nova_rt_add's tail above -- re-tag/box the pure-int
+           result (gated dead code while NOVA_TAGS_ACTIVE==0). */
+        if (NOVA_TAGS_ACTIVE) return nova_tag_or_box(q);
+        return q;
+    }
 }
 
 /* CORE_GAP 0.2/0.3: integer/float modulo. Box-aware (a boxed float operand -> fmod, matching nova_rt_div's
@@ -8525,7 +8618,13 @@ int64_t nova_rt_mod(int64_t a, int64_t b) {
         return nova_rt_box_float(nova_from_double(fmod(nova_to_double(a), nova_to_double(b))));
     if (b == 0) return 0;
     if (b == -1) return 0;                                /* a % -1 == 0 for all a (avoids INT64_MIN%-1 UB) */
-    return a % b;
+    {
+        int64_t r = a % b;
+        /* C-01-S2-RT: same shape as nova_rt_add's tail above -- re-tag/box the pure-int
+           result (gated dead code while NOVA_TAGS_ACTIVE==0). */
+        if (NOVA_TAGS_ACTIVE) return nova_tag_or_box(r);
+        return r;
+    }
 }
 
 /* CORE_GAP 0.3: unary negation. Box-aware -- a boxed float negates as a float (was `sub i64 0, x` on the box
@@ -8537,7 +8636,13 @@ int64_t nova_rt_neg(int64_t a) {
     if (NOVA_TAGS_ACTIVE && (a & 1)) a = nova_tag_decode(a);
     if (nova_is_likely_float(a))
         return nova_rt_box_float(nova_from_double(-nova_to_double(a)));
-    return (int64_t)(0ULL - (uint64_t)a);
+    {
+        int64_t r = (int64_t)(0ULL - (uint64_t)a);
+        /* C-01-S2-RT: root cause #3 (audit finding #7) -- same shape as nova_rt_add's tail
+           above. Re-tag/box the pure-int result (gated dead code while NOVA_TAGS_ACTIVE==0). */
+        if (NOVA_TAGS_ACTIVE) return nova_tag_or_box(r);
+        return r;
+    }
 }
 
 /* CORE_GAP 0.7: box-aware truthiness for a DYNAMIC (any-typed) condition operand.
@@ -15854,6 +15959,19 @@ int64_t nova_rt_is_valid_utf8(int64_t s_val) {
 int64_t nova_rt_floor(int64_t x) { return (int64_t)floor(nova_float_arg(x)); }
 int64_t nova_rt_ceil(int64_t x)  { return (int64_t)ceil(nova_float_arg(x)); }
 int64_t nova_rt_abs(int64_t x) {
+    /* C-01-S2-RT: a tagged int must be decoded, negated, and RE-TAGGED -- not negated on its
+       raw bit pattern. tag(n) = 2n+1, so -tag(n) = -2n-1, but tag(-n) = -2n+1: off by exactly
+       2 for every negative input that would otherwise reach the bare `x<0?-x:x` below (audit
+       finding, ~line 15856 pre-edit). Checked first, ahead of the box/float-bits checks below
+       (a tagged int is ODD so neither of those ever fires for it anyway -- this is purely about
+       reaching the CORRECT arithmetic, not about which branch "wins"). Gated dead code while
+       NOVA_TAGS_ACTIVE==0. nova_tag_or_box re-boxes the one edge case a tag can't hold: n =
+       -2^62 negates to 2^62, one past the encodable range's top, so it boxes instead of tags --
+       exactly the fallback nova_tag_or_box exists for. */
+    if (NOVA_TAGS_ACTIVE && (x & 1)) {
+        int64_t n = nova_tag_decode(x);
+        return nova_tag_or_box(n < 0 ? -n : n);
+    }
     /* A float arg (boxed, or a raw-double bit-pattern flowing as `any`) must return a BOXED float,
        not raw double bits — the compiler types abs-of-any as "any", so an unboxed result would be
        misread as an integer by any_to_str / any-arithmetic. Only a genuine integer stays raw. */
@@ -15911,6 +16029,18 @@ int64_t nova_rt_int_to_float(int64_t x) { return f2i((double)x); }
 
 int64_t nova_rt_to_int(int64_t val) {
     if (val == 0) return 0;
+    /* C-01-S2-RT: root cause #5 (audit finding #21). A tagged int is ODD, so it never
+       reaches the box check below (alignment reject) -- but the untagged fallthrough has
+       TWO problems: (a) the legacy magnitude heuristic a few lines down (`val <
+       -(1<<52) || val > (1<<52)` then an IEEE-exponent test) is the exact unsound
+       large-magnitude test nova_is_likely_float's own comment says was already retired
+       elsewhere -- it can misclassify a large-magnitude tagged int (2n+1 for n near
+       2^51) as raw float bits and wrongly bitcast it; (b) even when the heuristic
+       doesn't fire, the plain `return val;` at the bottom hands back the value STILL
+       TAGGED. Decoding here and returning immediately sidesteps both at once -- the
+       heuristic block below is never reached for a genuine tagged int. Gated dead code
+       while NOVA_TAGS_ACTIVE==0. */
+    if (NOVA_TAGS_ACTIVE && (val & 1)) return nova_tag_decode(val);
     /* Unbox an Any-typed boxed float/bool first (symmetric with nova_rt_to_float):
        int(json_decode("2.5")) truncates to 2, int(boxed bool) is 0/1. Range-guarded. */
     if (nova_is_box(val)) {
@@ -15966,6 +16096,13 @@ int64_t nova_rt_to_f64(int64_t val) { return nova_rt_unbox(val); }
 
 int64_t nova_rt_to_float(int64_t val) {
     if (val == 0) return f2i(0.0);
+    /* C-01-S2-RT: root cause #5 (audit finding #25b) -- exactly nova_elem_to_double's bug
+       (#10), independently present here since this function is not on that call chain: a
+       tagged int is ODD, so the box check below correctly says "not a box", but the
+       final fallback `f2i((double)val)` would bitcast the RAW tagged pattern (2n+1),
+       not the real int n. Decode and convert immediately, same shape as nova_rt_to_int
+       above. Gated dead code while NOVA_TAGS_ACTIVE==0. */
+    if (NOVA_TAGS_ACTIVE && (val & 1)) return f2i((double)nova_tag_decode(val));
     /* An Any-typed float/bool arrives BOXED (json_decode, generic containers); unbox
        it to the actual numeric value. Without this, float(json_decode("2.5")) read the
        box POINTER as a double and returned garbage. Range-guarded (zero cost if nothing
