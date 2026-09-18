@@ -2103,8 +2103,28 @@ static inline int nova_unbox_cannot_be_box(int64_t handle) {
    +-2^62 boundary and negative values in value_model_ptr_golden.nova. */
 static inline int64_t nova_tag_decode(int64_t tagged) { return tagged >> 1; }
 /* Encode: the inverse of decode, valid only for n in [-2^62, 2^62-1] -- outside that range the
-   shift loses the top bit and Stage 2 must box (NOVA_BOX_INT) instead of tagging. */
-static inline int64_t nova_tag_encode(int64_t n) { return (n << 1) | 1; }
+   shift loses the top bit and Stage 2 must box (NOVA_BOX_INT) instead of tagging.
+
+   C-01-P1: the shift is done in UNSIGNED arithmetic. `n << 1` on a NEGATIVE int64_t is
+   UNDEFINED BEHAVIOUR (C11 6.5.7p4: "if E1 has a signed type and nonnegative value ... otherwise
+   the behavior is undefined") -- and negative n is not an edge case here, it is half the domain
+   (value_model_ptr_golden.nova tags -1, -3, -2^62 explicitly). This project has already been
+   burned by exactly this class once, in nova_rt_add, where signed overflow was UB rather than
+   the wrapping the code assumed and only UBSan could see it
+   (reference_signed_overflow_ub_in_nova_rt_add.md). Converting to uint64_t first makes the shift
+   fully defined for every input; the round-trip back to int64_t is the same two's-complement
+   reinterpretation nova_tag_decode already documents its reliance on, and C23 standardised it.
+   The emitted BITS are identical on every supported target, so this is a UB fix, not a
+   behaviour change -- and it is reached only from gated call sites plus nova_rt_tag_int below,
+   which nothing calls yet. */
+static inline int64_t nova_tag_encode(int64_t n) { return (int64_t)(((uint64_t)n << 1) | 1u); }
+/* C-01-P1: the tag-range predicate, factored out so the "does it fit in 63 bits" test has
+   exactly ONE definition. Two copies of this bound (one in nova_tag_or_box, one in
+   nova_rt_tag_int) is precisely the kind of duplicated constant that drifts and then encodes
+   and decodes disagree about where the box escape hatch starts. */
+static inline int nova_tag_fits(int64_t n) {
+    return n >= -(INT64_C(1) << 62) && n < (INT64_C(1) << 62);
+}
 /* C-01-S2-RT: shared "encode-or-box" tail for the pure-integer arithmetic ops
    (nova_rt_add/sub/mul/div/mod/neg below). Stage 1 gave each of them decode-IN
    for tagged operands but never re-tagged the RETURN value, so a pure-int
@@ -2119,8 +2139,79 @@ static inline int64_t nova_tag_encode(int64_t n) { return (n << 1) | 1; }
    by the literal 0, the same guarantee `&&`'s short-circuit gives every other
    gated branch in this file. */
 static inline int64_t nova_tag_or_box(int64_t n) {
-    if (n >= -(INT64_C(1) << 62) && n < (INT64_C(1) << 62)) return nova_tag_encode(n);
+    if (nova_tag_fits(n)) return nova_tag_encode(n);   /* C-01-P1: shared predicate, see nova_tag_fits */
     return nova_rt_box_int(n);
+}
+
+/* ── C-01-P1: nova_rt_tag_int -- the ABI-CALLABLE encode-or-box entry point ───────────────────
+   NOVA_DESIGN/C01_COMPILER_PRODUCER_AUDIT.md's "P1" prerequisite. nova_tag_or_box above is
+   `static`, so emitted LLVM IR cannot `call` it, and that left the compiler unable to express
+   the overflow half of the tagging contract at all:
+
+     - ir_infer_block rewrites ONE IrBlock into ONE IrBlock. It cannot introduce control flow,
+       so "branch on whether n fits in 63 bits" is not expressible as inline emitted IR.
+     - An LLVM `select` between the tag and a nova_rt_box_int result is branchless but NOT LAZY:
+       both arms are evaluated, so EVERY tagged int would heap-allocate a box it then discards.
+       That is a severe, unconditional perf regression, not a fallback.
+
+   Consequence before this function existed: the already-wired producers emitted the tag fast
+   path ONLY (`shl 1; or 1`), so once the gate flips, any |n| >= 2^62 crossing an `any` boundary
+   would be SILENTLY TRUNCATED by the shift. A correctness gap, not a performance one.
+
+   One call, no compiler-side branch, laziness preserved: only the overflow path allocates.
+
+   ⛔ ATTRIBUTES ARE A CONTRACT (reference_readonly_attribute_is_a_contract.md). The compiler
+   MUST declare this as:
+
+       declare i64 @nova_rt_tag_int(i64) nounwind
+
+   `nounwind` ONLY -- exactly like @nova_rt_box_float / @nova_rt_box_bool / @nova_rt_box_int,
+   and for the same reason:
+     - NOT `readnone`. The overflow path calls nova_rt_box_int -> nova_heap_alloc (mutates the
+       arena + allocator globals) and nova_box_track (mutates g_box_lo/g_box_hi, the window
+       nova_is_box later range-tests against). `readnone` tells LLVM the call has NO memory
+       effects, licensing it to hoist the call out of a loop, sink it past the store that
+       consumes it, duplicate it, or CSE two calls into one -- and a box whose g_box_lo/g_box_hi
+       widening is reordered against the allocation it describes is a box that nova_is_box
+       later fails to recognise, i.e. a value that silently stops being an int. This is the same
+       class of defect as the `readnone` runtime function whose added read LLVM deleted outright.
+     - NOT `readonly` either: `readonly` still promises the function never WRITES memory, which
+       the box path plainly does.
+   The fast path really is pure, but it is not the whole function, and an attribute describes
+   the WHOLE function. Precision is recovered the right way instead: the body is kept small and
+   the allocating half is pushed behind NOVA_NOINLINE (the same split nova_rt_unbox /
+   nova_rt_unbox_slow uses below, and for the same documented reason -- the runtime is compiled
+   in the SAME clang invocation as the emitted IR, so a small enough fast path is inlined into
+   the caller and the call vanishes, after which LLVM derives the true per-callsite memory
+   effects itself rather than trusting an attribute we had to over-promise to get).
+
+   GATE: this function is deliberately NOT gated on NOVA_TAGS_ACTIVE. It is a total function that
+   always does what its name says.
+     - Inertness while the gate is off is guaranteed by the stronger, grep-checkable fact that
+       NOTHING CALLS IT -- the compiler emits calls only behind its own NOVA_EMIT_TAGS gate.
+     - A self-gating identity body would be an active TRAP: the compiler agent would wire the
+       producer rows, flip NOVA_EMIT_TAGS, watch every oracle pass, and conclude tagging works --
+       a vacuous green, because the helper had quietly done nothing. A check that can pass
+       vacuously is the failure mode this project gates hardest against.
+
+   OOM: nova_rt_box_int returns 0 if the heap allocation fails, so the overflow path can return 0
+   under OOM. Identical to nova_rt_box_float/nova_rt_box_bool; documented here rather than
+   papered over.
+
+   Why delegating the overflow path to nova_rt_box_int is safe despite its `nova_is_box(v)`
+   pass-through guard: that guard could in principle short-circuit and hand back a raw v, which
+   for an overflow-range int would be a silent soundness hole. It provably cannot fire here.
+   nova_is_box rejects anything outside [g_box_lo, g_box_hi], and those bounds only ever hold
+   real allocation addresses. This path is reached ONLY for |n| >= 2^62: a positive such n is
+   >= 0x4000000000000000, and a negative one is >= 0xC000000000000000 as a uintptr_t -- while
+   user-space addresses are below 2^47 on x86-64 (canonical form), below 2^52 on ARM64, and
+   below 2^32 on wasm32. g_box_hi can never reach 2^62 on any supported target, so the guard
+   always falls through to a genuine allocation. Verified by construction, not assumed. */
+NOVA_NOINLINE static int64_t nova_rt_tag_int_box(int64_t n) { return nova_rt_box_int(n); }
+
+int64_t nova_rt_tag_int(int64_t n) {
+    if (nova_tag_fits(n)) return nova_tag_encode(n);
+    return nova_rt_tag_int_box(n);
 }
 
 NOVA_NOINLINE static int64_t nova_rt_unbox_slow(int64_t handle) {
@@ -3565,6 +3656,55 @@ int64_t nova_rt_list_is_kind2(int64_t handle) {
 int64_t nova_rt_floatlist_view(int64_t handle) { return handle; }
 int64_t nova_rt_list_append_bbox(int64_t handle, int64_t v) {
     return nova_rt_list_append(handle, nova_rt_box_bool(v));
+}
+
+/* ── C-01-P2: int-tagging container variants ──────────────────────────────────────────────────
+   NOVA_DESIGN/C01_COMPILER_PRODUCER_AUDIT.md rows 11/12/14. Read the FULL rationale once, here;
+   the two siblings below (nova_rt_dict_set_itag, nova_rt_list_map_itag) just point back at it.
+
+   ⚠ THE PLAIN PATH IS ALREADY SAFE FOR AN ALREADY-TAGGED ELEMENT. These wrappers exist for a
+   COMPILER-MECHANISM reason, not a runtime-correctness one, and that distinction decides how
+   much of the container sub-stage actually needs new runtime API (answer: much less than the
+   audit assumed). Proof that nova_rt_list_append(h, tag(n)) is already correct today:
+     - the handle guard (nova_mem_find_tag) inspects the LIST, never the element;
+     - elem_kind==2 (raw-double mode) correctly DEOPTS first, so the kind-aware reader never
+       misreads a tagged int as inline double bits;
+     - the store is a verbatim i64 write;
+     - nova_rc_inc(elem) is a guaranteed no-op: a tagged int is ODD, and nova_mem_find_tag
+       rejects every non-8-aligned address before any dereference ("A candidate that is not
+       8-aligned therefore cannot be a real object"), so nova_rc_is_managed returns 0. This is
+       STRICTLY SAFER than the untagged status quo, where a raw EVEN int still reaches the
+       RC-magic/structural checks and can in principle false-positive.
+   The same proof carries to nova_rt_dict_set: nova_is_readable_str rejects an odd key at its own
+   `a & 7` test, nova_dict_keyhash/keymatch are already tag-aware (and their ungated fallbacks are
+   correct for an odd int anyway), and both nova_rc_inc calls are no-ops by the argument above.
+
+   So why add these at all? Because of WHERE the compiler decides. Rows 11/12 are decided in
+   ir_infer_one, a pass that rewrites ONE IrInst into ONE IrInst -- its only lever is the callee
+   NAME; it cannot insert a preceding `call @nova_rt_tag_int`. Giving it a callee to rewrite TO
+   costs two lines here and a one-word change there, versus restructuring the pass (which also
+   owns the @het@/@hadint@ list-mode state) to insert instructions.
+
+   Where the compiler CAN already insert a call, it should, and NO variant is added here --
+   deliberately, so this does not become dead API surface. Specifically: index_set's list and
+   generic branches, and the make_list literal loop, already emit a standalone
+   `call @nova_rt_box_float(...)` and feed the result to the PLAIN callee
+   (nova_compiler.nova ~26322/26367 and ~26023-26044). Those sites take `nova_rt_tag_int`
+   directly. Only index_set's DICT branch rewrites the callee, and it can reuse
+   nova_rt_dict_set_itag below.
+
+   nova_rt_list_map_itag is the one case with NO caller-side alternative at all -- see its own
+   comment.
+
+   Not gated on NOVA_TAGS_ACTIVE, for the reason given at nova_rt_tag_int: inertness comes from
+   nothing calling them (the compiler emits these names only behind NOVA_EMIT_TAGS), and a
+   self-gating identity body would let the producer rows pass vacuously.
+
+   Declare as: declare i64 @nova_rt_list_append_itag(i64, i64) nounwind
+   (`nounwind` only -- these allocate on the overflow path AND mutate the container; see the
+   attribute contract spelled out at nova_rt_tag_int.) */
+int64_t nova_rt_list_append_itag(int64_t handle, int64_t n) {
+    return nova_rt_list_append(handle, nova_rt_tag_int(n));
 }
 
 int64_t nova_rt_list_get(int64_t handle, int64_t index) {
@@ -5862,6 +6002,37 @@ int64_t nova_rt_list_map_fbox(int64_t handle, int64_t closure) {
     return new_list;
 }
 
+/* ── C-01-P2: map variant that TAGS each int result (audit row 14) ────────────────────────────
+   ⛔ THIS IS THE ONE CONTAINER VARIANT WITH NO CALLER-SIDE ALTERNATIVE, and therefore the one
+   that genuinely BLOCKED the container sub-stage on runtime work. Every other row in the
+   container group (append, dict_set, index_set, make_list) tags a value the compiler HOLDS at
+   the call site, so it could equally emit `call @nova_rt_tag_int` and pass the result to the
+   plain callee. Here the values to tag are the PER-ELEMENT RESULTS of fn(), produced inside this
+   loop; the compiler never sees them and has nowhere to insert anything. Exactly the reason
+   nova_rt_list_map_fbox above exists for floats -- the compiler routes map() to the specialized
+   variant when the mapped function is a NAMED fn (an anonymous lambda boxes/tags its own return
+   at the lambda-return site, audit row 18), so a named int-returning fn's results would
+   otherwise land in the result list RAW while the rest of the `any` world is tagged.
+
+   ⚠ ASYMMETRY, deliberately not papered over: this tags fn's OUTPUT but hands fn its INPUT
+   exactly as stored -- so if `handle` is an `any` list already holding TAGGED ints, a mapped
+   function with a concrete `int` parameter computes on 2n+1. That is a CONSUMER-side question
+   (the element-egress problem recorded in NOVA_DESIGN/C01_FFI_NO_TAG_LIST.md §4), identical in
+   shape to what nova_rt_list_map already does today, and it must be settled before the gate
+   flips -- not silently absorbed here, where it would only look fixed for map().
+
+   Declare as: declare i64 @nova_rt_list_map_itag(i64, i64) nounwind */
+int64_t nova_rt_list_map_itag(int64_t handle, int64_t closure) {
+    nova_list_deopt(handle);  /* same precondition as _fbox: the closure must not see raw double bits */
+    NovaList* l = (NovaList*)(uintptr_t)handle;
+    int64_t* rec = (int64_t*)(uintptr_t)closure;
+    nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
+    int64_t new_list = nova_rt_list_create();
+    for (int64_t i = 0; i < l->size; i++)
+        nova_rt_list_append(new_list, nova_rt_tag_int(fn(closure, l->data[i])));
+    return new_list;
+}
+
 int64_t nova_rt_list_filter(int64_t handle, int64_t closure) {
     nova_list_deopt(handle);  /* S4.2 */
     NovaList* l = (NovaList*)(uintptr_t)handle;
@@ -6205,6 +6376,20 @@ int64_t nova_rt_dict_set_fbox(int64_t handle, int64_t key, int64_t bits) {
 }
 int64_t nova_rt_dict_set_bbox(int64_t handle, int64_t key, int64_t v) {
     return nova_rt_dict_set(handle, key, nova_rt_box_bool(v));
+}
+/* C-01-P2: tag an int dict VALUE. Serves audit row 12 (dict-literal entries, rewritten in
+   ir_infer_one) and index_set's dict branch (the one index_set branch that rewrites the callee
+   rather than inserting a box call). Full rationale -- including the proof that the plain
+   nova_rt_dict_set path is ALREADY correct for an already-tagged key or value, so this is a
+   compiler-mechanism convenience and not a soundness requirement -- lives at
+   nova_rt_list_append_itag. Declare `nounwind` only.
+   NOTE, deliberately: this tags the VALUE only, never the KEY. An `any`-typed dict KEY is a
+   separate question -- nova_dict_keyhash/keymatch are tag-aware on BOTH representations, so a
+   dict whose keys are a MIX of tagged and raw ints would split one logical key into two entries.
+   Keys must be tagged consistently at the point the key expression is produced (audit row 1),
+   not smuggled in here where only some key-producing sites would ever reach it. */
+int64_t nova_rt_dict_set_itag(int64_t handle, int64_t key, int64_t n) {
+    return nova_rt_dict_set(handle, key, nova_rt_tag_int(n));
 }
 
 int64_t nova_rt_dict_has(int64_t handle, int64_t key) {

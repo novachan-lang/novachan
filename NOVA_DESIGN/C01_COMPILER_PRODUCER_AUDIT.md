@@ -332,3 +332,64 @@ kill-on-timeout (`timeout 700`/`timeout 300` per compile/link, matching
 to a byte-identical fixpoint. Combined with §8's sample-program diffs, this closes the pass's own
 verification requirement: nothing the compiler emits — for itself or for any other program —
 changed while `NOVA_EMIT_TAGS` is unset.
+
+---
+
+## ⛔ TWO PREREQUISITES DISCOVERED DURING WIRING (2026-09-18)
+
+Wiring rows 5 and 6 surfaced two blockers that this audit did not name. Both must be
+resolved before Stage 2 can be *completed*, independent of enumeration completeness.
+
+### P1 — "tag, or box when it exceeds 63 bits" is NOT IMPLEMENTABLE from the compiler today
+
+Every plan and brief has said: emit `(n << 1) | 1`, falling back to `NOVA_BOX_INT` for
+integers outside 63 bits. **The compiler cannot currently express that fallback.**
+
+- `nova_tag_or_box` (the runtime's encode-or-box decision) is `static` — there is **no
+  ABI-callable exported wrapper** for emitted code to `call`.
+- `ir_infer_block` rewrites one `IrBlock` into one `IrBlock`; it **cannot introduce control
+  flow**, so a branch on "does it fit in 63 bits" is not expressible there.
+- An LLVM `select` between the tag and `nova_rt_box_int` is branchless but **not lazy** — it
+  would heap-allocate a box on EVERY tagged int once the gate flips. That is a severe perf
+  regression, not a correctness fallback.
+
+So rows 5 and 6 as wired emit the **tag fast path only** (`shl 1; or 1` — no call, no
+allocation) and deliberately do NOT implement overflow boxing. Documented inline at
+`ir_tag_int_reg`.
+
+**Resolution required (pick one) before the gate can ever flip:**
+(a) export a one-line `nova_rt_tag_int` wrapper from the runtime, or
+(b) add CFG-splitting support to `ir_infer_block`.
+Until then, any integer ≥ 2^62 crossing an `any` boundary would be silently truncated by
+the tag shift. THIS IS A CORRECTNESS GAP, not a performance one.
+
+### P2 — Row 1's FFI hazard is concrete, not abstract
+
+The audit described this via the "@opaque extern fn" case. The real exposure is wider and
+verified by reading the type registrations at `nova_compiler.nova:17818-17844`:
+
+`nova_rt_ptr_write`, `nova_rt_ptr_read` (and every width variant), `nova_rt_ptr_add`,
+`nova_rt_ptr_diff`, `nova_rt_memcpy_unsafe`, `nova_rt_free_raw` are all registered with
+**`nt_any()`-typed address/value parameters**.
+
+A naive mirror of row 1's float-boxing structure would therefore tag a **raw memory address
+or byte value** before the call — corrupting unsafe-memory operations directly, not merely
+through the `@opaque` handle path.
+
+Row 1 needs an explicit exclusion list for the `nova_rt_ptr_*` / `memcpy_unsafe` /
+`memset_unsafe` / `free_raw` family, mirroring the shape of the existing
+`ir_builtin_raw_float_safe`. Worked out but NOT coded or verified.
+
+### Rows 11-15 (containers) blocked on a missing runtime symbol
+
+Beyond the plan's "Stage 3 before containers" policy, rows 11/12/14 rewrite the callee to a
+specialized variant (`nova_rt_list_append_fbox`/`_bbox`). **The int-tagging equivalent
+(`..._itag`) does not exist in `nova_runtime.c`.** Creating it is runtime work, so the
+container sub-stage cannot be completed from the compiler side alone.
+
+### Status after this pass
+- **Verified byte-identical, gate off:** row 6 (`slot_store` into `any`), row 5 (dynamic
+  arithmetic with `any` result).
+- **Not attempted:** rows 1, 3, 4 (mechanism A), 11-15 (containers, blocked), 16-19
+  (`ire_line`; 18/19 look reachable next, 16/17 need a new `ire_const_int` field threaded
+  through `IrEmitter`).
