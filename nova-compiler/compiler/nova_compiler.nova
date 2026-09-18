@@ -12680,6 +12680,12 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                             Expr(m_et, m_ev, m_en, m_ec, m_ef, m_el) =>
                                 if m_et == "ident" and contains(b.ir_fn_returns, m_ev) and b.ir_fn_returns[m_ev] == "float"
                                     rt_name = "nova_rt_list_map_fbox"
+                                // C-01 Stage 2 producer row 14 (C01_COMPILER_PRODUCER_AUDIT.md §2):
+                                // mapping over a NAMED int-returning fn must tag each result so it
+                                // survives as a distinguishable `any` in the result list (mirrors
+                                // the float branch above exactly).
+                                else if m_et == "ident" and contains(b.ir_fn_returns, m_ev) and b.ir_fn_returns[m_ev] == "int" and nova_emit_tags_active()
+                                    rt_name = "nova_rt_list_map_itag"
                     ir_emit_side(b, "call", dest, ir_type_any(), arg_regs, rt_name, 0)
                 else
                     // L8: obj(args) on a user struct with a `call` method -> Struct__call(obj, args).
@@ -22987,6 +22993,13 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                                     st[lslot] = "list"
                                     if dest != ""
                                         rt[dest] = "list"
+                                    // C-01 Stage 2 producer row 11 (C01_COMPILER_PRODUCER_AUDIT.md §2):
+                                    // an int pushed onto a now-heterogeneous list must be tagged so a
+                                    // later generic `any` read distinguishes it from a box pointer.
+                                    // Skipped in the (else) intlist fast path below -- that storage is
+                                    // raw and untagged by design (audit §5.2, safe-by-construction).
+                                    if nova_emit_tags_active()
+                                        return IrInst(op, dest, typ, args, "nova_rt_list_append_itag", num, effect, line)
                                 else
                                     if st[lslot] == "list" or st[lslot] == "intlist"
                                         st[lslot] = "intlist"
@@ -23045,6 +23058,12 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                         return IrInst(op, dest, typ, args, "nova_rt_list_append_fbox", num, effect, line)
                     if ir_reg_type(rt, args[1]) == "bool"
                         return IrInst(op, dest, typ, args, "nova_rt_list_append_bbox", num, effect, line)
+                    // C-01 Stage 2 producer row 11 (C01_COMPILER_PRODUCER_AUDIT.md §2): mirrors
+                    // fbox/bbox above for the UNTRACKED-list case (list's origin slot unknown, so
+                    // the safe raw-intlist fast path can't be proven) -- tag conservatively, exactly
+                    // as the float/bool cases already do unconditionally at this fallback.
+                    if ir_reg_type(rt, args[1]) == "int" and nova_emit_tags_active()
+                        return IrInst(op, dest, typ, args, "nova_rt_list_append_itag", num, effect, line)
                 // Dict-literal entries lower to nova_rt_dict_set calls with raw
                 // values; box float/bool values (NovaBox) so a dict literal renders
                 // like d[k]=v does (index-set already boxes). Without this,
@@ -23054,6 +23073,12 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                         return IrInst(op, dest, typ, args, "nova_rt_dict_set_fbox", num, effect, line)
                     if ir_reg_type(rt, args[2]) == "bool"
                         return IrInst(op, dest, typ, args, "nova_rt_dict_set_bbox", num, effect, line)
+                    // C-01 Stage 2 producer row 12 (C01_COMPILER_PRODUCER_AUDIT.md §2): dicts have
+                    // no homogeneous-raw fast path (unlike intlist), so an int VALUE is tagged
+                    // unconditionally, mirroring fbox/bbox exactly. Tags the VALUE only, never the
+                    // KEY (key tagging is row 1's concern, at the point the key expr is produced).
+                    if ir_reg_type(rt, args[2]) == "int" and nova_emit_tags_active()
+                        return IrInst(op, dest, typ, args, "nova_rt_dict_set_itag", num, effect, line)
                 if value == "nova_rt_list_create_filled" and len(args) == 2
                     if dest != ""
                         if ir_reg_type(rt, args[1]) == "int"
@@ -23226,23 +23251,33 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                 return inst
             else if op == "make_list"
                 // Encode each element's box-kind into the inst value ("f"=float,
-                // "b"=bool, "."=raw) so the emitter boxes float/bool literal
-                // elements (NovaBox), matching the push/index-set boxing — else a
-                // bool literal renders 1/0 and a dict/heuristic-free float renders
-                // garbage. All-int stays "intlist" (no boxing → C-array fast path).
+                // "b"=bool, "i"=int-tag [C-01, gated], "."=raw) so the emitter boxes
+                // float/bool literal elements (NovaBox), matching the push/index-set
+                // boxing — else a bool literal renders 1/0 and a dict/heuristic-free
+                // float renders garbage. All-int stays "intlist" (no boxing → C-array
+                // fast path) -- ml_all_int is only known after a full pass over args,
+                // so whether an int element needs "i" (C-01 Stage 2 producer row 15,
+                // C01_COMPILER_PRODUCER_AUDIT.md §2: a MIXED list's int elements must
+                // be tagged; a proven all-int literal's must NOT, per audit §5.2) is
+                // decided in a second pass below, once ml_all_int is final.
                 let ml_all_int = len(args) > 0
                 let ml_all_float = len(args) > 0
-                let ml_kinds = ""
                 for ml_a in args
                     let mk = ir_reg_type(rt, ml_a)
                     if mk != "int"
                         ml_all_int = false
                     if mk != "float"
                         ml_all_float = false
+                let ml_tag_ints = nova_emit_tags_active() and not ml_all_int
+                let ml_kinds = ""
+                for ml_a in args
+                    let mk = ir_reg_type(rt, ml_a)
                     if mk == "float"
                         ml_kinds = ml_kinds + "f"
                     else if mk == "bool"
                         ml_kinds = ml_kinds + "b"
+                    else if mk == "int" and ml_tag_ints
+                        ml_kinds = ml_kinds + "i"
                     else
                         ml_kinds = ml_kinds + "."
                 if dest != ""
@@ -23299,11 +23334,19 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                 let is_marker = value
                 if len(args) == 3
                     let isk = "@slot@" + args[0]
+                    // C-01 Stage 2 producer row 13 (C01_COMPILER_PRODUCER_AUDIT.md §2): proven when
+                    // the target STAYS a homogeneous intlist across this store (value is int and the
+                    // slot was already "intlist") -- that storage is raw/untagged by design, so an
+                    // int value must NOT be tagged there. Every other target (dict, heterogeneous
+                    // list, or unknown/untracked) needs tagging, below.
+                    let is_int_safe_intlist = false
                     if contains(rt, isk)
                         let isslot = rt[isk]
                         if contains(st, isslot) and st[isslot] == "intlist"
                             if ir_reg_type(rt, args[2]) != "int"
                                 st[isslot] = "list"
+                            else
+                                is_int_safe_intlist = true
                     if ir_reg_nn(rt, args[1]) == 1
                         is_nn = 1
                     // Mark float/bool values so the emitter boxes them into the Any element slot.
@@ -23311,6 +23354,8 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                         is_marker = "fbox"
                     if ir_reg_type(rt, args[2]) == "bool"
                         is_marker = "bbox"
+                    if ir_reg_type(rt, args[2]) == "int" and nova_emit_tags_active() and not is_int_safe_intlist
+                        is_marker = "itag"
                 return IrInst(op, dest, typ, args, is_marker, is_nn, effect, line)
             else if op == "field_get"
                 // Stage 3: propagate the inference-RESOLVED field type onto the returned
@@ -26342,7 +26387,7 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                 let i = 0
                 while i < len(args)
                     // value carries per-element box-kinds from the specializer:
-                    // "f" -> box float, "b" -> box bool, else append raw.
+                    // "f" -> box float, "b" -> box bool, "i" -> tag int [C-01, gated], else append raw.
                     let ev = args[i]
                     let kc = "."
                     if i < len(value)
@@ -26355,6 +26400,16 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                         let bb = dest + ".bb" + str(i)
                         ire_indent(e, bb + " = call i64 @nova_rt_box_bool(i64 " + args[i] + ")")
                         ev = bb
+                    else if kc == "i"
+                        // C-01 Stage 2 producer row 15 (C01_COMPILER_PRODUCER_AUDIT.md §2): tag an
+                        // int element of a MIXED literal list. Reuses ire_emit_tag_int (rows
+                        // 16/17's shared inline shl/or tag helper) rather than a runtime call --
+                        // no new declare needed, and it's the same fast-path-only tag encoding
+                        // used project-wide (see ir_tag_int_reg's own P1 note: no >63-bit box
+                        // fallback yet). The inference side never emits "i" for a proven all-int
+                        // literal (that stays the raw intlist fast path), so this is unreachable
+                        // there.
+                        ev = ire_emit_tag_int(e, args[i], dest + ".it" + str(i))
                     ire_indent(e, "call i64 @nova_rt_list_append(i64 " + dest + ", i64 " + ev + ")")
                     if contains(e.ire_load_origin, args[i])
                         e.ire_slot_escaped[e.ire_load_origin[args[i]]] = 1
@@ -26542,6 +26597,14 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                         let is_lbbx = ire_fresh_tmp(e, "_is.lbbx")
                         ire_indent(e, is_lbbx + " = call i64 @nova_rt_box_bool(i64 " + args[2] + ")")
                         is_lv = is_lbbx
+                    // C-01 Stage 2 producer row 13 (C01_COMPILER_PRODUCER_AUDIT.md §2): tag an int
+                    // value before the store, same standalone-call-then-plain-callee shape as
+                    // fbox/bbox above (the inference side already excludes the proven-safe
+                    // homogeneous-intlist case via the "itag" marker's own gating). Reuses
+                    // ire_emit_tag_int (rows 16/17's shared inline shl/or helper) -- no runtime
+                    // call, no new declare needed.
+                    if value == "itag"
+                        is_lv = ire_emit_tag_int(e, args[2], ire_fresh_tmp(e, "_is.ltag"))
                     let is_lcv = ire_fresh_tmp(e, "_is.lcv")
                     ire_indent(e, is_lcv + " = call i64 @nova_rt_index_set(i64 " + args[0] + ", i64 " + args[1] + ", i64 " + is_lv + ")")
                     // MOVE-on-insert: index_set RETAINS the value, so a single-use owned temp
@@ -26560,6 +26623,11 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                         is_dfn = "nova_rt_dict_set_fbox"
                     if value == "bbox"
                         is_dfn = "nova_rt_dict_set_bbox"
+                    // C-01 Stage 2 producer row 13 (C01_COMPILER_PRODUCER_AUDIT.md §2): index_set's
+                    // DICT branch rewrites the CALLEE (dicts have no raw fast path to preserve,
+                    // unlike the list branch above), mirroring fbox/bbox exactly.
+                    if value == "itag"
+                        is_dfn = "nova_rt_dict_set_itag"
                     // Track 8: route to _no_rc variant when the dict is local.
                     if is_dfn == "nova_rt_dict_set" and contains(e.ire_local_lists, args[0])
                         is_dfn = "nova_rt_dict_set_no_rc"
@@ -26587,6 +26655,11 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                         let is_gbbx = ire_fresh_tmp(e, "_is.gbbx")
                         ire_indent(e, is_gbbx + " = call i64 @nova_rt_box_bool(i64 " + args[2] + ")")
                         is_gv = is_gbbx
+                    // C-01 Stage 2 producer row 13 (C01_COMPILER_PRODUCER_AUDIT.md §2): same shape
+                    // as the list branch above, for the untyped/unknown-target case (target kind
+                    // not resolved to "list"/"dict" here). ire_emit_tag_int: no new declare.
+                    if value == "itag"
+                        is_gv = ire_emit_tag_int(e, args[2], ire_fresh_tmp(e, "_is.gtag"))
                     ire_indent(e, is_gtmp + " = call i64 @nova_rt_index_set(i64 " + args[0] + ", i64 " + args[1] + ", i64 " + is_gv + ")")
                     // W5b soundness: nova_rt_index_set dispatches to list_set
                     // or dict_set, both of which incref. Mark args[2]'s slot.
@@ -28073,6 +28146,17 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     ire_line(e, "declare i64 @nova_rt_list_append_fraw(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_list_get_f(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_list_append_bbox(i64, i64) nounwind")
+    // C-01 Stage 2 producer row 11 (C01_COMPILER_PRODUCER_AUDIT.md §2): int-tagging list_append
+    // variant (ir_infer_one rewrites the CALLEE to this name, so unlike rows 13/15's direct
+    // ire_emit_tag_int use, an actual runtime symbol is unavoidable here). GATED, not
+    // unconditional like the fbox/bbox declares above: the PREAMBLE is written for every
+    // compiled program regardless of whether any producer branch fires, so an unconditional
+    // declare would change EVERY program's emitted .ll the moment this line lands, even with
+    // NOVA_EMIT_TAGS unset -- violating the "byte-identical while the gate is off" requirement
+    // (caught by the before/after oracle diff: an earlier unconditional version of this declare
+    // block failed that check).
+    if nova_emit_tags_active()
+        ire_line(e, "declare i64 @nova_rt_list_append_itag(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_list_pop(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_list_insert(i64, i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_list_remove(i64, i64) nounwind")
@@ -28090,6 +28174,11 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     ire_line(e, "declare i64 @nova_rt_dict_set(i64, i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_dict_set_fbox(i64, i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_dict_set_bbox(i64, i64, i64) nounwind")
+    // C-01 Stage 2 producer rows 12/13 (C01_COMPILER_PRODUCER_AUDIT.md §2): int-tagging dict
+    // value variant (dict-literal entries + index_set's dict branch). GATED -- see note above
+    // nova_rt_list_append_itag's declare (unconditional would change every program's .ll).
+    if nova_emit_tags_active()
+        ire_line(e, "declare i64 @nova_rt_dict_set_itag(i64, i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_box_float(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_dict_get(i64, i64) nounwind readonly")
     ire_line(e, "declare i64 @nova_rt_dict_get_abs(i64, i64) nounwind")     // 1.6; NOT readonly -- mints the null singleton on first call
@@ -28313,6 +28402,11 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     ire_line(e, "declare i64 @nova_rt_list_slice(i64, i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_list_map(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_list_map_fbox(i64, i64) nounwind")
+    // C-01 Stage 2 producer row 14 (C01_COMPILER_PRODUCER_AUDIT.md §2): int-tagging map
+    // variant for a NAMED int-returning callee (anon lambdas tag their own return, row 18).
+    // GATED -- see note above nova_rt_list_append_itag's declare.
+    if nova_emit_tags_active()
+        ire_line(e, "declare i64 @nova_rt_list_map_itag(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_list_filter(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_list_flatten(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_list_any(i64, i64) nounwind")

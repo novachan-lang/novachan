@@ -2143,6 +2143,96 @@ static inline int64_t nova_tag_or_box(int64_t n) {
     return nova_rt_box_int(n);
 }
 
+/* ── C-01-OVERFLOW: the NOVA_BOX_INT CONSUMER side ────────────────────────────────────────────
+   Closes the gap recorded verbatim in nova_rt_unbox_elem's "KNOWN, DELIBERATELY NOT FIXED HERE"
+   block: nova_tag_or_box / nova_rt_tag_int can MINT a NOVA_BOX_INT for |n| >= 2^62, but until
+   this pass NOTHING in the runtime recognised that kind as distinct -- so such a value could not
+   be read back, compared, hashed, printed, or computed on. These two helpers are the shared
+   discriminator; every consumer site below either calls them or adds an explicit
+   `kind == NOVA_BOX_INT` arm to a box-kind dispatch it already performs.
+
+   WHY A KIND CHECK IS SAFE WHERE A PARITY CHECK IS NOT. Every other C-01 branch in this file is
+   gated because `(v & 1)` ALIASES: an ordinary odd int (5, -3) is bit-identical to a tagged 2.
+   `bx->kind == NOVA_BOX_INT` has no such alias -- the kind field is written by exactly one
+   function (nova_rt_box_int) and can hold that value only if that function ran. So these branches
+   are inert by CONSTRUCTION, independently of the gate.
+
+   They are nonetheless gated on NOVA_TAGS_ACTIVE anyway, for two reasons that are about cost and
+   proof rather than safety:
+     - at the gate's compile-time-constant 0 the predicate folds to `return 0` and the unwrap folds
+       to the identity, so every touched site is provably byte-identical to its pre-edit form --
+       which is what lets the float path be asserted unchanged rather than merely believed;
+     - several of these sites (nova_rt_add, nova_rt_eq, nova_rt_cmp, nova_dict_keyhash's callees)
+       are the hottest dynamic-value paths in the runtime, and an untaken branch there is still a
+       branch.
+
+   ⚠ RESIDUAL HAZARD, stated rather than hidden: the mixed configuration NOVA_EMIT_TAGS=1 (compiler
+   emits tags) with NOVA_TAGS_ACTIVE=0 (runtime ignores them) leaves these consumers folded away
+   while nova_rt_list_append_itag / nova_rt_dict_set_itag / nova_rt_list_map_itag -- which are
+   deliberately UNGATED -- can still mint a NOVA_BOX_INT. That configuration is already incoherent
+   by design (the staging's whole premise is that both gates flip the same day; a tagged int would
+   be mis-decoded by every S1 branch long before an overflow box mattered), so this is not a new
+   failure mode -- but it is the one reason the gate choice here is not purely free. */
+static inline int nova_is_int_box(int64_t v) {
+    if (!NOVA_TAGS_ACTIVE) return 0;
+    if (!nova_is_box(v)) return 0;
+    return ((const NovaBox*)(uintptr_t)v)->kind == NOVA_BOX_INT;
+}
+/* Unwrap a NOVA_BOX_INT to its raw int64 payload; identity for everything else (raw ints, tagged
+   ints, float/bool/null boxes, heap pointers). Mirrors nova_null0's shape: a one-line coercion
+   applied at the top of a dynamic entry point, folding to nothing while the gate is off. */
+static inline int64_t nova_int_box_val(int64_t v) {
+    if (!NOVA_TAGS_ACTIVE) return v;
+    if (!nova_is_box(v)) return v;
+    {
+        const NovaBox* bx = (const NovaBox*)(uintptr_t)v;
+        return bx->kind == NOVA_BOX_INT ? bx->payload : v;
+    }
+}
+
+/* ── C-01-OVERFLOW: sites VERIFIED CORRECT WITHOUT AN EDIT ────────────────────────────────────
+   Recorded because "no edit" and "not checked" are indistinguishable in a diff, and the whole
+   reason this gap existed for a pass was that the NOVA_BOX_INT kind was assumed handled. Each of
+   these was read and traced, not skipped:
+
+     nova_rt_unbox / nova_rt_unbox_slow  `return bx->payload` IS the wanted answer -- this is the
+                                         SCALAR entry point (to_f64/to_f32/format_one x|o|b/
+                                         list_get_f). Deliberately the opposite of unbox_elem's.
+     nova_to_double, nova_cmp_f,         all end `return (double)bx->payload` for a non-float box,
+     nova_elem_to_double, nova_float_arg which converts an overflow int to its true magnitude.
+                                         (Lossy past 2^53 -- inherent to double, identical to what
+                                          any large raw int already suffers, not a box-int defect.)
+     nova_rt_eq / nova_rt_neq            `_af`/`_bf` test kind==FLOAT, so an int box scores 0 on
+                                         both and the pair falls to nova_rt_unbox on each side ->
+                                         exact int64 compare. box(X)==box(X), box(X)==raw X, and
+                                         box(X)==tag(n) (always false, and correctly so: the
+                                         ranges are disjoint) all answer right.
+     nova_rt_cmp / lt / le / gt / ge     same structure: af/bf are false, the BOX tag keeps it out
+                                         of the string branch, and the tail's nova_rt_unbox pair
+                                         gives an exact integer ordering -- NOT the lossy double
+                                         path. (min/max did NOT share this and were fixed.)
+     nova_rt_hash                        leads with nova_rt_unbox, so box(X) and raw X hash
+                                         identically -- which is what keeps hash consistent with
+                                         eq, hence correct as a dict key via nova_dict_keyhash /
+                                         nova_dict_keymatch (both of which delegate here).
+     nova_rt_truthy                      falls to `return 1`, which is right for EVERY value of
+                                         this kind: |n| >= 2^62 is never 0.
+     nova_rt_type_of                     its box arm's tail already returns "int" (see the note
+                                         there; nova_rt_type_hash's tail returned "bool" and was
+                                         fixed).
+     nova_rt_to_int / nova_rt_to_float   `return nb->payload` / `f2i((double)nb->payload)`.
+     nova_is_likely_float, nova_elem_is_float
+                                         test kind==FLOAT explicitly -> correctly 0.
+     nova_rc_inc / nova_rc_dec / find_tag
+                                         an int box is an ordinary NOVA_MEM_BOX allocation with a
+                                         standard RC header, indistinguishable from a float box to
+                                         the memory subsystem. No lifetime work needed; keeping it
+                                         boxed through nova_rt_unbox_elem is RC-safe for exactly
+                                         the reason keeping a float boxed there already is.
+     nova_rt_str_concat_safe             a box is tagged NOVA_MEM_BOX, so it takes the
+                                         `-> nova_rt_any_to_str` arm, which this pass made
+                                         box-int-aware. `"x" + big` concatenates the digits. */
+
 /* ── C-01-P1: nova_rt_tag_int -- the ABI-CALLABLE encode-or-box entry point ───────────────────
    NOVA_DESIGN/C01_COMPILER_PRODUCER_AUDIT.md's "P1" prerequisite. nova_tag_or_box above is
    `static`, so emitted LLVM IR cannot `call` it, and that left the compiler unable to express
@@ -2215,6 +2305,10 @@ int64_t nova_rt_tag_int(int64_t n) {
 }
 
 NOVA_NOINLINE static int64_t nova_rt_unbox_slow(int64_t handle) {
+    /* C-01-OVERFLOW: this `payload` is CORRECT for a NOVA_BOX_INT and must stay -- do not
+       "fix" it to mirror nova_rt_unbox_elem_slow's keep-it-boxed rule. This is the SCALAR
+       extraction entry point; that one is the container-EGRESS boundary. Opposite jobs,
+       opposite answers, exactly as they already differ for a float box. */
     if (nova_is_box(handle)) return ((NovaBox*)(uintptr_t)handle)->payload;
     return handle;
 }
@@ -2303,6 +2397,22 @@ NOVA_NOINLINE static int64_t nova_rt_unbox_elem_slow(int64_t handle) {
     if (nova_is_box(handle)) {
         NovaBox* bx = (NovaBox*)(uintptr_t)handle;
         if (bx->kind == NOVA_BOX_FLOAT) return handle;  /* keep float boxed */
+        /* C-01-OVERFLOW: an overflow int (|n| >= 2^62, boxed because it does not fit the 63-bit
+           tag) is kept BOXED for exactly the reason the float above is -- this is the container
+           EGRESS boundary, and the element must leave in `any` REPRESENTATION. Returning
+           bx->payload here (what the `return` below used to do for it) would hand an `any`-typed
+           register a RAW, EVEN int64 with no tag and no box: the "half-tagged world" failure this
+           function's own header block spends two paragraphs forbidding, in its worst form --
+           because unlike a small int there is no tag that could ever have carried it, so nothing
+           downstream could recover the intent. Keeping it boxed is the symmetric fix that header
+           block names and defers ("Keeping it boxed would be the symmetric fix, but NOTHING in
+           this runtime is NOVA_BOX_INT-aware as a distinct kind yet"); this pass makes every
+           `any` consumer aware, so the deferral's precondition is now met.
+           NOTE this is the ONE site where the correct answer differs between this function and
+           nova_rt_unbox: nova_rt_unbox is the SCALAR-extraction entry point and must keep
+           returning the payload (to_f64/to_f32/format_one's x|o|b/list_get_f all want the
+           number). Same split, same reason, as float. */
+        if (NOVA_TAGS_ACTIVE && bx->kind == NOVA_BOX_INT) return handle;  /* keep overflow int boxed */
         return bx->payload;                              /* bool -> raw 0/1 */
     }
     return handle;
@@ -2372,14 +2482,17 @@ NOVA_NOINLINE static int64_t nova_rt_unbox_elem_slow(int64_t handle) {
    the only change that is byte-identical at NOVA_TAGS_ACTIVE==0 *and* costs nothing at
    NOVA_TAGS_ACTIVE==1 on this hot path (every list/dict read).
 
-   KNOWN, DELIBERATELY NOT FIXED HERE: an int too large to tag (|n| >= 2^62) is boxed as
-   NOVA_BOX_INT by nova_rt_tag_int, and the slow path below returns bx->payload for it --
-   i.e. an overflow int DOES leave here raw. Keeping it boxed would be the symmetric fix,
-   but NOTHING in this runtime is NOVA_BOX_INT-aware as a distinct kind yet (grep: the
-   macro appears only at its #define, in nova_rt_box_int's body, and in comments), so every
-   `any` consumer would then receive a box it cannot render or compare. That is the P1
-   overflow half of Stage 2 and needs the consumer side first; it is unreachable today
-   because nothing calls nova_rt_tag_int. Recorded, not half-fixed. */
+   ✅ C-01-OVERFLOW (2026-09-18) -- CLOSED. This block used to read "KNOWN, DELIBERATELY NOT
+   FIXED HERE: an int too large to tag (|n| >= 2^62) is boxed as NOVA_BOX_INT ... and the slow
+   path below returns bx->payload for it ... every `any` consumer would then receive a box it
+   cannot render or compare." Its stated precondition -- that the CONSUMER side must land first --
+   has now been met: nova_rt_add/sub/mul/div/mod/neg/abs, nova_rt_eq/cmp/max/min, nova_rt_hash,
+   nova_rt_any_to_str/elem_to_str, json_stringify/json_pretty, term_encode_value,
+   nova_rt_type_name/type_of/type_hash and nova_rt_format_one are all NOVA_BOX_INT-aware (search
+   C-01-OVERFLOW). The slow path below therefore now KEEPS an overflow int boxed, symmetric with
+   the float, and this function is representation-preserving for ALL THREE `any` int/float
+   representations (tagged int passes through untouched, overflow int stays boxed, float stays
+   boxed) while still stripping the one box that is not a legal `any` payload (bool -> 0/1). */
 int64_t nova_rt_unbox_elem(int64_t handle) {
     if (nova_unbox_cannot_be_box(handle)) return handle;   /* see nova_rt_unbox above */
     return nova_rt_unbox_elem_slow(handle);
@@ -7921,6 +8034,15 @@ static void json_stringify_value(JsonBuf* b, int64_t val, int depth) {
         } else if (bx->kind == NOVA_BOX_BOOL) {
             if (bx->payload) jbuf_append(b, "true", 4);
             else jbuf_append(b, "false", 5);
+        } else if (NOVA_TAGS_ACTIVE && bx->kind == NOVA_BOX_INT) {
+            /* C-01-OVERFLOW: an overflow int (|n| >= 2^62) renders as a JSON NUMBER from its
+               payload, NOT through the float tail below -- which would memcpy the int64 bits into
+               a double and emit e.g. 2.2250738585072e-308 for 4611686018427387904. Exactly the
+               trap nova_rt_any_to_str's NULL arm documents ("Any new box-kind dispatch needs an
+               explicit NULL arm for the same reason"), one kind later: the else-branch here is
+               not a default, it is the FLOAT case wearing one. */
+            char nb2[32]; snprintf(nb2, sizeof(nb2), "%lld", (long long)bx->payload);
+            jbuf_append(b, nb2, (int64_t)strlen(nb2));
         } else { /* NOVA_BOX_FLOAT */
             double dv; memcpy(&dv, &bx->payload, sizeof(dv));
             char fb[40]; snprintf(fb, sizeof(fb), "%.15g", dv);
@@ -8092,6 +8214,12 @@ static void json_pretty_value(JsonBuf* b, int64_t val, int depth, int indent) {
         } else if (bx->kind == NOVA_BOX_BOOL) {
             if (bx->payload) jbuf_append(b, "true", 4);
             else jbuf_append(b, "false", 5);
+        } else if (NOVA_TAGS_ACTIVE && bx->kind == NOVA_BOX_INT) {
+            /* C-01-OVERFLOW: see json_stringify_value's identical arm -- kept in lockstep so
+               pretty and compact JSON never disagree on an overflow int, the same invariant the
+               gated tagged-int fast path at the top of both functions already maintains. */
+            char nb2[32]; snprintf(nb2, sizeof(nb2), "%lld", (long long)bx->payload);
+            jbuf_append(b, nb2, (int64_t)strlen(nb2));
         } else {
             double dv; memcpy(&dv, &bx->payload, sizeof(dv));
             char fb[40]; snprintf(fb, sizeof(fb), "%.15g", dv);
@@ -8280,6 +8408,13 @@ static void term_encode_value(NovaTermBuf* b, int64_t val, int depth) {
         NovaBox* bx = (NovaBox*)ptr;
         if (bx->kind == NOVA_BOX_NULL) { ntb_byte(b, NOVA_TT_NULL); }   /* else null would mis-encode as float 0.0 */
         else if (bx->kind == NOVA_BOX_BOOL) { ntb_byte(b, NOVA_TT_BOOL); ntb_byte(b, bx->payload ? 1 : 0); }
+        /* C-01-OVERFLOW: an overflow int (|n| >= 2^62) goes on the wire as NOVA_TT_INT with its
+           real value, not as NOVA_TT_FLOAT of its bit pattern -- the same class of mis-encoding
+           this line's neighbour already warns about for null ("else null would mis-encode as
+           float 0.0"). The decoder half needs no change: term_decode_value's NOVA_TT_INT arm
+           already returns nova_tag_or_box(v), which re-boxes exactly the values that cannot be
+           tagged, so encode/decode round-trip an overflow int to an equal NOVA_BOX_INT. */
+        else if (NOVA_TAGS_ACTIVE && bx->kind == NOVA_BOX_INT) { ntb_byte(b, NOVA_TT_INT); ntb_svarint(b, bx->payload); }
         else { ntb_byte(b, NOVA_TT_FLOAT); ntb_f64(b, bx->payload); }  /* payload holds the IEEE bits */
         return;
     }
@@ -8487,6 +8622,12 @@ int64_t nova_rt_any_to_str(int64_t val) {
                would mis-encode as float 0.0"); the render path had it unfixed. Any new
                box-kind dispatch needs an explicit NULL arm for the same reason. */
             if (bx->kind == NOVA_BOX_NULL) return nova_rt_create_string((void*)"null");
+            /* C-01-OVERFLOW: an overflow int (|n| >= 2^62) renders as an INTEGER. Without this
+               it fell into the float renderer directly above and printed its int64 bits as a
+               double -- the exact failure the NULL arm's comment generalises ("Any new box-kind
+               dispatch needs an explicit NULL arm for the same reason"). This is the box-kind
+               dispatch that comment was warning the next author about. */
+            if (NOVA_TAGS_ACTIVE && bx->kind == NOVA_BOX_INT) return nova_rt_int_to_str(bx->payload);
             return nova_rt_float_to_str(bx->payload);
         }
         default:
@@ -8522,6 +8663,11 @@ int64_t nova_rt_elem_to_str(int64_t val) {
            would mis-encode as float 0.0"); the render path had it unfixed. Any new
            box-kind dispatch needs an explicit NULL arm for the same reason. */
         if (bx->kind == NOVA_BOX_NULL) return nova_rt_create_string((void*)"null");
+        /* C-01-OVERFLOW: see nova_rt_any_to_str's identical arm. This is the COLLECTION-element
+           renderer (list_to_str / struct show route here), so it is the path an overflow int
+           actually reaches in practice -- a container is the main way one survives long enough
+           to be printed. */
+        if (NOVA_TAGS_ACTIVE && bx->kind == NOVA_BOX_INT) return nova_rt_int_to_str(bx->payload);
         return nova_rt_float_to_str(bx->payload);
     }
     if (tag == NOVA_MEM_RAW || tag == NOVA_MEM_FAT_STR) return val;
@@ -8770,6 +8916,28 @@ int64_t nova_rt_add(int64_t a, int64_t b) {
                     ((uint64_t)b > 0x10000 && tb == (NovaMemTag)-1 && nova_is_readable_str(pb)));
     if (a_is_str || b_is_str)
         return nova_rt_str_concat_safe(a, b);
+    /* ── C-01-OVERFLOW: unwrap an overflow int (NOVA_BOX_INT) to its payload. Read this note once;
+       nova_rt_sub/mul/div/mod/neg carry the same two lines and point back here.
+
+       WITHOUT IT the integer tail below computes on the BOX POINTER: an overflow int is a heap
+       address, so nova_is_likely_float says "not a float" (its kind is INT, not FLOAT) and the
+       `a + b` at the bottom adds two malloc addresses and returns a number that changes between
+       runs. That is bit-for-bit the forge_dtw min/max defect this file already documents
+       ("returned 1978058933000 -- a heap address, and it CHANGED between runs, which is what
+       identified it as an address rather than a miscomputation"), reappearing on the arithmetic
+       path for the one int representation that cannot be a tag.
+
+       PLACEMENT IS LOAD-BEARING, and it is AFTER the string branch, not at the top beside
+       nova_null0. Two reasons:
+         - `"x" + big` must still concatenate. a_is_str/b_is_str are derived from `ta`/`tb`, which
+           are read from the ORIGINAL handles; unwrapping first would leave the string test looking
+           at a payload of ~2^62 and, worse, could hand nova_is_readable_str a non-canonical
+           address to probe. Unwrapping here leaves nova_rt_str_concat_safe the BOX, which
+           nova_rt_any_to_str now renders as an integer (C-01-OVERFLOW, same pass).
+         - the BYTES panic above must also see the real tags.
+       The tail's `nova_tag_or_box(sum)` then re-boxes any result that is itself out of tag range,
+       so overflow ints are closed under arithmetic rather than escaping raw on the way out. */
+    a = nova_int_box_val(a); b = nova_int_box_val(b);
     if (nova_is_likely_float(a) || nova_is_likely_float(b))
         return nova_rt_box_float(nova_from_double(nova_to_double(a) + nova_to_double(b)));
     {
@@ -8791,6 +8959,7 @@ int64_t nova_rt_sub(int64_t a, int64_t b) {
        NOVA_TAGS_ACTIVE), so nova_is_likely_float/nova_to_double below see the real value. */
     if (NOVA_TAGS_ACTIVE && (a & 1)) a = nova_tag_decode(a);
     if (NOVA_TAGS_ACTIVE && (b & 1)) b = nova_tag_decode(b);
+    a = nova_int_box_val(a); b = nova_int_box_val(b);   /* C-01-OVERFLOW: see nova_rt_add */
     if (nova_is_likely_float(a) || nova_is_likely_float(b))
         return nova_rt_box_float(nova_from_double(nova_to_double(a) - nova_to_double(b)));
     {
@@ -8823,6 +8992,13 @@ int64_t nova_rt_mul(int64_t a, int64_t b) {
                     ((uint64_t)a > 0x10000 && ta == (NovaMemTag)-1 && nova_is_readable_str(pa)));
     int b_is_str = !b_tag && (tb == NOVA_MEM_RAW || tb == NOVA_MEM_FAT_STR ||
                     ((uint64_t)b > 0x10000 && tb == (NovaMemTag)-1 && nova_is_readable_str(pb)));
+    /* C-01-OVERFLOW: see nova_rt_add. Placed a line EARLIER than add's (after the is_str tests but
+       BEFORE the repeat branches, not after them) because mul's non-arithmetic branches consume an
+       operand as a COUNT: nova_rt_repeat/nova_rt_list_repeat would otherwise repeat a box POINTER's
+       worth of times (~10^12) instead of the real -- and already absurd -- 2^62. Branch SELECTION
+       is unaffected: a_is_str/b_is_str and ta/tb are all computed above from the original handles,
+       and this is the identity on a string or list handle. */
+    a = nova_int_box_val(a); b = nova_int_box_val(b);
     if (a_is_str && !b_is_str)
         return nova_rt_repeat(a, b);
     if (b_is_str && !a_is_str)
@@ -8849,6 +9025,7 @@ int64_t nova_rt_div(int64_t a, int64_t b) {
     /* C-01-S1: gated decode (see NOVA_TAGS_ACTIVE) -- div never called find_tag directly. */
     if (NOVA_TAGS_ACTIVE && (a & 1)) a = nova_tag_decode(a);
     if (NOVA_TAGS_ACTIVE && (b & 1)) b = nova_tag_decode(b);
+    a = nova_int_box_val(a); b = nova_int_box_val(b);   /* C-01-OVERFLOW: see nova_rt_add */
     if (nova_is_likely_float(a) || nova_is_likely_float(b))
         return nova_rt_box_float(nova_from_double(nova_to_double(a) / nova_to_double(b)));
     if (b == 0) return 0;                                 /* CORE_GAP 0.2: x/0 is defined 0, never UB */
@@ -8872,6 +9049,7 @@ int64_t nova_rt_mod(int64_t a, int64_t b) {
     /* C-01-S1: gated decode (see NOVA_TAGS_ACTIVE) -- mod never called find_tag directly. */
     if (NOVA_TAGS_ACTIVE && (a & 1)) a = nova_tag_decode(a);
     if (NOVA_TAGS_ACTIVE && (b & 1)) b = nova_tag_decode(b);
+    a = nova_int_box_val(a); b = nova_int_box_val(b);   /* C-01-OVERFLOW: see nova_rt_add */
     if (nova_is_likely_float(a) || nova_is_likely_float(b))
         return nova_rt_box_float(nova_from_double(fmod(nova_to_double(a), nova_to_double(b))));
     if (b == 0) return 0;
@@ -8892,6 +9070,7 @@ int64_t nova_rt_neg(int64_t a) {
     a = nova_null0(a);   /* 1.6: -null == 0, see the NULL VALUE MODEL note */
     /* C-01-S1: gated decode (see NOVA_TAGS_ACTIVE) -- neg never called find_tag directly. */
     if (NOVA_TAGS_ACTIVE && (a & 1)) a = nova_tag_decode(a);
+    a = nova_int_box_val(a);   /* C-01-OVERFLOW: see nova_rt_add -- else this negates a BOX POINTER */
     if (nova_is_likely_float(a))
         return nova_rt_box_float(nova_from_double(-nova_to_double(a)));
     {
@@ -9038,6 +9217,11 @@ int64_t nova_rt_eq(int64_t a, int64_t b) {
     int _af = 0, _bf = 0;
     if (nova_is_box(a)) { NovaBox* _bx = (NovaBox*)(uintptr_t)a; _af = (_bx->kind == NOVA_BOX_FLOAT); }
     if (nova_is_box(b)) { NovaBox* _bx = (NovaBox*)(uintptr_t)b; _bf = (_bx->kind == NOVA_BOX_FLOAT); }
+    /* C-01-OVERFLOW: NOTHING TO ADD HERE, verified. An overflow int box scores 0 on both _af and
+       _bf (its kind is INT), so the nova_rt_unbox pair below reduces it to its exact int64 payload
+       and the `a == b` immediately after is an exact integer compare -- box(X) equals box(X) and
+       equals raw X. The "exactly one side is a float box" numeric branch further down then
+       correctly handles box(X) vs a float, comparing (double)X against the double. */
     a = nova_rt_unbox(a);
     b = nova_rt_unbox(b);
     if (a == b) return 1;
@@ -9203,6 +9387,13 @@ int64_t nova_rt_type_hash(int64_t val) {
         case NOVA_MEM_BOX: {
             NovaBox* b = (NovaBox*)ptr;
             if (b->kind == NOVA_BOX_FLOAT) return 210712519067LL; /* djb2("float") */
+            /* C-01-OVERFLOW: an overflow int (|n| >= 2^62) must hash as "int", not fall into the
+               "bool" tail. This drives DYNAMIC DISPATCH, so getting it wrong does not merely
+               mislabel a value -- it routes a method call to the wrong implementation. Note the
+               sibling nova_rt_type_of already answers "int" for this kind (its box arm ends in an
+               explicit `return NOVA_LIT("int")` default); this function's tail defaults to "bool"
+               instead, so the two disagreed. They now agree. */
+            if (NOVA_TAGS_ACTIVE && b->kind == NOVA_BOX_INT) return 193495088LL; /* djb2("int") */
             return 6385087377LL; /* djb2("bool") */
         }
         default:
@@ -9234,6 +9425,12 @@ int64_t nova_rt_type_of(int64_t val) {
             if (bx->kind == NOVA_BOX_FLOAT) return NOVA_LIT("float");
             if (bx->kind == NOVA_BOX_BOOL)  return NOVA_LIT("bool");
             if (bx->kind == NOVA_BOX_NULL)  return NOVA_LIT("null");
+            /* C-01-OVERFLOW: NOVA_BOX_INT lands here and the answer is already correct -- this
+               tail is "int", not a catch-all. Verified rather than assumed, and left as-is on
+               purpose: an added `if (kind == NOVA_BOX_INT) return NOVA_LIT("int");` would be a
+               no-op that still has to be kept in sync forever. Do not "tidy" this into a default
+               that returns something else; nova_rt_type_hash's equivalent tail DID return "bool"
+               and had to be fixed in this same pass. */
             return NOVA_LIT("int");
         }
         default:
@@ -16236,6 +16433,24 @@ int64_t nova_rt_abs(int64_t x) {
     if (nova_is_box(x)) {
         NovaBox* bx = (NovaBox*)(uintptr_t)x;
         if (bx->kind == NOVA_BOX_FLOAT) return nova_rt_box_float(f2i(fabs(nova_float_arg(x))));
+        /* C-01-OVERFLOW: an overflow int must be decoded, made positive, and RE-ENCODED -- the
+           exact same three-step the tagged-int branch above performs, for the same reason. Without
+           it the box fell through to the `x < 0 ? -x : x` tail below operating on the box POINTER,
+           which is positive, so abs(box(-2^62)) returned the box of -2^62 UNCHANGED: a negative
+           "absolute value", silently.
+           nova_tag_or_box re-encodes rather than plain re-boxing so abs() is representation-
+           CANONICAL: the only inputs reaching here have |n| >= 2^62, and the sole one whose
+           absolute value fits a tag is INT64_MIN's... it does not (|INT64_MIN| overflows), so in
+           practice this always re-boxes -- but going through tag_or_box means the invariant
+           "a value is boxed iff it cannot be tagged" is maintained by construction here too,
+           rather than by a local argument that could rot.
+           INT64_MIN: -INT64_MIN is UB in signed arithmetic, so it is negated through uint64_t
+           (wrapping back to INT64_MIN, C's documented behaviour for abs of the minimum) instead
+           of `-n` -- the same UB class as reference_signed_overflow_ub_in_nova_rt_add.md. */
+        if (NOVA_TAGS_ACTIVE && bx->kind == NOVA_BOX_INT) {
+            int64_t n = bx->payload;
+            return nova_tag_or_box(n < 0 ? (int64_t)(0ULL - (uint64_t)n) : n);
+        }
     }
     uint64_t ux = (uint64_t)x;
     uint64_t exp = (ux >> 52) & 0x7FF;
@@ -16262,8 +16477,36 @@ int64_t nova_rt_abs(int64_t x) {
    nova_elem_to_double is the box-aware reader: box -> payload, raw int -> numeric convert. That is
    the right pairing for the mixed case min(3, boxed 2.5). It is NOT correct for a RAW double
    operand, but a raw double is precisely the case the compiler already specialised away above. */
+/* C-01-OVERFLOW: min/max compare through nova_elem_to_double, and a double carries only 53
+   mantissa bits. That is harmless for every representation these functions saw before -- a float
+   box IS a double, a bool box is 0/1, a raw int reaching here is bounded by the other operand's
+   box-ness -- but it is NOT harmless for two overflow ints, which live at |n| >= 2^62 where
+   consecutive integers are not distinguishable as doubles: max(box(2^62), box(2^62+1)) would
+   compute 4.611686018427387904e18 >= 4.611686018427387904e18, take the `a` arm, and return the
+   SMALLER value. Exact integer comparison is only needed (and only possible) when BOTH sides are
+   overflow ints; every mixed pairing is already ordered correctly by the double path, because the
+   tagged range [-2^62, 2^62-1] and the boxed range |n| >= 2^62 do not overlap, so no rounding can
+   reorder across them. Returns the winning ARGUMENT (the box), matching the surrounding
+   representation-preserving contract. */
+static inline int nova_both_int_box(int64_t a, int64_t b) {
+    return NOVA_TAGS_ACTIVE && nova_is_int_box(a) && nova_is_int_box(b);
+}
 int64_t nova_rt_max(int64_t a, int64_t b) {
     if (nova_is_box(a) || nova_is_box(b)) {
+        if (nova_both_int_box(a, b))
+            return ((const NovaBox*)(uintptr_t)a)->payload >= ((const NovaBox*)(uintptr_t)b)->payload ? a : b;
+        /* ⚠ THE ONE GATE-0 IR DELTA IN THIS WHOLE PASS, recorded so the next byte-diff is not a
+           surprise. Diffing `clang -O2 -S -emit-llvm` for nova_runtime.c at HEAD vs this pass:
+           160152 lines each, and exactly TWO differ -- this function's and nova_rt_min's final
+           join phi, `phi i64 [ %119, %116 ], [ %121, %120 ]` vs the same two pairs listed in the
+           opposite order. A phi's incoming list is matched by PREDECESSOR LABEL, not position, so
+           the two are the identical instruction; every SSA number, block number, and the entire
+           float path (sitofp / fcmp oge double / the 4-way double phi / llvm.smax.i64) is
+           bit-identical. Cause: the constant-false `if (nova_both_int_box(...))` above still gets
+           a basic block from the frontend before it is folded away, which reorders how the join's
+           predecessors were appended. Not fixable by removing the braces (tried and measured --
+           declaration-after-statement gives the same output); only by deleting the check, which
+           would reinstate a real bug. Accepted, with the evidence, rather than papered over. */
         double da = nova_elem_to_double(a), db = nova_elem_to_double(b);
         return da >= db ? a : b;
     }
@@ -16271,7 +16514,9 @@ int64_t nova_rt_max(int64_t a, int64_t b) {
 }
 int64_t nova_rt_min(int64_t a, int64_t b) {
     if (nova_is_box(a) || nova_is_box(b)) {
-        double da = nova_elem_to_double(a), db = nova_elem_to_double(b);
+        if (nova_both_int_box(a, b))
+            return ((const NovaBox*)(uintptr_t)a)->payload <= ((const NovaBox*)(uintptr_t)b)->payload ? a : b;
+        double da = nova_elem_to_double(a), db = nova_elem_to_double(b);   /* see nova_rt_max */
         return da <= db ? a : b;
     }
     return a < b ? a : b;
@@ -20823,7 +21068,10 @@ int64_t nova_rt_list_dir(int64_t path_ptr) {
 int64_t nova_rt_hash(int64_t val) {
     /* Unbox first so a boxed float/bool hashes identically to its raw form —
        keeps hash consistent with nova_rt_eq (equal values hash equal) for dict
-       keys and set membership. Tag-checked no-op for every non-box value. */
+       keys and set membership. Tag-checked no-op for every non-box value.
+       C-01-OVERFLOW: this one line is also why an overflow int (NOVA_BOX_INT) is already
+       correctly HASHABLE with no edit -- it reduces to the same payload nova_rt_eq compares, so
+       hash/eq agree and box(X) finds the entry stored under raw X. Verified, not assumed. */
     val = nova_rt_unbox(val);
     if (val == 0) return 0;
     void* ptr = (void*)(uintptr_t)val;
@@ -22699,6 +22947,15 @@ int64_t nova_rt_format(int64_t template_s, int64_t args_handle) {
             i = spec_end;
 
             int64_t val = (args && arg_idx < args->size) ? args->data[arg_idx++] : 0;
+            /* C-01-OVERFLOW: this formatter is the CRUDE one -- unlike nova_rt_format_one it
+               unboxes nothing at all (a boxed float under `{:d}` already prints its box address
+               today; pre-existing, not this pass's to change). `nval` is therefore applied ONLY to
+               the branches that read `val` as a NUMBER, and deliberately NOT to the 's' / string
+               branches: those strlen() the handle, and handing them an overflow int's payload
+               (~2^62, a non-canonical address) would turn a garbage-but-in-bounds read of the box
+               cell into a genuine wild read. 'f' needs nothing -- it goes through nova_float_arg,
+               which is box-aware and yields (double)payload for this kind. */
+            int64_t nval = nova_int_box_val(val);
 
             char fill = ' ';
             char align = '<';
@@ -22759,16 +23016,16 @@ int64_t nova_rt_format(int64_t template_s, int64_t args_handle) {
                     const char* s = (const char*)(uintptr_t)val;
                     if (s) { vlen = (int)strlen(s); if (vlen > 255) vlen = 255; memcpy(vbuf, s, (size_t)vlen); vbuf[vlen] = 0; }
                 } else {
-                    vlen = snprintf(vbuf, sizeof(vbuf), "%lld", (long long)val);
+                    vlen = snprintf(vbuf, sizeof(vbuf), "%lld", (long long)nval);  /* C-01-OVERFLOW */
                 }
             } else if (type_ch == 'd') {
-                vlen = snprintf(vbuf, sizeof(vbuf), "%lld", (long long)val);
+                vlen = snprintf(vbuf, sizeof(vbuf), "%lld", (long long)nval);      /* C-01-OVERFLOW */
             } else if (type_ch == 'x') {
-                vlen = snprintf(vbuf, sizeof(vbuf), "%llx", (long long)val);
+                vlen = snprintf(vbuf, sizeof(vbuf), "%llx", (long long)nval);      /* C-01-OVERFLOW */
             } else if (type_ch == 'o') {
-                vlen = snprintf(vbuf, sizeof(vbuf), "%llo", (long long)val);
+                vlen = snprintf(vbuf, sizeof(vbuf), "%llo", (long long)nval);      /* C-01-OVERFLOW */
             } else if (type_ch == 'b') {
-                int64_t v = val;
+                int64_t v = nval;                                                  /* C-01-OVERFLOW */
                 if (v == 0) { vbuf[0] = '0'; vlen = 1; }
                 else {
                     char tmp[66];
@@ -22837,7 +23094,14 @@ int64_t nova_rt_format_one(int64_t val, int64_t spec_str) {
         if (nova_is_likely_float(val)) {
             double d; int64_t ubv = nova_rt_unbox(val);
             memcpy(&d, &ubv, sizeof(d)); ival = (int64_t)d;
-        } else { ival = val; }
+        }
+        /* ⚠ C-01-S1 GAP, closed here in passing. The x/o/b specs below all route through
+           nova_rt_unbox, whose gated decode makes them tag-correct -- the runtime tag audit lists
+           them for exactly that reason. The 'd' and 'f' specs do NOT: they read `val` directly,
+           so a TAGGED int would have printed 2n+1 (`{:d}` of 5 -> "11"). One gated line each. */
+        else if (NOVA_TAGS_ACTIVE && (val & 1)) { ival = nova_tag_decode(val); }
+        /* C-01-OVERFLOW: and an overflow int would have printed its BOX ADDRESS. */
+        else { ival = nova_int_box_val(val); }
         vlen = snprintf(vbuf, sizeof(vbuf), "%lld", (long long)ival);
     } else if (type_ch == 'x') {
         vlen = snprintf(vbuf, sizeof(vbuf), "%llx", (long long)nova_rt_unbox(val));
@@ -22858,7 +23122,10 @@ int64_t nova_rt_format_one(int64_t val, int64_t spec_str) {
         double d;
         if (nova_is_likely_float(val)) {
             int64_t ubv = nova_rt_unbox(val); memcpy(&d, &ubv, sizeof(d));
-        } else { d = (double)val; }
+        }
+        /* C-01-S1 / C-01-OVERFLOW: see the 'd' spec above -- same two gated lines, same reason. */
+        else if (NOVA_TAGS_ACTIVE && (val & 1)) { d = (double)nova_tag_decode(val); }
+        else { d = (double)nova_int_box_val(val); }
         if (precision < 0) precision = 6;
         vlen = snprintf(vbuf, sizeof(vbuf), "%.*f", precision, d);
     } else if (type_ch == 's') {
@@ -22874,9 +23141,14 @@ int64_t nova_rt_format_one(int64_t val, int64_t spec_str) {
             double d;
             if (nova_is_likely_float(val)) {
                 int64_t ubv = nova_rt_unbox(val); memcpy(&d, &ubv, sizeof(d));
-            } else { d = (double)val; }
+            }
+            /* C-01-S1 / C-01-OVERFLOW: bare `{:.3}` takes this path, not the 'f' arm above --
+               same two gated lines, same reason. */
+            else if (NOVA_TAGS_ACTIVE && (val & 1)) { d = (double)nova_tag_decode(val); }
+            else { d = (double)nova_int_box_val(val); }
             vlen = snprintf(vbuf, sizeof(vbuf), "%.*f", precision, d);
         } else {
+            /* no-spec tail delegates to nova_rt_any_to_str, which is tag- and box-int-aware. */
             int64_t s = nova_rt_any_to_str(val);
             const char* sv = (const char*)(uintptr_t)s;
             if (sv) {
@@ -25119,6 +25391,15 @@ int64_t nova_rt_const_get(int64_t id) {
 int64_t nova_rt_type_name(int64_t v) {
     if (nova_is_box(v)) {
         NovaBox* b = (NovaBox*)(uintptr_t)v;
+        /* C-01-OVERFLOW: an overflow int (|n| >= 2^62) reports "int". The two-way ternary below
+           treats every non-float box as a bool, so without this arm type_name(big) == "bool" --
+           and since nova_rt_type_pred (is_int/is_float/is_numeric) is implemented by strcmp'ing
+           nova_rt_type_of's answer while type_name is what user code SEES, the two RTTI surfaces
+           would have disagreed about the same value. (Pre-existing and NOT changed here: this
+           same ternary also reports "bool" for a NOVA_BOX_NULL, where type_of says "null". That
+           is a separate defect on the null value model, older than C-01; recorded, not folded
+           into this pass.) */
+        if (NOVA_TAGS_ACTIVE && b->kind == NOVA_BOX_INT) return nova_platform_str("int");
         return nova_platform_str(b->kind == NOVA_BOX_FLOAT ? "float" : "bool");
     }
     switch (nova_mem_find_tag((void*)(uintptr_t)v)) {
