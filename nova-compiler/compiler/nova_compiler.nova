@@ -23877,11 +23877,22 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                             // index_get result is "val"). BOTH must be unboxed to raw bits;
                             // checking only "any" stored the box POINTER into the float field
                             // (str() unboxed it but == compared pointer-bits -> wrong answer).
+                            // C-01 Stage 2 producer row 7 (C01_COMPILER_PRODUCER_AUDIT.md §2, §5.1
+                            // resolved): an `any`-DECLARED field ("a" in mk_kinds, see @sfkinds@
+                            // above) receiving a statically-proven RAW int must be TAGGED before
+                            // the store -- same shape as row 1 (call arg) / row 6 (slot_store),
+                            // just at a struct-field write instead. Distinct from the float-kind
+                            // case just above: that one UNBOXES (float fields stay raw bits always);
+                            // this one TAGS (any fields stay in the tagged-or-boxed `any` domain).
+                            // Gated: nova_emit_tags_active() is env()-backed, never constant-folded
+                            // (see its own comment) -- inert while NOVA_EMIT_TAGS is unset.
                             let mk_need = false
                             let mk_ck = 0
                             for mk_ca in args
                                 if mk_ck < len(mk_kinds)
                                     if mk_kinds[mk_ck] == "f" and (ir_reg_type(rt, mk_ca) == "any" or ir_reg_type(rt, mk_ca) == "val")
+                                        mk_need = true
+                                    else if mk_kinds[mk_ck] == "a" and ir_reg_type(rt, mk_ca) == "int" and nova_emit_tags_active()
                                         mk_need = true
                                 mk_ck = mk_ck + 1
                             if mk_need
@@ -23889,9 +23900,12 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 let mk_i = 0
                                 for mk_a in args
                                     let mk_do = false
+                                    let mk_do_tag = false
                                     if mk_i < len(mk_kinds)
                                         if mk_kinds[mk_i] == "f" and (ir_reg_type(rt, mk_a) == "any" or ir_reg_type(rt, mk_a) == "val")
                                             mk_do = true
+                                        else if mk_kinds[mk_i] == "a" and ir_reg_type(rt, mk_a) == "int" and nova_emit_tags_active()
+                                            mk_do_tag = true
                                     if mk_do
                                         let nbc = 0
                                         if contains(rt, "@wbox@")
@@ -23900,6 +23914,9 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                         rt["@wbox@"] = nbc + 1
                                         push(new_insts, IrInst("call", nbr, ir_type_float(), [mk_a], "nova_rt_unbox", 0, "pure", line))
                                         push(mk_new, nbr)
+                                    else if mk_do_tag
+                                        let mk_tagged = ir_tag_int_reg(rt, new_insts, mk_a, line)
+                                        push(mk_new, mk_tagged)
                                     else
                                         push(mk_new, mk_a)
                                     mk_i = mk_i + 1
@@ -23923,7 +23940,29 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 push(new_insts, IrInst("call", fbr, ir_type_float(), [args[1]], "nova_rt_unbox", 0, "pure", line))
                                 push(new_insts, IrInst(op, dest, typ, [args[0], fbr], value, num, effect, line))
                                 handled = true
+                            else if fs_ft == "any" and ir_reg_type(rt, args[1]) == "int" and nova_emit_tags_active()
+                                // C-01 Stage 2 producer row 8 (C01_COMPILER_PRODUCER_AUDIT.md §2,
+                                // §5.1 resolved): `obj.x = v` where x is declared `any` and v is a
+                                // statically-proven RAW int must tag v before the store -- the
+                                // field_set counterpart to row 7's make_struct fix, same reasoning.
+                                // fs_ft is only ever resolved when fs_sty is a KNOWN struct name
+                                // (the `!= "any" and != "val"` receiver guard above), so this reads
+                                // the field's OWN declared type, not the receiver's.
+                                let fs_tag = ir_tag_int_reg(rt, new_insts, args[1], line)
+                                push(new_insts, IrInst(op, dest, typ, [args[0], fs_tag], value, num, effect, line))
+                                handled = true
                         else if op == "not" or op == "and" or op == "or"
+                            // C-01 Stage 2 producer row 9 (C01_COMPILER_PRODUCER_AUDIT.md §2):
+                            // re-verified NOT a producer. This branch only READS an existing
+                            // any/val OPERAND via nova_rt_truthy (confirmed Stage-1 tag-decode-
+                            // correct: nova_runtime.c's nova_rt_truthy decodes NOVA_TAGS_ACTIVE
+                            // tagged ints before testing truthiness) -- it never constructs or
+                            // stores a new `any`-crossing value. not/and/or's OWN result is
+                            // always typed "bool" in `rt` (ir_infer_one, two call sites above),
+                            // never "any" -- so if that result is later widened into an `any`
+                            // slot, a DIFFERENT instruction (e.g. slot_store) owns that producer
+                            // obligation, not this one. No wiring needed; gate stays irrelevant
+                            // here since there is nothing for it to gate.
                             // CORE_GAP 0.7: a not/and/or on an `any`-typed operand (a boxed
                             // value used directly as a boolean, e.g. `not fs[0]`) must be
                             // coerced via nova_rt_truthy first — a boxed 0.0 is a non-null
@@ -23959,6 +23998,10 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 handled = true
                 if not handled
                     push(new_insts, ti)
+            // C-01 Stage 2 producer row 10 (C01_COMPILER_PRODUCER_AUDIT.md §2): re-verified
+            // NOT a producer, same reasoning as row 9 -- this only reads the branch's existing
+            // condition operand via nova_rt_truthy (Stage-1 tag-decode-correct) and never
+            // constructs a new `any`-crossing value. No wiring needed.
             // CORE_GAP 0.7: a `branch` on an `any`-typed condition (a boxed value used
             // directly, e.g. `if fs[0]`) has the same boxed-0.0-reads-truthy bug. Coerce
             // the condition via nova_rt_truthy and rewrite the terminator. Only the `any`
@@ -29975,6 +30018,10 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     // "f" if that field is float, "." otherwise. make_struct args are positional, but
     // field types in frt are keyed by name; this gives the coercion pass position->kind
     // so it can narrow an `any` (boxed) arg destined for a float field back to raw bits.
+    // C-01 Stage 2 producer row 7 (C01_COMPILER_PRODUCER_AUDIT.md §2, §5.1 resolved): added
+    // "a" for a field declared `any` -- the only OTHER consumer of this string compares
+    // against "f" explicitly, so adding a new code is additive and does not change any
+    // existing float-kind or "." (catch-all) decision.
     let _sd_keys = keys(b.ir_sdefs)
     for _sdn in _sd_keys
         let _sfkinds = ""
@@ -29983,6 +30030,8 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                 Param(_pn, _pt, _pd) =>
                     if _pt == "float"
                         _sfkinds = _sfkinds + "f"
+                    else if _pt == "any"
+                        _sfkinds = _sfkinds + "a"
                     else
                         _sfkinds = _sfkinds + "."
         frt["@sfkinds@" + _sdn] = _sfkinds

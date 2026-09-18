@@ -2291,7 +2291,14 @@ int64_t nova_rt_bool(int64_t v) { nova_rt_oddballs_init(); return v ? g_true_box
    and computes correctly, while a raw int stays unambiguously an int (the value-
    model overhaul deletes the magnitude heuristic that used to recover unboxed
    float bits). A BOOL box is still unboxed to raw 0/1 so existing truthiness and
-   bool handling are unchanged (no regression). See VALUE_MODEL_OVERHAUL.md. */
+   bool handling are unchanged (no regression). See VALUE_MODEL_OVERHAUL.md.
+
+   C-01-EGRESS: "keep the float boxed so the element preserves its type through the `any`
+   value slot" IS the representation-preserving rule, stated here first for floats. The same
+   rule is what forbids decoding a tagged int on egress -- see the block above
+   nova_rt_unbox_elem for the full derivation. Never add an `(handle & 1)` interpretation to
+   either half of this pair: a tagged int and a raw odd int are the same bits, and only the
+   read site's static type can tell them apart. */
 NOVA_NOINLINE static int64_t nova_rt_unbox_elem_slow(int64_t handle) {
     if (nova_is_box(handle)) {
         NovaBox* bx = (NovaBox*)(uintptr_t)handle;
@@ -2301,13 +2308,79 @@ NOVA_NOINLINE static int64_t nova_rt_unbox_elem_slow(int64_t handle) {
     return handle;
 }
 
+/* ⛔ C-01-EGRESS (2026-09-18): THIS FUNCTION MUST NEVER DECODE A TAGGED INT.
+   Reverses C-01-S2-RT's `if (NOVA_TAGS_ACTIVE && (handle & 1)) return nova_tag_decode(handle);`,
+   which sat here and was wrong in BOTH directions. Resolution (i) of
+   NOVA_DESIGN/C01_FFI_NO_TAG_LIST.md §5; the re-derivation of the call sites that section
+   asked for is below, and it found a second, worse failure the section did not name.
+
+   THE CONTRACT. nova_rt_unbox_elem is the CONTAINER-EGRESS boundary. A container element
+   lives in an `any`-typed slot, so a read must hand the value back in `any` REPRESENTATION,
+   not in scalar form. The function is therefore REPRESENTATION-PRESERVING for every value
+   that is already a legal `any`: it exists only to strip the two boxes that are NOT legal
+   `any` payloads downstream (bool -> raw 0/1), and it deliberately KEEPS a float box boxed
+   for exactly this reason -- see the rationale above nova_rt_unbox_elem_slow, which already
+   argued the representation-preserving position for floats. A tagged int is the same case.
+
+   THE DECODE WAS WRONG IN TWO WAYS, not one:
+
+   (1) `any`-egress (the failure C01_FFI_NO_TAG_LIST.md §5 records). Store tag(5)=11 in a
+       list<any>; unbox_elem decodes it to raw 5; the caller's register is typed `any` but
+       holds a RAW int; nova_rt_add(5, tag(1)) sees (5 & 1) == 1, "decodes" 5 to 2, and
+       computes 3. The half-tagged world, created inside one correct producer.
+
+   (2) ⛔ It CORRUPTS RAW INT ELEMENTS OF TYPED INT LISTS -- worse, and not previously named.
+       Tagging is NOT applied to a proven-homogeneous int list: those store raw ints
+       (the "intlist"/elem_kind fast path; C01_COMPILER_PRODUCER_AUDIT.md §5.2), and the
+       compiler routes their reads through nova_rt_list_get -> here (ire_line's index_get,
+       nova_compiler.nova ~26330-26348: every non-float `list` read is nova_rt_list_get).
+       So `[1,2,3][0]` would return 3>>1 == 1. Half of all int list elements are odd.
+
+   (2b) The same corruption reaches PURE-RUNTIME state with no compiler involvement at all:
+       nova_rt_counter_add (~26020) stores `cur + n` RAW via nova_rt_dict_set and reads it
+       back via nova_rt_dict_get -> nova_dict_get_or -> here. Three increments store 1,2,3;
+       counter_get would return 3>>1 == 1 and the counter silently stops advancing.
+
+   (1) and (2) together are the decisive argument: unbox_elem sees ONLY the value, and a
+   tagged int and a raw odd int are the SAME BITS. It cannot distinguish them, so any rule
+   it applies is wrong for one of the two. The discriminator is the STATIC TYPE at the read
+   site, which only the compiler holds. Hence: preserve, never interpret.
+
+   CALL-SITE RE-DERIVATION (the §5 precondition). Exactly four live callers, all container
+   egress, and every one of them wants the value left in `any` form:
+     - nova_rt_list_get      (~3728)  generic `any` list read  -> flows to an `any` register
+     - nova_rt_list_pop      (~3771)  xs.pop()                 -> flows to an `any` register
+     - nova_rt_list_remove   (~3811)  feeds nova_rt_eq(elem, value); nova_rt_eq is already
+                                      fully tag-aware (both-tagged and mixed paths), so it
+                                      wants BOTH sides in `any` form, not one decoded
+     - nova_dict_get_or      (~6335)  behind nova_rt_dict_get / _abs / nova_rt_index_get
+   ZERO callers want a decoded scalar. No split function is needed, because the split
+   ALREADY EXISTS: nova_rt_unbox (above) is the scalar-extraction entry point (to_f64,
+   to_f32, format_one's x/o/b specs, list_get_f) and ITS decode is correct and stays.
+   Emitted code does not call this symbol either -- the compiler only DECLARES it
+   (nova_compiler.nova:28039); index_get routes through nova_rt_list_get/dict_get instead.
+   (The `call @nova_rt_unbox_elem` lines under test_programs/_nh_proj and _scaffold_out are
+   stale June artifacts, not output of the current emitter.)
+
+   WHY DELETION AND NOT A GATED NO-OP BRANCH. An odd handle already falls through to
+   `return handle` unchanged, with NO deref, on both paths: nova_unbox_cannot_be_box's
+   arena-span reject takes it, and if it happens to land inside the arena span,
+   nova_is_box's `if (a & 7) return 0;` alignment reject (~2021) rejects it before any
+   NovaBox* cast. So the correct behaviour is what the remaining two lines already do; a
+   `if (NOVA_TAGS_ACTIVE && (handle & 1)) return handle;` would be a redundant restatement
+   that has to stay in sync with those two predicates forever. Deleting the branch is also
+   the only change that is byte-identical at NOVA_TAGS_ACTIVE==0 *and* costs nothing at
+   NOVA_TAGS_ACTIVE==1 on this hot path (every list/dict read).
+
+   KNOWN, DELIBERATELY NOT FIXED HERE: an int too large to tag (|n| >= 2^62) is boxed as
+   NOVA_BOX_INT by nova_rt_tag_int, and the slow path below returns bx->payload for it --
+   i.e. an overflow int DOES leave here raw. Keeping it boxed would be the symmetric fix,
+   but NOTHING in this runtime is NOVA_BOX_INT-aware as a distinct kind yet (grep: the
+   macro appears only at its #define, in nova_rt_box_int's body, and in comments), so every
+   `any` consumer would then receive a box it cannot render or compare. That is the P1
+   overflow half of Stage 2 and needs the consumer side first; it is unreachable today
+   because nothing calls nova_rt_tag_int. Recorded, not half-fixed. */
 int64_t nova_rt_unbox_elem(int64_t handle) {
-    /* C-01-S2-RT: same fix as nova_rt_unbox above (root cause #2, audit
-       finding #9) -- decode a tagged handle before the box pre-check
-       instead of relaying it unchanged. Gated dead code while
-       NOVA_TAGS_ACTIVE==0. Fixes nova_rt_list_get's family, a list-search
-       comparison, and dict value reads (audit-listed call sites). */
-    if (NOVA_TAGS_ACTIVE && (handle & 1)) return nova_tag_decode(handle);
     if (nova_unbox_cannot_be_box(handle)) return handle;   /* see nova_rt_unbox above */
     return nova_rt_unbox_elem_slow(handle);
 }
