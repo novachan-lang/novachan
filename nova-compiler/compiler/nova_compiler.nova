@@ -23456,6 +23456,32 @@ fn ir_builtin_raw_float_safe(name: string) -> int
         return 1
     0
 
+// ── C-01 STAGE 2 GATE (compiler side) ────────────────────────────────────────────────────
+// Mirrors nova_runtime.c's `#define NOVA_TAGS_ACTIVE 0` (NOVA_DESIGN/
+// C01_TAGGED_VALUES_MIGRATION_PLAN.md). Purpose: future producer edits (tagging an int at
+// every widen point into `any`) can be added and COMMITTED INCREMENTALLY with this gate OFF —
+// each edit provably behaviour-neutral, full-arc verifiable — instead of being held in one
+// giant uncommitted change. Flip to "1" only once EVERY producer tags (see
+// NOVA_DESIGN/C01_COMPILER_PRODUCER_AUDIT.md); a partial flip mixes tagged and raw ints in the
+// same `any` slot, which is the exact corruption Stage 1 proved empirically.
+//
+// DELIBERATELY NOT a bare module-level `let NOVA_EMIT_TAGS = 0`: verified empirically (compiled
+// a probe program with a module-level int `let` gating an `if`) that NOVA's own compiler
+// CONSTANT-FOLDS the branch away entirely — the guarded code is not merely unreached, it is
+// ABSENT from the emitted IR (no icmp/br, no literals from inside the branch, nothing). That
+// would be safe for THIS pass (byte-identical output is exactly what "gate off" must guarantee)
+// but it means the flag could only ever be flipped by editing the source and rebuilding — never
+// exercised via an env var against an already-built compiler, unlike every other build-affecting
+// switch in this file (NOVA_TI_STRICT, NOVA_EXPLAIN_ANY, NOVA_CHECK_IMPORTS, NOVA_NO_SROA,
+// NOVA_NO_TRACK8, NOVA_EXP_NOMARK, ...). This mirrors THAT idiom instead: env() is an opaque
+// runtime call whose result NOVA's own compiler cannot know at ITS compile time, so it can never
+// be folded. It also lets Stage 2 development flip the flag against one already-built compiler
+// binary per test run — exactly how NOVA_TI_STRICT was rolled out (opt-in env var first, default
+// flipped in source only once proven — see ti_new_named's `_ti_strict` above).
+fn nova_emit_tags_active() -> bool
+    let _net_v = env("NOVA_EMIT_TAGS")
+    len(_net_v) > 0 and _net_v[0] == "1"
+
 fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> IrBlock
     match block
         IrBlock(label, insts, terminator) =>

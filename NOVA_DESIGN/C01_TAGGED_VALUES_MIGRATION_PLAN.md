@@ -219,6 +219,38 @@ tagged 63-bit int, skip `find_tag`. Added `NOVA_BOX_INT` + `nova_rt_box_int` (un
 >    The enumeration must be derived from the code, and its completeness is the single
 >    thing standing between this migration and silent corruption.
 
+> ### ✅ STAGE 2 ATTEMPT #3 (2026-09-18) — GATE + PRODUCER AUDIT LANDED, gate stays 0
+> Delivered `NOVA_DESIGN/C01_COMPILER_PRODUCER_AUDIT.md`: the compiler-side counterpart to
+> `C01_RUNTIME_TAG_SAFETY_AUDIT.md`. Two results correct this plan:
+> 1. **The "TWO INDEPENDENT CODEGEN BACKENDS" premise above (Attempt #2) is WRONG in shape,
+>    though its underlying worry was real.** `emit`/`cg` (`type CodeGen`, `codegen_expr`,
+>    ~5000 lines) is **dead code** — its only constructor `new_codegen()` is never called, and
+>    the compiler's own C-17 comment confirms the legacy `--old` non-IR backend was removed.
+>    There is ONE live backend. The real risk Attempt #2 was pointing at is narrower: box/tag
+>    insertion runs through THREE mechanisms inside that one backend (type-inference-time
+>    specialization, a shared pre-emission IR-rewrite pass, and `ire_line`-only inline
+>    emission logic with no shared-pass counterpart) — see the audit §1 for the corrected
+>    framing.
+> 2. **Landed the gate** (`nova_emit_tags_active()`, `nova_compiler.nova:23481`), env-var
+>    based (`NOVA_EMIT_TAGS`), NOT a bare module-level `let` — verified EMPIRICALLY that NOVA's
+>    own compiler constant-folds a literal `let` used in an `if` (the branch vanishes from
+>    emitted IR entirely), which would make the flag rebuild-only rather than toggleable
+>    against an already-built binary. Unused so far (no producer logic added yet, per this
+>    pass's explicit boundary). Verified byte-identical `.ll` output before/after on
+>    `nova_features_showcase.nova` — see the audit §8 / the session's build log for the diff.
+> 3. **Catalogued 19 producer rows** (§2/§3 of the audit), including 2 not named by this plan
+>    or either prior attempt (lambda-return float/int boxing at `ire_line:26456`; the fully
+>    raw `lt`/`le`/`gt`/`ge` `any`-comparison path). Confirmed `make_closure` capture has
+>    genuinely zero box/tag logic for EITHER float or int (Attempt #2's finding held up).
+>    **Not certified complete** — same honest conclusion as Attempt #2, with the audit's own
+>    §6 stating exactly what would raise confidence further (the any-kind-struct-field
+>    question, the homogeneous-intlist safety question, and independent verification that the
+>    `fbox`/`bbox` naming convention this audit searched by is itself exhaustive).
+> 4. **Surfaced a new hazard**: a naive, complete implementation of the producer catalogue
+>    WITHOUT Stage 3 (the `ptr` type / FFI hardening) landing first would tag `@opaque`
+>    extern-fn return addresses like any other int, corrupting them — confirming (not just
+>    asserting) why this plan already orders Stage 3 before Stage 2's container sub-stage.
+
 **Stage 2 — Emit tags at widen points only, sub-staged G1-G6** (reuse
 `VALUE_MODEL_OVERHAUL.md` §2b's existing catalogue — same erasure boundary). Tag on write
 (`(n<<1)|1`, box if it exceeds 63 bits), untag on every read. Gate each sub-stage separately.
