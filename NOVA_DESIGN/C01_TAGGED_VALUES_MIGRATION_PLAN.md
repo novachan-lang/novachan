@@ -1,3 +1,43 @@
+## ⛔⛔ FULL-CORPUS TAGGED-GATE TRIAL (2026-09-18) — "19 rows wired" was the WRONG SHAPE of done
+
+Both gates (`NOVA_TAGS_ACTIVE=1`, `NOVA_EMIT_TAGS=1`) were flipped simultaneously for the
+first time, against a scratch build (never committed), and run against the real corpus:
+661 programs statically swept, 135 run dynamically with a 135/135 control proving every
+failure below is attributable to tagging, not pre-existing flakiness.
+
+**Result: 81/135 pass, but several of those PRINT WRONG VALUES while exiting 0** —
+`list_test` prints `6` where it should print `13`. The 54 explicit failures undercount the
+real breakage. Three STRUCTURAL gaps found, not one missing row:
+
+1. **Row 1's rule is inverted.** It tags every `int` argument to a `nova_rt_*` callee
+   EXCEPT a 28-entry exclusion list, instead of tagging only genuine `any`-typed params.
+   171 distinct builtins receive tagged args; 101 have NO `any` parameter at all.
+   `tcp_listen`/`tcp_close` tag FILE DESCRIPTORS. `nova_rt_const_get` (520 sites) tags a
+   module-const SLOT INDEX — this is what corrupted the golden oracle's own
+   `EXPECTED_CHECKS` constant. `nova_rt_arena_scope_exit` (2030 sites) tags a raw POINTER
+   before storing it — a wild-write primitive. **No exclusion list closes this; the rule
+   itself must consult the registered parameter type.**
+2. **There is no consumer (untag) catalogue. Zero `ashr` instructions are emitted anywhere
+   in the compiler, corpus-wide.** The plan's "tag producers, untag consumers" was only ever
+   half-built. Minimal repro: `fn show(got: int) print(str(got))`; `show(5)` prints `23`
+   with the gate on. Exit 0, stderr empty. Silent.
+3. **`nova_rt_tag_int` (the overflow-safe encode-or-box entry point) is called from ZERO
+   sites.** All tag emission uses the raw `shl/or` fast path with no 63-bit range check —
+   confirmed as the cause of the golden oracle's `int64_max`/`bound_hi_2p62` failures.
+
+**What this does NOT undo:** the control (gate off) stayed green throughout — every
+committed row, primitive, and the overflow-box runtime work is correct FOR WHAT IT DOES.
+The gap is that "producers tagged, gate off" was never sufficient evidence that the gate
+could be flipped — only running the tagged compiler against real programs could show that,
+and nothing did until this trial.
+
+**Fix shape for next attempt:** none of the three are additive rows. (1) is a rule rewrite
+in row 1 (check the param registration, don't allow-list-by-omission). (2) is a new
+compiler pass that doesn't exist yet. (3) is a one-line callee swap in `ir_tag_int_reg`,
+but it changes every tag site's codegen, so it needs its own arc, not a diagnostic pass.
+
+---
+
 # C-01 — Tagged Values: Migration Plan (investigation 2026-09-14)
 
 The deepest soundness defect in NOVA: `any` decides int-vs-pointer by **address sniffing**.
