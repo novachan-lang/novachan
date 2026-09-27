@@ -8,6 +8,44 @@
 > regression BOTH modes → ASAN on risk surface → commit. Kill-on-timeout always. No cracked foundations.
 
 
+## ▶ CURRENT FOCUS (2026-09-27) — C-01 STAGE 2, GAP 1 OF 3 CLOSED (gate still OFF)
+
+The 2026-09-18 full-corpus tagged-gate trial (`ab9ae778`, diagnostic-only, no source touched)
+found Stage 2's "19 producer rows wired" was the wrong shape of done — three STRUCTURAL gaps,
+not missing rows. Status:
+
+1. **Row 1's rule was inverted — FIXED this commit.** It tagged every int argument to a
+   `nova_rt_*` callee except a small address-hazard denylist, instead of tagging only genuine
+   `any`-typed params (171 builtins were wrongly eligible; 101 have no `any` param at all —
+   `str_repeat`'s `count`, `tls_connect`'s port, `nova_rt_const_get`'s slot index). New
+   `ir_builtin_any_param` (`nova_compiler.nova:23576`), mechanically derived from all ~1400
+   lines of `ti_build_stdlib()`/`ti_build_stdlib_ext()` (252 builtins, 309 (name,idx) `any`-param
+   pairs, cross-referenced against live lowering via `resolve_runtime_fn` — confirmed live at
+   `:12670`/`:14206`, not the dead CodeGen), now ANDs with the existing
+   `ir_tag_addr_param_unsafe` denylist at row 1. Verified: reconverge gen5==gen6 byte-identical
+   (gate off, zero behavior change); a `str_repeat("ab",3)` probe with `NOVA_EMIT_TAGS=1`
+   reproduced the bug pre-fix (printed "ab" 7×, i.e. count 3 tagged to 7) and confirmed fixed
+   post-fix (3×, correct).
+2. **No consumer/untag catalogue — OPEN.** Zero `ashr` (untag) instructions are emitted anywhere;
+   Stage 2 only ever built the "tag" half. Minimal repro: `fn show(got:int) print(str(got));
+   show(5)` prints 23 with the gate on. Exit 0, stderr empty. Silent.
+3. **`ir_tag_int_reg` emits raw `shl`/`bitor` instead of calling the exported overflow-safe
+   `nova_rt_tag_int` — OPEN.** Why `nova_rt_tag_int` (C-01-P1) is called from zero sites today:
+   nothing on the compiler side calls out to it. Tracked, not fixed (`ir_tag_int_reg`'s own doc
+   comment at `nova_compiler.nova:23638` explains why a branch-free lowering isn't achievable at
+   that call site without CFG-splitting support `ir_infer_block` doesn't have).
+
+`NOVA_EMIT_TAGS` stays unset (gate off) until all three close — see
+`NOVA_DESIGN/C01_TAGGED_VALUES_MIGRATION_PLAN.md` / `C01_COMPILER_PRODUCER_AUDIT.md` /
+`C01_FFI_NO_TAG_LIST.md` for full derivation detail. Next: gap 2 (consumer-pass design).
+
+⚠️ **This file was last updated 2026-08-30, a month before this entry** — the deep-audit campaign
+(2026-09-11 to 2026-09-19, 50+ findings across `nova_compiler.nova`/`nova_runtime.c`, commits
+`4897de37`..`ab9ae778`) ran without ticking this tracker. Not backfilled here — out of scope for
+this commit — flagged so the gap is visible rather than silently continuing.
+
+---
+
 ## ▶ CURRENT FOCUS (2026-08-30) — ✅ **CI IS 17/17 GREEN. CROSS-PLATFORM CAMPAIGN COMPLETE.**
 
 **`ffc3e88f` — run `completed / success`, 17 of 17 jobs.** The compiler compiles ITSELF to a
