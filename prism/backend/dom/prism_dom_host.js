@@ -74,13 +74,21 @@ export async function mountPrism(wasmUrl, { onError } = {}) {
     prism_dom_attr(h, kPtr, vPtr) {
       const n = el(h);
       if (!n) return 0n;
-      n.setAttribute(readCStr(kPtr), readCStr(vPtr));
+      const k = readCStr(kPtr), v = readCStr(vPtr);
+      n.setAttribute(k, v);
+      // Once a user has typed or clicked, an <input>'s `value`/`checked` ATTRIBUTE no longer drives
+      // what it shows -- the property does. Mirror it, and only when it differs, so echoing the
+      // value the user just typed does not move their caret (prism_dom_patch MD.11).
+      if (k === "value" && "value" in n && n.value !== v) n.value = v;
+      if (k === "checked" && "checked" in n) n.checked = true;
       return 1n;
     },
     prism_dom_remove_attr(h, kPtr) {
       const n = el(h);
       if (!n) return 0n;
-      n.removeAttribute(readCStr(kPtr));
+      const k = readCStr(kPtr);
+      n.removeAttribute(k);
+      if (k === "checked" && "checked" in n) n.checked = false;
       return 1n;
     },
 

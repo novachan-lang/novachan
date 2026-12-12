@@ -109,6 +109,68 @@ fn _patch_class(h: int, kind: string, old: PrismNode, new: PrismNode)
     if oc != nc
         let _ = prism_dom_emit.prism_dom_op_attr(h, "class", prism_dom_emit.prism_dom_node_class(new, prism_dom_emit.prism_dom_container_class(kind)))
 
+// ── Leaves patched in place (MD.11) ─────────────────────────────────────────────────────────
+// Leaves are mounted opaque. Rebuilding one is harmless for a label but not for a form control:
+// a rebuilt <input> loses focus, caret and selection, so an app that re-renders on every keystroke
+// (value echoed back from state) would be untypeable. For the controls below, a change confined to
+// the attrs listed is applied to the live element instead. Anything else -- another attr, a
+// different `kind`, an `on_input` change (listeners cannot be detached), a textarea -- rebuilds.
+// Host side: prism_dom_host.js mirrors `value`/`checked` into the element's PROPERTY, because once
+// a user has typed or clicked, the attribute no longer drives what the control shows.
+fn _changed_attrs(old: dict, new: dict) -> list
+    let out = []
+    for k in keys(new)
+        if prism_node.prism_node_is_style_attr(k)
+            continue
+        if not (k in old)
+            push(out, k)
+        else if old[k] != new[k]
+            push(out, k)
+    for k in keys(old)
+        if prism_node.prism_node_is_style_attr(k)
+            continue
+        if not (k in new)
+            push(out, k)
+    out
+
+fn _only(changed: list, allowed: list) -> bool
+    for k in changed
+        if not (k in allowed)
+            return false
+    true
+
+fn _patch_leaf(h: int, old: PrismNode, new: PrismNode) -> bool
+    let kind = prism_node.prism_node_kind_str(old)
+    let changed = _changed_attrs(prism_dom_patch_attrs_of(old), prism_dom_patch_attrs_of(new))
+    if kind == "entry"
+        if prism_node.prism_node_attr_str(old, "kind", "text") == "multiline"
+            return false
+        if not _only(changed, ["value", "prompt"])
+            return false
+        if "value" in changed
+            let _ = prism_dom_emit.prism_dom_op_attr(h, "value", prism_node.prism_node_attr_str(new, "value", ""))
+        if "prompt" in changed
+            let _ = prism_dom_emit.prism_dom_op_attr(h, "aria-label", prism_node.prism_node_attr_str(new, "prompt", ""))
+        _patch_leaf_class(h, "prism-entry", old, new)
+        return true
+    if kind == "flag"
+        if not _only(changed, ["state", "label"])
+            return false
+        if "state" in changed
+            if prism_node.prism_node_attr_bool(new, "state", false)
+                let _ = prism_dom_emit.prism_dom_op_attr(h, "checked", "checked")
+            else
+                let _ = unsafe prism_dom_remove_attr(h, "checked")
+        if "label" in changed
+            let _ = prism_dom_emit.prism_dom_op_attr(h, "aria-label", prism_node.prism_node_attr_str(new, "label", ""))
+        _patch_leaf_class(h, "prism-flag", old, new)
+        return true
+    false
+
+fn _patch_leaf_class(h: int, base: string, old: PrismNode, new: PrismNode)
+    if prism_node.prism_node_style_classes(old) != prism_node.prism_node_style_classes(new)
+        let _ = prism_dom_emit.prism_dom_op_attr(h, "class", prism_dom_emit.prism_dom_node_class(new, base))
+
 // ── Mounting (first render, with handles recorded) ─────────────────────────────────────────────
 
 // Build one node and, when it is a simple container, its children too -- recording a handle for
@@ -280,10 +342,13 @@ fn _patch_at(parent: int, before: int, old: PrismMounted, new: PrismNode) -> Res
         PrismMounted(onode, ohandle, okids, oopaque) =>
             if not _same_identity(onode, new)
                 return _replace_at(parent, before, old, new)
-            // Opaque subtree: no per-child handles, so any difference at all means rebuild.
+            // Opaque subtree: no per-child handles, so a difference means rebuild -- except the
+            // form leaves _patch_leaf can update in place (an <input> must keep focus and caret).
             if oopaque
                 if prism_dom_nodes_equal(onode, new)
                     return ok(old)
+                if _patch_leaf(ohandle, onode, new)
+                    return ok(PrismMounted(new, ohandle, [], true))
                 return _replace_at(parent, before, old, new)
             let frag = _is_fragment(old)
             let cparent = ohandle

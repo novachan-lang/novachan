@@ -108,7 +108,10 @@ new keys are mounted, and nothing moves when the order did not change. Gate:
 remove, text, bool attr off, entry value, kind change, unkeyed grow/shrink, gap flexible to fixed;
 DOM must equal `render_html`, and the surviving keyed rows must keep their element handles).
 
-Still open (MD.11): leaf widgets (`label`, `entry`, `flag`, ...) are mounted opaque and REBUILT on
-any change, so an `<input>` whose value is re-rendered loses focus and caret. In-place leaf patching
-needs a property-level host op (`value`/`checked` are properties, not just attributes).
-
+MD.11 (same day): form leaves no longer lose focus on re-render. Leaves are still mounted opaque,
+but a text `entry` whose change is confined to `value`/`prompt`, and a `flag` whose change is
+confined to `state`/`label` (plus style classes), are patched on the live element. The host mirrors
+`value` and `checked` into the element's properties (only when they differ, so echoing the typed
+value keeps the caret). A textarea, a `kind` or `on_input` change, or any other attr still rebuilds.
+The patch gate asserts both controls keep their element. Not yet in place: `press`, `pick`, `range`
+and label text (labels hold no focus, so rebuilding them is harmless).
