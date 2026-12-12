@@ -16,6 +16,10 @@
 //   round-trip is verified headlessly: mount, then fire the handler, then re-serialise.
 const fs = require("fs");
 
+function detach(c) {
+  const p = c.parentNode;
+  if (p) { const i = p.children.indexOf(c); if (i >= 0) p.children.splice(i, 1); c.parentNode = null; }
+}
 class FakeNode {
   constructor(type, name) {
     this.nodeType = type; this.name = name;
@@ -28,10 +32,14 @@ class FakeNode {
     if (c.nodeType === 11) {
       for (const k of c.children) { k.parentNode = this; this.children.push(k); }
       c.children = [];
-    } else { c.parentNode = this; this.children.push(c); }
+    } else { detach(c); c.parentNode = this; this.children.push(c); }
     return c;
   }
   insertBefore(c, before) {
+    // Like the real DOM: a node already in the tree is MOVED (detached first), and inserting a
+    // node before itself is a no-op. The keyed reconciler (prism_dom_patch, MD.10) relies on both.
+    if (c === before) return c;
+    if (c.nodeType !== 11) detach(c);
     if (before === null) return this.appendChild(c);
     const i = this.children.indexOf(before);
     if (i < 0) return this.appendChild(c);

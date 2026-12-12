@@ -13,7 +13,7 @@ re-derived. If you change one, change the other.
 |---|---|---|
 | `prism_dom_emit.nova` | ✅ **all 22 primitives** | Vocabulary → real DOM elements (never a `div role="button"` shim — a real `<button>`), plus `prism_dom_mount_embed` for §17's escape hatch |
 | `prism_dom_host.js` | ✅ | Thin host shim — the ONLY JS in the whole project. **14 ops.** |
-| `prism_dom_patch.nova` | ✅ | The incremental update path — tracked tree + keyed reconciliation |
+| `prism_dom_patch.nova` | ✅ | The incremental update path — tracked tree + keyed reconciliation (keyed rows keep their element; fixed and gated 2026-12-12, see below) |
 | `prism_dom_a11y.nova` | ✅ | `aria-describedby` wiring, modal focus management, live-region announcement |
 | ~~`prism_dom_csp.nova`~~ | ✅ **not needed** | `forge/forge_csp.nova` already existed; the real gap was that `csp_strict()` omitted `'wasm-unsafe-eval'`, so a browser refused to instantiate the module at all. Fixed there as `csp_strict_wasm()` rather than duplicated here. |
 
@@ -91,3 +91,24 @@ reached via `main_dispatch` from `@main`, which the wasm entry never calls. Use 
 persistent cell (`extern fn nova_state_get() / nova_state_set(v)`). Separately, assigning to a
 *scalar* module `let` silently does nothing on every target — it is an inlined constant, and the
 missing compile error is the defect.
+
+## Correction (2026-12-12): keyed reconciliation did not exist until MD.10
+
+The table above long claimed "keyed reconciliation"; in fact children were matched by position
+only, and a change to any `each` list failed. An `each` mounts as a `#fragment` whose rows dissolve
+into the enclosing element, but the patcher used the (empty, detached) fragment as their parent, so
+replaces and removes targeted the wrong node and new rows vanished. Nothing caught it because the
+patch path had only ever been compile-checked.
+
+Now (PRISM_STATUS MD.10) the reconciler works on each node's DOM *footprint* (its real parent and
+the node after it), so fragments patch in place among their siblings; and a list whose children are
+all keyed is matched BY KEY: surviving rows keep their element and are moved, gone keys are removed,
+new keys are mounted, and nothing moves when the order did not change. Gate:
+`nova-compiler/test_programs/_prism_dom_patch_gate.sh` (wasm mount + patch of keyed reorder/insert/
+remove, text, bool attr off, entry value, kind change, unkeyed grow/shrink, gap flexible to fixed;
+DOM must equal `render_html`, and the surviving keyed rows must keep their element handles).
+
+Still open (MD.11): leaf widgets (`label`, `entry`, `flag`, ...) are mounted opaque and REBUILT on
+any change, so an `<input>` whose value is re-rendered loses focus and caret. In-place leaf patching
+needs a property-level host op (`value`/`checked` are properties, not just attributes).
+

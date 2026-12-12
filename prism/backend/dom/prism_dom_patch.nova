@@ -51,6 +51,14 @@ type PrismMounted
     pm_kids: list         // list<PrismMounted>; EMPTY means "opaque -- replace whole on any change"
     pm_opaque: bool       // true when pm_kids is deliberately not tracked, not merely childless
 
+// Read-only views of a mounted tree, for tests and tools that need to check ELEMENT IDENTITY
+// across a patch (a keyed row or an <input> must keep its element so focus and typed text survive).
+fn prism_dom_mounted_handle(m: PrismMounted) -> int
+    m.pm_handle
+
+fn prism_dom_mounted_kids(m: PrismMounted) -> list
+    m.pm_kids
+
 // ── Attribute diffing ─────────────────────────────────────────────────────────────────────────
 // Values are compared with `==`, which routes structs and collections through the runtime's
 // structural branch. Note the documented duality in prism_node.nova: a bool read inline out of a
@@ -191,62 +199,205 @@ fn prism_dom_nodes_equal(a: PrismNode, b: PrismNode) -> bool
         i = i + 1
     true
 
-// Replace the DOM realising `old` with a freshly built `new`, in `parent`.
-fn _replace_with(parent: int, old: PrismMounted, new: PrismNode) -> Result<PrismMounted>
+// ── DOM FOOTPRINT (MD.10) ────────────────────────────────────────────────────────────────────
+// A mounted node usually owns exactly one element: pm_handle. The exception is a FRAGMENT
+// container (`each`, prism_dom_container_tag == "#fragment"): its children are appended to a
+// DocumentFragment that DISSOLVES when inserted, so they live directly in the enclosing element and
+// the fragment handle is empty and detached from then on. Until 2026-12-12 the reconciler used the
+// fragment handle as the parent for those rows, so every change to a keyed list failed (replace
+// and remove targeted a node that is not their parent; appends vanished into the detached
+// fragment). Everything below therefore works on a node's FOOTPRINT -- the run of DOM nodes it
+// realises -- given its real DOM parent and the node that follows the run (0 = end of parent).
+fn _is_fragment(m: PrismMounted) -> bool
+    match m
+        PrismMounted(n, h, k, o) =>
+            if o
+                return false
+            return prism_dom_emit.prism_dom_container_tag(prism_node.prism_node_kind_str(n)) == "#fragment"
+
+// The first DOM node of m's footprint, or 0 when it realises nothing (an empty `each`).
+fn _first_dom(m: PrismMounted) -> int
+    match m
+        PrismMounted(n, h, kids, o) =>
+            if not _is_fragment(m)
+                return h
+            for k in kids
+                let f = _first_dom(k)
+                if f != 0
+                    return f
+    0
+
+// The DOM node right after okids[i]'s footprint: the first node of a later sibling, else `end`.
+fn _after(okids: list, i: int, end_ref: int) -> int
+    let k = i + 1
+    while k < len(okids)
+        let f = _first_dom(okids[k])
+        if f != 0
+            return f
+        k = k + 1
+    end_ref
+
+fn _remove_dom(parent: int, m: PrismMounted)
+    match m
+        PrismMounted(n, h, kids, o) =>
+            if _is_fragment(m)
+                for k in kids
+                    _remove_dom(parent, k)
+            else
+                let _ = unsafe prism_dom_remove(parent, h)
+
+// Insert (or MOVE -- insertBefore moves a node that is already in the document) m's footprint
+// before `before` (0 = append). A freshly mounted fragment's rows still sit in the fragment; this
+// moves them out one by one, in order, exactly as inserting the fragment itself would.
+fn _move_dom(parent: int, m: PrismMounted, before: int)
+    match m
+        PrismMounted(n, h, kids, o) =>
+            if _is_fragment(m)
+                for k in kids
+                    _move_dom(parent, k, before)
+            else
+                let _ = unsafe prism_dom_insert_before(parent, h, before)
+
+// Replace old's footprint with a freshly built `new`, at the same position.
+fn _replace_at(parent: int, before: int, old: PrismMounted, new: PrismNode) -> Result<PrismMounted>
     let fresh = _mount_node(new)
     if is_err(fresh)
         return err(unwrap_err(fresh))
-    match unwrap(fresh)
-        PrismMounted(fn_, fh, fk, fo) =>
-            match old
-                PrismMounted(on_, oh, ok2, oo) =>
-                    let rc = unsafe prism_dom_replace(parent, oh, fh)
-                    if rc == 0
-                        return err("prism_dom_patch: host could not replace a child in place")
+    let anchor = _first_dom(old)
+    if anchor == 0
+        anchor = before
+    _move_dom(parent, unwrap(fresh), anchor)
+    _remove_dom(parent, old)
     ok(unwrap(fresh))
 
-// The reconciler. `parent` is the DOM handle owning `old`'s element, needed because replacing a
-// node is an operation on its PARENT.
+// The reconciler, public entry kept for callers that patch a node whose footprint ends its parent.
 fn prism_dom_patch_in(parent: int, old: PrismMounted, new: PrismNode) -> Result<PrismMounted>
+    _patch_at(parent, 0, old, new)
+
+// `parent` is the DOM element holding old's footprint and `before` the node after it (0 = end).
+fn _patch_at(parent: int, before: int, old: PrismMounted, new: PrismNode) -> Result<PrismMounted>
     match old
         PrismMounted(onode, ohandle, okids, oopaque) =>
             if not _same_identity(onode, new)
-                return _replace_with(parent, old, new)
+                return _replace_at(parent, before, old, new)
             // Opaque subtree: no per-child handles, so any difference at all means rebuild.
             if oopaque
                 if prism_dom_nodes_equal(onode, new)
                     return ok(old)
-                return _replace_with(parent, old, new)
-            // Simple container: patch its own attributes, then reconcile children.
-            _patch_attrs(ohandle, prism_dom_patch_attrs_of(onode), prism_dom_patch_attrs_of(new))
-            _patch_class(ohandle, prism_node.prism_node_kind_str(new), onode, new)
+                return _replace_at(parent, before, old, new)
+            let frag = _is_fragment(old)
+            let cparent = ohandle
+            let cbefore = 0
+            if frag
+                // The rows live in OUR parent, between our footprint's start and `before`.
+                cparent = parent
+                cbefore = before
+            else
+                _patch_attrs(ohandle, prism_dom_patch_attrs_of(onode), prism_dom_patch_attrs_of(new))
+                _patch_class(ohandle, prism_node.prism_node_kind_str(new), onode, new)
             let newkids = prism_node.prism_node_children(new)
-            let outkids = []
-            let i = 0
-            while i < len(newkids)
-                if i < len(okids)
-                    let r = prism_dom_patch_in(ohandle, okids[i], newkids[i])
-                    if is_err(r)
-                        return err(unwrap_err(r))
-                    push(outkids, unwrap(r))
-                else
-                    // The new tree is longer: build and append the extra child.
-                    let m = _mount_node(newkids[i])
-                    if is_err(m)
-                        return err(unwrap_err(m))
-                    match unwrap(m)
-                        PrismMounted(an, ah, ak, ao) =>
-                            let _ = prism_dom_emit.prism_dom_op_append(ohandle, ah)
-                    push(outkids, unwrap(m))
-                i = i + 1
-            // The new tree is shorter: detach the leftovers.
-            let j = len(newkids)
-            while j < len(okids)
-                match okids[j]
-                    PrismMounted(dn, dh, dk, dopq) =>
-                        let _ = unsafe prism_dom_remove(ohandle, dh)
-                j = j + 1
-            ok(PrismMounted(new, ohandle, outkids, false))
+            let kids = _reconcile(cparent, cbefore, okids, newkids)
+            if is_err(kids)
+                return err(unwrap_err(kids))
+            ok(PrismMounted(new, ohandle, unwrap(kids), false))
+
+fn _key_str(n: PrismNode) -> string
+    match prism_node.prism_node_key(n)
+        Some(k) => return k
+        None => return ""
+
+fn _mounted_key(m: PrismMounted) -> string
+    match m
+        PrismMounted(n, h, k, o) => _key_str(n)
+
+// Keyed when EVERY old and new child carries a key (prism_each guarantees that, and rejects
+// duplicates); otherwise children are matched by position.
+fn _all_keyed(okids: list, newkids: list) -> bool
+    if len(newkids) == 0 or len(okids) == 0
+        return false
+    for m in okids
+        if _mounted_key(m) == ""
+            return false
+    for n in newkids
+        if _key_str(n) == ""
+            return false
+    true
+
+fn _reconcile(cparent: int, cbefore: int, okids: list, newkids: list) -> Result<list>
+    if _all_keyed(okids, newkids)
+        return _reconcile_keyed(cparent, cbefore, okids, newkids)
+    let out = []
+    let i = 0
+    while i < len(newkids)
+        if i < len(okids)
+            let r = _patch_at(cparent, _after(okids, i, cbefore), okids[i], newkids[i])
+            if is_err(r)
+                return err(unwrap_err(r))
+            push(out, unwrap(r))
+        else
+            // The new list is longer: build the extra child at the end of the run.
+            let m = _mount_node(newkids[i])
+            if is_err(m)
+                return err(unwrap_err(m))
+            _move_dom(cparent, unwrap(m), cbefore)
+            push(out, unwrap(m))
+        i = i + 1
+    // The new list is shorter: detach the leftovers.
+    let j = len(newkids)
+    while j < len(okids)
+        _remove_dom(cparent, okids[j])
+        j = j + 1
+    ok(out)
+
+// KEYED: a row keeps its DOM node (focus, selection, an <input>'s typed value) across reorders,
+// because it is matched by key and patched in place rather than by position. Rows whose key is gone
+// are removed; new keys are mounted. Then the run is put in order -- but only if the order actually
+// changed: when no row is new and the reused rows keep their relative order, nothing is moved,
+// because moving a focused element out of and back into the document blurs it in real browsers.
+fn _reconcile_keyed(cparent: int, cbefore: int, okids: list, newkids: list) -> Result<list>
+    let by_key = {}
+    let idx = 0
+    while idx < len(okids)
+        by_key[_mounted_key(okids[idx])] = idx
+        idx = idx + 1
+    let used = {}
+    let out = []
+    let any_fresh = false
+    let in_order = true
+    let last_old = 0 - 1
+    for n in newkids
+        let k = _key_str(n)
+        if k in by_key and not (k in used)
+            let oi = by_key[k]
+            used[k] = true
+            if oi < last_old
+                in_order = false
+            last_old = oi
+            let r = _patch_at(cparent, _after(okids, oi, cbefore), okids[oi], n)
+            if is_err(r)
+                return err(unwrap_err(r))
+            push(out, unwrap(r))
+        else
+            let m = _mount_node(n)
+            if is_err(m)
+                return err(unwrap_err(m))
+            any_fresh = true
+            push(out, unwrap(m))
+    for m in okids
+        if not (_mounted_key(m) in used)
+            _remove_dom(cparent, m)
+    if any_fresh or not in_order
+        // From the last row backwards, insert each before the one after it: every row ends up
+        // exactly once, in order, just before `cbefore`.
+        let ref = cbefore
+        let t = len(out) - 1
+        while t >= 0
+            _move_dom(cparent, out[t], ref)
+            let f = _first_dom(out[t])
+            if f != 0
+                ref = f
+            t = t - 1
+    ok(out)
 
 // Patch a tree mounted at `#root_id`. The root has no tracked DOM parent, so a root-level identity
 // change is applied with replace_children rather than replace.

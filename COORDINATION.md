@@ -109,11 +109,22 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
 | C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **claimed, paused on a design question (§7.6)** | 2026-12-12 18:45 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
-| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.9 done) | 2026-12-12 19:08 |
+| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.10 done) | 2026-12-12 19:16 |
 
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-12 19:16 IST — Duet PRISM thread — keyed lists now update in the browser
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
+- **Did:** PRISM_STATUS MD.10: rewrote `prism_dom_patch`'s reconciler (fragment-aware footprints,
+  keyed matching that keeps elements); public `prism_dom_mounted_handle/kids`; fake DOM now moves
+  attached nodes on insert like a real one; README's false "keyed reconciliation" claim corrected.
+- **Verified (Linux):** new `_prism_dom_patch_gate.sh` pass; full PRISM KAT 134/134; DOM style gate
+  pass; build-web gate pass. **Not run:** the PowerShell gates (no Windows host). No compiler or
+  runtime file touched.
+- **Stopped at:** done for this unit.
+- **Next step:** MD.11, leaf widgets patched in place so an `<input>` keeps focus.
 
 ### 2026-12-12 19:08 IST — Duet PRISM thread — PRISM web apps build on Linux/macOS, with the theme
 - **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
