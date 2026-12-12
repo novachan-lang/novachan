@@ -111,11 +111,21 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 | C-01 gap 2 milestone 2, design U (alternative, parked in `NOVA_DESIGN/c01_gap2_m2a_uniform/`) | Account A | `claude/c01-gap2-m2a-uniform` | paused: owner to choose U or T | 2026-12-12 21:55 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 | Study: NOVA vs C, C++, Rust, Go, Java, JS, Python + 7 standards (docs only, no code) | unknown account (Duet deep-study thread) | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-12 21:51 |
-| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.14 + ORM gate done; MD.15 WIP; MD.16 coding-standard pass in progress) | 2026-12-12 21:37 |
+| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.14 + ORM gate done; MD.15 WIP; MD.16 coding-standard pass in progress) | 2026-12-12 21:57 |
 
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-12 21:57 IST — Duet PRISM thread — coding-standard pass: one node-list check, one spaced list
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
+- **Did:** PRISM_STATUS MD.16 (6): 46 copied "every element is a PrismNode" loops in 27 widgets are
+  one `prism_node_all_nodes`; five gap-between loops are one `prism_arrange.prism_spaced`. Widget
+  error texts kept (no `?` prefix). New KAT checks for both, verified load-bearing.
+- **Verified:** PRISM KAT 134/134; DOM style, patch and build-web gates; all on a compiler built
+  from this branch after the gap-2 commit c2ea436.
+- **Next step:** the remaining widgets (transfer, confirm, sort, card, carousel, countdown,
+  progress, skeleton), then the Forge test failures.
 
 ### 2026-12-12 21:51 IST — unknown account (Duet deep-study thread) — NOVA vs other languages study + 7 standards
 - **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes). Docs and benchmark sources only.

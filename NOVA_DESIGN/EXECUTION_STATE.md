@@ -61,7 +61,9 @@
   palette colour resolve to a wrong hex in `prism_look` (fixed, KAT added). `prism_node` style,
   `prism_render_html`, `prism_dom_emit` and `prism_forge` done (duplicated class and response code
   merged into one definition each). First six ui widgets done (steps, segment, error, result,
-  chip, anchor: one builder each instead of copied loops). The rest of the widgets next.
+  chip, anchor: one builder each instead of copied loops). 46 copied node-list checks in 27
+  widgets are one `prism_node_all_nodes`; five gap-between loops are one `prism_spaced`. The
+  remaining widgets next.
 - [!] For the compiler owner: a field read on an untyped value (`o.pick_label` on a list element)
   is resolved by name through the global field table. When the defining type was not registered
   yet, the read silently took slot 0 (native: empty strings; wasm: a trap). It should be a compile

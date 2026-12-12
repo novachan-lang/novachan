@@ -57,16 +57,11 @@
 // a page (`PRISM_CFG_PAGE_GAP`, double the row-level gap) -- so a page with several groups reads
 // visibly as several sections, not one long undifferentiated list of rows.
 //
-// ── WHY prism_cfg_group/prism_cfg_page DO NOT SHARE ONE PRIVATE HELPER DESPITE THE NEAR-IDENTICAL
-//    SHAPE ─────────────────────────────────────────────────────────────────────────────────────
-// Both are `stack[label(title), gap(N), stack(items)]` with only the gap size and the error-
-// message wording ("settings" vs. "groups") differing. `prism_ui_notice.nova` already establishes
-// the precedent for this exact situation: `prism_nt_list` and `prism_nt_group`, in the SAME file,
-// each carry their own independent `for idx, it in items: if type_name(it) != "PrismNode"` loop
-// rather than sharing one parameterized helper. Following that precedent here keeps each
-// function's own error string self-contained and independently editable, instead of growing a
-// shared helper whose signature would need to smuggle "which noun goes in the error message"
-// through as an extra parameter.
+// ── prism_cfg_group / prism_cfg_page SHARE ONE BUILDER ──────────────────────────────────────────
+// Both are `stack[label(title), gap(N), stack(items)]`; only the title's text step and the gap
+// differ (and a group is then put on a surface). `_prism_cfg_titled` builds that shape once. Each
+// public function keeps its own argument checks, so its error text names its own argument, and
+// the per-element node check is the shared `prism_node_all_nodes`.
 //
 // ── FIELD-SLOT COLLISION: N/A -- THIS FILE DECLARES NO STRUCTS OR ENUMS ───────────────────────────
 // Every value here is a plain scalar (`string`/`bool`) or a `PrismNode` built through
@@ -160,30 +155,34 @@ fn prism_cfg_choice(cfg_label: string, cfg_options: list, cfg_selected: string) 
     let pick_node = prism_interact.prism_pick(opts, cfg_selected)?
     prism_arrange.prism_stack([label_node, pick_node])
 
+// stack[bold title at `text_step`, fixed gap, stack(items)] -- the shape a group and a page share.
+fn _prism_cfg_titled(cfg_title: string, text_step: string, gap_px: int, items: list) -> Result<PrismNode>
+    let title0 = prism_content.prism_label(cfg_title)?
+    let title_node = prism_node.prism_node_style(title0, {"text_step": text_step, "weight": "bold"})?
+    let gap_node = prism_arrange.prism_gap(some(gap_px))?
+    let items_node = prism_arrange.prism_stack(items)?
+    prism_arrange.prism_stack([title_node, gap_node, items_node])
+
 // ── Group: a titled section of already-built setting rows ────────────────────────────────────
 
 let PRISM_CFG_GROUP_GAP = 8
 
 // `settings` is a bare `list` (not `list<PrismNode>` -- same self-referential-generic caution
 // prism_node.nova's own header documents), so every element is guarded with the same
-// `type_name(...) != "PrismNode"` check `prism_nt_group`/`prism_rt_review_list` already use,
+// `prism_node_all_nodes` check `prism_nt_group`/`prism_rt_review_list` already use,
 // naming the offending index and actual type on rejection.
 fn prism_cfg_group(cfg_title: string, settings: list) -> Result<PrismNode>
     if len(cfg_title) == 0
         return err("prism_cfg_group: cfg_title must not be empty")
     if len(settings) == 0
         return err("prism_cfg_group: settings must not be empty")
-    for idx, s in settings
-        if type_name(s) != "PrismNode"
-            return err("prism_cfg_group: settings[" + str(idx) + "] is not a PrismNode (got " + type_name(s) + ")")
+    let settings_ok = prism_node.prism_node_all_nodes("prism_cfg_group", "setting", settings)
+    if is_err(settings_ok)
+        return err(unwrap_err(settings_ok))
     // A settings GROUP is a panel: a titled surface holding related rows. That grouping is the
     // page's only structure, and without a surface the groups are invisible -- one long list of
     // rows with occasional bold lines in it.
-    let title0 = prism_content.prism_label(cfg_title)?
-    let title_node = prism_node.prism_node_style(title0, {"text_step": "title", "weight": "bold"})?
-    let gap_node = prism_arrange.prism_gap(some(PRISM_CFG_GROUP_GAP))?
-    let settings_node = prism_arrange.prism_stack(settings)?
-    let shell = prism_arrange.prism_stack([title_node, gap_node, settings_node])?
+    let shell = _prism_cfg_titled(cfg_title, "title", PRISM_CFG_GROUP_GAP, settings)?
     prism_node.prism_node_style(shell, {"role": "surface"})
 
 // ── Page: a titled screen of already-built groups ─────────────────────────────────────────────
@@ -196,14 +195,10 @@ fn prism_cfg_page(cfg_title: string, groups: list) -> Result<PrismNode>
         return err("prism_cfg_page: cfg_title must not be empty")
     if len(groups) == 0
         return err("prism_cfg_page: groups must not be empty")
-    for idx, g in groups
-        if type_name(g) != "PrismNode"
-            return err("prism_cfg_page: groups[" + str(idx) + "] is not a PrismNode (got " + type_name(g) + ")")
+    let groups_ok = prism_node.prism_node_all_nodes("prism_cfg_page", "group", groups)
+    if is_err(groups_ok)
+        return err(unwrap_err(groups_ok))
     // The PAGE title outranks the group titles under it -- heading, not title, so the two levels
     // are distinguishable. No surface here: the page is not a card, and wrapping one around the
     // groups would nest surfaces two deep for no gain.
-    let title0 = prism_content.prism_label(cfg_title)?
-    let title_node = prism_node.prism_node_style(title0, {"text_step": "heading", "weight": "bold"})?
-    let gap_node = prism_arrange.prism_gap(some(PRISM_CFG_PAGE_GAP))?
-    let groups_node = prism_arrange.prism_stack(groups)?
-    prism_arrange.prism_stack([title_node, gap_node, groups_node])
+    _prism_cfg_titled(cfg_title, "heading", PRISM_CFG_PAGE_GAP, groups)
