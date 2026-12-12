@@ -109,11 +109,20 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
 | C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **in progress: decision T, first code commit pushed as WIP** | 2026-12-12 21:00 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
-| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.14 + ORM gate done; MD.15 WIP; MD.16 coding-standard pass in progress) | 2026-12-12 21:07 |
+| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.14 + ORM gate done; MD.15 WIP; MD.16 coding-standard pass in progress) | 2026-12-12 21:16 |
 
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-12 21:16 IST — Duet PRISM thread — palette colours resolved to the wrong hex (fixed)
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
+- **Did:** PRISM_STATUS MD.16 (3): `prism_look`'s `_prism_color_to_value` read `c.r/c.g/c.b/c.a`
+  untyped, so a real palette's white resolved to `#ffff`. It now calls `prism_color_to_hex`.
+  `_kat_prism_style_b` gained a `PrismColor` slot check.
+- **Verified:** the new check fails with the old code and passes with the fix; PRISM KAT 134/134;
+  DOM style, patch and build-web gates.
+- **Next step:** the other PRISM files touched today.
 
 ### 2026-12-12 21:07 IST — Duet PRISM thread — coding-standard pass: DOM patch module (and two bug fixes)
 - **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).

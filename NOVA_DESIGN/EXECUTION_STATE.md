@@ -50,7 +50,8 @@
 - [~] MD.16: coding-standard pass on today's PRISM code. `prism_stylesheet.nova` done (same CSS
   output, byte for byte). `prism_dom_patch.nova` done, and it found two real bugs: dropdown options
   rendered EMPTY on both the DOM and the HTML path (MD.14's gate compared two wrong outputs), and a
-  root that had to be rebuilt was never rebuilt. Both fixed and gated. The rest of today's files next.
+  root that had to be rebuilt was never rebuilt. Both fixed and gated. The same bug class made a
+  palette colour resolve to a wrong hex in `prism_look` (fixed, KAT added). The rest of today's files next.
 - [!] For the compiler owner: a field read on an untyped value (`o.pick_label` on a list element)
   is resolved by name through the global field table. When the defining type was not registered
   yet, the read silently took slot 0 (native: empty strings; wasm: a trap). It should be a compile
