@@ -72,9 +72,12 @@ the compiler (`ad980f52`) by factoring the prologue into `@nova_prog_init()` and
 
 ## Building a servable app
 
-`nova-compiler/test_programs/_prism_build_web.ps1 <app.nova> [handler,names]` emits
+`nova-compiler/test_programs/_prism_build_web.ps1 <app.nova> [handler,names]` (Windows) or
+`_prism_build_web.sh <compiler> <app.nova> [handler,names] [palette]` (Linux/macOS) emits
 `web_<app>/` with the wasm, the host, an EXTERNAL `boot.js`, and an `index.html` carrying its own
-strict CSP. The bootstrap is external on purpose: an inline `<script>` would need
+strict CSP. The `.sh` also writes `prism.css` (the theme for `<palette>`, light + dark, from
+`style/prism_stylesheet`) and links it; `_prism_build_web_gate.sh` checks all of that. The `.ps1`
+does not ship the stylesheet yet. The bootstrap is external on purpose: an inline `<script>` would need
 `'unsafe-inline'`, and the page enforcing its own policy means a future edit that inlines anything
 breaks visibly instead of quietly weakening the CSP.
 

@@ -33,6 +33,8 @@
 - [x] MD.8: pages link the sheet (`prism_html_render_page_linked`, same-origin paths only) and
   Forge serves it (`prism_forge_stylesheet_handler`). A styled PRISM app now works end to end:
   `a.get("/prism.css", ...)` + `prism_forge_handler_styled(build, title, "/prism.css")`.
+- [x] MD.9: `_prism_build_web.sh` builds a servable PRISM web app on Linux/macOS and ships the
+  theme as a linked `prism.css`; `_prism_build_web_gate.sh` passes. The `.ps1` does not ship CSS yet.
 - [!] MD.4 ⛔ **for the gap-2 owner:** under wasm32 every bool read back out of a dict or list is
   true (the box pointer escapes `unbox_elem`, because `nova_unbox_cannot_be_box`'s region is never
   reserved there). PRISM works around it in `prism_node_attr_bool`; the runtime fix is not made.

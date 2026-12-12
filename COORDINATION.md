@@ -109,13 +109,22 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
 | C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **claimed, paused on a design question (§7.6)** | 2026-12-12 18:45 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
-| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.8 done) | 2026-12-12 19:45 |
+| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.9 done) | 2026-12-12 19:08 |
 
 ---
 
 ## Handoff log (newest first)
 
-### 2026-12-12 19:45 IST — Duet PRISM thread — pages link the stylesheet; Forge serves it
+### 2026-12-12 19:08 IST — Duet PRISM thread — PRISM web apps build on Linux/macOS, with the theme
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
+- **Did:** PRISM_STATUS MD.9: `nova-compiler/test_programs/_prism_build_web.sh` (POSIX twin of the
+  `.ps1`) plus `prism.css` generation and link; new `_prism_build_web_gate.sh`.
+- **Verified (Linux):** `_prism_build_web_gate.sh` pass. No `.nova` changed since `c49c369` (PRISM KAT
+  134/134 there). **Not run:** the `.ps1` (no Windows host; it still ships no stylesheet).
+- **Stopped at:** done for this unit.
+- **Next step:** on a Windows host, give `_prism_build_web.ps1` the same `prism.css` step.
+
+### 2026-12-12 19:02 IST — Duet PRISM thread — pages link the stylesheet; Forge serves it
 - **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
 - **Did:** PRISM_STATUS MD.8: `prism_html_render_page_linked` (same-origin `.css` paths only) and
   `prism_forge_stylesheet_handler` / `prism_forge_handler_styled`. A styled page now works end to end.
@@ -126,7 +135,7 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 - **Next step:** the wasm side: have `_prism_build_web.ps1` emit `prism.css` and link it from its
   `index.html` (needs a Windows host to run), or the Forge `_kat_orm_phase3` crash.
 
-### 2026-12-12 19:15 IST — Duet PRISM thread — stylesheet for the presentation classes
+### 2026-12-12 18:57 IST — Duet PRISM thread — stylesheet for the presentation classes
 - **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
 - **Did:** PRISM_STATUS MD.7: `prism/style/prism_stylesheet.nova` builds CSS for all 21 style classes
   from a theme (light, dark, or both under a media query). Class names now come from one function.
