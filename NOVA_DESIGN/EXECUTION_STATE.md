@@ -34,7 +34,8 @@
   Forge serves it (`prism_forge_stylesheet_handler`). A styled PRISM app now works end to end:
   `a.get("/prism.css", ...)` + `prism_forge_handler_styled(build, title, "/prism.css")`.
 - [x] MD.9: `_prism_build_web.sh` builds a servable PRISM web app on Linux/macOS and ships the
-  theme as a linked `prism.css`; `_prism_build_web_gate.sh` passes. The `.ps1` does not ship CSS yet.
+  theme as a linked `prism.css`; `_prism_build_web_gate.sh` passes. The `.ps1` now has the same step
+  (MD.15) but it has not been run (no PowerShell on the Linux host).
 - [x] MD.10: `prism_dom_patch` can patch keyed lists (it could not: positional only, fragment rows
   patched against the wrong parent). Keyed rows keep their element. New `_prism_dom_patch_gate.sh`: PASS.
 - [x] MD.11: text entries and checkboxes are patched in place, so an `<input>` keeps focus and caret

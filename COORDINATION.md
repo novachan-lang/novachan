@@ -109,11 +109,21 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
 | C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **claimed, paused on a design question (§7.6)** | 2026-12-12 18:45 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
-| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.14 + ORM gate done; now .ps1 CSS) | 2026-12-12 20:25 |
+| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.14 + ORM gate done; MD.15 WIP) | 2026-12-12 20:26 |
 
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-12 20:26 IST — Duet PRISM thread — WIP: Windows web build ships prism.css (not run)
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes), marked WIP.
+- **Did:** PRISM_STATUS MD.15: `_prism_build_web.ps1` gained the stylesheet step and `<link>`, mirroring
+  the verified `.sh`.
+- **Verified:** nothing: there is no PowerShell on this host, and the step could not be run. That is
+  why this is WIP and not DONE.
+- **Next step (needs Windows):** `.\_prism_build_web.ps1 _prism_dom_style_probe.nova "" ocean`, check
+  `web_*/prism.css` exists with light + dark rules, `index.html` links it under the CSP, then mark
+  MD.15 DONE.
 
 ### 2026-12-12 20:25 IST — Duet PRISM thread — resumed; Forge ORM KATs gated on Linux
 - **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes). Claim active again.
