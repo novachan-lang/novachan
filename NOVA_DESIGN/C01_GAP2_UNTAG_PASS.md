@@ -98,3 +98,64 @@ Gate OFF (the shipped mode):
 
 The flag-day rule from the migration plan stands: the compiler and runtime gates flip together, and
 only after every item above closes.
+
+## 7. Milestone 2 item 1 — the container storage invariant (design, Account B, 2026-12-12)
+
+### 7.1 What is actually wrong (measured, not inferred)
+
+`list_test` gate-on prints `6` for `print(primes[5])` (expected 13). The gate-on and gate-off IR for
+that line are **byte-identical** apart from `declare`s:
+`%r42 = call @nova_rt_list_get(...)` then `call @nova_rt_print_any(%r42)`. The difference is purely
+the runtime gate: `primes = [2,3,5,7,11,13]` is an all-int literal, so its elements are stored **raw**
+(row 15 deliberately never tags a proven all-int literal), the read is typed `"val"` (uniform), and
+`print_any` under `NOVA_TAGS_ACTIVE` decodes the raw odd 13 as a tagged int -> 6.
+
+So the defect is not in any one edge. **A kind-0 list can hold raw ints or tagged ints, and nothing
+at runtime can tell which** (a raw odd int is bit-identical to a tagged one, §2). The generic read
+therefore has no correct answer. Every fix must make the representation of list storage *knowable*.
+
+### 7.2 Two candidate invariants
+
+| | **U — store uniform** | **K — kind-marked raw (chosen)** |
+|---|---|---|
+| Rule | every generic list element is a uniform value; ints are always tagged in storage | `elem_kind` says what storage holds: 0 = uniform values only, 1 = raw int64 only, 2 = raw doubles only |
+| Proven-int fast paths (`sum`, sort, C-array kernels, typed reads) | every one must untag per element, and gate-on/gate-off diverge in each | unchanged: they keep reading raw ints from kind 1 |
+| Generic egress (`list_get`, `index_get`, HOF element hand-off) | nothing to do | tag on egress from kind 1 |
+| A conflicting write into a kind-1 list | n/a | deopt 1 -> 0: tag every element in place, then store |
+| Precedent | none | **S4.2 floats do exactly this** (kind 2 raw doubles, box-on-egress in `nova_rt_list_get`, kind-aware typed read `nova_rt_list_get_f`, `nova_list_deopt` before the long tail). `NovaList.elem_kind` already reserves 1 = int64-raw (S4 design §109); nothing sets it today |
+
+K is chosen because it keeps the intlist fast path's raw-int performance (the reason intlists exist),
+it reuses a representation scheme already proven sound for floats, and it confines tagging cost to the
+generic egress, which is already the slow path. U would touch every proven-int kernel and put a shift
+in each hot loop.
+
+**What would prove K wrong:** any place that reads `data[i]` of a kind-1 list and hands it to a
+uniform consumer without going through a kind-aware egress. The gate-on differential (§5's 401
+programs) is the detector: a tag/untag mismatch shows up as a halved or doubled odd int.
+
+### 7.3 The K contract, edge by edge (everything gated; gate-off is unchanged by construction)
+
+Runtime (`NOVA_TAGS_ACTIVE`), compiler (`nova_emit_tags_active()`):
+
+1. **Marking.** Kind 1 is set only where every element is provably a raw int: the compiler marks an
+   all-int literal (`nova_rt_list_mark_int`, emitted after the literal's appends, gated). Runtime
+   builders of raw-int lists (`range`, and others the audit in 7.4 finds) mark at creation.
+2. **Generic egress tags.** `nova_rt_list_get` (and every other generic element read) returns
+   `nova_rt_tag_int(data[i])` for kind 1, mirroring the kind-2 box-on-egress already there.
+3. **Typed int read is kind-aware.** The compiler's typed int read (an `index_get` whose IR type is
+   `int`) calls a new `nova_rt_list_get_i`: kind 1 -> `data[i]` raw; kind 0 -> `nova_rt_untag_int` of
+   the uniform element. Sound only because of the invariant: kind 0 never holds a raw int.
+4. **Writes.** `nova_rt_list_append_itag` on kind 1 stores the raw int (stays kind 1). Any other write
+   into a kind-1 list (generic `append`, `list_set`, insert, extend) deopts 1 -> 0 first.
+5. **Long tail.** `nova_list_deopt` (already called at the entry of sort/json/contains/concat/slice/
+   map/filter/insert/pop/remove/set_*) also deopts kind 1 under the gate, so the long tail only ever
+   sees kind-0 uniform storage. Typed reads stay correct after a deopt because of point 3.
+6. **Aliasing.** Deopt mutates the shared buffer in place, so every alias observes it, the same
+   argument S4.2 relies on (`NovaList` comment).
+
+### 7.4 What is still to enumerate (the mechanical part)
+
+The runtime has 519 `nova_rt_list_append(` call sites. Under K, each runtime builder that appends a
+raw int into a fresh list must mark it kind 1 (or tag). Each runtime function that reads `data[i]` and
+returns it as a uniform value must go through the kind-aware egress. That audit is the next step after
+the core primitives land; results go in a table here.
