@@ -85,12 +85,22 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 | Task | Account | Branch | Status | Updated (IST) |
 |---|---|---|---|---|
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
-| C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **claimed, in progress** | 2026-12-12 18:15 |
+| C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **claimed, paused on a design question (§7.6)** | 2026-12-12 18:45 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-12 18:45 IST — Account B — stopped: design K conflicts with intlist raw storage
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, `4dc140b3` (WIP code) + the docs commit after it
+  (pushed: yes). `master` untouched at `d7524ed7`.
+- **Found:** with the gate on, pushing onto or index-setting an int literal or a `range` list gives
+  wrong values (`[1,2,3].push(4)` prints `[3, 5, 7, 4]`). Cause and the two ways forward are in
+  `C01_GAP2_UNTAG_PASS.md` §7.6. Gate off is unaffected.
+- **Stopped at:** paused. Do not build on `4dc140b3` until §7.6 is decided.
+- **Next step:** decide K-with-full-intlist-marking vs design U (§7.6 points 1-2); then either
+  extend or revert the `4dc140b3` code. Add the §7.6 probe as a gate-on test either way.
 
 ### 2026-12-12 18:15 IST — Account B — gap 2 M2 item 1: first slice of the container contract (WIP)
 - **Branch / commits:** `claude/c01-gap2-untag-pass`, design `fbedb7eb`, code in the `WIP:` commit

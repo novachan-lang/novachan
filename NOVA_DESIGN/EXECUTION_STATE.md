@@ -13,6 +13,8 @@
 - [~] item 1 code, first slice (WIP commit after `fbedb7eb`): kind-1 raw-int lists, tagged generic
   egress, `nova_rt_list_get_i`, deopt 1 -> 0, range + `contains`. Gate on 57/66 match (was 52), gate
   off identical, gen5 == gen6, ASan/UBSan clean. `nova_ci.ps1` not run.
+- [!] **paused:** the first slice breaks push/index-set on int literals with the gate on (§7.6).
+  Decide K-with-full-intlist-marking vs design U before more code. Gate off unaffected.
 - [ ] item 1 runtime audit (§7.4), starting with `nova_rt_list_insert_at`
 - [ ] items 2-5: runtime HOF egress, `bool` into `any`, wasm symbols; plus gap 3
 - Gate (`NOVA_EMIT_TAGS`) stays OFF.

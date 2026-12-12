@@ -198,3 +198,43 @@ Known holes found while doing this (to fix in the 7.4 audit, not yet fixed):
 - `contains` with a kind-1 list and a **tagged** needle (an int that went through `any`) compares raw
   vs tagged and misses. Needs the needle's static type at the call site, or the gap 3 decision.
 - Every other runtime builder in the 519 `nova_rt_list_append(` sites is still unaudited.
+
+### 7.6 Design K's invariant is false in the current compiler (found after 4dc140b3; gate-on only)
+
+Probe (gate on, compiler + runtime from `4dc140b3`):
+
+```
+let b = [1, 2, 3]      // kind 1 (marked)
+b.push(4)              // compiler: plain nova_rt_list_append with RAW 4 (b is an intlist)
+print(b)               // gate off [1, 2, 3, 4]   gate on [3, 5, 7, 4]
+let xs = [1, 2, 3]
+xs[0] = 7              // index_set RAW 7 (producer row 13: intlist store is untagged by design)
+print(xs)              // gate off [7, 2, 3]      gate on [7, 5, 7]
+let zs = range(4)
+zs[2] = 11             // gate off [0, 1, 11, 3]  gate on [1, 3, 11, 7]
+```
+
+Cause: §7.3 assumed "kind 0 never holds a raw int". The compiler already relies on the opposite.
+An `intlist` slot (Stage 2 producer row 13, `C01_COMPILER_PRODUCER_AUDIT.md` §2) is RAW storage
+by design, and its appends and stores pass raw ints through the plain `nova_rt_list_append` /
+`nova_rt_index_set`. The runtime cannot tell those raw writes from uniform ones. So when a write
+deopts a kind-1 list and tags its elements in place, the old elements become tagged and the new one
+stays raw, inside the same list. Printing a kind-0 list does not decode tags either (it prints the
+encoded value), which is why `[3, 5, 7, 4]` shows the encodings.
+
+None of the 66 set programs push onto or index-set an int literal, which is why 57/66 did not show it.
+
+What this means for the design (to settle before more code):
+
+1. The "raw vs uniform" fact lives in the compiler's slot type (`intlist`), not in the runtime
+   list. K only works if that fact reaches the runtime: every list the compiler treats as an
+   `intlist` must be kind 1 at runtime, including lists that start empty (`let a = []`) and become
+   intlists later, and any list returned from or passed into a function that treats it as one.
+   That needs the producer audit's intlist set and a mark at every point a slot becomes `intlist`.
+2. The alternative is design U (§7.2): uniform storage everywhere, ints tagged on every write into
+   a list, typed reads untag. It drops the intlist raw fast path (and the producer row 13
+   exemption), at a measurable cost on int-list loops.
+3. Either way, `print`/`to_string` of a kind-0 list must decode tags under the gate.
+
+Until this is settled, **the `4dc140b3` changes must not be built on**, and the gate stays off.
+Gate-off behaviour is unchanged (checked), so master and gate-off users are unaffected.
