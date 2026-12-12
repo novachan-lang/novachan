@@ -117,4 +117,7 @@ The patch gate asserts both controls keep their element.
 
 MD.12 (same day): a label's text and a text-only `press`'s caption ("Save" -> "Saving") change in
 place through a 15th host op, `prism_dom_set_own_text`, which refuses an element that has element
-children. A button with a visual composition (children) still rebuilds, as do `pick` and `range`.
+children. A button with a visual composition (children) still rebuilds, as does `pick`.
+
+MD.13 (same day): a `range` slider whose bounds or value change is patched in place (min/max/step
+before value, since a browser clamps value against the bounds in force).

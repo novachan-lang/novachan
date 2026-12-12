@@ -109,11 +109,20 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
 | C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **claimed, paused on a design question (§7.6)** | 2026-12-12 18:45 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
-| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.12 done) | 2026-12-12 19:26 |
+| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.13 done) | 2026-12-12 19:31 |
 
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-12 19:31 IST — Duet PRISM thread — sliders keep their element on re-render
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
+- **Did:** PRISM_STATUS MD.13: `_patch_leaf` updates a `range` slider's bounds and value in place.
+- **Verified (Linux):** `_prism_dom_patch_gate.sh` pass (slider must keep its element); full PRISM KAT
+  134/134; DOM style gate pass; build-web gate pass. **Not run:** the PowerShell gates. No compiler or
+  runtime file touched.
+- **Stopped at:** done for this unit.
+- **Next step:** `pick` in place (track its `<option>` handles at mount).
 
 ### 2026-12-12 19:26 IST — Duet PRISM thread — button captions and labels change in place
 - **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).

@@ -6,7 +6,7 @@
 # (_prism_dom_patch_html.nova, native), attribute order normalised. v1 -> v2 covers: keyed
 # reorder + insert + remove, a text change, a bool attr turning off, an entry value change, a kind
 # change (replace), unkeyed children growing and shrinking, a gap going flexible -> fixed, and a
-# text-only button caption change; the surviving keyed rows and every patched leaf must keep its element.
+# text-only button caption change and a slider bounds+value change; the surviving keyed rows and every patched leaf must keep its element.
 #   ./_prism_dom_patch_gate.sh <compiler-binary>
 set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"; repo="$(cd "$here/../.." && pwd)"
