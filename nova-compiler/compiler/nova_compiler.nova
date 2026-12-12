@@ -23016,6 +23016,10 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                                         st[lslot] = "intlist"
                                     if dest != ""
                                         rt[dest] = "intlist"
+                                    // C-01 GAP 2 milestone 2: an intlist's storage is uniform
+                                    // under the gate too (see make_list), so the int is tagged.
+                                    if nova_emit_tags_active()
+                                        return IrInst(op, dest, typ, args, "nova_rt_list_append_itag", num, effect, line)
                                 return inst
                             else
                                 if vt == "float" and st[lslot] == "floatlist"
@@ -23096,6 +23100,10 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                             rt[dest] = "intlist"
                         else
                             rt[dest] = "list"
+                    // C-01 GAP 2 milestone 2: the fill value lands in container storage, which
+                    // is uniform under the gate, so an int fill value is tagged by the runtime.
+                    if ir_reg_type(rt, args[1]) == "int" and nova_emit_tags_active()
+                        return IrInst(op, dest, typ, args, "nova_rt_list_create_filled_itag", num, effect, line)
                     return inst
                 if (value == "nova_rt_for_iter_init" or value == "nova_rt_for_destr_init") and len(args) == 1
                     let fi_type = ir_reg_type(rt, args[0])
@@ -23244,6 +23252,8 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                         // the unbox — bitcasting a box pointer as double is the 2.6e-311 bug.
                         if rtype == "float" and contains(frt, "@raw@" + value)
                             _rawfloat = 1
+                    if rtype == "any" and ir_builtin_ret_raw(value) == 1
+                        rtype = "int"
                     if rtype == "any"
                         rtype = "val"
                     rt[dest] = rtype
@@ -23269,7 +23279,8 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                 // fast path) -- ml_all_int is only known after a full pass over args,
                 // so whether an int element needs "i" (C-01 Stage 2 producer row 15,
                 // C01_COMPILER_PRODUCER_AUDIT.md §2: a MIXED list's int elements must
-                // be tagged; a proven all-int literal's must NOT, per audit §5.2) is
+                // be tagged; audit §5.2 exempted a proven all-int literal, but since gap 2
+                // milestone 2a list storage is uniform, so those are tagged too) is
                 // decided in a second pass below, once ml_all_int is final.
                 let ml_all_int = len(args) > 0
                 let ml_all_float = len(args) > 0
@@ -23279,7 +23290,13 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                         ml_all_int = false
                     if mk != "float"
                         ml_all_float = false
-                let ml_tag_ints = nova_emit_tags_active() and not ml_all_int
+                // C-01 GAP 2 milestone 2 (container rule, NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §M2):
+                // with tagging on, EVERY int a container holds is uniform (tagged), including a
+                // proven all-int literal. The raw-intlist exception (audit §5.2) is unsound once
+                // reads untag: the "intlist" fact is lost across a call/return/field and a generic
+                // read then sees a raw int it cannot tell from a tag. Typed intlist reads untag
+                // instead (ir_infer_block). Gate off: ml_tag_ints is false, IR unchanged.
+                let ml_tag_ints = nova_emit_tags_active()
                 let ml_kinds = ""
                 for ml_a in args
                     let mk = ir_reg_type(rt, ml_a)
@@ -23345,19 +23362,12 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                 let is_marker = value
                 if len(args) == 3
                     let isk = "@slot@" + args[0]
-                    // C-01 Stage 2 producer row 13 (C01_COMPILER_PRODUCER_AUDIT.md §2): proven when
-                    // the target STAYS a homogeneous intlist across this store (value is int and the
-                    // slot was already "intlist") -- that storage is raw/untagged by design, so an
-                    // int value must NOT be tagged there. Every other target (dict, heterogeneous
-                    // list, or unknown/untracked) needs tagging, below.
-                    let is_int_safe_intlist = false
+                    // A non-int store demotes a homogeneous intlist slot to "list".
                     if contains(rt, isk)
                         let isslot = rt[isk]
                         if contains(st, isslot) and st[isslot] == "intlist"
                             if ir_reg_type(rt, args[2]) != "int"
                                 st[isslot] = "list"
-                            else
-                                is_int_safe_intlist = true
                     if ir_reg_nn(rt, args[1]) == 1
                         is_nn = 1
                     // Mark float/bool values so the emitter boxes them into the Any element slot.
@@ -23365,7 +23375,10 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                         is_marker = "fbox"
                     if ir_reg_type(rt, args[2]) == "bool"
                         is_marker = "bbox"
-                    if ir_reg_type(rt, args[2]) == "int" and nova_emit_tags_active() and not is_int_safe_intlist
+                    // C-01 Stage 2 producer row 13: with the gate on, an int stored into ANY
+                    // container is tagged -- including a homogeneous intlist (gap 2 milestone 2:
+                    // container storage is uniform; typed intlist reads untag).
+                    if ir_reg_type(rt, args[2]) == "int" and nova_emit_tags_active()
                         is_marker = "itag"
                 return IrInst(op, dest, typ, args, is_marker, is_nn, effect, line)
             else if op == "field_get"
@@ -23620,6 +23633,98 @@ fn ir_builtin_any_param(name: string, idx: int) -> int
         return 1
     0
 
+// C-01 GAP 2 milestone 2a (adversarial review finding 2): a runtime call whose result
+// ir_infer_one has no row for is typed "val", and "val" is what every untag/tag edge reads as
+// PROOF of a uniform value. For a builtin that returns a computed Int or Bool (a count, an
+// index, a flag) the C function returns it RAW, so "val" was a lie: `list_count_val(xs, 2) ==
+// two` tagged one side only. This table lists those runtime functions -- derived mechanically
+// from ti_build_stdlib (declared return nt_int()/nt_bool(), mapped through resolve_runtime_fn)
+// -- and under the gate their result is typed "int" (a raw scalar; bools print as 1/0 exactly as
+// the gate-off reference does). Left out on purpose until the milestone-2b runtime sweep makes
+// them decode: Int-declared functions whose result IS a stored element or arithmetic over stored
+// elements (list_max_val, list_median, list_sum_int, dict_values_max, ...), which still hand back
+// a uniform value. Gate off: returns 0, typing unchanged.
+fn ir_builtin_ret_raw(name: string) -> int
+    if not nova_emit_tags_active()
+        return 0
+    let r0 = "|nova_rt_abi_version|nova_rt_all_match|nova_rt_all_truthy|nova_rt_alloc_count|nova_rt_any_match|nova_rt_any_truthy|nova_rt_arena_scope_enter|nova_rt_arena_scope_exit|nova_rt_arena_used|nova_rt_arr_add|nova_rt_arr_create|nova_rt_arr_dot|nova_rt_arr_fill|nova_rt_arr_free|nova_rt_arr_get|nova_rt_arr_set|nova_rt_arr_size|nova_rt_assert_approx|nova_rt_assert_contains|nova_rt_assert_eq|nova_rt_assert_false|nova_rt_assert_ne|nova_rt_assert_near|nova_rt_assert_throws|nova_rt_assert_true|nova_rt_at_exit|nova_rt_atomic_add|nova_rt_atomic_cas|nova_rt_atomic_get|nova_rt_atomic_set|nova_rt_bool|nova_rt_buffer_len|nova_rt_build_file_mtime|nova_rt_build_needs_rebuild|nova_rt_bytes_equal|nova_rt_bytes_get|nova_rt_bytes_len|nova_rt_bytes_size|nova_rt_ceil|nova_rt_char_count|"
+    if find(r0, "|" + name + "|") != -1
+        return 1
+    let r1 = "|nova_rt_chdir|nova_rt_checked_add|nova_rt_checked_mul|nova_rt_checked_sub|nova_rt_chmod|nova_rt_clock_ns|nova_rt_clz|nova_rt_contains|nova_rt_copy_file|nova_rt_counter_get|nova_rt_counter_total|nova_rt_cov_export_lcov|nova_rt_cov_get|nova_rt_cov_hit|nova_rt_cov_mark|nova_rt_cpu_count|nova_rt_crc32|nova_rt_ct_eq|nova_rt_ctz|nova_rt_cycle_collect|nova_rt_dap_send|nova_rt_datetime_add_days|nova_rt_datetime_add_hours|nova_rt_datetime_day|nova_rt_datetime_diff|nova_rt_datetime_hour|nova_rt_datetime_minute|nova_rt_datetime_month|nova_rt_datetime_parse|nova_rt_datetime_second|nova_rt_datetime_timestamp|nova_rt_datetime_weekday|nova_rt_datetime_year|nova_rt_dbg_disable|nova_rt_dbg_enable|nova_rt_dbg_hook|nova_rt_dbg_pop_frame|nova_rt_dbg_push_frame|nova_rt_dbg_remove_bp|nova_rt_dbg_set_bp|"
+    if find(r1, "|" + name + "|") != -1
+        return 1
+    let r2 = "|nova_rt_deque_is_empty|nova_rt_deque_len|nova_rt_dict_all|nova_rt_dict_any|nova_rt_dict_count|nova_rt_dict_count_if|nova_rt_dict_count_values|nova_rt_dict_delete|nova_rt_dict_for_each|nova_rt_dict_free_local|nova_rt_dict_has_all_keys|nova_rt_dict_has_key|nova_rt_dict_has_value|nova_rt_dict_is_empty|nova_rt_dict_keys_count|nova_rt_dict_max_key|nova_rt_dict_min_key|nova_rt_dict_size|nova_rt_dict_size_of|nova_rt_dict_update_value|nova_rt_dict_values_count|nova_rt_doc_entry_count|nova_rt_ecs_destroy|nova_rt_ecs_entity|nova_rt_ecs_has|nova_rt_ecs_set|nova_rt_ecs_world|nova_rt_ends_with|nova_rt_fiber_is_done|nova_rt_fiber_resume|nova_rt_fiber_yield|nova_rt_file_chmod|nova_rt_file_close|nova_rt_file_eof|nova_rt_file_exists|nova_rt_file_flush|nova_rt_file_mtime|nova_rt_file_open|nova_rt_file_seek|nova_rt_file_size|"
+    if find(r2, "|" + name + "|") != -1
+        return 1
+    let r3 = "|nova_rt_file_tell|nova_rt_file_write|nova_rt_find|nova_rt_float_bits|nova_rt_float_to_bits|nova_rt_float_to_int|nova_rt_floor|nova_rt_fmt_check|nova_rt_fnv1a|nova_rt_from_hex|nova_rt_gcd|nova_rt_gen_next|nova_rt_getpid|nova_rt_gpu_alloc|nova_rt_gpu_available|nova_rt_gpu_free|nova_rt_gpu_kernel_run|nova_rt_gpu_read|nova_rt_gpu_sync|nova_rt_gpu_write|nova_rt_hash|nova_rt_hot_load|nova_rt_hot_reload|nova_rt_hot_reload_watch|nova_rt_hot_sym|nova_rt_hot_unload|nova_rt_htonl|nova_rt_htons|nova_rt_http_close|nova_rt_http_listen|nova_rt_index_of|nova_rt_int_pow|nova_rt_io_poll_add|nova_rt_io_poll_close|nova_rt_io_poll_create|nova_rt_io_poll_remove|nova_rt_io_set_nonblocking|nova_rt_is_arena_mode|nova_rt_is_dir|nova_rt_is_err|"
+    if find(r3, "|" + name + "|") != -1
+        return 1
+    let r4 = "|nova_rt_is_file|nova_rt_is_none|nova_rt_is_null|nova_rt_is_ok|nova_rt_is_some|nova_rt_is_valid_utf8|nova_rt_isinf|nova_rt_isnan|nova_rt_iter_all|nova_rt_iter_any|nova_rt_iter_count|nova_rt_iter_sum|nova_rt_kill|nova_rt_kill_pending|nova_rt_lcm|nova_rt_len_any|nova_rt_list_all|nova_rt_list_all_equal|nova_rt_list_any|nova_rt_list_argmax|nova_rt_list_argmin|nova_rt_list_contains|nova_rt_list_count|nova_rt_list_count_by|nova_rt_list_count_distinct|nova_rt_list_count_eq|nova_rt_list_count_if|nova_rt_list_count_val|nova_rt_list_count_where_gt|nova_rt_list_count_where_lt|nova_rt_list_every_pair|nova_rt_list_free_local|nova_rt_list_has_duplicates|nova_rt_list_index_of_max|nova_rt_list_index_of_min|nova_rt_list_index_of_val|nova_rt_list_index_where|nova_rt_list_is_empty|nova_rt_list_is_kind2|nova_rt_list_is_palindrome|"
+    if find(r4, "|" + name + "|") != -1
+        return 1
+    let r5 = "|nova_rt_list_is_sorted|nova_rt_list_is_sorted_desc|nova_rt_list_is_subset|nova_rt_list_is_superset|nova_rt_list_last_index_of|nova_rt_list_max_consecutive|nova_rt_list_max_index|nova_rt_list_min_index|nova_rt_list_mismatch|nova_rt_list_none|nova_rt_list_prefix_match|nova_rt_list_print|nova_rt_list_unique_count|nova_rt_list_weighted_sum|nova_rt_live_count|nova_rt_lockfile_write|nova_rt_log_get_level|nova_rt_lru_cap|nova_rt_lru_has|nova_rt_lru_hits|nova_rt_lru_len|nova_rt_lru_misses|nova_rt_mailbox_len|nova_rt_make_dir|nova_rt_math_clamp|nova_rt_math_factorial|nova_rt_math_fib|nova_rt_math_fibonacci|nova_rt_math_gcd|nova_rt_math_is_prime|nova_rt_math_lcm|nova_rt_math_pow_int|nova_rt_math_sign|nova_rt_memo_lock|nova_rt_memo_unlock|nova_rt_mkdir|nova_rt_mkdir_p|nova_rt_mmap_byte|nova_rt_mmap_close|nova_rt_mmap_len|"
+    if find(r5, "|" + name + "|") != -1
+        return 1
+    let r6 = "|nova_rt_murmur3|nova_rt_node_accept|nova_rt_node_connect|nova_rt_node_listen|nova_rt_node_send|nova_rt_ntohl|nova_rt_ntohs|nova_rt_offheap_free|nova_rt_offheap_get|nova_rt_offheap_len|nova_rt_offheap_set|nova_rt_offheap_set_f64|nova_rt_ord|nova_rt_panic|nova_rt_parse_int|nova_rt_path_exists|nova_rt_path_within|nova_rt_pid_send|nova_rt_popcount|nova_rt_pq_is_empty|nova_rt_pq_len|nova_rt_pq_peek_priority|nova_rt_proc_close_stdin|nova_rt_proc_open|nova_rt_proc_wait|nova_rt_proc_write_stdin|nova_rt_process_monitor|nova_rt_prof_enter|nova_rt_prof_exit|nova_rt_prof_export_flame|nova_rt_prof_get_ns|nova_rt_prof_start|nova_rt_prof_stop|nova_rt_ptr_diff|nova_rt_ptr_read_i16|nova_rt_ptr_read_i32|nova_rt_ptr_read_i8|nova_rt_ptr_read_u16|nova_rt_ptr_read_u32|nova_rt_ptr_read_u64|"
+    if find(r6, "|" + name + "|") != -1
+        return 1
+    let r7 = "|nova_rt_ptr_write_f32|nova_rt_ptr_write_f64|nova_rt_ptr_write_u16|nova_rt_ptr_write_u32|nova_rt_ptr_write_u64|nova_rt_random_int|nova_rt_recv_begin|nova_rt_recv_begin_timed|nova_rt_recv_commit|nova_rt_recv_defer|nova_rt_recv_timed_out|nova_rt_regex_match|nova_rt_reload_requested|nova_rt_remote_send|nova_rt_remote_spawn|nova_rt_remove_dir|nova_rt_remove_file|nova_rt_rename_path|nova_rt_reschedule|nova_rt_result_tag|nova_rt_ringbuf_cap|nova_rt_ringbuf_is_full|nova_rt_ringbuf_len|nova_rt_rng_int|nova_rt_rng_next|nova_rt_rotl|nova_rt_rotr|nova_rt_round|nova_rt_sched_carrier_count|nova_rt_sched_run|nova_rt_sched_slot_count|nova_rt_secure_zero|nova_rt_semver_compare|nova_rt_semver_compatible|nova_rt_semver_satisfies|nova_rt_set_add|nova_rt_set_env|nova_rt_set_has|nova_rt_set_len|nova_rt_set_remove|"
+    if find(r7, "|" + name + "|") != -1
+        return 1
+    let r8 = "|nova_rt_shutdown_requested|nova_rt_simd_ready|nova_rt_sizeof_ptr|nova_rt_smap_has|nova_rt_smap_len|nova_rt_socket_option|nova_rt_starts_with|nova_rt_str_atoi|nova_rt_str_byte_at|nova_rt_str_byte_count|nova_rt_str_byte_len|nova_rt_str_byte_length|nova_rt_str_char_code|nova_rt_str_char_count|nova_rt_str_codepoint_at|nova_rt_str_compare|nova_rt_str_contains_any|nova_rt_str_count|nova_rt_str_count_char|nova_rt_str_count_consonants|nova_rt_str_count_lines|nova_rt_str_count_lower|nova_rt_str_count_occurrences|nova_rt_str_count_substr|nova_rt_str_count_upper|nova_rt_str_count_vowels|nova_rt_str_count_words|nova_rt_str_ends_with_any|nova_rt_str_equals_ignore_case|nova_rt_str_hamming_distance|nova_rt_str_hash|nova_rt_str_index_of|nova_rt_str_index_of_last|nova_rt_str_is_alnum|nova_rt_str_is_alpha|nova_rt_str_is_alpha_only|nova_rt_str_is_anagram|nova_rt_str_is_ascii|nova_rt_str_is_balanced|nova_rt_str_is_blank|"
+    if find(r8, "|" + name + "|") != -1
+        return 1
+    let r9 = "|nova_rt_str_is_consonant|nova_rt_str_is_digit|nova_rt_str_is_email|nova_rt_str_is_empty|nova_rt_str_is_float|nova_rt_str_is_hex|nova_rt_str_is_identifier|nova_rt_str_is_int|nova_rt_str_is_ipv4|nova_rt_str_is_lower|nova_rt_str_is_lower_only|nova_rt_str_is_numeric|nova_rt_str_is_numeric_strict|nova_rt_str_is_palindrome|nova_rt_str_is_palindrome_ignore_case|nova_rt_str_is_pangram|nova_rt_str_is_printable|nova_rt_str_is_sentence|nova_rt_str_is_space|nova_rt_str_is_title|nova_rt_str_is_title_case|nova_rt_str_is_upper|nova_rt_str_is_upper_only|nova_rt_str_is_url|nova_rt_str_is_vowel|nova_rt_str_is_whitespace|nova_rt_str_last_index_of|nova_rt_str_levenshtein|nova_rt_str_lines_count|nova_rt_str_match_count|nova_rt_str_similarity|nova_rt_str_starts_with_any|nova_rt_str_to_int_or|nova_rt_str_word_count|nova_rt_symlink|nova_rt_system|nova_rt_target_is_wasm|nova_rt_tarray_bytes|nova_rt_tarray_fill|nova_rt_tarray_get|"
+    if find(r9, "|" + name + "|") != -1
+        return 1
+    let r10 = "|nova_rt_tarray_kind|nova_rt_tarray_len|nova_rt_tarray_push|nova_rt_tarray_pushf|nova_rt_tarray_set|nova_rt_tarray_setf|nova_rt_task_cancel_exit|nova_rt_task_cancel_exit_val|nova_rt_task_on_exit_send|nova_rt_tcp_accept|nova_rt_tcp_connect|nova_rt_tcp_listen|nova_rt_tcp_peer_port|nova_rt_tcp_send|nova_rt_tcp_send_bytes|nova_rt_tcp_wait_readable|nova_rt_tensor_argmax|nova_rt_tensor_rank|nova_rt_tensor_size|nova_rt_test_reset|nova_rt_test_run|nova_rt_test_run_tap|nova_rt_test_summary|nova_rt_time_ms|nova_rt_timestamp_ms|nova_rt_tls_accept|nova_rt_tls_connect|nova_rt_tls_connect_alpn|nova_rt_tls_connect_insecure|nova_rt_tls_listen|nova_rt_tls_listen_alpn|nova_rt_tls_send|nova_rt_tls_send_bytes|nova_rt_to_i16|nova_rt_to_i32|nova_rt_to_i64|nova_rt_to_i8|nova_rt_to_int|nova_rt_to_u16|nova_rt_to_u32|"
+    if find(r10, "|" + name + "|") != -1
+        return 1
+    let r11 = "|nova_rt_to_u64|nova_rt_to_u8|nova_rt_udp_bind|nova_rt_udp_send|nova_rt_umask|nova_rt_wasm_compile|nova_rt_wasm_free|nova_rt_wasm_run|nova_rt_weak_alive|nova_rt_write_bytes|nova_rt_ws_init|nova_rt_ws_send|nova_rt_ws_shutdown|nova_rt_ws_spawn|nova_rt_ws_steal_count|nova_rt_ws_task_count|nova_rt_ws_upgrade|"
+    if find(r11, "|" + name + "|") != -1
+        return 1
+    0
+
+
+// ── C-01 GAP 2 milestone 2: ELEMENT-VALUED builtin params ──────────────────────────────────
+// Container storage is uniform under the gate (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §M2), so a
+// builtin that COMPARES an argument against stored elements/values, or STORES it as one, must
+// receive it uniform too: `10 in [10, 20]` compared a raw 10 against a tagged 21 and printed
+// false. These are not `any` in the address sense (ir_builtin_any_param), so they live in their
+// own list. Each entry was checked against its runtime body (nova_rt_eq against data[i]/a dict
+// VALUE, or a store into data[]).
+//
+// Dict KEYS are deliberately NOT here: the compiler passes int keys raw at every key site
+// (index_get/index_set/dict literal/dict_get/has), and a dict compares keys by representation,
+// so a tagged probe would miss a raw-stored key. nova_rt_contains takes an element for a list
+// but a KEY for a dict, and the container is often not statically known (a top-level `lst`), so
+// an int item goes to nova_rt_contains_ik instead (ir_infer_block), which tags only for a list.
+// nova_rt_index_of is list-only, so its item is always an element.
+fn ir_builtin_elem_param(name: string, idx: int, ctype: string) -> int
+    if not nova_emit_tags_active()
+        return 0
+    // Added after the adversarial review: the rest of the element-typed params, derived
+    // mechanically from ti_build_stdlib (a T/U param that also appears as a list/set element, a
+    // dict VALUE, or a callback param of the same signature -- an accumulator init is handed to
+    // the callback, whose trampoline decodes it). Dict KEY params are left out (see above);
+    // push and list_create_filled are tagged by their itag routing instead, so they are not here.
+    let e0 = "|nova_rt_list_repeat_val|nova_rt_list_filled|"
+    if idx == 0 and find(e0, "|" + name + "|") != -1
+        return 1
+    let e1b = "|nova_rt_list_reduce|nova_rt_list_reduce_right|nova_rt_list_interpose|nova_rt_list_intersperse|nova_rt_list_scan|nova_rt_list_scan_left|nova_rt_list_replace_all|"
+    if idx == 1 and find(e1b, "|" + name + "|") != -1
+        return 1
+    let e2b = "|nova_rt_list_nth|nova_rt_list_nth_or|nova_rt_list_zip_longest|nova_rt_list_insert_at|nova_rt_list_insert_at_index|nova_rt_list_replace_at|nova_rt_list_replace_all|nova_rt_reduce|"
+    if idx == 2 and find(e2b, "|" + name + "|") != -1
+        return 1
+    let e1 = "|nova_rt_index_of|nova_rt_list_contains|nova_rt_list_remove|nova_rt_list_without|nova_rt_list_count_val|nova_rt_list_index_of_val|nova_rt_list_last_index_of|nova_rt_list_prepend|nova_rt_list_count_eq|nova_rt_list_span_indices|nova_rt_list_skip_while|nova_rt_list_split_when|nova_rt_list_find_all_indices|nova_rt_set_add|nova_rt_set_has|nova_rt_set_remove|nova_rt_dict_has_value|nova_rt_dict_count_values|nova_rt_dict_key_of_value|nova_rt_dict_filter_values|nova_rt_dict_keys_with_value|"
+    if idx == 1 and find(e1, "|" + name + "|") != -1
+        return 1
+    let e2 = "|nova_rt_list_insert|nova_rt_dict_update_value|nova_rt_dict_get_or|nova_rt_dict_get_default|"
+    if idx == 2 and find(e2, "|" + name + "|") != -1
+        return 1
+    0
+
 // ── C-01 STAGE 2 GATE (compiler side) ────────────────────────────────────────────────────
 // Mirrors nova_runtime.c's `#define NOVA_TAGS_ACTIVE 0` (NOVA_DESIGN/
 // C01_TAGGED_VALUES_MIGRATION_PLAN.md). Purpose: future producer edits (tagging an int at
@@ -23671,19 +23776,13 @@ fn nova_emit_tags_active() -> bool
 // before Stage 2 can be called complete: either a one-line exported `nova_rt_tag_int` runtime
 // wrapper around the existing (unexported) nova_tag_or_box, or CFG-splitting support in
 // ir_infer_block. Tracked, not fixed, here.
+//
+// C-01 GAP 2 milestone 2: the P1 note above is now CLOSED -- this delegates to ir_tag_int_call
+// (`call @nova_rt_tag_int`, which boxes |n| >= 2^62 as NOVA_BOX_INT). The inline shl/bitor form
+// silently dropped the top bit, which uniform container storage made reachable from ordinary
+// list literals. Gated callers only.
 fn ir_tag_int_reg(rt: dict, new_insts: list, a: string, line: int) -> string
-    let tgc1 = 0
-    if contains(rt, "@wbox@")
-        tgc1 = rt["@wbox@"]
-    let tgr1 = "%wtag" + str(tgc1)
-    rt["@wbox@"] = tgc1 + 1
-    let tgc2 = rt["@wbox@"]
-    let tgr2 = "%wtag" + str(tgc2)
-    rt["@wbox@"] = tgc2 + 1
-    push(new_insts, IrInst("shl", tgr1, ir_type_int(), [a, "1"], "<<", 0, "pure", line))
-    push(new_insts, IrInst("bitor", tgr2, ir_type_int(), [tgr1, "1"], "|", 0, "pure", line))
-    rt[tgr2] = "any"
-    tgr2
+    ir_tag_int_call(rt, new_insts, a, line)
 
 // ── C-01 GAP 2 CONSUMER helper: decode a register PROVEN to hold a uniform (`any`) value ──────
 // Emits `call @nova_rt_untag_int(a)` (runtime: odd -> arithmetic shift, NOVA_BOX_INT -> payload,
@@ -23750,7 +23849,29 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                 let handled = false
                 match ti
                     IrInst(op, dest, typ, args, value, num, effect, line) =>
-                        if op == "call" and contains(fpt, value) and len(args) > 0 and value != "nova_rt_format_one" and value != "nova_rt_ok" and value != "nova_rt_err" and value != "nova_rt_some"
+                        if op == "index_get" and dest != "" and nova_emit_tags_active() and contains(rt, dest) and rt[dest] == "int"
+                            // C-01 GAP 2 milestone 2: ir_infer_one typed this a proven intlist read
+                            // ("int"). Under the gate an intlist's storage is uniform (tagged), so the
+                            // element is read into a uniform temp and decoded into `dest`. The decode
+                            // is a call (nova_rt_untag_int), not an inline ashr, because a runtime
+                            // producer may have boxed an int >= 2^62 (NOVA_BOX_INT). Gate off: never
+                            // taken, so the raw read is unchanged.
+                            let ugc = 0
+                            if contains(rt, "@wbox@")
+                                ugc = rt["@wbox@"]
+                            let ugr = "%wlget" + str(ugc)
+                            rt["@wbox@"] = ugc + 1
+                            push(new_insts, IrInst(op, ugr, ir_type_any(), args, value, num, effect, line))
+                            rt[ugr] = "val"
+                            push(new_insts, IrInst("call", dest, ir_type_int(), [ugr], "nova_rt_untag_int", 0, "pure", line))
+                            handled = true
+                        else if op == "call" and value == "nova_rt_contains" and len(args) == 2 and nova_emit_tags_active() and ir_reg_type(rt, args[1]) == "int"
+                            // C-01 GAP 2 milestone 2: `n in c` with a raw int n. The runtime decides
+                            // by c's kind: a list's elements are uniform (tag n), a dict's keys are
+                            // raw (keep n). See ir_builtin_elem_param.
+                            push(new_insts, IrInst(op, dest, typ, args, "nova_rt_contains_ik", num, effect, line))
+                            handled = true
+                        else if op == "call" and contains(fpt, value) and len(args) > 0 and value != "nova_rt_format_one" and value != "nova_rt_ok" and value != "nova_rt_err" and value != "nova_rt_some"
                             let pm = fpt[value]
                             let new_args = []
                             let ai = 0
@@ -23802,6 +23923,8 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                     let akey3 = str(ai)
                                     if starts_with(value, "nova_rt_")
                                         if ir_builtin_any_param(value, ai) == 1 and ir_tag_addr_param_unsafe(value, ai) == 0
+                                            do_tag = true
+                                        else if ir_builtin_elem_param(value, ai, ir_reg_type(rt, args[0])) == 1
                                             do_tag = true
                                     else if contains(frt, "@pdecl@" + value + "#" + akey3)
                                         // C-01 GAP 2: a DECLARED concrete param is the callee's ABI (its
@@ -24070,6 +24193,36 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                     else
                                         push(a_args, aa)
                                 push(new_insts, IrInst(op, dest, typ, a_args, value, num, effect, line))
+                                handled = true
+                        else if (op == "eq" or op == "neq" or op == "lt" or op == "le" or op == "gt" or op == "ge") and len(args) == 2 and nova_emit_tags_active()
+                            // C-01 GAP 2 milestone 2: a DYNAMIC comparison (operand type "any" --
+                            // one side is val/any) of a statically-proven RAW int against a value
+                            // explicitly typed any/val. Since container storage is uniform, the
+                            // val side is TAGGED (`xs[mid]` read from an untyped list param), so
+                            // the raw int must be tagged too or nova_rt_eq compares 2k+1 with k
+                            // (searchx: binary_search never found its key). Only when the OTHER
+                            // operand is EXPLICITLY any/val -- a mere default "any" could be a raw
+                            // int the inferrer lost track of. Tagged through the runtime call, not
+                            // shl/bitor: a constant-folded shl of a literal would become a fresh
+                            // const_int and the emitter's literal row 16 would tag it a second
+                            // time. Gated -- inert while NOVA_EMIT_TAGS is unset.
+                            let cmp_dyn = false
+                            match typ
+                                IrType(ctk, _, _, _) =>
+                                    if ctk == "any"
+                                        cmp_dyn = true
+                            if cmp_dyn
+                                let ca0 = args[0]
+                                let ca1 = args[1]
+                                let ck0 = ir_reg_type(rt, ca0)
+                                let ck1 = ir_reg_type(rt, ca1)
+                                let ce0 = contains(rt, ca0) and (rt[ca0] == "any" or rt[ca0] == "val")
+                                let ce1 = contains(rt, ca1) and (rt[ca1] == "any" or rt[ca1] == "val")
+                                if ck0 == "int" and ce1
+                                    ca0 = ir_tag_int_call(rt, new_insts, ca0, line)
+                                else if ck1 == "int" and ce0
+                                    ca1 = ir_tag_int_call(rt, new_insts, ca1, line)
+                                push(new_insts, IrInst(op, dest, typ, [ca0, ca1], value, num, effect, line))
                                 handled = true
                         else if op == "slot_store" and len(args) == 1 and contains(st, value) and (st[value] == "any" or st[value] == "val")
                             // Storing a RAW float into a GENERIC slot (e.g. a loop-
@@ -24862,7 +25015,10 @@ fn ir_collect_param_types(all_fns: list, frt: dict, tramp_map: dict, prev_fpt: d
                                                         if contains(rt, iargs[0])
                                                             _lt = rt[iargs[0]]
                                                         let _ek = ""
-                                                        if _lt == "intlist"
+                                                        // C-01 GAP 2 milestone 2: with the gate on an intlist's
+                                                        // elements are uniform (tagged) when the runtime HOF
+                                                        // passes them, so the lambda param stays `any`.
+                                                        if _lt == "intlist" and not nova_emit_tags_active()
                                                             _ek = "int"
                                                         else if _lt == "floatlist"
                                                             _ek = "float"
@@ -25508,11 +25664,14 @@ fn ire_fresh_tmp(e: IrEmitter, prefix: string) -> string
 // VARIABLE shift amount against the 1<<64 poison case). `dest_prefix` must be unique per call
 // site (the comparison's own `dest` register, which is unique per instruction) so the two
 // temp names below never collide across sibling comparisons in the same function.
+//
+// C-01 GAP 2 milestone 2: now a call to the OVERFLOW-SAFE @nova_rt_tag_int, not inline shl/or.
+// The inline form dropped the top bit of any |n| >= 2^62 (it never boxed): once all-int list
+// literals became uniform, `[1, 2^62, -3]` stored -2^62 and sum/min/max/contains were wrong
+// (ASAN probe). Callers are all gated, and so is the declare.
 fn ire_emit_tag_int(e: IrEmitter, src: string, dest_prefix: string) -> string
-    let t1 = dest_prefix + ".tg1"
     let t2 = dest_prefix + ".tg2"
-    ire_indent(e, t1 + " = shl i64 " + src + ", 1")
-    ire_indent(e, t2 + " = or i64 " + t1 + ", 1")
+    ire_indent(e, t2 + " = call i64 @nova_rt_tag_int(i64 " + src + ")")
     t2
 
 // LOCK-4 inc3b: wrap a raw i64 arithmetic result to a sized WIDTH `w`. Unsigned (u8/u16/u32) ->
@@ -26403,7 +26562,7 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                         // double either way -- the existing consumer semantics are preserved.
                         ire_emit_farray_read(e, dest, args[0], args[1])
                         call_inlined = true
-                if (value == "nova_rt_list_create" or value == "nova_rt_list_create_filled") and dest != ""
+                if (value == "nova_rt_list_create" or value == "nova_rt_list_create_filled" or value == "nova_rt_list_create_filled_itag") and dest != ""
                     e.ire_reg_types[dest] = "list"
                 if (value == "nova_rt_for_iter_init" or value == "nova_rt_for_destr_init" or value == "nova_rt_for_kv_init") and len(args) == 1 and dest != ""
                     if contains(e.ire_reg_types, args[0])
@@ -26467,7 +26626,10 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                     // escapes is caught elsewhere: by the slot_store alias-mark (let y=x) above, by appearing
                     // as a VALUE arg at the site that stores it into another aggregate, or by the returned-slot
                     // guard. Monotone: this only REMOVES a spurious escape mark for a provably-non-escaping op.
-                    let _is_mut = call_name == "nova_rt_list_append" or call_name == "nova_rt_list_append_fbox" or call_name == "nova_rt_list_append_bbox" or call_name == "nova_rt_list_append_fraw" or call_name == "nova_rt_dict_set" or call_name == "nova_rt_dict_set_fbox" or call_name == "nova_rt_dict_set_bbox"
+                    // C-01 gap 2 (review finding 3): nova_rt_list_append_itag is the gated int push and
+                    // must count as a mutator too, or every push-built local int list escapes and its
+                    // scope-exit list_free_local is dropped (1.47 GB vs 660 MB peak in a push loop).
+                    let _is_mut = call_name == "nova_rt_list_append" or call_name == "nova_rt_list_append_itag" or call_name == "nova_rt_list_append_fbox" or call_name == "nova_rt_list_append_bbox" or call_name == "nova_rt_list_append_fraw" or call_name == "nova_rt_dict_set" or call_name == "nova_rt_dict_set_fbox" or call_name == "nova_rt_dict_set_bbox"
                     if not _is_norc
                         let _cai = 0
                         if _is_mut
@@ -26652,9 +26814,8 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                         // 16/17's shared inline shl/or tag helper) rather than a runtime call --
                         // no new declare needed, and it's the same fast-path-only tag encoding
                         // used project-wide (see ir_tag_int_reg's own P1 note: no >63-bit box
-                        // fallback yet). The inference side never emits "i" for a proven all-int
-                        // literal (that stays the raw intlist fast path), so this is unreachable
-                        // there.
+                        // fallback yet). Since gap 2 milestone 2 a proven all-int literal gets "i"
+                        // too (container storage is uniform under the gate).
                         ev = ire_emit_tag_int(e, args[i], dest + ".it" + str(i))
                     ire_indent(e, "call i64 @nova_rt_list_append(i64 " + dest + ", i64 " + ev + ")")
                     if contains(e.ire_load_origin, args[i])
@@ -27008,10 +27169,10 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                         // this pass's own byte-identical requirement. Only the int path is
                         // gated behind nova_emit_tags_active(); the float gap is left exactly as
                         // documented in the audit's row-19 note.
-                        let cap_tag1 = dest + ".c" + str(ci) + ".tag1"
                         let cap_tag2 = dest + ".c" + str(ci) + ".tag2"
-                        ire_indent(e, cap_tag1 + " = shl i64 " + args[ci] + ", 1")
-                        ire_indent(e, cap_tag2 + " = or i64 " + cap_tag1 + ", 1")
+                        // Gap 2 milestone 2: overflow-safe tag call (boxes |n| >= 2^62); the
+                        // inline shl/or dropped the top bit.
+                        ire_indent(e, cap_tag2 + " = call i64 @nova_rt_tag_int(i64 " + args[ci] + ")")
                         cap_val = cap_tag2
                     ire_indent(e, "store i64 " + cap_val + ", ptr " + cap_gep + ", align 8")
                     // W5b soundness: every capture is now referenced by the
@@ -27123,10 +27284,10 @@ fn ire_emit_terminator(e: IrEmitter, term: IrInst)
                         // UB-avoidance guard is needed here (contrast ire_line's general "shl"
                         // op case, which guards a VARIABLE shift amount against the 1<<64 poison
                         // case). Gated -- inert while NOVA_EMIT_TAGS is unset.
-                        let rtg1 = args[0] + ".rettag1"
                         let rtg2 = args[0] + ".rettag2"
-                        ire_indent(e, rtg1 + " = shl i64 " + args[0] + ", 1")
-                        ire_indent(e, rtg2 + " = or i64 " + rtg1 + ", 1")
+                        // Gap 2 milestone 2: overflow-safe tag call (boxes |n| >= 2^62); the
+                        // inline shl/or dropped the top bit.
+                        ire_indent(e, rtg2 + " = call i64 @nova_rt_tag_int(i64 " + args[0] + ")")
                         rv = rtg2
                     if target_needs_stack_guard(e.ire_target) == 1
                         ire_indent(e, "call void @nova_rt_stack_exit()")
@@ -27338,6 +27499,14 @@ fn ire_emit_function(e: IrEmitter, func: IrFunction)
     e.ire_owned = {}             // total-RC S1: per-function reset (owned provenance must not leak across fn boundaries)
     e.ire_fullrc_drop = {}       // total-RC S3: per-function reset (recomputed by the pre-pass below when NOVA_T8_FULLRC=1)
     e.ire_s5_struct_ptr = {}     // #15 S5 ABI: per-function reset (populated by make_struct emission for stackable dests)
+    // C-01 GAP 2 milestone 2: per-function reset. Register names (%rN) repeat across functions, so
+    // a literal %r2 in one function marked the NEXT function's %r2 (a nova_rt_mod result) as an
+    // int literal, and the gated eq/lt/... rows tagged that already-uniform value a second time
+    // (`filter(fn(x) x % 2 == 0)` kept nothing). Read only behind the gate, so the reset cannot
+    // change gate-off output. (ire_const_float has the same cross-function shape; it is read with
+    // the gate OFF, so changing it is out of this milestone's gate-off-identical scope -- noted in
+    // C01_GAP2_UNTAG_PASS.md.)
+    e.ire_const_int = {}
     match func
         IrFunction(name, params, ret_type, blocks, type_params, is_extern) =>
             // Anonymous lambdas (__lambda_*) are always called via a closure (any
@@ -28403,6 +28572,8 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     // block failed that check).
     if nova_emit_tags_active()
         ire_line(e, "declare i64 @nova_rt_list_append_itag(i64, i64) nounwind")
+        ire_line(e, "declare i64 @nova_rt_list_create_filled_itag(i64, i64) nounwind")
+        ire_line(e, "declare i64 @nova_rt_contains_ik(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_list_pop(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_list_insert(i64, i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_list_remove(i64, i64) nounwind")
@@ -30834,7 +31005,24 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
         while pi2 < npar
             if first_arg == 0
                 call_str = call_str + ", "
-            call_str = call_str + "i64 %p" + str(pi2)
+            // C-01 GAP 2 milestone 2: every caller of a trampoline hands it UNIFORM values (a
+            // dyn_call tags its int args; a runtime HOF passes container elements, which are
+            // uniform now that int lists are). A target param whose ABI is raw int -- the callee
+            // view: declared kind, else the fpt union -- gets the arg decoded here. This was the
+            // rejected milestone-1 edit: it broke `[1,2,3].map(dbl)` only because int-list
+            // elements were still raw then. Gated.
+            let _tr_pv = "any"
+            if nova_emit_tags_active()
+                let _tr_pk = "@pdecl@" + target + "#" + str(ncap + pi2)
+                if contains(frt, _tr_pk)
+                    _tr_pv = frt[_tr_pk]
+                else if contains(fpt, target) and contains(fpt[target], str(ncap + pi2))
+                    _tr_pv = fpt[target][str(ncap + pi2)]
+            if _tr_pv == "int"
+                ire_indent(e, "%u" + str(pi2) + " = call i64 @nova_rt_untag_int(i64 %p" + str(pi2) + ")")
+                call_str = call_str + "i64 %u" + str(pi2)
+            else
+                call_str = call_str + "i64 %p" + str(pi2)
             first_arg = 0
             pi2 = pi2 + 1
         call_str = call_str + ")"

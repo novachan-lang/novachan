@@ -3957,6 +3957,28 @@ int64_t nova_rt_list_append_bbox(int64_t handle, int64_t v) {
 int64_t nova_rt_list_append_itag(int64_t handle, int64_t n) {
     return nova_rt_list_append(handle, nova_rt_tag_int(n));
 }
+/* C-01 gap 2 milestone 2: `[v] * n` / create_filled with a statically-int fill value. The fill
+   lands in container storage, which is uniform under the gate. Same callee-rewrite reason and
+   same ungated, nothing-calls-it-when-off inertness as nova_rt_list_append_itag above.
+   Declare as: declare i64 @nova_rt_list_create_filled_itag(i64, i64) nounwind */
+int64_t nova_rt_list_create_filled_itag(int64_t count, int64_t value) {
+    return nova_rt_list_create_filled(count, nova_rt_tag_int(value));
+}
+/* C-01 gap 2 milestone 2: `n in c` where the compiler knows n is a RAW int. A list's elements
+   are uniform, so the probe is tagged for a list; a dict's int keys are stored raw, so the probe
+   stays raw for a dict (and for anything else). The tag may box an int >= 2^62; that box is
+   released here. Ungated like its siblings: only the compiler's gated rewrite calls it.
+   Declare as: declare i64 @nova_rt_contains_ik(i64, i64) nounwind */
+int64_t nova_rt_contains(int64_t container, int64_t item);
+int64_t nova_rt_contains_ik(int64_t container, int64_t n) {
+    if (container != 0 && nova_mem_find_tag((void*)(uintptr_t)container) == NOVA_MEM_LIST) {
+        int64_t t = nova_rt_tag_int(n);
+        int64_t r = nova_rt_contains(container, t);
+        if (!(t & 1)) nova_rc_dec(t);
+        return r;
+    }
+    return nova_rt_contains(container, n);
+}
 
 int64_t nova_rt_list_get(int64_t handle, int64_t index) {
     void* p = (void*)(uintptr_t)handle;
@@ -4225,7 +4247,9 @@ int64_t nova_rt_intlist_to_str(int64_t handle) {
     for (int64_t i = 0; i < list->size; i++) {
         if (i > 0) { buf[pos++] = ','; buf[pos++] = ' '; }
         char tmp[32];
-        int n = snprintf(tmp, sizeof(tmp), "%lld", (long long)list->data[i]);
+        /* C-01 gap 2 milestone 2: under the gate an intlist's elements are uniform; decode. */
+        int64_t iv = NOVA_TAGS_ACTIVE ? nova_rt_untag_int(list->data[i]) : list->data[i];
+        int n = snprintf(tmp, sizeof(tmp), "%lld", (long long)iv);
         if (n < 0) n = 0;
         while (pos + (size_t)n + 4 >= cap) {
             cap *= 2;
@@ -6137,7 +6161,10 @@ int64_t nova_rt_range(int64_t n) {
     list->size = n;
     list->cap  = n;
     list->elem_kind = 0;
-    for (int64_t i = 0; i < n; i++) list->data[i] = i;
+    /* C-01 gap 2 milestone 2: container storage is uniform under the gate, so range's ints are
+       tagged (they always fit: n <= 1e8). Gate off: the raw loop, unchanged. */
+    if (NOVA_TAGS_ACTIVE) { for (int64_t i = 0; i < n; i++) list->data[i] = nova_tag_or_box(i); }
+    else for (int64_t i = 0; i < n; i++) list->data[i] = i;
     return (int64_t)(uintptr_t)list;
 }
 
@@ -6153,7 +6180,10 @@ int64_t nova_rt_range_from_to(int64_t from, int64_t to) {
     list->size = n;
     list->cap  = n;
     list->elem_kind = 0;
-    for (int64_t i = 0; i < n; i++) list->data[i] = from + i;
+    /* C-01 gap 2 milestone 2: tagged under the gate, as in nova_rt_range. tag_or_box keeps an
+       endpoint near 2^62 exact (boxed) rather than dropping its top bit. */
+    if (NOVA_TAGS_ACTIVE) { for (int64_t i = 0; i < n; i++) list->data[i] = nova_tag_or_box(from + i); }
+    else for (int64_t i = 0; i < n; i++) list->data[i] = from + i;
     return (int64_t)(uintptr_t)list;
 }
 
@@ -15391,8 +15421,10 @@ static void* nova_pfor_worker(void* arg) {
     NovaPForTask* t = (NovaPForTask*)arg;
     int64_t* rec = (int64_t*)(uintptr_t)t->closure;
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
+    /* C-01 gap 2: a callback argument is uniform under the gate (the trampoline decodes an
+       int param), so the index is tagged. Indexes are far below 2^62: no box is allocated. */
     for (int64_t i = t->start; i < t->end; i++)
-        fn(t->closure, i);
+        fn(t->closure, NOVA_TAGS_ACTIVE ? nova_tag_or_box(i) : i);
 #ifdef _WIN32
     return 0;
 #else
@@ -15407,7 +15439,7 @@ int64_t nova_rt_pfor(int64_t start, int64_t end, int64_t closure) {
     if (nt == 1) {
         int64_t* rec = (int64_t*)(uintptr_t)closure;
         nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
-        for (int64_t i = start; i < end; i++) fn(closure, i);
+        for (int64_t i = start; i < end; i++) fn(closure, NOVA_TAGS_ACTIVE ? nova_tag_or_box(i) : i);
         return 0;
     }
 
@@ -20490,9 +20522,10 @@ int64_t nova_rt_sum(int64_t handle) {
     NovaList* l = (NovaList*)(uintptr_t)handle;
     if (!l || l->size == 0) return 0;
     if (l->elem_kind == 2) return nova_rt_sum_f(handle);  /* raw doubles -> float sum */
+    /* C-01 gap 2 milestone 2: under the gate an intlist's elements are uniform; decode each. */
     int64_t acc = 0;
     for (int64_t i = 0; i < l->size; i++) {
-        acc += l->data[i];
+        acc += NOVA_TAGS_ACTIVE ? nova_rt_untag_int(l->data[i]) : l->data[i];
     }
     return acc;
 }
@@ -20516,9 +20549,11 @@ int64_t nova_rt_sum_any(int64_t handle) {
     for (int64_t i = 0; i < l->size; i++) {
         if (nova_is_box(l->data[i])) return nova_rt_box_float(nova_rt_sum_f(handle));
     }
+    /* C-01 gap 2 milestone 2: the compiler types this result "any", so under the gate it must be
+       uniform: decode each element, sum, and tag (or box) the total. Gate off: unchanged. */
     int64_t acc = 0;
-    for (int64_t i = 0; i < l->size; i++) acc += l->data[i];
-    return acc;
+    for (int64_t i = 0; i < l->size; i++) acc += NOVA_TAGS_ACTIVE ? nova_rt_untag_int(l->data[i]) : l->data[i];
+    return NOVA_TAGS_ACTIVE ? nova_tag_or_box(acc) : acc;
 }
 
 /* CYCLE 3-G (same class as nova_rt_sum_any): min()/max() over a list whose element
@@ -20588,9 +20623,11 @@ int64_t nova_rt_list_min(int64_t handle) {
     NovaList* l = (NovaList*)(uintptr_t)handle;
     if (!l || l->size == 0) return 0;
     if (l->elem_kind == 2) return nova_rt_list_min_f(handle);  /* S4 Stage-0: raw doubles -> float min */
-    int64_t min_val = l->data[0];
+    /* C-01 gap 2 milestone 2: under the gate the elements are uniform; compare and return decoded. */
+    int64_t min_val = NOVA_TAGS_ACTIVE ? nova_rt_untag_int(l->data[0]) : l->data[0];
     for (int64_t i = 1; i < l->size; i++) {
-        if (l->data[i] < min_val) min_val = l->data[i];
+        int64_t v = NOVA_TAGS_ACTIVE ? nova_rt_untag_int(l->data[i]) : l->data[i];
+        if (v < min_val) min_val = v;
     }
     return min_val;
 }
@@ -20599,9 +20636,11 @@ int64_t nova_rt_list_max(int64_t handle) {
     NovaList* l = (NovaList*)(uintptr_t)handle;
     if (!l || l->size == 0) return 0;
     if (l->elem_kind == 2) return nova_rt_list_max_f(handle);  /* S4 Stage-0: raw doubles -> float max */
-    int64_t max_val = l->data[0];
+    /* C-01 gap 2 milestone 2: under the gate the elements are uniform; compare and return decoded. */
+    int64_t max_val = NOVA_TAGS_ACTIVE ? nova_rt_untag_int(l->data[0]) : l->data[0];
     for (int64_t i = 1; i < l->size; i++) {
-        if (l->data[i] > max_val) max_val = l->data[i];
+        int64_t v = NOVA_TAGS_ACTIVE ? nova_rt_untag_int(l->data[i]) : l->data[i];
+        if (v > max_val) max_val = v;
     }
     return max_val;
 }
@@ -31907,7 +31946,7 @@ int64_t nova_rt_list_each_index(int64_t handle, int64_t closure) {
     typedef int64_t (*nova_fn2)(int64_t, int64_t, int64_t);
     nova_fn2 fn = (nova_fn2)(uintptr_t)rec[0];
     for (int64_t i = 0; i < l->size; i++) {
-        fn(closure, i, l->data[i]);
+        fn(closure, NOVA_TAGS_ACTIVE ? nova_tag_or_box(i) : i, l->data[i]); /* C-01 gap 2: uniform callback arg */
     }
     return handle;
 }

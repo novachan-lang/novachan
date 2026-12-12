@@ -8,7 +8,7 @@
 > regression BOTH modes → ASAN on risk surface → commit. Kill-on-timeout always. No cracked foundations.
 
 
-## ▶ CURRENT FOCUS (2026-12-12) — C-01 STAGE 2, GAP 1 CLOSED, GAP 2 MILESTONE 1 LANDED (gate still OFF)
+## ▶ CURRENT FOCUS (2026-12-12) — C-01 STAGE 2, GAPS 1 AND 3 CLOSED, GAP 2 MILESTONES 1 + 2a LANDED (gate still OFF)
 
 The 2026-09-18 full-corpus tagged-gate trial (`ab9ae778`, diagnostic-only, no source touched)
 found Stage 2's "19 producer rows wired" was the wrong shape of done — three STRUCTURAL gaps,
@@ -26,8 +26,18 @@ not missing rows. Status:
    (gate off, zero behavior change); a `str_repeat("ab",3)` probe with `NOVA_EMIT_TAGS=1`
    reproduced the bug pre-fix (printed "ab" 7×, i.e. count 3 tagged to 7) and confirmed fixed
    post-fix (3×, correct).
-2. **No consumer/untag catalogue — MILESTONE 1 LANDED 2026-12-12 (branch
-   `claude/c01-gap2-untag-pass`); milestone 2 OPEN.** Full design + results:
+2. **No consumer/untag catalogue — MILESTONES 1 AND 2a LANDED 2026-12-12 (branch
+   `claude/c01-gap2-untag-pass`); milestone 2b OPEN.** Milestone 2a (section 6 of the design doc):
+   with the gate on every list element is now uniform, including homogeneous int lists; typed int
+   reads decode, typed writes/appends/fills tag, 25 builtin element params tag, `in` on a list uses
+   new `nova_rt_contains_ik`, trampolines decode int args, dynamic comparisons tag a raw int facing
+   an explicit any/val, per-function reset of `ire_const_int` (it leaked across functions); runtime
+   range/sum/min/max/intlist_to_str follow the rule. Gate ON: core CI 58/64, `value_model_ptr_golden`
+   145/145, 401-program differential 86 fixed / 1 newly wrong (`normx_xcheck`, runtime producer
+   sweep). Gate OFF: fixpoint byte-identical, 4,453-program IR identical to master, NO_FULLRC 64/64.
+   **Open (2b and after):** runtime producer/consumer sweep (~50 append sites, ~120 functions reading
+   raw `data[i]`), bool into `any`, struct `Int` fields, dict keys, wasm runtime symbols.
+   Milestone 1 detail follows. Full design + results:
    [`C01_GAP2_UNTAG_PASS.md`](C01_GAP2_UNTAG_PASS.md). Core rule: int decode is NOT idempotent (a raw
    odd int is bit-identical to a tagged one), so every fn param/return gets ONE ABI from the callee's
    own view and each edge coerces to it; an untag only ever touches a register whose `rt` is
@@ -45,7 +55,11 @@ not missing rows. Status:
    untag was tried and reverted), `bool` into `any`, wasm runtime symbols. Not yet run: full
    `nova_ci.ps1` both modes (no PowerShell on the Linux host used).
 3. **`ir_tag_int_reg` emits raw `shl`/`bitor` instead of calling the exported overflow-safe
-   `nova_rt_tag_int` — OPEN.** Why `nova_rt_tag_int` (C-01-P1) is called from zero sites today:
+   `nova_rt_tag_int` — CLOSED 2026-12-12 (gap 2 milestone 2a).** `ir_tag_int_reg`,
+   `ire_emit_tag_int` and the closure-capture and lambda-return tag sites all call
+   `nova_rt_tag_int` now (boxes |n| >= 2^62); this took `value_model_ptr_golden` from 127 to 145/145.
+   The cost is one runtime call per tag with the gate on; an inline fast path is a perf item before
+   the flip. Original note: Why `nova_rt_tag_int` (C-01-P1) is called from zero sites today:
    nothing on the compiler side calls out to it. Tracked, not fixed (`ir_tag_int_reg`'s own doc
    comment at `nova_compiler.nova:23638` explains why a branch-free lowering isn't achievable at
    that call site without CFG-splitting support `ir_infer_block` doesn't have).
@@ -53,7 +67,11 @@ not missing rows. Status:
 `NOVA_EMIT_TAGS` stays unset (gate off) until all three close — see
 `NOVA_DESIGN/C01_TAGGED_VALUES_MIGRATION_PLAN.md` / `C01_COMPILER_PRODUCER_AUDIT.md` /
 `C01_FFI_NO_TAG_LIST.md` for full derivation detail. Next: gap 2 milestone 2 (container egress
-contract), then gap 3.
+contract), then gap 3. **Updated 2026-12-12:** gap 3 closed; next is gap 2 milestone 2b (runtime
+producer/consumer sweep), then bool, struct fields and dict keys.
+**WIP handoff 2026-12-12:** milestone 2a plus the adversarial-review fixes are committed as WIP on
+`claude/c01-gap2-m2a-uniform` (a competing design K is on `claude/c01-gap2-untag-pass`; owner to choose) (gate off, fixpoint holds, gate-off IR identical to master).
+Start from `RESUME_HERE.md` at the repo root.
 
 ⚠️ **This file was last updated 2026-08-30, a month before this entry** — the deep-audit campaign
 (2026-09-11 to 2026-09-19, 50+ findings across `nova_compiler.nova`/`nova_runtime.c`, commits

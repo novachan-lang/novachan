@@ -1,6 +1,6 @@
-# C-01 Gap 2 — the consumer / untag pass (milestone 1)
+# C-01 Gap 2 — the consumer / untag pass (milestones 1 and 2a)
 
-Status: **milestone 1 landed, gate still OFF** (`NOVA_EMIT_TAGS` unset, `NOVA_TAGS_ACTIVE 0`).
+Status: **milestones 1 and 2a landed, gate still OFF** (`NOVA_EMIT_TAGS` unset, `NOVA_TAGS_ACTIVE 0`).
 Branch `claude/c01-gap2-untag-pass`, 2026-12-12. Parent plan: `C01_TAGGED_VALUES_MIGRATION_PLAN.md`
 (gap 2 of the three structural gaps found by the 2026-09-18 tagged-gate trial). Producer catalogue:
 `C01_COMPILER_PRODUCER_AUDIT.md`.
@@ -57,8 +57,9 @@ Symmetric to E3, the trampoline could decode an argument whose target view is `"
 built-in HOF over an int list (`[1,2,3].map(dbl)` -> `[0, 4, 2]`), because the runtime HOFs pass
 **raw** list elements to the trampoline. Untagging there violates §2. Reverted. It becomes correct
 only once the runtime container/HOF egress contract (milestone 2 below) hands elements over uniform.
+**Landed in milestone 2a (section 6)**, once list elements became uniform.
 
-## 5. Results (gate ON, emit=1 + runtime tags=1, vs the gate-off reference)
+## 5. Milestone 1 results (gate ON, emit=1 + runtime tags=1, vs the gate-off reference)
 
 * `show(5)` repro: prints 5 in all four emit/runtime combinations.
 * 64 core CI tests: **54 match** (was 46 on master with the gate on).
@@ -82,19 +83,104 @@ Gate OFF (the shipped mode):
 * Not run: `nova_ci.ps1` itself (the Linux host used has no PowerShell).
 * New runtime functions: 19/19 known-answer round trips and division edges under gcc ASAN+UBSAN.
 
-## 6. Milestone 2 — what still blocks flipping the gate
+## 6. Milestone 2a — uniform list storage (2026-12-12)
 
-1. **Container egress contract (R4).** Homogeneous int lists, struct `Int` fields and dict values
-   store ints raw, but their reads (`list_get`, `index_get`, `field_get`, ...) are typed `any`. Until
-   the store tags or the read is typed raw, "explicit any/val = uniform" (§2) does not hold for those
-   registers, and E1/E2 can decode a raw value. This is the cause of 9 of the 10 remaining core-test
-   mismatches and the 3 newly-wrong programs above.
-2. **Runtime HOF egress.** `map`/`filter`/`reduce` hand raw elements to trampolines (§4).
-3. **Booleans into `any`.** A raw `bool` 0/1 crossing a user-fn edge is not tagged
-   (`identity(true)` prints 0). Needs the same edges to treat `"bool"` as a raw scalar.
-4. **Gap 3.** `ir_tag_int_reg` overflow at |n| >= 2^62.
-5. `nova_runtime_wasm.c` lacks `nova_rt_untag_int`/`div_i64`/`mod_i64` (as it already lacks the
-   `itag` helpers); needed before a gate-on wasm build.
+### 6.1 The container rule (decided)
+
+With the gate on, **every list element is uniform** (a tagged int, a box, or a pointer), including
+the elements of a homogeneous `intlist`. The old exception (a proven all-int list stored raw) is gone.
+Why this and not an element-kind marker on the list ("option K"): a marker has to survive aliasing
+(`let b = a`, a list passed to a fn that pushes a string) and every deopt path, and each runtime
+function would branch on it. Uniform storage needs no marker: the compiler decodes where it reads a
+proven-int element and tags where it writes one; the runtime decodes where it does int arithmetic on
+elements and tags where it appends an int it computed.
+
+### 6.2 Compiler edits (`nova_compiler.nova`, all gated)
+
+| Edit | Where | Rule |
+|---|---|---|
+| make_list | `ir_infer_one`, make_list | `ml_tag_ints` no longer excludes all-int literals: each int element is tagged (`"i"` kind). |
+| append | `ir_infer_one`, `nova_rt_list_append` intlist fast path | Under the gate the call goes to `nova_rt_list_append_itag` (tags in the runtime); the list keeps its `intlist` typing. |
+| index_set | `ir_infer_one`, index_set | The `is_int_safe_intlist` raw-store exception is removed; an int value stored into any list is tagged (itag marker). |
+| fill | `ir_infer_one`, `nova_rt_list_create_filled` | An int fill value calls new `nova_rt_list_create_filled_itag`. |
+| typed read | `ir_infer_block`, first handled branch | An `index_get` whose result is proven `int` becomes a uniform read (`rt` = `"val"`) plus `nova_rt_untag_int`. |
+| contains | `ir_infer_block` | `nova_rt_contains` with a proven-int item calls new `nova_rt_contains_ik` (tags the needle only when the container really is a list, so dict/str `in` are unchanged). |
+| builtin element params | new `ir_builtin_elem_param`, used by E1 | 25 (builtin, arg) pairs whose argument is compared with, or stored as, a list/set/dict element (`index_of`, `list_remove`, `set_add`, `dict_get_or` default, ...) tag an int argument. |
+| trampoline args | trampoline emitter | The section 4 edit, now valid: a target param whose view is `int` gets `nova_rt_untag_int` on the uniform argument the runtime HOF hands over. |
+| HOF lambda mono | `__lambda_` param narrowing | Under the gate a lambda over an `intlist` keeps an `any` param (its argument is a uniform element). |
+| dynamic comparison | `ir_infer_block`, new eq/neq/lt/le/gt/ge branch | Operand type `any` with one side a proven raw int and the other EXPLICITLY any/val: the int side is tagged (`binary_search`: `xs[mid] == key` never matched). |
+| emitter literal state | `ire_emit_function` | `ire_const_int` is reset per function. It leaked across functions, so a register named like an int literal in another function was tagged twice (the `filter` lambda returned wrong results). `ire_const_float` has the same leak but is also read with the gate off, so changing it would change gate-off IR; left as is and tracked here. |
+| overflow-safe tag (closes gap 3) | `ir_tag_int_reg`, `ire_emit_tag_int`, closure-capture and lambda-return tags | Every compiler tag site now calls `nova_rt_tag_int` (boxes \|n\| >= 2^62 as `NOVA_BOX_INT`). The inline `shl`/`or` dropped the top bit, which uniform list literals made reachable: `[1, 2^62, -3]` stored -2^62 and `sum`/`min`/`max`/`in` were wrong. Cost: one runtime call per tag, gate-on only; an inline fast path with an out-of-line slow call needs CFG splitting in the emitter and is left for the perf pass before the flip. |
+
+### 6.2b Fixes from the adversarial review (REJECT, 6 findings)
+
+| Finding | Fix |
+|---|---|
+| 1. Trampoline arg decode assumed every runtime caller passes uniform args; `pfor` and `list_each_index` passed a raw index | Runtime: both pass `nova_tag_or_box(i)` under `NOVA_TAGS_ACTIVE`. `reduce` init is fixed by finding 4. Other callers that pass raw dict keys are part of the dict-key item (section 7). |
+| 2. `"val"` was taken as proof of uniform, but `ir_infer_one` types EVERY unknown runtime result `"val"`, including builtins that return a raw count/index/flag | New `ir_builtin_ret_raw` (457 runtime functions, derived mechanically from `ti_build_stdlib` Int/Bool returns via `resolve_runtime_fn`, minus those whose result is a stored element): under the gate their result is typed `"int"`. |
+| 3. `nova_rt_list_append_itag` was not counted as a mutator in the emitter's RC/escape pass, so push-built local int lists were never freed (1.47 GB vs 660 MB) | Added to `_is_mut` in the call emitter. |
+| 4. Element params incomplete (`list_replace_at`, `list_insert_at`, `list_nth_or`, `list_intersperse`, `list_replace_all`, `reduce` init, ...) | `ir_builtin_elem_param` extended with every T/U param that is also a list element, dict value or callback param in the same `ti_build_stdlib` signature. |
+| 5. Runtime functions comparing elements with raw `==` fail for \|n\| >= 2^62 (a fresh box never equals the stored box) | Open, milestone 2b (runtime consumer sweep). |
+| 6. E1 untag of a raw runtime result | Fixed by finding 2's typing. |
+
+The reviewer's repro programs now match the gate-off reference except finding 5 and `abs(0 - 3) == three`
+(also wrong in milestone 1; not investigated).
+
+### 6.3 Runtime edits (`nova_runtime.c`)
+
+Ungated new functions (called only from gated compiler output): `nova_rt_list_create_filled_itag`,
+`nova_rt_contains_ik`. Gated by `NOVA_TAGS_ACTIVE` (identical code when 0): `nova_rt_range` and
+`nova_rt_range_from_to` produce tagged elements; `nova_rt_intlist_to_str`, `nova_rt_sum`, the int path
+of `nova_rt_sum_any` (result re-tagged: it is typed `any`), `nova_rt_list_min` and `nova_rt_list_max`
+decode elements. Unchanged on purpose: `min_any`/`max_any` return an element (already uniform), and
+the int sort comparator is monotone on tagged ints.
+
+### 6.4 Results
+
+Gate ON (emit=1 + runtime tags=1, against the gate-off reference):
+* 64 core CI tests: **58 match** (milestone 1: 54). Same after the review fixes.
+* `value_model_ptr_golden`: **145 / 145** (attempted=145 expected=145; milestone 1: 127). The 18
+  |n| >= 2^62 failures were gap 3.
+* 401-program differential, milestone 1 vs 2a, both gate-on (after the review fixes): 87 fixed,
+  2 newly wrong, 138 wrong in both, 99 right in both, 74 skipped. `_hof_bench` is not a correctness
+  change: it times out at 15 s in every mode (it runs about 45 s gate-off too). The newly wrong one, `normx_xcheck`, is the runtime producer
+  sweep (6.5): `code_points` appends raw ints that a typed read now decodes.
+* Probe of range/sum/min/max/fill/contains/append with an element of 2^62, built against a runtime
+  compiled with gcc ASAN+UBSAN: clean, and gate-on output identical to gate-off.
+
+Gate OFF (the shipped mode):
+* Self-compile fixpoint: three successive builds byte-identical.
+* Master and new compiler produce byte-identical IR for every one of the 4,453 test programs that
+  compiles (the rest fail identically under both), measured before the review fixes. After them the
+  run was cut short by a session restart at 1,587 programs: 1,044 identical, 543 fail identically,
+  0 differ. Every review fix is behind `nova_emit_tags_active()` or `NOVA_TAGS_ACTIVE`.
+  `NOVA_NO_FULLRC=1` on the 64 core tests: 64/64 identical (after the fixes).
+* Not run: `nova_ci.ps1` itself (no PowerShell on the Linux host used).
+
+### 6.5 Known limitation: `@opaque` addresses in containers
+
+An FFI address stored in a list is now tagged. A typed-int read decodes it losslessly, but a generic
+read handed straight to a `ptr_*` builtin would see the tagged word. Keep `@opaque` handles out of
+generic containers until the FFI audit (`C01_FFI_NO_TAG_LIST.md` §5.3) closes this.
+
+## 7. What still blocks flipping the gate
+
+1. **Runtime producer and consumer sweep (milestone 2b).** About 50 runtime sites append an int they
+   computed into a list (`enumerate`, `code_points`, `range_step`, `cumsum`, `semver_parse`,
+   `tensor_shape`, `find_all_indices`, `zip_index`, ...), and about 120 functions do arithmetic or
+   comparisons on raw `l->data[i]`. Each must tag on append and decode on read under
+   `NOVA_TAGS_ACTIVE`. This is the cause of `stdlib_test` and `normx_xcheck`.
+2. **Booleans into `any`.** A raw `bool` 0/1 crossing a user-fn or lambda edge is not made uniform
+   (`identity(true)` prints 0; a `filter` predicate returning raw 1 is read as tag 0). Causes
+   `map_filter_test` and `generics_test`.
+3. **Struct fields.** Typed `Int` fields stay raw; `nova_rt_field_get` must tag an int field on egress
+   under the gate, and typed field reads need their typing fixed (`struct_methods_test`,
+   `struct_advanced_test`, `match_advanced_test`).
+4. **Dict keys.** Int keys are passed raw everywhere and compared by representation; making them
+   uniform touches hashing and every key-producing runtime function (`keys`, `items`).
+5. `nova_runtime_wasm.c` lacks `nova_rt_untag_int`/`div_i64`/`mod_i64`, the `itag` helpers and the
+   two new functions; needed before a gate-on wasm build.
+6. Perf of the overflow-safe tag call (6.2), before GATE 4/5 can be re-measured with the gate on.
 
 The flag-day rule from the migration plan stands: the compiler and runtime gates flip together, and
 only after every item above closes.
