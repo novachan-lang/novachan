@@ -39,6 +39,26 @@ instantiating and throws a named error listing anything unexpected.
 records what the module builds, and serialises the result — so the backend is testable as an ordinary
 CI gate with no browser and no jsdom.
 
+`nova-compiler/test_programs/_prism_dom_style_gate.sh <compiler>` is the runnable gate (POSIX). It builds
+one program that links `prism_dom_emit`, `prism_dom_patch` and `prism_render_html` **together**, mounts a
+styled card, patches it, and requires the resulting DOM to equal `prism_render_html`'s markup for the
+same final tree (attribute order normalised).
+
+⚠️ **Correction, 2026-12-12.** The "proven equal" and ✅ claims above were made from per-module compile
+checks plus first-render comparisons. Running the gate above found three things they had missed:
+
+- `emit`, `patch` and `a11y` could not be linked into one program: each declared the same host
+  `extern`s (one `nova_ffi_*` wrapper per declaration, one flat namespace → redefinition), and `emit`
+  and `render_html` both defined `_wrap`. Now `prism_dom_emit` is the single owner of the shared host
+  ops (`prism_dom_op_*`) and its helper is `_prism_de_wrap`.
+- Under wasm32 every **boolean attr read back as true** (`flexible: false`, `checked: false`, …), so a
+  fixed-size gap rendered as a flexible one and the DOM disagreed with the server render. Root cause is
+  in the runtime (see PRISM_STATUS MD.4); `prism_node_attr_bool` now reads bools in a way that is
+  correct on both targets.
+- The presentation channel (`prism_node_style`) was not painted by either renderer. It now is, as
+  `prism-<channel>-<value>` classes, and `prism_dom_patch` updates the class when only the style
+  changed — style attrs are never copied onto the element as attributes.
+
 ## ✅ The blocker that made this possible
 
 The DOM backend was initially dead in the browser: `type_name()` returned the generic `"struct"`

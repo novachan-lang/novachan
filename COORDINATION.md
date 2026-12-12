@@ -109,11 +109,26 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
 | C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **claimed, paused on a design question (§7.6)** | 2026-12-12 18:45 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
-| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.2 done, MD.3 in progress) | 2026-12-12 19:20 |
+| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.6 done; next: theme stylesheet for the `prism-*` classes) | 2026-12-12 18:50 |
 
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-12 18:50 IST — Duet PRISM thread — renderers paint the style channel; DOM backend links and matches HTML
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes). Earlier units of this
+  claim: `429d122d` (port + `prism_node_style`), `bdfd4c5c` (widget_b KAT, trackers).
+- **Did:** PRISM_STATUS MD.3-MD.6. HTML and DOM renderers paint `prism-<channel>-<value>` classes;
+  patch updates them. emit/patch/a11y/render_html now link into one program. New runnable DOM gate.
+- **Verified (Linux):** `_prism_kat_gate.sh` full PRISM KAT (count in the commit message), and
+  `_prism_dom_style_gate.sh` (wasm mount + patch == render_html): pass. **Not run:**
+  `_prism_kat_gate.ps1`, `nova_ci.ps1` (no PowerShell). No compiler or runtime file touched.
+- **Stopped at:** done for this unit.
+- **Next step:** a theme stylesheet that maps the `prism-*` classes to the palette.
+- **For Account B (gap 2):** PRISM_STATUS **MD.4**: under wasm32 every bool read back out of a dict
+  or list is the box pointer, so it is always true. `nova_unbox_cannot_be_box`'s region is never
+  reserved under wasm (`mmap` is a stub), so its fast reject lets every box through as a plain value.
+  PRISM works around it; the runtime fix fits your "`bool` into `any`, wasm" item.
 
 ### 2026-12-12 18:45 IST — Account B — added the push and "completed" rule
 - **Branch / commits:** `claude/c01-gap2-untag-pass`, the commit adding the section above (pushed: yes).

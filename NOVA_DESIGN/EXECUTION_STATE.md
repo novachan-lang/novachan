@@ -24,7 +24,13 @@
 - [x] 52 PRISM `ui/` edits from `1932b886` ported from `nova-compiler/lib/` into `prism/ui/`; the
   never-committed `prism_node_style` written (`429d122d`). Linux PRISM KAT 131/131. Detail and gates:
   [`PRISM_STATUS.md`](PRISM_STATUS.md) MD.1-MD.3.
-- [~] MD.3: renderers paint the channel (HTML + DOM classes).
+- [x] MD.3: renderers paint the channel (HTML + DOM classes; patch updates them). New runnable
+  DOM gate `_prism_dom_style_gate.sh` (wasm mount + patch must equal `render_html`): PASS.
+- [x] MD.5/MD.6: emit, patch, a11y and render_html now link into one program (duplicate host
+  externs and a duplicate `_wrap` had made that impossible).
+- [!] MD.4 ⛔ **for the gap-2 owner:** under wasm32 every bool read back out of a dict or list is
+  true (the box pointer escapes `unbox_elem`, because `nova_unbox_cannot_be_box`'s region is never
+  reserved there). PRISM works around it in `prism_node_attr_bool`; the runtime fix is not made.
 - No compiler or runtime file touched; gap 2 state above is unchanged.
 
 ## ▶ CHECKPOINT (2026-12-12) — TWO-ACCOUNT HANDOFF + TRACKER CATCH-UP (no code change)

@@ -42,13 +42,7 @@ import prism_dom_emit
 extern fn prism_dom_remove(parent: int, child: int) -> int
 extern fn prism_dom_insert_before(parent: int, child: int, before: int) -> int
 extern fn prism_dom_replace(parent: int, oldc: int, newc: int) -> int
-extern fn prism_dom_set_text(node: int, txt: string) -> int
 extern fn prism_dom_remove_attr(h: int, k: string) -> int
-extern fn prism_dom_create(tag: string) -> int
-extern fn prism_dom_text(txt: string) -> int
-extern fn prism_dom_attr(h: int, k: string, v: string) -> int
-extern fn prism_dom_append(parent: int, child: int) -> int
-extern fn prism_dom_replace_children(root_id: string, child: int) -> int
 
 // The node a DOM subtree was built from, paired with the handles that realise it.
 type PrismMounted
@@ -73,9 +67,13 @@ fn _attrs_equal(a: dict, b: dict) -> bool
     true
 
 // Bring `h`'s attributes from `old` to `new`, touching only what differs. Class is NOT managed
-// here: it is derived from the node kind, and a kind change forces a replacement anyway.
+// here: it is derived from the node kind plus the presentation channel (see _patch_class).
+// The presentation channel's `style_*` keys are SKIPPED: they are paint, not DOM attributes, and
+// writing them through would put e.g. role="surface" on the element -- an invalid ARIA role.
 fn _patch_attrs(h: int, old: dict, new: dict)
     for k in keys(new)
+        if prism_node.prism_node_is_style_attr(k)
+            continue
         let changed = true
         if k in old
             if old[k] == new[k]
@@ -83,12 +81,25 @@ fn _patch_attrs(h: int, old: dict, new: dict)
         if changed
             let v = new[k]
             if is_string(v)
-                let _ = unsafe prism_dom_attr(h, k, v)
+                let _ = prism_dom_emit.prism_dom_op_attr(h, k, v)
             else
-                let _ = unsafe prism_dom_attr(h, k, str(v))
+                let _ = prism_dom_emit.prism_dom_op_attr(h, k, str(v))
     for k in keys(old)
+        if prism_node.prism_node_is_style_attr(k)
+            continue
         if not (k in new)
             let _ = unsafe prism_dom_remove_attr(h, k)
+
+// A restyle on a tracked container (same kind, same key, different tone/role/...) updates the
+// class in place rather than rebuilding the element, so focus and scroll inside it survive a
+// theme-rank change. A fragment (`each`) has no element to carry a class.
+fn _patch_class(h: int, kind: string, old: PrismNode, new: PrismNode)
+    if prism_dom_emit.prism_dom_container_tag(kind) == "#fragment"
+        return
+    let oc = prism_node.prism_node_style_classes(old)
+    let nc = prism_node.prism_node_style_classes(new)
+    if oc != nc
+        let _ = prism_dom_emit.prism_dom_op_attr(h, "class", prism_dom_emit.prism_dom_node_class(new, prism_dom_emit.prism_dom_container_class(kind)))
 
 // ── Mounting (first render, with handles recorded) ─────────────────────────────────────────────
 
@@ -103,15 +114,17 @@ fn _mount_node(n: PrismNode) -> Result<PrismMounted>
             return err(unwrap_err(h))
         return ok(PrismMounted(n, unwrap(h), [], true))
     let tag = prism_dom_emit.prism_dom_container_tag(kind)
-    let eh = unsafe prism_dom_create(tag)
+    let eh = prism_dom_emit.prism_dom_op_create(tag)
     if eh == 0
         return err("prism_dom_patch: host failed to create container '" + tag + "'")
     let cls = prism_dom_emit.prism_dom_container_class(kind)
-    if cls != ""
-        let _ = unsafe prism_dom_attr(eh, "class", cls)
+    if tag != "#fragment"
+        let full = prism_dom_emit.prism_dom_node_class(n, cls)
+        if full != ""
+            let _ = prism_dom_emit.prism_dom_op_attr(eh, "class", full)
     _patch_attrs(eh, {}, prism_dom_patch_attrs_of(n))
     match prism_node.prism_node_key(n)
-        Some(k) => let _ = unsafe prism_dom_attr(eh, "data-prism-key", k)
+        Some(k) => let _ = prism_dom_emit.prism_dom_op_attr(eh, "data-prism-key", k)
         None => {}
     let kids = []
     for c in prism_node.prism_node_children(n)
@@ -120,7 +133,7 @@ fn _mount_node(n: PrismNode) -> Result<PrismMounted>
             return err(unwrap_err(m))
         match unwrap(m)
             PrismMounted(mn, mh, mk, mo) =>
-                let _ = unsafe prism_dom_append(eh, mh)
+                let _ = prism_dom_emit.prism_dom_op_append(eh, mh)
         push(kids, unwrap(m))
     ok(PrismMounted(n, eh, kids, false))
 
@@ -135,7 +148,7 @@ fn prism_dom_mount_tracked(node: PrismNode, root_id: string) -> Result<PrismMoun
         return err(unwrap_err(m))
     match unwrap(m)
         PrismMounted(mn, mh, mk, mo) =>
-            let rc = unsafe prism_dom_replace_children(root_id, mh)
+            let rc = prism_dom_emit.prism_dom_op_replace_children(root_id, mh)
             if rc == 0
                 return err("prism_dom_mount_tracked: no mount point '#" + root_id + "'")
     ok(unwrap(m))
@@ -206,6 +219,7 @@ fn prism_dom_patch_in(parent: int, old: PrismMounted, new: PrismNode) -> Result<
                 return _replace_with(parent, old, new)
             // Simple container: patch its own attributes, then reconcile children.
             _patch_attrs(ohandle, prism_dom_patch_attrs_of(onode), prism_dom_patch_attrs_of(new))
+            _patch_class(ohandle, prism_node.prism_node_kind_str(new), onode, new)
             let newkids = prism_node.prism_node_children(new)
             let outkids = []
             let i = 0
@@ -222,7 +236,7 @@ fn prism_dom_patch_in(parent: int, old: PrismMounted, new: PrismNode) -> Result<
                         return err(unwrap_err(m))
                     match unwrap(m)
                         PrismMounted(an, ah, ak, ao) =>
-                            let _ = unsafe prism_dom_append(ohandle, ah)
+                            let _ = prism_dom_emit.prism_dom_op_append(ohandle, ah)
                     push(outkids, unwrap(m))
                 i = i + 1
             // The new tree is shorter: detach the leftovers.
@@ -245,7 +259,7 @@ fn prism_dom_patch(old: PrismMounted, new_node: PrismNode, root_id: string) -> R
                     return err(unwrap_err(fresh))
                 match unwrap(fresh)
                     PrismMounted(fn2, fh2, fk2, fo2) =>
-                        let rc = unsafe prism_dom_replace_children(root_id, fh2)
+                        let rc = prism_dom_emit.prism_dom_op_replace_children(root_id, fh2)
                         if rc == 0
                             return err("prism_dom_patch: no mount point '#" + root_id + "'")
                 return ok(unwrap(fresh))
