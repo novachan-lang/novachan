@@ -1,0 +1,117 @@
+# COORDINATION — two accounts, one repo, nothing lost
+
+Two Claude accounts take turns on this repository. When one reaches its daily limit, the other picks
+up from exactly where it stopped. Neither can see the other's machine, chat or uncommitted files: **the
+only shared memory is what is pushed to GitHub.** This file is how the two hand work to each other.
+
+| What | Where | Rule |
+|---|---|---|
+| Task status ("where are we in the plan") | [`NOVA_DESIGN/EXECUTION_STATE.md`](NOVA_DESIGN/EXECUTION_STATE.md) | THE tracker (see `CLAUDE.md` operating protocol). Tick it in the same commit as the work. |
+| Who is working on what, right now | **Claims** table below | Claim before you start, release when you stop. |
+| Who did what, and where they stopped | **Handoff log** below | One entry per session, newest on top. |
+
+This file is a log and a lock board, **not** a second tracker: it never records task status that
+belongs in `EXECUTION_STATE.md`; it points there.
+
+## Account labels
+
+| Label | Account |
+|---|---|
+| **Account A** | the Duet account that worked up to 2026-12-12 morning and stopped at its daily limit (gap 2 milestone 1) |
+| **Account B** | the Duet account that wrote this file (2026-12-12 afternoon) |
+
+If the owner tells you which account you are, use that label. If you can't tell, write
+`unknown account` in your entry rather than guessing.
+
+---
+
+## Start-of-session protocol (every session, before any work)
+
+1. `git fetch origin` (with a depth if the clone is shallow) and list **every** remote branch
+   (`git ls-remote origin` / `git branch -r`). Work often lives on a branch, not on `master`.
+2. Read the newest **Handoff log** entry below, then the **Claims** table.
+3. Read `EXECUTION_STATE.md`'s top `CURRENT FOCUS` entry. If the handoff entry names a branch, read
+   that branch's copy of `EXECUTION_STATE.md` too (it may be ahead of master's).
+4. Check that the newest commit on every active branch is covered by a handoff entry. If not, the
+   previous session stopped without logging: read those commits (`git log -p`), and write the missing
+   entry yourself, marked `reconstructed from git by <your label>`, before you start new work.
+5. Verify before acting (CLAUDE.md rule 2): confirm the claimed state against the code, not the docs.
+
+## Claiming work (so the two accounts never collide)
+
+- Before starting a task, add a row to **Claims** and push it to `master` straight away (a one-line
+  commit). Then start.
+- One claim per task. If a task is already claimed and its `updated` time is under 24 hours old,
+  do not touch it: pick the next unblocked item, or ask the owner.
+- A claim older than 24 hours with no newer commit on its branch is stale: you may take it over.
+  Say so in your handoff entry.
+- Code work (compiler, runtime, std, prism) goes on a branch named `claude/<task-slug>`, never
+  directly on `master`. Docs-only commits (this file, tracker ticks) may go to `master`.
+- Merging a branch into `master` is the owner's call unless they have said otherwise. Record the
+  merge in the handoff log.
+
+## End-of-session protocol (do this BEFORE the limit, not after)
+
+Your session can be cut off mid-sentence. Assume you have less time than you think.
+
+1. **Commit and push everything**, even half-done work. Unpushed work is lost: the next account works
+   in a different machine. Half-done work goes on its branch with a commit message starting `WIP:`
+   that says what does and doesn't work yet.
+2. Tick `EXECUTION_STATE.md` in the same commit (or the final one), as CLAUDE.md requires.
+3. Update your **Claims** row: `released` if done, or `paused` with the branch and the exact next step.
+4. Add a **Handoff log** entry at the top of the log (template below) and push it to `master`.
+5. Check the push: `git ls-remote origin` must show your branch at your last commit.
+
+### Handoff entry template
+
+```
+### YYYY-MM-DD HH:MM IST — <Account label> — <one-line summary>
+- **Branch / commits:** <branch> `<first>`..`<last>` (pushed: yes/no)
+- **Did:** <what changed, 1-4 lines>
+- **Verified:** <which gates ran and passed; which did NOT run and why>
+- **Stopped at:** <exact state: done / WIP, what is half-finished>
+- **Next step:** <the one thing the next session should do first>
+- **Open risks / don't-do:** <anything that would trip the next session>
+```
+
+Keep each entry under ~15 lines. Detail belongs in commit messages and design docs; link them.
+
+---
+
+## Claims
+
+| Task | Account | Branch | Status | Updated (IST) |
+|---|---|---|---|---|
+| C-01 gap 2 (consumer/untag pass) | Account A | `claude/c01-gap2-untag-pass` | paused after milestone 1; milestone 2 not started | 2026-12-12 13:49 |
+| Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
+
+---
+
+## Handoff log (newest first)
+
+### 2026-12-12 afternoon IST — Account B — added this file, caught the tracker up
+- **Branch / commits:** `master`, the commit that added this file (pushed: yes).
+- **Did:** created `COORDINATION.md`; linked it from `CLAUDE.md`'s operating protocol; added a
+  2026-12-12 checkpoint to `EXECUTION_STATE.md` (backfills the Sep 11-19 audit campaign and the
+  Nov/Dec commits, records the unmerged gap 2 branch); marked `RESUME_HERE.md` as stale.
+- **Verified:** docs only, no code touched. Checked that `claude/c01-gap2-untag-pass` still merges
+  into this `master` without conflicts.
+- **Stopped at:** done. Waiting for the owner's go-ahead before any engineering work.
+- **Next step:** owner decides whether `claude/c01-gap2-untag-pass` is reviewed and merged first,
+  then C-01 gap 2 **milestone 2** (container egress contract) on that branch.
+- **Open risks:** `nova_ci.ps1` was never run on the gap 2 branch (no PowerShell on that host).
+
+### 2026-12-12 morning IST — Account A — C-01 gap 2 milestone 1 (reconstructed from git by Account B)
+- **Branch / commits:** `claude/c01-gap2-untag-pass` `9b94052c` (pushed: yes, **not merged**).
+  Same day on `master`: `1932b886` (removed 425 stale Kotlin bootstrap files from
+  `nova-compiler/bin` and `build`, updated 52 PRISM UI modules and two design docs) and
+  `91f1c3b3` (restored Mangesh Mane as author across site, LICENSE, NOTICE, README).
+- **Did:** consumer/untag half of C-01 behind the gate: 8 coercion edges, new runtime
+  `nova_rt_untag_int`, `nova_rt_div_i64`, `nova_rt_mod_i64`. Design and results:
+  `NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md` (on the branch).
+- **Verified (per its commit message):** gate off, self-compile fixpoint byte-identical and IR
+  byte-identical on all 4,453 test programs; gate on, 54/64 core tests and 127/145 golden cases.
+  `nova_ci.ps1` NOT run.
+- **Stopped at:** milestone 1 complete; milestone 2 not started.
+- **Next step:** milestone 2 item 1, container egress contract (see §6 of the design doc).
+- **Open risks:** the gate must stay OFF until gap 2 milestone 2 and gap 3 both close.
