@@ -117,7 +117,13 @@ The patch gate asserts both controls keep their element.
 
 MD.12 (same day): a label's text and a text-only `press`'s caption ("Save" -> "Saving") change in
 place through a 15th host op, `prism_dom_set_own_text`, which refuses an element that has element
-children. A button with a visual composition (children) still rebuilds, as does `pick`.
+children. A button with a visual composition (children) still rebuilds.
 
 MD.13 (same day): a `range` slider whose bounds or value change is patched in place (min/max/step
 before value, since a browser clamps value against the bounds in force).
+
+MD.14 (same day): a `pick` dropdown whose selection moves is patched in place. `prism_dom_patch`
+mounts a pick itself (`_mount_pick`, which must build exactly what `_emit_pick` builds; the patch
+gate's comparison with `render_html` catches drift) so it can record one handle per `<option>`; the
+host mirrors `selected` into the option's property. A changed option list still rebuilds.
+

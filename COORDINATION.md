@@ -109,11 +109,22 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
 | C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **claimed, paused on a design question (§7.6)** | 2026-12-12 18:45 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
-| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.13 done) | 2026-12-12 19:31 |
+| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.14 done) | 2026-12-12 19:36 |
 
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-12 19:36 IST — Duet PRISM thread — dropdowns keep their element when the selection moves
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
+- **Did:** PRISM_STATUS MD.14: `_mount_pick` tracks `<option>` handles; `_patch_leaf` moves the
+  selection in place; host mirrors `selected` into the option property.
+- **Verified (Linux):** `_prism_dom_patch_gate.sh` pass (dropdown must keep its element); full PRISM
+  KAT 134/134; DOM style gate pass; build-web gate pass. **Not run:** the real browser host
+  (`node --check` only); the PowerShell gates. No compiler or runtime file touched.
+- **Stopped at:** done for this unit.
+- **Next step:** a `press` with children (icon + text) patched in place; then a real-browser run of
+  `prism_dom_host.js` to exercise the property mirroring that no gate here can reach.
 
 ### 2026-12-12 19:31 IST — Duet PRISM thread — sliders keep their element on re-render
 - **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).

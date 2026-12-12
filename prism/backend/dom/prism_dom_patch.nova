@@ -116,7 +116,7 @@ fn _patch_class(h: int, kind: string, old: PrismNode, new: PrismNode)
 // Leaves are mounted opaque. Rebuilding one is wasteful for a label and harmful for a control:
 // a rebuilt <input> loses focus, caret and selection, so an app that re-renders on every keystroke
 // (value echoed back from state) would be untypeable. For the controls below, a change confined to
-// the attrs listed is applied to the live element instead (MD.12 added label and text-only press; MD.13 range). Anything else -- another attr, a
+// the attrs listed is applied to the live element instead (MD.12 added label and text-only press; MD.13 range; MD.14 pick). Anything else -- another attr, a
 // different `kind`, an `on_input` change (listeners cannot be detached), a textarea -- rebuilds.
 // Host side: prism_dom_host.js mirrors `value`/`checked` into the element's PROPERTY, because once
 // a user has typed or clicked, the attribute no longer drives what the control shows.
@@ -142,7 +142,7 @@ fn _only(changed: list, allowed: list) -> bool
             return false
     true
 
-fn _patch_leaf(h: int, old: PrismNode, new: PrismNode) -> bool
+fn _patch_leaf(h: int, okids: list, old: PrismNode, new: PrismNode) -> bool
     let kind = prism_node.prism_node_kind_str(old)
     let changed = _changed_attrs(prism_dom_patch_attrs_of(old), prism_dom_patch_attrs_of(new))
     if kind == "entry"
@@ -167,6 +167,29 @@ fn _patch_leaf(h: int, old: PrismNode, new: PrismNode) -> bool
             if unsafe prism_dom_set_own_text(h, prism_node.prism_node_attr_str(new, "text", "")) == 0
                 return false
         _patch_leaf_class(h, "prism-" + kind, old, new)
+        return true
+    if kind == "pick"
+        // Only the selection may change in place; a different option list rebuilds. The option
+        // handles were recorded by _mount_pick, one per option, in order.
+        if not _only(changed, ["selected_value"])
+            return false
+        let osel = prism_node.prism_node_attr_str(old, "selected_value", "")
+        let nsel = prism_node.prism_node_attr_str(new, "selected_value", "")
+        let opts = new.attrs["options"]
+        if len(okids) != len(opts)
+            return false
+        let i = 0
+        while i < len(opts)
+            let ov = opts[i].pick_value
+            let oh = prism_dom_mounted_handle(okids[i])
+            let was = ov == osel and osel != ""
+            let now = ov == nsel and nsel != ""
+            if was and not now
+                let _ = unsafe prism_dom_remove_attr(oh, "selected")
+            if now and not was
+                let _ = prism_dom_emit.prism_dom_op_attr(oh, "selected", "selected")
+            i = i + 1
+        _patch_leaf_class(h, "prism-pick", old, new)
         return true
     if kind == "range"
         // A slider being dragged must keep its element. min/max/step go first: a browser clamps
@@ -205,6 +228,8 @@ fn _patch_leaf_class(h: int, base: string, old: PrismNode, new: PrismNode)
 // container is delegated whole to prism_dom_emit and recorded as opaque.
 fn _mount_node(n: PrismNode) -> Result<PrismMounted>
     let kind = prism_node.prism_node_kind_str(n)
+    if kind == "pick"
+        return _mount_pick(n)
     if not prism_dom_emit.prism_dom_is_container(kind)
         let h = prism_dom_emit.prism_dom_emit(n)
         if is_err(h)
@@ -233,6 +258,36 @@ fn _mount_node(n: PrismNode) -> Result<PrismMounted>
                 let _ = prism_dom_emit.prism_dom_op_append(eh, mh)
         push(kids, unwrap(m))
     ok(PrismMounted(n, eh, kids, false))
+
+// A pick is a leaf, but its selection lives on its <option> children, so it is mounted here (not
+// by prism_dom_emit) to record one handle per option. It MUST build exactly what _emit_pick builds;
+// _prism_dom_patch_gate.sh compares the patched DOM with prism_render_html, which catches drift.
+// The option entries reuse the pick's own node: only their handles are ever read.
+fn _mount_pick(n: PrismNode) -> Result<PrismMounted>
+    let h = prism_dom_emit.prism_dom_op_create("select")
+    if h == 0
+        return err("prism_dom_patch: host failed to create 'select'")
+    let _ = prism_dom_emit.prism_dom_op_attr(h, "class", prism_dom_emit.prism_dom_node_class(n, "prism-pick"))
+    match prism_node.prism_node_key(n)
+        Some(k) => let _ = prism_dom_emit.prism_dom_op_attr(h, "data-prism-key", k)
+        None => {}
+    let selected = prism_node.prism_node_attr_str(n, "selected_value", "")
+    let kids = []
+    if prism_node.prism_node_has_attr(n, "options")
+        for o in n.attrs["options"]
+            let oh = prism_dom_emit.prism_dom_op_create("option")
+            if oh == 0
+                return err("prism_dom_patch: host failed to create 'option'")
+            let _ = prism_dom_emit.prism_dom_op_attr(oh, "value", o.pick_value)
+            if o.pick_value == selected and selected != ""
+                let _ = prism_dom_emit.prism_dom_op_attr(oh, "selected", "selected")
+            let th = prism_dom_emit.prism_dom_op_text(o.pick_label)
+            if th == 0
+                return err("prism_dom_patch: host failed to create a text node")
+            let _ = prism_dom_emit.prism_dom_op_append(oh, th)
+            let _ = prism_dom_emit.prism_dom_op_append(h, oh)
+            push(kids, PrismMounted(n, oh, [], true))
+    ok(PrismMounted(n, h, kids, true))
 
 // A node's own attrs dict. Kept as a named function rather than reaching into `n.attrs` at each
 // site so a future PrismNode field rename lands in one place.
@@ -374,8 +429,8 @@ fn _patch_at(parent: int, before: int, old: PrismMounted, new: PrismNode) -> Res
             if oopaque
                 if prism_dom_nodes_equal(onode, new)
                     return ok(old)
-                if _patch_leaf(ohandle, onode, new)
-                    return ok(PrismMounted(new, ohandle, [], true))
+                if _patch_leaf(ohandle, okids, onode, new)
+                    return ok(PrismMounted(new, ohandle, okids, true))
                 return _replace_at(parent, before, old, new)
             let frag = _is_fragment(old)
             let cparent = ohandle

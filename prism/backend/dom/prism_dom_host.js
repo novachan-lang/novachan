@@ -93,6 +93,7 @@ export async function mountPrism(wasmUrl, { onError } = {}) {
       // value the user just typed does not move their caret (prism_dom_patch MD.11).
       if (k === "value" && "value" in n && n.value !== v) n.value = v;
       if (k === "checked" && "checked" in n) n.checked = true;
+      if (k === "selected" && "selected" in n) n.selected = true;   // an <option>
       return 1n;
     },
     prism_dom_remove_attr(h, kPtr) {
@@ -101,6 +102,7 @@ export async function mountPrism(wasmUrl, { onError } = {}) {
       const k = readCStr(kPtr);
       n.removeAttribute(k);
       if (k === "checked" && "checked" in n) n.checked = false;
+      if (k === "selected" && "selected" in n) n.selected = false;
       return 1n;
     },
 

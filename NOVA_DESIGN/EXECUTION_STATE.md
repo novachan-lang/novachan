@@ -41,7 +41,8 @@
   when its value re-renders.
 - [x] MD.12: label text and text-only button captions change in place (new host op
   `prism_dom_set_own_text`). Buttons with children still rebuild.
-- [x] MD.13: sliders patch in place. Next: `pick` (needs option tracking).
+- [x] MD.13: sliders patch in place.
+- [x] MD.14: dropdowns patch in place when the selection moves (options tracked at mount).
 - [!] MD.4 ⛔ **for the gap-2 owner:** under wasm32 every bool read back out of a dict or list is
   true (the box pointer escapes `unbox_elem`, because `nova_unbox_cannot_be_box`'s region is never
   reserved there). PRISM works around it in `prism_node_attr_bool`; the runtime fix is not made.
