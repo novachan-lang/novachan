@@ -335,3 +335,61 @@ T's real risk is Standard 2: two representations, so any runtime reader or write
 int loops by 1.5x to 10x and gives up the raw path permanently; T keeps it and is the stepping stone
 to S. T's cost is the audit in 8.3, which is finite (587 sites) and can be enforced by a CI check.
 If that audit turns out larger than it looks, S (after C-23) is the fallback, not U.
+
+### 8.6 First T code commit: what it does, what it proved, what is still open (2026-12-12 21:00 IST)
+
+**Code (WIP commit after `f6da85da`):**
+- Compiler: under the gate, an int append to an `intlist` slot calls `nova_rt_list_append_itag`,
+  and an int index-set on an int-safe list calls the new `nova_rt_list_set_i`. One helper
+  (`ire_index_set_callee`) picks the callee for both list paths instead of two copies of the call.
+- Runtime: `append_itag` promotes an empty kind-0 list to kind 1; `list_set_i` writes raw on kind 1
+  (bounds-checked, negative index normalised, out-of-range goes to the normal error path) and tags
+  otherwise. `list_to_str` and `intlist_to_str` read kind 1 raw. `nova_deep_copy_rec` (channels,
+  `copy()`) copies kind 1 as kind 1. The free path skips rc-decrement on kind 1 (8.3 point 2).
+- **Deopt on entry, 254 functions.** A scan found 254 runtime functions that read `->data[` of a
+  list handle with neither a deopt nor a kind check. Each now starts with `nova_list_deopt(h)`, so it
+  sees uniform storage. Correct for kind 1 and kind 2; the cost is a one-time O(n) conversion of a
+  typed list that reaches a generic builtin, the same price S4.2 floats already pay. 11 functions
+  whose list parameter has an unusual name were not changed and still need a manual look:
+  `list_unique_scan_fallback`, `tensor_to_list`, `iter_array_next`, `lockfile_write`,
+  `pkg_resolve`, `log_emit`, `build_toml_format`, `build_get_sources`, `doc_to_markdown`,
+  `doc_to_html`, `str_reverse_words`.
+
+**A bug on master's code path, found and fixed here (gate off).** Floats pushed onto a list make it
+kind 2 (raw doubles). `list_copy`, `list_first`, `list_last`, `list_take` and `list_reverse_copy`
+read `->data[]` with no deopt, so they returned the raw IEEE bits as ints:
+`[1.5, 2.5, 4.0]` came back as `[4609434218613702656, ...]`. Silent wrong output (Standard 2).
+The deopt-on-entry fixes it. It is fixed on this branch only; master still has it.
+
+**New test `c01_list_kind_golden.nova`:** 24 self-checking cases (int literal push/set, set through a
+`list<int>` param, mixed push, insert, pop, `in`, sum, equality, copy, first/last, range, dict value,
+nested, alias, map/filter, `copy()` independence, pushed floats through the five builtins above).
+`attempted == expected` guard; exits 1 on any failure.
+
+**Verified:**
+- Gate off: golden 24/24. Negative control: the same program linked with the old runtime fails the
+  4 pushed-float checks, so the test can see the bug.
+- Gate off, old runtime vs new runtime, same compiled program, all 4,458 test programs: 3,111 same,
+  1,295 skip (do not compile or link standalone), 52 differ. All 52 were read: timings, ports,
+  pointer values, uuids, backtrace addresses, thread order, binary name. The 4 that were not
+  obviously noise (`_arena_green_probe`, `parallel_test`, `_iopoll_minimal`, `_iopoll_diag`) were
+  rerun serially three times each with both runtimes: identical apart from timing.
+- Gate off, 66-program set: identical to the baseline compiler.
+- Reconverge: gen5 == gen6, `468f834e92f1a315`.
+- ASan + UBSan (gcc) on the golden, both gate modes: 0 reports.
+- **Not run:** `nova_ci.ps1` (no PowerShell on this host).
+
+**Gate on, still wrong (the gate stays OFF):**
+- Golden 19/24. 66-program set 57/66 (baseline 52). An adversary pass over 90 probe programs
+  found 9 classes; 4 are fixed (`list_to_str` kind 1, deep copy, copy builtins, first/last), 35
+  probes still differ. The open classes:
+  1. Raw int arguments to list builtins (`insert`, `remove`, `index_of`, `contains` needle, `pop`
+     result compared to a tagged value). The compiler must tag an int passed into an `any`
+     parameter of a list builtin. Compiler work.
+  2. Aggregates (`sum`, `min`, `max`, `avg`) decode elements as raw. They must untag on kind 0.
+  3. Runtime builders that append raw ints into kind-0 lists: `cumsum`, `find_all_indices`, int dict
+     keys, split-to-int, the index in `for i, x in`. Each should build kind 1 or tag.
+  4. List equality between kind 1 and kind 0.
+  5. HOF egress (map/filter return values), item 2.
+  6. Wasm bool read-back (PRISM MD.4), items 3 and 5.
+  Classes 1-3 are the same under tag-everything (U); they are gate-on holes, not a cost of T.

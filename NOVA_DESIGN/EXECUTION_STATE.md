@@ -7,17 +7,20 @@
 > **The gate (every change):** edit → precheck → build → **reconverge gen5==gen6 (compiler changes)** →
 > regression BOTH modes → ASAN on risk surface → commit. Kill-on-timeout always. No cracked foundations.
 
-## ▶ CURRENT FOCUS (2026-12-12 18:15 IST, branch `claude/c01-gap2-untag-pass`) — C-01 gap 2 milestone 2
+## ▶ CURRENT FOCUS (2026-12-12 21:00 IST, branch `claude/c01-gap2-untag-pass`) — C-01 gap 2 milestone 2
 
 - [x] item 1 design: container storage invariant K (`C01_GAP2_UNTAG_PASS.md` §7, `fbedb7eb`)
-- [~] item 1 code, first slice (WIP commit after `fbedb7eb`): kind-1 raw-int lists, tagged generic
-  egress, `nova_rt_list_get_i`, deopt 1 -> 0, range + `contains`. Gate on 57/66 match (was 52), gate
-  off identical, gen5 == gen6, ASan/UBSan clean. `nova_ci.ps1` not run.
-- [!] **paused:** the first slice breaks push/index-set on int literals with the gate on (§7.6).
-  Decide K-with-full-intlist-marking vs design U before more code. Gate off unaffected.
-- [ ] item 1 runtime audit (§7.4), starting with `nova_rt_list_insert_at`
-- [ ] items 2-5: runtime HOF egress, `bool` into `any`, wasm symbols; plus gap 3
-- Gate (`NOVA_EMIT_TAGS`) stays OFF.
+- [x] §7.6 conflict resolved: **decision T, typed int writes** (§8, `f6da85da`), chosen on measured
+  numbers: tagging every element costs 1.5x-10x on compute-bound int loops; T keeps the raw path.
+- [~] item 1 code, T first commit (WIP, §8.6): typed append/set, kind-1 printing, deep copy, free
+  path, deopt-on-entry in 254 runtime functions. Fixes a gate-off float-list bug that master still
+  has (pushed floats printed as raw bits through list_copy/first/last/take/reverse_copy). New golden
+  `c01_list_kind_golden.nova` 24/24 gate off. Gate off identical on all 4,458 programs (52 noise
+  diffs checked), gen5 == gen6, ASan/UBSan clean. `nova_ci.ps1` not run.
+- [ ] item 1 gate-on holes (§8.6 classes 1-4): tag raw int args to list builtins, tag-aware
+  aggregates, runtime raw-int builders, cross-kind equality; the 11 functions §8.6 lists by name
+- [ ] items 2-5: runtime HOF egress, `bool` into `any`, wasm symbols (incl. PRISM MD.4); plus gap 3
+- Gate (`NOVA_EMIT_TAGS`) stays OFF. Gate on today: golden 19/24, 66-program set 57/66.
 
 ## ▶ FRAMEWORK TRACK (2026-12-12 evening, same branch, prism/ + forge/ only) — PRISM presentation channel
 

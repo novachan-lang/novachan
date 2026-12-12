@@ -107,7 +107,7 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 | Task | Account | Branch | Status | Updated (IST) |
 |---|---|---|---|---|
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
-| C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **claimed, paused on a design question (§7.6)** | 2026-12-12 18:45 |
+| C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **in progress: decision T, first code commit pushed as WIP** | 2026-12-12 21:00 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 | PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.14 + ORM gate done; MD.15 WIP; MD.16 coding-standard pass in progress) | 2026-12-12 20:48 |
 
@@ -232,6 +232,18 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 - **Stopped at:** done for this unit.
 - **Next step:** the wasm side: have `_prism_build_web.ps1` emit `prism.css` and link it from its
   `index.html` (needs a Windows host to run), or the Forge `_kat_orm_phase3` crash.
+
+### 2026-12-12 21:00 IST — Account B — gap 2 M2 item 1: decision T, first code commit (WIP)
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, design `f6da85da`, code in this `WIP:` commit
+  (pushed: yes). `master` untouched at `d7524ed7`.
+- **Did:** typed int writes (§8), deopt-on-entry in 254 runtime functions, golden test. Details,
+  checks and open holes: `C01_GAP2_UNTAG_PASS.md` §8.6.
+- **Found:** a gate-off bug master still has: floats pushed onto a list print as raw bits through
+  `list_copy`, `list_first`, `list_last`, `list_take`, `list_reverse_copy`. Fixed on this branch.
+- **Verified (Linux):** gate off identical on all 4,458 programs (52 noise diffs read), gen5 == gen6,
+  ASan/UBSan clean, golden 24/24 with a negative control. **Not run:** `nova_ci.ps1`.
+- **Stopped at:** WIP, because the gate-on holes in §8.6 are open.
+- **Next step:** tag raw int args to list builtins in the compiler (§8.6 class 1), then classes 2-4.
 
 ### 2026-12-12 18:57 IST — Duet PRISM thread — stylesheet for the presentation classes
 - **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).

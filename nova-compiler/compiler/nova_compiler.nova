@@ -23016,6 +23016,12 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                                         st[lslot] = "intlist"
                                     if dest != ""
                                         rt[dest] = "intlist"
+                                    // C-01 gap 2 M2 (C01_GAP2_UNTAG_PASS.md §8, typed int writes): the
+                                    // intlist's raw element must reach the runtime as a TYPED int write,
+                                    // so the runtime (not the slot type) decides raw (kind 1) vs tagged
+                                    // (kind 0). append_itag is that typed write under the gate.
+                                    if nova_emit_tags_active()
+                                        return IrInst(op, dest, typ, args, "nova_rt_list_append_itag", num, effect, line)
                                 return inst
                             else
                                 if vt == "float" and st[lslot] == "floatlist"
@@ -23373,6 +23379,10 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                         is_marker = "bbox"
                     if ir_reg_type(rt, args[2]) == "int" and nova_emit_tags_active() and not is_int_safe_intlist
                         is_marker = "itag"
+                    // C-01 gap 2 M2 §8: the proven-intlist store was raw by design; under the gate it
+                    // becomes the TYPED int write nova_rt_list_set_i (kind 1 raw, kind 0 tagged).
+                    if ir_reg_type(rt, args[2]) == "int" and nova_emit_tags_active() and is_int_safe_intlist
+                        is_marker = "iset"
                 return IrInst(op, dest, typ, args, is_marker, is_nn, effect, line)
             else if op == "field_get"
                 // Stage 3: propagate the inference-RESOLVED field type onto the returned
@@ -25514,6 +25524,14 @@ fn ire_fresh_tmp(e: IrEmitter, prefix: string) -> string
 // VARIABLE shift amount against the 1<<64 poison case). `dest_prefix` must be unique per call
 // site (the comparison's own `dest` register, which is unique per instruction) so the two
 // temp names below never collide across sibling comparisons in the same function.
+// C-01 gap 2 M2 (C01_GAP2_UNTAG_PASS.md §8): the runtime callee for an index_set. The "iset"
+// marker (gated; a proven-intlist store of a raw int) is the TYPED int write nova_rt_list_set_i,
+// which keeps a raw-int list raw and tags into uniform storage or a non-list target.
+fn ire_index_set_callee(marker: string) -> string
+    if marker == "iset"
+        return "nova_rt_list_set_i"
+    return "nova_rt_index_set"
+
 fn ire_emit_tag_int(e: IrEmitter, src: string, dest_prefix: string) -> string
     let t1 = dest_prefix + ".tg1"
     let t2 = dest_prefix + ".tg2"
@@ -26874,7 +26892,7 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                     if value == "itag"
                         is_lv = ire_emit_tag_int(e, args[2], ire_fresh_tmp(e, "_is.ltag"))
                     let is_lcv = ire_fresh_tmp(e, "_is.lcv")
-                    ire_indent(e, is_lcv + " = call i64 @nova_rt_index_set(i64 " + args[0] + ", i64 " + args[1] + ", i64 " + is_lv + ")")
+                    ire_indent(e, is_lcv + " = call i64 @" + ire_index_set_callee(value) + "(i64 " + args[0] + ", i64 " + args[1] + ", i64 " + is_lv + ")")
                     // MOVE-on-insert: index_set RETAINS the value, so a single-use owned temp
                     // handed to it is now solely owned by the container -> drop our +1.
                     if len(args) >= 3
@@ -26894,7 +26912,7 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                     // C-01 Stage 2 producer row 13 (C01_COMPILER_PRODUCER_AUDIT.md §2): index_set's
                     // DICT branch rewrites the CALLEE (dicts have no raw fast path to preserve,
                     // unlike the list branch above), mirroring fbox/bbox exactly.
-                    if value == "itag"
+                    if value == "itag" or value == "iset"
                         is_dfn = "nova_rt_dict_set_itag"
                     // Track 8: route to _no_rc variant when the dict is local.
                     if is_dfn == "nova_rt_dict_set" and contains(e.ire_local_lists, args[0])
@@ -26928,7 +26946,7 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                     // not resolved to "list"/"dict" here). ire_emit_tag_int: no new declare.
                     if value == "itag"
                         is_gv = ire_emit_tag_int(e, args[2], ire_fresh_tmp(e, "_is.gtag"))
-                    ire_indent(e, is_gtmp + " = call i64 @nova_rt_index_set(i64 " + args[0] + ", i64 " + args[1] + ", i64 " + is_gv + ")")
+                    ire_indent(e, is_gtmp + " = call i64 @" + ire_index_set_callee(value) + "(i64 " + args[0] + ", i64 " + args[1] + ", i64 " + is_gv + ")")
                     // W5b soundness: nova_rt_index_set dispatches to list_set
                     // or dict_set, both of which incref. Mark args[2]'s slot.
                     if contains(e.ire_load_origin, args[2])
@@ -28460,6 +28478,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
         // the read can fall back to the generic path, which writes the error flag.
         ire_line(e, "declare i64 @nova_rt_list_mark_int(i64) nounwind")
         ire_line(e, "declare i64 @nova_rt_list_get_i(i64, i64) nounwind")
+        ire_line(e, "declare i64 @nova_rt_list_set_i(i64, i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_box_float(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_dict_get(i64, i64) nounwind readonly")
     ire_line(e, "declare i64 @nova_rt_dict_get_abs(i64, i64) nounwind")     // 1.6; NOT readonly -- mints the null singleton on first call
