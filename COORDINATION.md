@@ -29,7 +29,9 @@ If the owner tells you which account you are, use that label. If you can't tell,
 
 1. `git fetch origin` (with a depth if the clone is shallow) and list **every** remote branch
    (`git ls-remote origin` / `git branch -r`). Work often lives on a branch, not on `master`.
-2. Read the newest **Handoff log** entry below, then the **Claims** table.
+2. Read the newest **Handoff log** entry and the **Claims** table — in this file on `master` AND on
+   every active `claude/` branch. Work in progress keeps its claim and log on its own branch until it
+   is merged, so the branch copy is usually the newest.
 3. Read `EXECUTION_STATE.md`'s top `CURRENT FOCUS` entry. If the handoff entry names a branch, read
    that branch's copy of `EXECUTION_STATE.md` too (it may be ahead of master's).
 4. Check that the newest commit on every active branch is covered by a handoff entry. If not, the
@@ -39,8 +41,8 @@ If the owner tells you which account you are, use that label. If you can't tell,
 
 ## Claiming work (so the two accounts never collide)
 
-- Before starting a task, add a row to **Claims** and push it to `master` straight away (a one-line
-  commit). Then start.
+- Before starting a task, add a row to **Claims** and push it straight away (a one-line commit) on
+  the branch where the work happens. Then start. Never touch `master` from a work branch's session.
 - One claim per task. If a task is already claimed and its `updated` time is under 24 hours old,
   do not touch it: pick the next unblocked item, or ask the owner.
 - A claim older than 24 hours with no newer commit on its branch is stale: you may take it over.
@@ -59,7 +61,7 @@ Your session can be cut off mid-sentence. Assume you have less time than you thi
    that says what does and doesn't work yet.
 2. Tick `EXECUTION_STATE.md` in the same commit (or the final one), as CLAUDE.md requires.
 3. Update your **Claims** row: `released` if done, or `paused` with the branch and the exact next step.
-4. Add a **Handoff log** entry at the top of the log (template below) and push it to `master`.
+4. Add a **Handoff log** entry at the top of the log (template below) and push it on the same branch.
 5. Check the push: `git ls-remote origin` must show your branch at your last commit.
 
 ### Handoff entry template
@@ -82,12 +84,19 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 
 | Task | Account | Branch | Status | Updated (IST) |
 |---|---|---|---|---|
-| C-01 gap 2 (consumer/untag pass) | Account A | `claude/c01-gap2-untag-pass` | paused after milestone 1; milestone 2 not started | 2026-12-12 13:49 |
+| C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
+| C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **claimed, in progress** | 2026-12-12 18:00 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-12 18:00 IST — Account B — claimed gap 2 milestone 2 on this branch
+- **Branch / commits:** `claude/c01-gap2-untag-pass`; `c773338c` cherry-picks the coordination file
+  and tracker checkpoint (master `d7524ed7`) onto this branch. Owner's instruction: work only on this
+  branch, do not touch `master`.
+- **Next step:** milestone 2 item 1, container egress contract (`C01_GAP2_UNTAG_PASS.md` §6).
 
 ### 2026-12-12 afternoon IST — Account B — added this file, caught the tracker up
 - **Branch / commits:** `master`, the commit that added this file (pushed: yes).
