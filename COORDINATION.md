@@ -107,7 +107,7 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 | Task | Account | Branch | Status | Updated (IST) |
 |---|---|---|---|---|
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
-| C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **in progress: decision T; gap 3 pushed; negative module constants fixed (WIP); module scalar storage next** | 2026-12-12 23:56 |
+| C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **in progress: decision T; gap 3 pushed; Standard 2 detour: module variables phase A (fail closed) pushed as WIP, phase B design next** | 2026-12-13 00:45 |
 | C-01 gap 2 milestone 2, design U (alternative, parked in `NOVA_DESIGN/c01_gap2_m2a_uniform/`) | Account A | `claude/c01-gap2-m2a-uniform` | **closed: T chosen (see Decisions below); do not continue U.** Its gap 3 fix is ported, credited | 2026-12-12 23:35 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 | Study: NOVA vs C, C++, Rust, Go, Java, JS, Python + 7 standards (docs only, no code) | unknown account (Duet deep-study thread) | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-12 21:51 |
@@ -116,6 +116,22 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-13 00:45 IST — Account B — module variables, phase A: fail closed (WIP, Standard 2)
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this `WIP:` commit (pushed: yes). Previous `ff931569`.
+- **Did:** design `NOVA_DESIGN/MODULE_STORAGE_2026_12_13.md`. Draft 1 (real storage for top-level
+  variables) was rejected by an independent adversarial review, recorded in §8 with all 12 findings.
+  Landed phase A: E1015, a compile error when a function names a top-level variable it cannot see
+  (it read 0, "" or a null closure before), checked in imported modules too; a reassigned top-level
+  name is no longer pasted into functions with its first value. New golden
+  `module_var_scope_golden.nova`, 6 rejection tests in `_neg_type_tests.ps1`.
+- **Verified:** gen5 == gen6; 0 programs changed or newly rejected (4,458 test programs, 9,499
+  files); old compiler accepts all 6 rejection tests; goldens pass both modes; ASan/UBSan clean.
+  **Not run:** `nova_ci.ps1`.
+- **Found:** gate on, a top-level int variable compared against a list element is wrong (C01 §8.13,
+  pre-existing). Lowercase `none =>` in a match arm emits invalid LLVM (`nova_rt_eq(i64 , ...)`);
+  it fails loudly at clang, not silently; not yet filed.
+- **Next step:** phase B design, answering the §10 questions first.
 
 ### 2026-12-12 23:56 IST — Account B — negative module constants read as 0 in functions (WIP, Standard 2)
 - **Branch / commits:** `claude/c01-gap2-untag-pass`, this `WIP:` commit (pushed: yes). Previous `f05933c5`.

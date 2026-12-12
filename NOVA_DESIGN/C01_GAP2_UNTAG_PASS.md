@@ -665,3 +665,23 @@ change (RED), so its design is written before its code, as the next unit.
 
 Also seen: `NOVA_MAX_CONSTS` is 4096 and `nova_rt_const_set` silently ignores an id past it, so the
 4,097th module value would read 0. To fail loudly in the same unit.
+
+### 8.13 Found: a top-level int variable compared against a list element (gate on, pre-existing)
+
+Found while writing `module_var_scope_golden` (2026-12-13). With tags on, in TOP-LEVEL code:
+
+```
+let g_total = [0]
+let EXPECTED = 2
+fn inc()
+    g_total[0] = g_total[0] + 1
+inc()
+inc()
+print(g_total[0] != EXPECTED)   // gate off: false; gate on: true
+```
+
+`EXPECTED` lives in an untyped top-level slot holding a raw 2, the list element arrives as a tagged
+`any`, and `nova_rt_neq` compares the two encodings. A literal on the right (`g_total[0] != 2`) is
+tagged first and compares correctly, and the same code inside a function is correct. Same result
+with the compilers before gap 3 and before §8.12, so it is not caused by either. It belongs to the
+gate-on consumer list (§8.11): a raw int in an untyped top-level slot reaching an `any` comparison.

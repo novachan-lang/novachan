@@ -15,7 +15,7 @@ master 91f1c3b, 2026-12-12), each with its CI gate. Order: finish C-01 gap 2 (th
 then **standard 1** (no silent `any`: C-01 finished, then C-23 monomorphization), then **standard 2**
 (fail closed), then **standard 3** (memory), then 4-7. Every unit keeps the Definition of Done.
 
-## ▶ CURRENT FOCUS (2026-12-12 23:56 IST, branch `claude/c01-gap2-untag-pass`) — C-01 gap 2 milestone 2
+## ▶ CURRENT FOCUS (2026-12-13 00:45 IST, branch `claude/c01-gap2-untag-pass`) — C-01 gap 2 milestone 2
 
 - [x] item 1 design: container storage invariant K (`C01_GAP2_UNTAG_PASS.md` §7, `fbedb7eb`)
 - [x] §7.6 conflict resolved: **decision T, typed int writes** (§8, `f6da85da`), chosen on measured
@@ -44,9 +44,17 @@ then **standard 1** (no silent `any`: C-01 finished, then C-23 monomorphization)
   fold (`len(...)`, float math, strings) reads 0 in functions and in `main`, and a reassigned one
   is stale in functions. A compile error would reject ordinary code, so the fix is real module
   storage (design first).
-- [ ] **next:** module scalar storage design, then code (§8.12): slots written where the `let`
-  runs, no ref counting for raw scalars, typed reads, no propagation of reassigned names, and a
-  loud failure past `NOVA_MAX_CONSTS`
+- [x] module variables, design draft 1 (`MODULE_STORAGE_2026_12_13.md`): REJECTED by the
+  adversarial review (3 blockers: imported top-level code never runs, a baked name beats a captured
+  local, function writes are locals). Split into phases A/B/C.
+- [~] module variables phase A (WIP, §9 of that doc): fail closed. A function that names a top-level
+  variable it cannot see is E1015 instead of a silent 0; a reassigned top-level name is no longer
+  pasted into functions with its first value. 0 programs changed or newly rejected across 4,458 test
+  programs and 9,499 files; 6 rejection tests (old compiler accepts all 6); scope golden 7/7 both
+  modes. gen5 == gen6.
+- [ ] **next:** module variables phase B design (§10 questions first: write rule, capture fix,
+  representation, heap values, initialization), then phase C (imports)
+- [ ] gate-on: a top-level int variable compared against a list element is wrong (C01 §8.13)
 - [ ] then: runtime raw-int builders (§8.7 item 2: cumsum, find_all_indices, enumerate, int
   split, zip, `for i, x`): the 11 adversary probes that still differ
 - [ ] runtime HOFs that call a closure as a bare function pointer (`list_sum_by` segfaults; §8.9)
