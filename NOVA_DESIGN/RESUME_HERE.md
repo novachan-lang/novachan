@@ -1,3 +1,6 @@
+> ⚠️ **STALE (2026-09-07).** Superseded. Start from [`../COORDINATION.md`](../COORDINATION.md) and the top
+> entry of [`EXECUTION_STATE.md`](EXECUTION_STATE.md). Kept for history only.
+
 # ▶ RESUME HERE — updated 2026-09-07 (M0.3 in flight)
 
 ## Where we are in one line

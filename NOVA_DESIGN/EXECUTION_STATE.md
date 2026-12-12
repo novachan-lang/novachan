@@ -7,6 +7,52 @@
 > **The gate (every change):** edit → precheck → build → **reconverge gen5==gen6 (compiler changes)** →
 > regression BOTH modes → ASAN on risk surface → commit. Kill-on-timeout always. No cracked foundations.
 
+## ▶ CHECKPOINT (2026-12-12) — TWO-ACCOUNT HANDOFF + TRACKER CATCH-UP (no code change)
+
+**Read [`COORDINATION.md`](../COORDINATION.md) first.** Two accounts now take turns on this repo; that
+file holds the claims board and the handoff log. Task status stays here.
+
+**Where things stand right now**
+- `master` = `91f1c3b3`. C-01 Stage 2: **gap 1 closed** (`1f77ebf1`, 2026-09-27), **gap 3 open**.
+- **Gap 2 milestone 1 is DONE but NOT on master.** It lives on branch `claude/c01-gap2-untag-pass`
+  (`9b94052c`, 2026-12-12): the consumer/untag pass, 8 gated coercion edges, new runtime
+  `nova_rt_untag_int`/`div_i64`/`mod_i64`. That branch also carries its own update of the
+  2026-09-27 entry below and the design doc `C01_GAP2_UNTAG_PASS.md`. Gate-off byte-identical per
+  its commit message; **`nova_ci.ps1` was not run** on it.
+- `NOVA_EMIT_TAGS` stays OFF until gap 2 milestone 2 (container egress, runtime HOF egress, `bool`
+  into `any`, wasm symbols) and gap 3 both close.
+- **Next:** owner decides on reviewing/merging the gap 2 branch, then gap 2 milestone 2 item 1
+  (container egress contract) on that branch. Nothing is started until the owner says go.
+
+**Backfill — 2026-09-10 to 2026-09-18 deep-audit campaign (was never ticked here).** Source: the
+commit messages and the ledger in `FABLE5_DEEP_AUDIT_2026_09_12.md`. ⚠️ That ledger's tally
+("24 of 52 closed") was last re-counted at `95d88a6f`; later commits closed more items than its OPEN
+table shows. Re-count it before relying on it.
+
+| commit | date | what landed (per its message) |
+|---|---|---|
+| `7768e75b` | 09-10 | site docs synced with 338 commits |
+| `85c7fdab` | 09-13 | 25 audit fixes: 3 heap overflows, 2 null-deref segfaults, 1 gate that never ran |
+| `95d88a6f` | 09-13 | per-finding audit ledger added |
+| `23ffdf12` | 09-13 | 19 more: R-04 OOM paths, R-05, R-08, R-12, R-20, concurrency batch (R-09/14/15/16/19), C-06, C-12 |
+| `80dfe285` | 09-13 | C-07 typed indexing, C-08 typed lambdas, C-19 package integrity, C-25 DWARF floats |
+| `0e2eabc2` | 09-14 | R-21 netpoller on poll(), R-25 WebSocket/HTTP fixes, C-22 LSP on real types, C-21 parse cache, R-24, N-02, C-01 plan |
+| `40342e14` | 09-14 | C-01 stages 0/1/3: golden oracle, runtime tag tolerance (gated) |
+| `49f3bc24` | 09-17 | R-21 epoll backend, IPv6 connect (IPv6 listen reverted) |
+| `44c65848` | 09-17 | R-22 per-carrier allocation magazines (second attempt, N>1 gate green) |
+| `2fd7fa8a` | 09-17 | IPv6 listening fixed (Windows accept() buffer) |
+| `06df0515` | 09-17 | C-23 M1: per-call-site types retained (bookkeeping only) |
+| `5c96ab38`..`ab9ae778` | 09-18 | C-01 Stage 2: runtime tag-safety audit + fixes, 19 producer rows wired, full-corpus trial found the 3 structural gaps |
+
+**Also on master since 2026-09-27 (no tracker impact):** `712d4897` (11-09) and `91f1c3b3` (12-12)
+changed, then restored, the public author name; `de3918bb` (11-16) fixed site GitHub links;
+`1932b886` (12-12) removed 425 stale Kotlin bootstrap files and updated 52 PRISM UI modules plus
+`NOVA_LANGUAGE_FEATURES.md` and `REACTOR_MASTER_PLAN.md`.
+
+**Stale docs:** `RESUME_HERE.md` (2026-09-07) is superseded by this file and `COORDINATION.md`.
+
+---
+
 
 ## ▶ CURRENT FOCUS (2026-09-27) — C-01 STAGE 2, GAP 1 OF 3 CLOSED (gate still OFF)
 
