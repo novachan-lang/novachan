@@ -109,11 +109,26 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
 | C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **claimed, paused on a design question (§7.6)** | 2026-12-12 18:45 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
-| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.14 done) | 2026-12-12 19:36 |
+| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | paused (MD.1-MD.14 done; free to pick up) | 2026-12-12 19:36 |
 
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-12 19:36 IST — Duet PRISM thread — pausing; state of the framework track
+- **Branch / commits:** `claude/c01-gap2-untag-pass`; this session pushed `429d122`, `53dc4f0`,
+  `bdfd4c5`, `aa01b80`, `b14a087`, `c49c369`, `7215dd8`, `3a6609c`, `725368c`, `240be03`, `976db03`,
+  `8d92ede` and this entry. Claim set to paused.
+- **Did:** PRISM_STATUS MD.1-MD.14: presentation channel end to end (classes, generated stylesheet,
+  Forge serving, POSIX web build) and the browser update path made real (keyed lists, and every
+  interactive control except a press with children keeps its element across a re-render).
+- **Verified (Linux):** full PRISM KAT 134/134; `_prism_dom_style_gate.sh`, `_prism_dom_patch_gate.sh`,
+  `_prism_build_web_gate.sh` all pass. **Not run:** PowerShell gates; `prism_dom_host.js` in a real
+  browser or jsdom (the property mirroring for value/checked/selected is untested by any gate).
+- **Open for others:** MD.4 runtime defect (wasm bools from dict/list read true) for the gap-2 owner;
+  MD.2 compiler defect (a nonexistent field read compiled); `_prism_build_web.ps1` ships no CSS.
+- **Next step:** a browser-level test of `prism_dom_host.js`; `press` with children in place. Forge's
+  next item is unchanged: the `_kat_orm_phase3` access violation in `orm_ensure` (`forge/forge_orm.nova`).
 
 ### 2026-12-12 19:36 IST — Duet PRISM thread — dropdowns keep their element when the selection moves
 - **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
