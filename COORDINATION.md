@@ -109,11 +109,22 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
 | C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **claimed, paused on a design question (§7.6)** | 2026-12-12 18:45 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
-| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.7 done; next: link the stylesheet from rendered pages) | 2026-12-12 19:15 |
+| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.8 done) | 2026-12-12 19:45 |
 
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-12 19:45 IST — Duet PRISM thread — pages link the stylesheet; Forge serves it
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
+- **Did:** PRISM_STATUS MD.8: `prism_html_render_page_linked` (same-origin `.css` paths only) and
+  `prism_forge_stylesheet_handler` / `prism_forge_handler_styled`. A styled page now works end to end.
+- **Verified (Linux):** full PRISM KAT via `_prism_kat_gate.sh` (count in the commit message), incl.
+  new `_kat_prism_page_style` and the extended `_kat_prism_forge` (real socket). **Not run:** the
+  PowerShell gates. No compiler or runtime file touched.
+- **Stopped at:** done for this unit.
+- **Next step:** the wasm side: have `_prism_build_web.ps1` emit `prism.css` and link it from its
+  `index.html` (needs a Windows host to run), or the Forge `_kat_orm_phase3` crash.
 
 ### 2026-12-12 19:15 IST — Duet PRISM thread — stylesheet for the presentation classes
 - **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
