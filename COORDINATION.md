@@ -107,7 +107,7 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 | Task | Account | Branch | Status | Updated (IST) |
 |---|---|---|---|---|
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
-| C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **in progress: decision T, second code commit pushed as WIP** | 2026-12-12 22:30 |
+| C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **in progress: decision T, third code commit pushed as WIP** | 2026-12-12 22:05 |
 | C-01 gap 2 milestone 2, design U (alternative, parked in `NOVA_DESIGN/c01_gap2_m2a_uniform/`) | Account A | `claude/c01-gap2-m2a-uniform` | paused: owner to choose U or T | 2026-12-12 21:55 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 | Study: NOVA vs C, C++, Rust, Go, Java, JS, Python + 7 standards (docs only, no code) | unknown account (Duet deep-study thread) | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-12 21:51 |
@@ -303,7 +303,21 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 - **Next step:** the wasm side: have `_prism_build_web.ps1` emit `prism.css` and link it from its
   `index.html` (needs a Windows host to run), or the Forge `_kat_orm_phase3` crash.
 
-### 2026-12-12 22:30 IST — Account B — gap 2 M2 item 1: int args, aggregates, equality (WIP)
+### 2026-12-12 22:05 IST — Account B — gap 2 M2 item 1: builtin int results typed (WIP)
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this `WIP:` commit (pushed: yes). Previous
+  unit `c2ea4363`. `master` untouched.
+- **Did:** a builtin call's int result kind now comes from its registration (gate on only), and the
+  `remote_*` socket parameters joined the no-tag list. Details: `C01_GAP2_UNTAG_PASS.md` §8.8.
+- **Found:** `node_*`/`remote_spawn` return raw sockets typed `nt_int()`; the no-tag list's Tier B
+  had missed them (`C01_FFI_NO_TAG_LIST.md` updated).
+- **Verified (Linux):** gate on, all 4,458 programs: 35 fixed, 0 broken; gate off: IR identical on
+  all 4,458; golden 29/29 both modes; gen5 == gen6. **Not run:** `nova_ci.ps1`.
+- **Stopped at:** WIP, gate-on holes §8.7 items 2-4.
+- **Next step:** runtime raw-int builders (§8.7 item 2), the 11 adversary probes still differing.
+- **Note:** the previous entry and the claim row said 22:30 IST; the real commit time of
+  `c2ea4363` was 21:26 IST, corrected here.
+
+### 2026-12-12 21:26 IST — Account B — gap 2 M2 item 1: int args, aggregates, equality (WIP)
 - **Branch / commits:** `claude/c01-gap2-untag-pass`, this `WIP:` commit (pushed: yes). Previous
   unit `b7611b84`. `master` untouched at `d7524ed7`.
 - **Did:** edge E9 (tag int args to 21 list builtins), int aggregates, list equality across kinds,

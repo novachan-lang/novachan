@@ -23240,6 +23240,8 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                     else if value == "nova_rt_sin" or value == "nova_rt_cos" or value == "nova_rt_tan" or value == "nova_rt_asin" or value == "nova_rt_acos" or value == "nova_rt_atan" or value == "nova_rt_atan2" or value == "nova_rt_log" or value == "nova_rt_log2" or value == "nova_rt_log10" or value == "nova_rt_exp" or value == "nova_rt_fabs" or value == "nova_rt_fmod" or value == "nova_rt_sqrt" or value == "nova_rt_pow" or value == "nova_rt_fmax" or value == "nova_rt_fmin" or value == "nova_rt_fmax_ri" or value == "nova_rt_fmax_li" or value == "nova_rt_fmin_ri" or value == "nova_rt_fmin_li" or value == "nova_rt_random_float" or value == "nova_rt_int_to_float" or value == "nova_rt_to_float" or value == "nova_rt_parse_float" or value == "nova_rt_float_from_bits" or value == "nova_rt_f32_from_bits" or value == "nova_rt_sinh" or value == "nova_rt_cosh" or value == "nova_rt_tanh" or value == "nova_rt_cbrt" or value == "nova_rt_hypot" or value == "nova_rt_clamp" or value == "nova_rt_copysign" or value == "nova_rt_fma" or value == "nova_rt_nextafter" or value == "nova_rt_lgamma" or value == "nova_rt_erf" or value == "nova_rt_rng_float" or value == "nova_rt_pi" or value == "nova_rt_e" or value == "nova_rt_simd_dot" or value == "nova_rt_simd_sum"
                         rtype = "float"
                         _rawfloat = 1
+                    else if contains(frt, "@bret@" + value)
+                        rtype = frt["@bret@" + value]     // §8.7: seeded only with the gate on
                     else if contains(frt, value)
                         rtype = frt[value]
                         // PERF P1: a user fn that PROVABLY returns raw double bits (every
@@ -23541,6 +23543,14 @@ fn ir_tag_addr_param_unsafe(name: string, idx: int) -> int
     // address/pointer/handle for every one of these.
     let a0 = "|nova_rt_ptr_read|nova_rt_ptr_write|nova_rt_ptr_read_u8|nova_rt_ptr_read_i8|nova_rt_ptr_read_u16|nova_rt_ptr_read_i16|nova_rt_ptr_read_u32|nova_rt_ptr_read_i32|nova_rt_ptr_read_u64|nova_rt_ptr_read_f32|nova_rt_ptr_read_f64|nova_rt_ptr_write_u8|nova_rt_ptr_write_u16|nova_rt_ptr_write_u32|nova_rt_ptr_write_u64|nova_rt_ptr_write_f32|nova_rt_ptr_write_f64|nova_rt_ptr_add|nova_rt_ptr_diff|nova_rt_memcpy_unsafe|nova_rt_memset_unsafe|nova_rt_free_raw|nova_rt_str_from_cstr|nova_rt_is_null|nova_rt_tls_send_bytes|nova_rt_tls_recv_bytes|nova_rt_tls_upgrade|"
     if idx == 0 and find(a0, "|" + name + "|") != -1
+        return 1
+    // Tier A.3 (socket-handle family, C-01 gap 2 M2 §8.8): param 0 is a raw OS socket that
+    // nova_remote_io / NOVA_CLOSE_SOCKET cast straight to NOVA_SOCKET. node_connect/node_listen/
+    // node_accept and remote_spawn are registered nt_int() and return that socket raw, so once
+    // builtin int results are typed int (§8.7 open item 1) the socket is statically int and,
+    // without this row, would reach these `any` params tagged ((fd<<1)|1): a different fd.
+    let a0s = "|nova_rt_remote_accept|nova_rt_remote_send|nova_rt_remote_recv|nova_rt_remote_close|nova_rt_remote_spawn|"
+    if idx == 0 and find(a0s, "|" + name + "|") != -1
         return 1
     // param 1 is ALSO a raw address/payload for exactly these four. ptr_write's value
     // arg (M3 in the FFI doc) is a genuine arithmetic int, but it is written as a raw
@@ -28057,6 +28067,39 @@ fn ire_emit_function(e: IrEmitter, func: IrFunction)
 fn compile_ir_core(source: string, base_dir: string) -> string
     compile_ir_core_named(source, base_dir, "<source>", "")
 
+// C-01 gap 2 M2 §8.7: a builtin call's result kind, from its registration. The IR builder types
+// every builtin call `any`, and ir_infer_one then names a raw-int result only for the runtime
+// symbols its hand-kept tables list; every other result becomes "val" (uniform). 326 builtins
+// registered as returning nt_int() were missing from those tables, so with the gate on their raw
+// int was decoded as a tagged one (`str(list_count_val(xs, 3))` printed 0 for 1). This derives the
+// fact from ti_build_stdlib() instead, so a new builtin needs no table edit. A runtime symbol is
+// marked only when EVERY surface name that lowers to it returns plain nt_int() (two names can
+// share a symbol with different registered results), and sized ints (u8..i64) are left out.
+// Gated by its caller: the gate-off kinds are unchanged. Hazard: a builtin registered nt_int()
+// that returns a HANDLE (node_*, tcp_*, tls_* sockets) is now statically int, so an `any` param
+// that reads it raw must sit on ir_tag_addr_param_unsafe's list (C01_FFI_NO_TAG_LIST.md Tier B).
+fn ir_seed_builtin_int_returns(frt: dict)
+    let reg = ti_build_stdlib()
+    let verdict = {}
+    for bname in keys(reg)
+        let is_int = false
+        match reg[bname]
+            NTypeScheme(bq, bbody) =>
+                match bbody
+                    NType(bk, bn, bps, bid) =>
+                        if bk == "fn" and len(bps) > 0
+                            match bps[len(bps) - 1]
+                                NType(rk, rn, rps, rid) =>
+                                    is_int = rk == "int" and rn == ""
+        let sym = resolve_runtime_fn(bname)
+        if not is_int
+            verdict[sym] = "x"
+        else if not contains(verdict, sym)
+            verdict[sym] = "int"
+    for sym in keys(verdict)
+        if verdict[sym] == "int"
+            frt["@bret@" + sym] = "int"
+
 fn compile_ir_core_named(source: string, base_dir: string, filename: string, target: string) -> string
     let tokens = tokenize_file(source, filename)
     let parse_errors = []
@@ -30483,7 +30526,10 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     //   @cabi@<fn>       @export/@cdecl: a C host reads the return raw, so never tag it.
     //   @tramptgt@<tramp> the lifted fn a closure-capturing trampoline forwards its record's
     //                    captures to, unchanged, as that fn's leading params.
+    //   @bret@<nova_rt_fn> "int": the builtin's registration returns nt_int(), so its result is a
+    //                    raw int (§8.7, ir_seed_builtin_int_returns).
     if nova_emit_tags_active()
+        ir_seed_builtin_int_returns(frt)
         for _g2_ts in b.ir_tramps
             if _g2_ts[2] > 0
                 frt["@tramptgt@" + _g2_ts[0]] = _g2_ts[1]

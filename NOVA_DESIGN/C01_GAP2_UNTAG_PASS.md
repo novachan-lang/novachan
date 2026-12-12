@@ -394,7 +394,7 @@ nested, alias, map/filter, `copy()` independence, pushed floats through the five
   6. Wasm bool read-back (PRISM MD.4), items 3 and 5.
   Classes 1-3 are the same under tag-everything (U); they are gate-on holes, not a cost of T.
 
-### 8.7 Second T commit: int arguments, aggregates, equality, and a literal-mark leak (2026-12-12 22:30 IST)
+### 8.7 Second T commit: int arguments, aggregates, equality, and a literal-mark leak (2026-12-12 21:26 IST)
 
 **E9, a new edge for §3's catalogue.** 21 list builtins take the list's element type `T` as a
 parameter (an insert value, a search needle, a default): `insert`, `remove`, `index_of`,
@@ -445,9 +445,49 @@ operands); all 156 that link standalone print the same output with the same exit
    326 of their runtime symbols appear in none of those tables, so their raw int result is typed
    `any` and a consumer decodes it (`str(list_count_val(xs, 3))` prints 0 for 1, the golden's one
    gate-on failure). The fix is structural: derive a builtin call's result kind from its
-   registration instead of the tables. Next item.
+   registration instead of the tables. **Done in §8.8.**
 2. Runtime builders that append raw ints into kind-0 lists (`list_cumsum`, `list_find_all_indices`,
    `list_enumerate`, int split, the index of `for i, x in`): build kind 1 or tag.
 3. `list_find_all_indices` and other element-taking builtins the E9 derivation did not catch
    (registered through `nt_any()` or a non-list first parameter); extend E9 as each is found.
 4. HOF egress (item 2), `bool` into `any` (item 3), wasm (items 3/5, PRISM MD.4), gap 3.
+
+### 8.8 Third T commit: builtin int results take their type from the registration (2026-12-12 22:05 IST)
+
+**What it does.** New `ir_seed_builtin_int_returns` reads `ti_build_stdlib()` once per compile,
+with the gate on only, and marks a runtime symbol `int` when every surface name that lowers to it
+(through `resolve_runtime_fn`) is registered as returning plain `nt_int()`. `ir_infer_one` consults
+that mark (`frt["@bret@" + symbol]`) before falling back to `any`. So a builtin's result kind now
+comes from the one place its type is declared, and a new builtin needs no table edit. With the gate
+off nothing is seeded, and the compiled code is byte-identical on all 4,458 programs.
+
+**The hazard it exposed, and the fix.** The no-tag list (`C01_FFI_NO_TAG_LIST.md` Tier B) warned
+that any handle-returning builtin retyped to `nt_int()` "joins Tier A.2 the same day". This change
+is that retyping for every such builtin at once. `node_connect`, `node_listen`, `node_accept` and
+`remote_spawn` are registered `nt_int()` and return a raw OS socket; `remote_send/recv/close/accept/
+spawn` take it through an `any` parameter and cast it straight to a socket. With the gate on, the
+socket became statically int, was tagged at the call, and the server read from the wrong fd
+(`distributed_channel_test`: "server received: 0"). Those five parameters are now Tier A.3 on
+`ir_tag_addr_param_unsafe`. The other int-typed handle producers (`tcp_*`, `udp_bind`,
+`http_listen`, `file_open`, `proc_open`, `io_poll_create`, `tls_*`) were checked by registration:
+their consumers take `nt_int()` parameters, or are already on the list (`tls_*`). Handles stored in
+containers stay the pre-existing Stage 3 hazard the no-tag list names.
+
+**Verified:**
+- Gate on, all 4,458 test programs, previous compiler (`c2ea4363`) vs this one, same runtime:
+  3,035 identical IR, 64 same output, 1,268 skipped (do not compile standalone), 91 changed. Of the
+  91, against the gate-off output: **35 fixed, 0 broken**, 55 wrong before and after, 1 server that
+  times out either way (`http_mt_demo`, same output, different kill code).
+- Gate off, the same 4,458: compiled IR identical (3,190 same, 1,268 fail the same way).
+- Golden (29 checks): 29/29 in both modes, `attempted=29 expected=29`. Its one gate-on failure in
+  §8.7 (`list_count_val`) is fixed.
+- The adversary's 90 probes: unchanged (67 match, 11 differ, 12 do not compile), because none of
+  the 11 goes through a builtin's int result; they are open items 2-4 below.
+- Reconverge: gen5 == gen6, `a9d60e9c9993cd70`. No runtime file changed in this commit.
+- **Not run:** `nova_ci.ps1` (no PowerShell here), and no fresh adversary pass.
+
+**Still open with the gate on (gate stays OFF):** §8.7 items 2-4, unchanged. Of the 11 probe
+differences, `j01_count` fails to link in both modes; the other 10 are item 2 (raw-int builders:
+cumsum, find_all_indices, enumerate, int split, zip, `for i, x`) or item 4 (annotated returns,
+int dict keys).
+
