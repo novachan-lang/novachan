@@ -1,0 +1,111 @@
+import prism_node
+import prism_content
+import prism_arrange
+import prism_theme
+
+// KAT for prism_node_style -- the presentation channel (prism/core/prism_node.nova).
+// Proves: the closed vocabulary (every value accepted, unknown channel/value/type rejected with a
+// typed Err), copy semantics (the input node is untouched), last-write-wins on one channel, the
+// fixed-order class string, the `style_` storage that keeps `role` out of the ARIA attribute,
+// unchanged tree shape, and that the role list cannot drift from prism_theme_roles().
+
+fn kat_check(cond: bool, msg: string) -> int
+    if cond
+        return 1
+    else
+        print("FAIL: " + msg)
+        return 0
+
+fn main()
+    let mut pass_count = 0
+    let mut total = 0
+    print("=== KAT: prism_node_style ===")
+
+    // ── A. every value of every channel is accepted and read back ──
+    let base = unwrap(prism_content.prism_label("Hello"))
+    let accepted = 0
+    let expected = 0
+    for ch in prism_node.prism_node_style_channels()
+        for v in prism_node.prism_node_style_values(ch)
+            expected += 1
+            let d = {}
+            d[ch] = v
+            let r = prism_node.prism_node_style(base, d)
+            if is_ok(r)
+                if prism_node.prism_node_style_get(unwrap(r), ch) == v
+                    accepted += 1
+                else
+                    print("FAIL: A readback " + ch + "=" + v)
+            else
+                print("FAIL: A rejected " + ch + "=" + v + ": " + unwrap_err(r))
+    total += 1
+    pass_count += kat_check(expected == 21 and accepted == 21, "A1 all 21 channel values accepted (got " + str(accepted) + "/" + str(expected) + ")")
+
+    // ── B. closed vocabulary: unknown channel, unknown value, non-string value ──
+    let b1 = prism_node.prism_node_style(base, {"colour": "red"})
+    total += 1
+    pass_count += kat_check(is_err(b1), "B1 unknown channel rejected")
+    total += 1
+    pass_count += kat_check(is_err(b1) and unwrap_err(b1) == "prism_node_style: unknown style channel 'colour' (expected one of tone, text_step, weight, shape, role)", "B2 unknown channel message")
+    let b2 = prism_node.prism_node_style(base, {"tone": "mutd"})
+    total += 1
+    pass_count += kat_check(is_err(b2) and unwrap_err(b2) == "prism_node_style: 'mutd' is not a valid tone (expected one of muted, accent, ok, warn)", "B3 typo'd tone rejected with the allowed list")
+    let b3 = prism_node.prism_node_style(base, {"weight": 700})
+    total += 1
+    pass_count += kat_check(is_err(b3), "B4 non-string value rejected")
+    // A bad entry next to a good one must not half-apply: the whole call fails.
+    let b4 = prism_node.prism_node_style(base, {"tone": "ok", "role": "hero"})
+    total += 1
+    pass_count += kat_check(is_err(b4), "B5 one bad entry fails the whole call")
+    let b5 = prism_node.prism_node_style(base, {})
+    total += 1
+    pass_count += kat_check(is_ok(b5) and prism_node.prism_node_style_classes(unwrap(b5)) == "", "B6 empty style is a no-op Ok")
+
+    // ── C. copy semantics + last write wins ──
+    let c1 = unwrap(prism_node.prism_node_style(base, {"tone": "muted"}))
+    total += 1
+    pass_count += kat_check(prism_node.prism_node_style_get(base, "tone") == "", "C1 input node unchanged")
+    let c2 = unwrap(prism_node.prism_node_style(c1, {"tone": "accent", "weight": "bold"}))
+    total += 1
+    pass_count += kat_check(prism_node.prism_node_style_get(c2, "tone") == "accent" and prism_node.prism_node_style_get(c1, "tone") == "muted", "C2 restyle replaces on the copy only")
+    total += 1
+    pass_count += kat_check(prism_node.prism_node_attr_str(c2, "text", "") == "Hello", "C3 non-style attrs preserved")
+
+    // ── D. class string: fixed channel order, underscores as dashes ──
+    let d1 = unwrap(prism_node.prism_node_style(base, {"role": "action_primary", "weight": "bold", "tone": "warn", "text_step": "caption", "shape": "pill"}))
+    total += 1
+    pass_count += kat_check(prism_node.prism_node_style_classes(d1) == "prism-tone-warn prism-text-step-caption prism-weight-bold prism-shape-pill prism-role-action-primary", "D1 class string order + dashes (got '" + prism_node.prism_node_style_classes(d1) + "')")
+
+    // ── E. storage keeps `role` away from the ARIA role ──
+    total += 1
+    pass_count += kat_check(not prism_node.prism_node_has_attr(d1, "role") and prism_node.prism_node_has_attr(d1, "style_role"), "E1 role stored as style_role, never as attrs.role")
+    total += 1
+    pass_count += kat_check(prism_node.prism_node_is_style_attr("style_tone") and prism_node.prism_node_is_style_attr("style_text_step"), "E2 style keys recognised")
+    total += 1
+    pass_count += kat_check(not prism_node.prism_node_is_style_attr("style_") and not prism_node.prism_node_is_style_attr("style_colour") and not prism_node.prism_node_is_style_attr("tone") and not prism_node.prism_node_is_style_attr("text"), "E3 non-style keys not recognised")
+
+    // ── F. tree shape unchanged on a branch ──
+    let gap = unwrap(prism_arrange.prism_gap(some(8)))
+    let st = unwrap(prism_arrange.prism_stack([base, gap, c1]))
+    let sts = unwrap(prism_node.prism_node_style(st, {"role": "surface"}))
+    total += 1
+    pass_count += kat_check(prism_node.prism_node_child_count(sts) == 3 and prism_node.prism_node_count(sts) == prism_node.prism_node_count(st) and prism_node.prism_node_depth(sts) == prism_node.prism_node_depth(st), "F1 children/count/depth unchanged")
+    total += 1
+    pass_count += kat_check(prism_node.prism_node_kind_str(sts) == "stack" and prism_node.prism_node_role(sts) == "", "F2 kind and ARIA role unchanged")
+
+    // ── G. drift guard: role values == prism_theme_roles() ──
+    let theme_roles = prism_theme.prism_theme_roles()
+    let ours = prism_node.prism_node_style_values("role")
+    let same = len(theme_roles) == len(ours)
+    if same
+        let i = 0
+        while i < len(ours)
+            if ours[i] != theme_roles[i]
+                same = false
+            i += 1
+    total += 1
+    pass_count += kat_check(same, "G1 role vocabulary equals prism_theme_roles()")
+
+    print("TOTAL " + str(pass_count) + "/" + str(total) + " passed")
+    if pass_count != total
+        exit(1)

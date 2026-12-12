@@ -37,23 +37,41 @@
 //     label("{loaded} of {total} loaded")]; loaded>=total: label("All items loaded"). rejects
 //     empty label, pg_loaded<0, pg_total_items<1.
 
+import prism_node
 import prism_arrange
 import prism_content
 import prism_interact
 import prism_ui_kit
 
+// PRESENTATION NOTE FOR THIS WHOLE FILE. A pager is CHROME, so nothing in it takes
+// `action_primary` -- the styling rule names pagers explicitly, and a filled "Next" button beside
+// a page of content would outrank the content. What a pager does need is for its three kinds of
+// item to stop looking identical: a reachable page (a link, already given link affordance by the
+// renderer), the CURRENT page (a plain label -- accent + bold, because "where am I" is the only
+// state a pager holds), and a DISABLED control or an elision (muted, because they are not
+// destinations). The counts and "Page 2 of 7" lines are captions about the list, not entries.
+
 // Shared prev/next control for prism_pg_pager and prism_pg_compact -- always safe (text is always
 // non-empty, the route is always "/#page-<positive int>") but `?`-propagated anyway, matching
 // prism_fb_*'s own discipline of never assuming a Result is Ok just because a call is provably safe.
 fn _prism_pg_control(text: string, target_page: int, enabled: bool) -> Result<PrismNode>
-    prism_interact.prism_link(text, prism_interact.prism_link_target_route("/#page-{target_page}")) if enabled else prism_content.prism_label(text)
+    if enabled
+        return prism_interact.prism_link(text, prism_interact.prism_link_target_route("/#page-{target_page}"))
+    // Disabled: a plain label, which before this was indistinguishable from the enabled link's
+    // text and left "Previous" looking clickable on page 1.
+    let off = prism_content.prism_label(text)?
+    prism_node.prism_node_style(off, {"tone": "muted"})
 
 // One page indicator; `0` is the ellipsis sentinel (see header) -- checked first since it is never
 // a real page number.
 fn _prism_pg_page_item(n: int, current: int) -> Result<PrismNode>
     if n == 0
-        return prism_content.prism_label("...")
-    prism_content.prism_label(str(n)) if n == current else prism_interact.prism_link(str(n), prism_interact.prism_link_target_route("/#page-{n}"))
+        let elision = prism_content.prism_label("...")?
+        return prism_node.prism_node_style(elision, {"tone": "muted"})
+    if n == current
+        let cur = prism_content.prism_label(str(n))?
+        return prism_node.prism_node_style(cur, {"tone": "accent", "weight": "bold"})
+    prism_interact.prism_link(str(n), prism_interact.prism_link_target_route("/#page-{n}"))
 
 // ── 1. Windowed page nav bar ─────────────────────────────────────────────────────────────────────
 fn prism_pg_pager(pg_current: int, pg_total: int, pg_window: int) -> Result<PrismNode>
@@ -77,7 +95,10 @@ fn prism_pg_pager(pg_current: int, pg_total: int, pg_window: int) -> Result<Pris
 
 // ── 2. Page-size selector ────────────────────────────────────────────────────────────────────────
 fn _prism_pg_size_item(size: int, selected: int) -> Result<PrismNode>
-    prism_content.prism_label(str(size)) if size == selected else prism_interact.prism_link(str(size), prism_interact.prism_link_target_route("/#size-{size}"))
+    if size == selected
+        let cur = prism_content.prism_label(str(size))?
+        return prism_node.prism_node_style(cur, {"tone": "accent", "weight": "bold"})
+    prism_interact.prism_link(str(size), prism_interact.prism_link_target_route("/#size-{size}"))
 
 // Duplicate check keys on str(size), matching every other dict-keyed dup check in this codebase
 // (prism_pick, prism_xf_index, prism_nav_menu all key a dict on a string, never a bare int).
@@ -98,7 +119,8 @@ fn prism_pg_size_select(pg_label: string, pg_sizes: list, pg_selected: int) -> R
         seen[key] = true
     if str(pg_selected) not in seen
         return err("prism_pg_size_select: pg_selected ({pg_selected}) is not one of pg_sizes")
-    let label_node = prism_content.prism_label(pg_label)?
+    let label_node0 = prism_content.prism_label(pg_label)?
+    let label_node = prism_node.prism_node_style(label_node0, {"tone": "muted", "text_step": "caption"})?
     let items = prism_ui_kit.prism_ui_collect(pg_sizes, fn(s) _prism_pg_size_item(s, pg_selected))?
     let flow_node = prism_arrange.prism_flow(items)?
     prism_arrange.prism_band([label_node, flow_node])
@@ -115,7 +137,8 @@ fn prism_pg_info(pg_start: int, pg_end: int, pg_total_items: int) -> Result<Pris
         return err("prism_pg_info: pg_end ({pg_end}) must be >= pg_start ({pg_start})")
     if pg_end > pg_total_items
         return err("prism_pg_info: pg_end ({pg_end}) must be <= pg_total_items ({pg_total_items})")
-    prism_content.prism_label("Showing {pg_start}-{pg_end} of {pg_total_items} items")
+    let lbl = prism_content.prism_label("Showing {pg_start}-{pg_end} of {pg_total_items} items")?
+    prism_node.prism_node_style(lbl, {"tone": "muted", "text_step": "caption"})
 
 // ── 4. Compact prev/label/next ───────────────────────────────────────────────────────────────────
 fn prism_pg_compact(pg_current: int, pg_total: int) -> Result<PrismNode>
@@ -127,7 +150,8 @@ fn prism_pg_compact(pg_current: int, pg_total: int) -> Result<PrismNode>
         return err("prism_pg_compact: pg_current ({pg_current}) must be <= pg_total ({pg_total})")
     let prev_node = _prism_pg_control("Previous", pg_current - 1, pg_current > 1)?
     let next_node = _prism_pg_control("Next", pg_current + 1, pg_current < pg_total)?
-    let label_node = prism_content.prism_label("Page {pg_current} of {pg_total}")?
+    let label_node0 = prism_content.prism_label("Page {pg_current} of {pg_total}")?
+    let label_node = prism_node.prism_node_style(label_node0, {"tone": "muted", "text_step": "caption"})?
     prism_arrange.prism_band([prev_node, label_node, next_node])
 
 // ── 5. Load more ─────────────────────────────────────────────────────────────────────────────────
@@ -141,7 +165,9 @@ fn prism_pg_load_more(pg_label: string, pg_loaded: int, pg_total_items: int) -> 
     if pg_total_items < 1
         return err("prism_pg_load_more: pg_total_items must be >= 1, got {pg_total_items}")
     if pg_loaded >= pg_total_items
-        return prism_content.prism_label("All items loaded")
+        let done = prism_content.prism_label("All items loaded")?
+        return prism_node.prism_node_style(done, {"tone": "muted", "text_step": "caption"})
     let btn = prism_interact.prism_press(pg_label, [])?
-    let progress = prism_content.prism_label("{pg_loaded} of {pg_total_items} loaded")?
+    let progress0 = prism_content.prism_label("{pg_loaded} of {pg_total_items} loaded")?
+    let progress = prism_node.prism_node_style(progress0, {"tone": "muted", "text_step": "caption"})?
     prism_arrange.prism_stack([btn, progress])
