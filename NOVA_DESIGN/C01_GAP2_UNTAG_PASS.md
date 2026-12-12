@@ -618,3 +618,50 @@ function. `_fold_module_scalar` folds `+ - * / %` of int literals but not unary 
 scalar it cannot fold reads back as 0 (the storage-model limitation recorded at the `tag == "const"`
 note). This breaks Standard 2 (no silent wrong output). Next unit: fold unary minus, then make an
 unfoldable module scalar read in a function a compile error rather than a silent 0.
+(Unary minus: fixed in §8.12. The compile-error idea is replaced by real storage, §8.12.)
+
+### 8.12 Negative module constants fold; module scalars measured (2026-12-12, gate off, Standard 2)
+
+**Fixed.** `_fold_module_scalar` now folds unary minus over an int (wrapping, so `-MIN` is `MIN`,
+the same as the runtime's `0 - MIN`). The parser folds the sign only into a FLOAT literal, so before
+this every negative int constant (`let NEG = -5`, `let MIN = -9223372036854775807 - 1`,
+`let G = -(2 * 3)`) declined to fold and read back as 0 inside every function, with no error.
+
+**Golden** `module_neg_const_golden.nova`, 10 checks (negative literal, negation of a constant, unary
+minus under a binary op, negated group, double negation, smallest int, wrapping negation against the
+runtime's own, negative float as a regression guard, locals and params still shadow, read inside a
+closure). The previous compiler fails 8 of 10 (negative control); this one passes 10/10 with tags
+off and on.
+
+**Verification.** Reconverge gen5 == gen6 (263b464997eb9ca4). Gate-off IR, all 4,458 programs,
+previous compiler vs this one: 3,188 same, 1,268 fail to compile with both (same message), 2
+changed (`_skiplist_test`, `_kat_ordmap_ext`). Both changes are the intended one: the skip list
+sentinel `let SK_SENTINEL = -2147483648` in `std/collections/skiplist.nova` (and `SM_SENTINEL` in
+`skipmap.nova`) was 0 inside the library's functions and is now the literal. Their output is the
+same either way (the sentinel only marks the head node). The other three goldens (bigint 11/11,
+list kind 32/32, value model 145/145) pass in both modes; ASan + UBSan on the new golden, both
+modes: 0 reports.
+
+**Measured while doing it: the same bug class is wider than negative literals.** Two probes with
+this compiler, gate off:
+
+- `let X = len("abcd")` (or `2.0 * 3.0`, `"a" + "b"`, `not true`) at top level reads 0 (or "") inside
+  every function, and in a program with `fn main()` that includes main itself. Only a script's own
+  top-level code sees the value. The folder declines anything that is not int arithmetic, and the
+  value lives in a local of `@nova_main` that no function can reach.
+- `let B = 3` then a top-level `B = B + 10`: top-level code prints 13, a function prints 3. The
+  folder propagates the FIRST initializer into function bodies, so a reassigned module scalar is
+  silently stale.
+
+A compile error would close both, but it would make an ordinary `let CONFIG = env("X")` fail to
+compile, which no Python or Go user expects. The right fix is the one the `tag == "const"` note
+already names: real module storage written in program order. The const-store machinery that module
+non-scalars use (`nova_rt_const_set` / `nova_rt_const_get`, with reassignment already routed to it)
+is most of it. What scalars need on top: a slot table with no reference counting for raw
+int/float/bool values (an int that happens to equal a live heap address must never be counted),
+reads typed with the variable's inferred type, the store emitted where the `let` runs instead of in
+a prologue, and no constant propagation for a name that is ever reassigned. That is a storage-model
+change (RED), so its design is written before its code, as the next unit.
+
+Also seen: `NOVA_MAX_CONSTS` is 4096 and `nova_rt_const_set` silently ignores an id past it, so the
+4,097th module value would read 0. To fail loudly in the same unit.

@@ -107,7 +107,7 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 | Task | Account | Branch | Status | Updated (IST) |
 |---|---|---|---|---|
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
-| C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **in progress: decision T, fifth code commit (gap 3) pushed as WIP** | 2026-12-12 23:35 |
+| C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **in progress: decision T; gap 3 pushed; negative module constants fixed (WIP); module scalar storage next** | 2026-12-12 23:56 |
 | C-01 gap 2 milestone 2, design U (alternative, parked in `NOVA_DESIGN/c01_gap2_m2a_uniform/`) | Account A | `claude/c01-gap2-m2a-uniform` | **closed: T chosen (see Decisions below); do not continue U.** Its gap 3 fix is ported, credited | 2026-12-12 23:35 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 | Study: NOVA vs C, C++, Rust, Go, Java, JS, Python + 7 standards (docs only, no code) | unknown account (Duet deep-study thread) | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-12 21:51 |
@@ -116,6 +116,19 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-12 23:56 IST — Account B — negative module constants read as 0 in functions (WIP, Standard 2)
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this `WIP:` commit (pushed: yes). Previous `f05933c5`.
+- **Did:** the module-constant folder now folds unary minus, so `let A = -5` (and `-(2 * 3)`,
+  `-A`, the smallest int) is a literal inside functions instead of 0. New golden
+  `module_neg_const_golden.nova` (10 checks). Doc: `C01_GAP2_UNTAG_PASS.md` §8.12.
+- **Verified:** gen5 == gen6; gate-off IR identical on all 4,458 programs except the 2 that read
+  the skip list sentinel (intended, output unchanged); goldens 10/10, 11/11, 32/32, 145/145 in both
+  modes; ASan/UBSan clean; old compiler fails 8 of the 10 new checks. **Not run:** `nova_ci.ps1`.
+- **Found (gate off, pre-existing):** a top-level scalar the folder cannot fold (`len(...)`, float
+  math, strings) reads 0 in every function and in `main`; a top-level scalar reassigned later is
+  stale in functions; `NOVA_MAX_CONSTS` overflow is silent. Plan in §8.12: real module storage.
+- **Next step:** design module scalar storage (written before code, RED), then implement it.
 
 ### 2026-12-12 23:35 IST — Account B — gap 3: ints of 2^62 and up survive `any` slots (WIP)
 - **Credit:** the fix is **Account A's** (design U, `54a66141` on `claude/c01-gap2-m2a-uniform`, which

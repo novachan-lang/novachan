@@ -15,7 +15,7 @@ master 91f1c3b, 2026-12-12), each with its CI gate. Order: finish C-01 gap 2 (th
 then **standard 1** (no silent `any`: C-01 finished, then C-23 monomorphization), then **standard 2**
 (fail closed), then **standard 3** (memory), then 4-7. Every unit keeps the Definition of Done.
 
-## ▶ CURRENT FOCUS (2026-12-12 23:35 IST, branch `claude/c01-gap2-untag-pass`) — C-01 gap 2 milestone 2
+## ▶ CURRENT FOCUS (2026-12-12 23:56 IST, branch `claude/c01-gap2-untag-pass`) — C-01 gap 2 milestone 2
 
 - [x] item 1 design: container storage invariant K (`C01_GAP2_UNTAG_PASS.md` §7, `fbedb7eb`)
 - [x] §7.6 conflict resolved: **decision T, typed int writes** (§8, `f6da85da`), chosen on measured
@@ -38,8 +38,15 @@ then **standard 1** (no silent `any`: C-01 finished, then C-23 monomorphization)
   compiler fails 9). gen5 == gen6, gate-off IR identical on all programs, ASan/UBSan clean.
   Gate on, all programs: 2 fixed, 0 broken. It exposes the consumer gap: an `any` arriving in a
   param the compiler treats as int is not decoded (prints 2n+1, or a box address for big ints).
-- [ ] **next:** a top-level `let A = -5` reads as 0 in a function (gate off; §8.11): fold unary
-  minus, and make an unfoldable module scalar a compile error instead of a silent 0
+- [~] negative module constants (WIP, §8.12, gate off): `let A = -5` and friends read as 0 in
+  every function; unary minus now folds. Golden `module_neg_const_golden` 10/10 both modes (old
+  compiler fails 8). gen5 == gen6. Measured the wider class: a top-level scalar the folder cannot
+  fold (`len(...)`, float math, strings) reads 0 in functions and in `main`, and a reassigned one
+  is stale in functions. A compile error would reject ordinary code, so the fix is real module
+  storage (design first).
+- [ ] **next:** module scalar storage design, then code (§8.12): slots written where the `let`
+  runs, no ref counting for raw scalars, typed reads, no propagation of reassigned names, and a
+  loud failure past `NOVA_MAX_CONSTS`
 - [ ] then: runtime raw-int builders (§8.7 item 2: cumsum, find_all_indices, enumerate, int
   split, zip, `for i, x`): the 11 adversary probes that still differ
 - [ ] runtime HOFs that call a closure as a bare function pointer (`list_sum_by` segfaults; §8.9)
