@@ -109,11 +109,20 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
 | C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **in progress: decision T, second code commit pushed as WIP** | 2026-12-12 22:30 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
-| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.14 + ORM gate done; MD.15 WIP; MD.16 coding-standard pass in progress) | 2026-12-12 21:26 |
+| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.14 + ORM gate done; MD.15 WIP; MD.16 coding-standard pass in progress) | 2026-12-12 21:37 |
 
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-12 21:37 IST — Duet PRISM thread — coding-standard pass: first six ui widgets
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
+- **Did:** PRISM_STATUS MD.16 (5): `steps`, `segment`, `chip`, `anchor` each had the same
+  validate-and-build loop in two or three public functions; now one private builder each, chained
+  with `result_and_then` so the tested error text is unchanged. `error` and `result` share their
+  repeated blocks.
+- **Verified:** each widget's KAT; PRISM KAT 134/134; DOM style, patch and build-web gates.
+- **Next step:** one shared node-list check (25 widgets copy it), then the remaining widgets.
 
 ### 2026-12-12 21:26 IST — Duet PRISM thread — coding-standard pass: node style, renderers, Forge pages
 - **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
