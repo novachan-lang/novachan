@@ -110,11 +110,28 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 | C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **in progress: decision T, second code commit pushed as WIP** | 2026-12-12 22:30 |
 | C-01 gap 2 milestone 2, design U (alternative, parked in `NOVA_DESIGN/c01_gap2_m2a_uniform/`) | Account A | `claude/c01-gap2-m2a-uniform` | paused: owner to choose U or T | 2026-12-12 21:55 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
+| Study: NOVA vs C, C++, Rust, Go, Java, JS, Python + 7 standards (docs only, no code) | unknown account (Duet deep-study thread) | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-12 21:51 |
 | PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.14 + ORM gate done; MD.15 WIP; MD.16 coding-standard pass in progress) | 2026-12-12 21:37 |
 
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-12 21:51 IST — unknown account (Duet deep-study thread) — NOVA vs other languages study + 7 standards
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes). Docs and benchmark sources only.
+- **Did:** line-by-line read of `nova_compiler.nova` and `nova_runtime.c` (at master 91f1c3b), 9 benchmarks
+  in NOVA, C, Rust, Go, Java, JS and Python, correctness probes. Report:
+  `NOVA_DESIGN/NOVA_VS_LANGUAGES_STUDY_2026_12_12.md`; sources: `NOVA_DESIGN/nova_vs_languages_bench/`.
+- **Finding:** NOVA ties C on typed code, trails 100-570x and can print wrong answers when values fall back
+  to `any`. Two root causes: silent `any` fallback (no exact tags C-01, no monomorphization C-23) and
+  fail-open errors plus partial RC. The report's 7 standards each have a CI gate: (1) no silent `any`,
+  every benchmark within 1.2x C annotated or not; (2) fail closed, wrong output fails the build;
+  (3) zero LSan/ASan leaks, RSS within 1.5x Rust; (4) TSan clean, spawn within 2x Go; (5) self-compile
+  under 10 s / 1 GB; (6) bootstrap and `nova run` on Linux/macOS/Windows; (7) benchmarks that fail on 0 ms
+  or wrong output.
+- **Verified:** measurements on Linux x64, 4 cores, clang 18; no code changed, no gates needed.
+- **Next step:** owner picks which standard to take on first; a bug table with line numbers is in the report.
+- **Don't-do:** the study's C-01 notes describe master, not this branch's milestone 1/2 work.
 
 ### 2026-12-12 21:55 IST — Account A — design U parked as a patch folder (no code on this branch changed)
 - **Branch / commits:** this commit on `claude/c01-gap2-untag-pass` adds `NOVA_DESIGN/c01_gap2_m2a_uniform/`
