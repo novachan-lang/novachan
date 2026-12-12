@@ -22764,6 +22764,21 @@ int64_t nova_rt_index_get(int64_t obj, int64_t index) {
     return 0;
 }
 
+/* C-01 gap 2 consumer, INDEX EDGE (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.14). The compiler calls
+   this only under NOVA_EMIT_TAGS, and only when the index register is PROVEN uniform (typed any/val),
+   e.g. a lambda parameter fed by map over a range: `[xs[i] for i in 0..3]`. It returns the index in
+   the form the container's own read expects:
+     DICT        -> unchanged. Keys are compared in their stored (uniform) form.
+     anything else (list, bytes, typed array, string) -> decoded with nova_rt_untag_int, because
+                    those reads take a raw position. A non-int index (string, float box) is
+                    returned unchanged by the decode, so the read rejects it exactly as before.
+   Not gated on NOVA_TAGS_ACTIVE, for the reason nova_rt_untag_int gives: nothing calls it while
+   the compiler gate is off. Reads the container's tag and the index; writes nothing. */
+int64_t nova_rt_index_key_u(int64_t obj, int64_t index) {
+    if (obj != 0 && nova_mem_find_tag((void*)(uintptr_t)obj) == NOVA_MEM_DICT) return index;
+    return nova_rt_untag_int(index);
+}
+
 /* 1.6 ABSENT-AS-NULL for the DYNAMIC index path. Emitted for `x[k]` instead of
    nova_rt_index_get when compiled with NOVA_FIRSTCLASS_NULL=1.
 

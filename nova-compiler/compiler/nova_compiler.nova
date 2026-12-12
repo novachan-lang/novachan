@@ -23447,11 +23447,19 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                     let ig_slot = rt["@slot@" + args[0]]
                     if contains(st, "@taint@" + ig_slot) and st["@taint@" + ig_slot] == "1"
                         ig_tainted = true
+                // C-01 gap 2 consumer, INDEX EDGE (C01_GAP2_UNTAG_PASS.md §8.14): an index PROVEN
+                // uniform (typed any/val, never the unknown default) holds a tagged int under the
+                // gate, but list, bytes and string reads take a raw position. Mark the read "uidx"
+                // so the emitter decodes the index for every container but a dict. Gated.
+                let ig_mark = value
+                if nova_emit_tags_active() and len(args) > 1 and contains(rt, args[1])
+                    if rt[args[1]] == "any" or rt[args[1]] == "val"
+                        ig_mark = "uidx"
                 if dest != ""
                     if not ig_tainted and ir_reg_type(rt, args[0]) == "intlist"
                         rt[dest] = "int"
-                        return IrInst(op, dest, ir_type_int(), args, value, ig_nn, effect, line)
-                    if not ig_tainted and ir_reg_type(rt, args[0]) == "floatlist"
+                        return IrInst(op, dest, ir_type_int(), args, ig_mark, ig_nn, effect, line)
+                    if not ig_tainted and ig_mark != "uidx" and ir_reg_type(rt, args[0]) == "floatlist"
                         // S4.2: kind-aware typed float read via nova_rt_list_get_f -> returns the raw
                         // IEEE-754 double whether the list is kind=2 (raw inline, NO box-chase -> the
                         // ~120x->fast win) or kind=0 (boxed -> unbox). Result typed float so downstream
@@ -23460,7 +23468,7 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                         rt[dest] = "float"
                         return IrInst("call", dest, ir_type_float(), [args[0], args[1]], "nova_rt_list_get_f", num, effect, line)
                     rt[dest] = "val"
-                return IrInst(op, dest, typ, args, value, ig_nn, effect, line)
+                return IrInst(op, dest, typ, args, ig_mark, ig_nn, effect, line)
             else if op == "index_set"
                 let is_nn = 0
                 let is_marker = value
@@ -23492,6 +23500,13 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                     // becomes the TYPED int write nova_rt_list_set_i (kind 1 raw, kind 0 tagged).
                     if ir_reg_type(rt, args[2]) == "int" and nova_emit_tags_active() and is_int_safe_intlist
                         is_marker = "iset"
+                    // §8.14 INDEX EDGE, write side: the same proven-uniform index as the read's
+                    // "uidx", carried as a "u:" prefix because the marker already names the value's
+                    // boxing. A read that decodes must meet a write that decodes, or a store lands
+                    // at the tagged position (2n+1) and only a matching wrong read finds it.
+                    if nova_emit_tags_active() and contains(rt, args[1])
+                        if rt[args[1]] == "any" or rt[args[1]] == "val"
+                            is_marker = "u:" + is_marker
                 return IrInst(op, dest, typ, args, is_marker, is_nn, effect, line)
             else if op == "field_get"
                 // Stage 3: propagate the inference-RESOLVED field type onto the returned
@@ -26828,8 +26843,18 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                         IrType(igk, ign, igp, igid) =>
                             if igk == "int"
                                 ig_typed_int = true
+                // §8.14 INDEX EDGE: a "uidx" read has a proven-uniform index. Decode it for every
+                // container but a dict: directly when the container is known to be a list, else by
+                // asking the runtime, which checks for a dict first (nova_rt_index_key_u).
+                let ig_idx = args[1]
+                if value == "uidx" and target_kind != "dict"
+                    ig_idx = dest + ".ui"
+                    if ig_typed_int or target_kind == "list"
+                        ire_indent(e, ig_idx + " = call i64 @nova_rt_untag_int(i64 " + args[1] + ")")
+                    else
+                        ire_indent(e, ig_idx + " = call i64 @nova_rt_index_key_u(i64 " + args[0] + ", i64 " + args[1] + ")")
                 if ig_typed_int
-                    ire_indent(e, dest + " = call i64 @nova_rt_list_get_i(i64 " + args[0] + ", i64 " + args[1] + ")")
+                    ire_indent(e, dest + " = call i64 @nova_rt_list_get_i(i64 " + args[0] + ", i64 " + ig_idx + ")")
                 else if target_kind == "list"
                     // S4.2 SOUNDNESS: the generic "list"-typed read MUST be kind-aware. An inline
                     // load of data[i] + unbox_elem misreads a kind=2 (raw-double) list -- the raw
@@ -26845,14 +26870,14 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                     // read still uses nova_rt_list_get_f (raw double, no box) -- the perf win is kept
                     // where the read specializes; correctness is now independent of specialization.
                     if value == "fl"
-                        ire_indent(e, dest + " = call i64 @nova_rt_list_get_f(i64 " + args[0] + ", i64 " + args[1] + ")")
+                        ire_indent(e, dest + " = call i64 @nova_rt_list_get_f(i64 " + args[0] + ", i64 " + ig_idx + ")")
                         ire_mark_float(e, dest)
                     else
-                        ire_indent(e, dest + " = call i64 @nova_rt_list_get(i64 " + args[0] + ", i64 " + args[1] + ")")
+                        ire_indent(e, dest + " = call i64 @nova_rt_list_get(i64 " + args[0] + ", i64 " + ig_idx + ")")
                 else if target_kind == "dict"
                     ire_indent(e, dest + " = call i64 @" + ir_absent_sym("nova_rt_dict_get") + "(i64 " + args[0] + ", i64 " + args[1] + ")")
                 else
-                    ire_indent(e, dest + " = call i64 @" + ir_absent_sym("nova_rt_index_get") + "(i64 " + args[0] + ", i64 " + args[1] + ")")
+                    ire_indent(e, dest + " = call i64 @" + ir_absent_sym("nova_rt_index_get") + "(i64 " + args[0] + ", i64 " + ig_idx + ")")
             else if op == "field_get"
                 e.ire_borrow_src[dest] = 1        // total-RC S1: a field read is BORROWED (still owned by the struct). Inert metadata.
                 // 3.1 POLYFIELD. Inside an ADDRESS-TAKEN function with an UNTYPED field read, the
@@ -26986,6 +27011,18 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                 let is_target_kind = ""
                 if contains(e.ire_reg_types, args[0])
                     is_target_kind = e.ire_reg_types[args[0]]
+                // §8.14 INDEX EDGE, write side: a "u:" marker means the index is proven uniform.
+                // Decode it for every container but a dict, as the read side does.
+                let is_mark = value
+                let is_idx = args[1]
+                if starts_with(value, "u:")
+                    is_mark = slice(value, 2, len(value))
+                    if is_target_kind != "dict"
+                        is_idx = ire_fresh_tmp(e, "_is.ui")
+                        if is_target_kind == "list"
+                            ire_indent(e, is_idx + " = call i64 @nova_rt_untag_int(i64 " + args[1] + ")")
+                        else
+                            ire_indent(e, is_idx + " = call i64 @nova_rt_index_key_u(i64 " + args[0] + ", i64 " + args[1] + ")")
                 if is_target_kind == "list"
                     // SOUNDNESS FIX (2026-06-22): the former inline store skipped the upper-bound check
                     // (xs[5000000]=999 on a 3-elem list = wild store / ACCESS_VIOLATION, confirmed under ASAN;
@@ -26994,11 +27031,11 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                     // soft error, no store), mirroring the read path's nova_rt_list_get_f. Box float/bool first
                     // (identical to the untyped path below). Reclaiming the inline store SAFELY = the S4 follow-on.
                     let is_lv = args[2]
-                    if value == "fbox"
+                    if is_mark == "fbox"
                         let is_lbx = ire_fresh_tmp(e, "_is.lbx")
                         ire_indent(e, is_lbx + " = call i64 @nova_rt_box_float(i64 " + args[2] + ")")
                         is_lv = is_lbx
-                    if value == "bbox"
+                    if is_mark == "bbox"
                         let is_lbbx = ire_fresh_tmp(e, "_is.lbbx")
                         ire_indent(e, is_lbbx + " = call i64 @nova_rt_box_bool(i64 " + args[2] + ")")
                         is_lv = is_lbbx
@@ -27007,10 +27044,10 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                     // fbox/bbox above (the inference side already excludes the proven-safe
                     // homogeneous-intlist case via the "itag" marker's own gating). Tags through
                     // the shared overflow-safe ire_emit_tag_int (gap 3).
-                    if value == "itag"
+                    if is_mark == "itag"
                         is_lv = ire_emit_tag_int(e, args[2], ire_fresh_tmp(e, "_is.ltag"))
                     let is_lcv = ire_fresh_tmp(e, "_is.lcv")
-                    ire_indent(e, is_lcv + " = call i64 @" + ire_index_set_callee(value) + "(i64 " + args[0] + ", i64 " + args[1] + ", i64 " + is_lv + ")")
+                    ire_indent(e, is_lcv + " = call i64 @" + ire_index_set_callee(is_mark) + "(i64 " + args[0] + ", i64 " + is_idx + ", i64 " + is_lv + ")")
                     // MOVE-on-insert: index_set RETAINS the value, so a single-use owned temp
                     // handed to it is now solely owned by the container -> drop our +1.
                     if len(args) >= 3
@@ -27023,14 +27060,14 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                 else if is_target_kind == "dict"
                     let is_dtmp = ire_fresh_tmp(e, "_is.dv")
                     let is_dfn = "nova_rt_dict_set"
-                    if value == "fbox"
+                    if is_mark == "fbox"
                         is_dfn = "nova_rt_dict_set_fbox"
-                    if value == "bbox"
+                    if is_mark == "bbox"
                         is_dfn = "nova_rt_dict_set_bbox"
                     // C-01 Stage 2 producer row 13 (C01_COMPILER_PRODUCER_AUDIT.md §2): index_set's
                     // DICT branch rewrites the CALLEE (dicts have no raw fast path to preserve,
                     // unlike the list branch above), mirroring fbox/bbox exactly.
-                    if value == "itag" or value == "iset"
+                    if is_mark == "itag" or is_mark == "iset"
                         is_dfn = "nova_rt_dict_set_itag"
                     // Track 8: route to _no_rc variant when the dict is local.
                     if is_dfn == "nova_rt_dict_set" and contains(e.ire_local_lists, args[0])
@@ -27041,7 +27078,7 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                         // non-droppable (W5b soundness, see list_append).
                         if contains(e.ire_load_origin, args[2])
                             e.ire_slot_escaped[e.ire_load_origin[args[2]]] = 1
-                    ire_indent(e, is_dtmp + " = call i64 @" + is_dfn + "(i64 " + args[0] + ", i64 " + args[1] + ", i64 " + args[2] + ")")
+                    ire_indent(e, is_dtmp + " = call i64 @" + is_dfn + "(i64 " + args[0] + ", i64 " + is_idx + ", i64 " + args[2] + ")")
                     // MOVE-on-insert (dict branch): dict_set RETAINS the value, so a single-use
                     // owned temp is now solely owned by the dict -> drop our +1. The fbox/bbox
                     // variants BOX the value, so what the dict holds is a NEW object and the
@@ -27051,20 +27088,20 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                 else
                     let is_gtmp = ire_fresh_tmp(e, "_is.gv")
                     let is_gv = args[2]
-                    if value == "fbox"
+                    if is_mark == "fbox"
                         let is_gbx = ire_fresh_tmp(e, "_is.gbx")
                         ire_indent(e, is_gbx + " = call i64 @nova_rt_box_float(i64 " + args[2] + ")")
                         is_gv = is_gbx
-                    if value == "bbox"
+                    if is_mark == "bbox"
                         let is_gbbx = ire_fresh_tmp(e, "_is.gbbx")
                         ire_indent(e, is_gbbx + " = call i64 @nova_rt_box_bool(i64 " + args[2] + ")")
                         is_gv = is_gbbx
                     // C-01 Stage 2 producer row 13 (C01_COMPILER_PRODUCER_AUDIT.md §2): same shape
                     // as the list branch above, for the untyped/unknown-target case (target kind
                     // not resolved to "list"/"dict" here). Tags through ire_emit_tag_int (gap 3).
-                    if value == "itag"
+                    if is_mark == "itag"
                         is_gv = ire_emit_tag_int(e, args[2], ire_fresh_tmp(e, "_is.gtag"))
-                    ire_indent(e, is_gtmp + " = call i64 @" + ire_index_set_callee(value) + "(i64 " + args[0] + ", i64 " + args[1] + ", i64 " + is_gv + ")")
+                    ire_indent(e, is_gtmp + " = call i64 @" + ire_index_set_callee(is_mark) + "(i64 " + args[0] + ", i64 " + is_idx + ", i64 " + is_gv + ")")
                     // W5b soundness: nova_rt_index_set dispatches to list_set
                     // or dict_set, both of which incref. Mark args[2]'s slot.
                     if contains(e.ire_load_origin, args[2])
@@ -28619,6 +28656,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     // nova_rt_tag_int is `nounwind` only -- it can allocate a NOVA_BOX_INT (see its runtime doc).
     if nova_emit_tags_active()
         ire_line(e, "declare i64 @nova_rt_untag_int(i64) nounwind readonly")
+        ire_line(e, "declare i64 @nova_rt_index_key_u(i64, i64) nounwind")
         ire_line(e, "declare i64 @nova_rt_tag_int(i64) nounwind")
         ire_emit_tag_int_inl_def(e)
         ire_line(e, "declare i64 @nova_rt_div_i64(i64, i64) nounwind readnone")

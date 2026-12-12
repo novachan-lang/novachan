@@ -701,3 +701,30 @@ The comprehension body is a lambda, and the range variable reaches it as a tagge
 the rest read past the end as 0, with no error. Same output with the compiler before the capture fix,
 so it is not caused by it. This is the gate-on consumer gap (§8.11): a tagged value reaching a
 parameter the compiler treats as int is not decoded. It is the next gate-on item to fix.
+
+**Fixed (2026-12-13), the INDEX EDGE.** The typed pass (`ir_infer_types`, `index_get`) marks a read
+`"uidx"` when the index register is proven uniform (`rt` type `any` or `val`, the same proof the call
+edge uses; never the unknown default, because decode is not idempotent). The emitter then decodes
+the index before the read: with `nova_rt_untag_int` when the container is known to be a list (or the
+read is a typed int read), and otherwise with the new runtime `nova_rt_index_key_u(obj, idx)`, which
+returns the index unchanged for a dict (keys compare in stored form) and decoded for everything else
+(list, bytes, typed array, string; a non-int index is returned unchanged, so a bad index still fails
+as before). A marked read on a float list skips the raw float fast path and takes the generic read.
+Gated on `NOVA_EMIT_TAGS`: gate-off IR identical on all 4,473 test programs.
+
+**The write side is the same edge.** A first version decoded reads only. Its gate-on corpus run
+fixed 71 programs but broke `_bresenham_test` and `kvstorex`: `idx = y * w + x` with `w` read from
+a dict is uniform, and `px[idx] = v` stored at the tagged position 2n+1, which the old (equally
+wrong) read then found. Decoding one side alone turns two matching wrong answers into one wrong
+answer. So `index_set` carries the same proof as a `"u:"` prefix on its marker (the marker already
+names the value's boxing: fbox, bbox, itag, iset), and the emitter decodes the index the same way.
+
+Golden `c01_index_edge_golden` (10 checks: range, list of ints, negative, string, nested, string
+dict keys, closure, boxed int, a write through a shared index, sum): old compiler gate on fails 9
+of 10; new 10/10 in NORMAL and FULLRC, gate off and on; ASan/UBSan 0 reports. gen5 == gen6. Gate
+off: IR identical on all 4,473 test programs. Gate on, against the gate-off answers: 88 programs
+fixed, 0 made worse (two flagged ones are a clock-seeded benchmark and a server stopped by signal,
+both different run to run), 314 still wrong as before. Top-level shapes (`xs[k]` with `k` read
+from a dict, `ys[k] = v`) now match gate off; the old compiler got 4 of 7 wrong. Still open on this edge: builtins that take a raw int position (`slice`, `insert`, ...)
+called with a uniform value; they belong to the general call-edge consumer list. Dict keys are
+string-only in NOVA (`{1: "a"}` is a loud E1000), so a uniform int dict key does not arise today.

@@ -15,7 +15,7 @@ master 91f1c3b, 2026-12-12), each with its CI gate. Order: finish C-01 gap 2 (th
 then **standard 1** (no silent `any`: C-01 finished, then C-23 monomorphization), then **standard 2**
 (fail closed), then **standard 3** (memory), then 4-7. Every unit keeps the Definition of Done.
 
-## ▶ CURRENT FOCUS (2026-12-13 01:12 IST, branch `claude/c01-gap2-untag-pass`) — C-01 gap 2 milestone 2
+## ▶ CURRENT FOCUS (2026-12-13 02:58 IST, branch `claude/c01-gap2-untag-pass`) — C-01 gap 2 milestone 2
 
 - [x] item 1 design: container storage invariant K (`C01_GAP2_UNTAG_PASS.md` §7, `fbedb7eb`)
 - [x] §7.6 conflict resolved: **decision T, typed int writes** (§8, `f6da85da`), chosen on measured
@@ -59,8 +59,13 @@ then **standard 1** (no silent `any`: C-01 finished, then C-23 monomorphization)
 - [ ] **next:** module variables phase B design (§10 questions: write rule, asked of the owner;
   representation, heap values, initialization), then phase C (imports)
 - [ ] gate-on: a top-level int variable compared against a list element is wrong (C01 §8.13)
-- [ ] gate-on: a range index inside a comprehension arrives tagged, `[xs[i] for i in 0..3]` gives
-  `[20, 0, 0]` (C01 §8.14, part of the consumer gap)
+- [x] gate-on consumer gap, INDEX EDGE (C01 §8.14): a proven-uniform index is decoded on reads
+  and writes (`"uidx"` / `"u:"` markers, runtime `nova_rt_index_key_u`). `[xs[i] for i in 0..3]`
+  now `[10, 20, 30]` with tags on. Golden `c01_index_edge_golden` 10/10 every mode (old gate on
+  fails 9). Gate on: 88 programs fixed, 0 made worse; gate-off IR identical on all 4,473.
+  gen5 == gen6. Lesson: a read-only fix broke 2 programs whose wrong write matched the wrong read.
+- [ ] gate-on consumer gap, CALL EDGE to builtins: a uniform value reaching a raw-int builtin
+  parameter (`slice`, `insert`, ...) is not decoded yet
 - [ ] then: runtime raw-int builders (§8.7 item 2: cumsum, find_all_indices, enumerate, int
   split, zip, `for i, x`): the 11 adversary probes that still differ
 - [ ] runtime HOFs that call a closure as a bare function pointer (`list_sum_by` segfaults; §8.9)

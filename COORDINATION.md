@@ -107,7 +107,7 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 | Task | Account | Branch | Status | Updated (IST) |
 |---|---|---|---|---|
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
-| C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **in progress: decision T; gap 3 pushed; Standard 2 detour: module variables phase A (fail closed) pushed as WIP, closure capture fix done, phase B design next (write rule asked of the owner)** | 2026-12-13 01:12 |
+| C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **in progress: decision T; gap 3 pushed; Standard 2 detour: module variables phase A (fail closed) pushed as WIP, closure capture fix done; gate-on index edge done; phase B design next (write rule asked of the owner)** | 2026-12-13 02:58 |
 | C-01 gap 2 milestone 2, design U (alternative, parked in `NOVA_DESIGN/c01_gap2_m2a_uniform/`) | Account A | `claude/c01-gap2-m2a-uniform` | **closed: T chosen (see Decisions below); do not continue U.** Its gap 3 fix is ported, credited | 2026-12-12 23:35 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 | Study: NOVA vs C, C++, Rust, Go, Java, JS, Python + 7 standards (docs only, no code) | unknown account (Duet deep-study thread) | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-12 21:51 |
@@ -116,6 +116,20 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-13 02:58 IST — Account B — gate on: list, string and bytes positions from shared values decoded
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes). Previous `5acc2d3f`.
+- **Did:** C01 §8.14, the consumer gap's INDEX EDGE. With tags on, an index proven uniform (a
+  comprehension variable, a value read from a dict or list) is decoded before a list, bytes or
+  string read or write; dict keys are left as stored. New runtime `nova_rt_index_key_u`. Golden
+  `c01_index_edge_golden.nova` (10 checks).
+- **Verified:** gen5 == gen6; old compiler gate on fails 9/10, new 10/10 in NORMAL and FULLRC, gate
+  off and on; ASan/UBSan 0 reports; gate-off IR identical on all 4,473 test programs; gate on vs
+  the gate-off answers: 88 programs fixed, 0 made worse. **Not run:** `nova_ci.ps1`.
+- **Learned:** fixing reads alone broke `_bresenham_test` and `kvstorex`, whose wrong writes were
+  found by equally wrong reads. Decode both sides of an edge together.
+- **Next step:** phase B still waits on the owner's write-rule answer; next gate-on item is the
+  call edge to builtins that take a raw int position.
 
 ### 2026-12-13 01:12 IST — Account B — closures keep their own local over a same-named top-level name
 - **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes). Previous `f69ff1a6`.
