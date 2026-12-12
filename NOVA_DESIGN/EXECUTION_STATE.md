@@ -43,6 +43,9 @@
   `prism_dom_set_own_text`). Buttons with children still rebuild.
 - [x] MD.13: sliders patch in place.
 - [x] MD.14: dropdowns patch in place when the selection moves (options tracked at mount).
+- [x] Forge (FORGE_STATUS §0a): new `_forge_orm_kat_gate.sh`, 11/11 ORM KATs pass on Linux. The
+  `_kat_orm_phase3` orm_ensure crash does not reproduce here (valgrind clean); `_kat_orm_stream`
+  had never compiled (a constructor used above its type; compiler limitation, not fixed here).
 - [!] MD.4 ⛔ **for the gap-2 owner:** under wasm32 every bool read back out of a dict or list is
   true (the box pointer escapes `unbox_elem`, because `nova_unbox_cannot_be_box`'s region is never
   reserved there). PRISM works around it in `prism_node_attr_bool`; the runtime fix is not made.

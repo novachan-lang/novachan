@@ -109,11 +109,23 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
 | C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **claimed, paused on a design question (§7.6)** | 2026-12-12 18:45 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
-| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | paused (MD.1-MD.14 done; free to pick up) | 2026-12-12 19:36 |
+| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.14 + ORM gate done; now .ps1 CSS) | 2026-12-12 20:25 |
 
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-12 20:25 IST — Duet PRISM thread — resumed; Forge ORM KATs gated on Linux
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes). Claim active again.
+- **Did:** FORGE_STATUS §0a: new `_forge_orm_kat_gate.sh`; `_kat_orm_stream` fixed (it had never
+  compiled: constructor used above its `type`). The `_kat_orm_phase3` orm_ensure crash (MB.2x) does
+  not reproduce on Linux.
+- **Verified (Linux):** `_forge_orm_kat_gate.sh` 11/11; `_kat_orm_phase3` clean under valgrind. Only
+  test scripts and docs changed, so the PRISM KAT is unaffected. **Not run:** Windows (where the
+  crash was seen). No compiler or runtime file touched.
+- **For the compiler owner:** a positional constructor of a type declared LATER in the file is
+  "unknown identifier" (seed and gen4 too). Repro: use `Pt(1, 2)` in a fn above `type Pt`.
+- **Next step:** `_prism_build_web.ps1` ships `prism.css` (written blind; no PowerShell here).
 
 ### 2026-12-12 19:36 IST — Duet PRISM thread — pausing; state of the framework track
 - **Branch / commits:** `claude/c01-gap2-untag-pass`; this session pushed `429d122`, `53dc4f0`,
