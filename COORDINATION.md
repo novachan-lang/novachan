@@ -109,11 +109,19 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
 | C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **claimed, paused on a design question (§7.6)** | 2026-12-12 18:45 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
-| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.14 + ORM gate done; MD.15 WIP) | 2026-12-12 20:26 |
+| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.14 + ORM gate done; MD.15 WIP; MD.16 coding-standard pass in progress) | 2026-12-12 20:48 |
 
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-12 20:48 IST — Duet PRISM thread — coding-standard pass: stylesheet module
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
+- **Did:** PRISM_STATUS MD.16 (first file): `prism/style/prism_stylesheet.nova` rewritten to the
+  CLAUDE.md bar (comprehensions, `join`, dict tables, `Result` helpers, no duplicated weight table).
+- **Verified:** PRISM KAT 134/134, DOM style gate, build-web gate; generated CSS for classic and
+  ocean is byte-identical to the previous commit's.
+- **Next step:** same pass on `prism_dom_patch.nova`, then the rest of today's PRISM files.
 
 ### 2026-12-12 20:26 IST — Duet PRISM thread — WIP: Windows web build ships prism.css (not run)
 - **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes), marked WIP.

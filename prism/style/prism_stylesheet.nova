@@ -51,20 +51,18 @@ fn prism_stylesheet_selector(channel: string, value: string) -> string
 
 // role first -- see ORDER in the header.
 fn _prism_ss_channel_order() -> list
-    let out = ["role"]
-    for ch in prism_node.prism_node_style_channels()
-        if ch != "role"
-            push(out, ch)
-    out
+    ["role"] + [ch for ch in prism_node.prism_node_style_channels() if ch != "role"]
 
+// One rule per (channel, value). A loop rather than a comprehension because `?` must propagate
+// the first unpaintable pair as an Err, and `?` cannot appear inside a lambda or comprehension.
 fn prism_stylesheet_css(theme: PrismTheme) -> Result<string>
     let pal = prism_theme.prism_theme_palette(theme)
-    let out = ""
+    let rules = []
     for ch in _prism_ss_channel_order()
         for v in prism_node.prism_node_style_values(ch)
             let decl = _prism_ss_decl(theme, pal, ch, v)?
-            out = out + prism_stylesheet_selector(ch, v) + " \{ " + decl + " }\n"
-    ok(out)
+            push(rules, prism_stylesheet_selector(ch, v) + " \{ " + decl + " }\n")
+    ok(join(rules, ""))
 
 fn prism_stylesheet_css_for(palette_name: string, dark: bool) -> Result<string>
     let theme = prism_theme.prism_theme_from(palette_name, dark)?
@@ -73,10 +71,7 @@ fn prism_stylesheet_css_for(palette_name: string, dark: bool) -> Result<string>
 fn prism_stylesheet_css_auto(palette_name: string) -> Result<string>
     let light = prism_stylesheet_css_for(palette_name, false)?
     let dark = prism_stylesheet_css_for(palette_name, true)?
-    let indented = ""
-    for line in split(dark, "\n")
-        if line != ""
-            indented = indented + "  " + line + "\n"
+    let indented = join(["  " + line + "\n" for line in split(dark, "\n") if line != ""], "")
     ok(light + "@media (prefers-color-scheme: dark) \{\n" + indented + "}\n")
 
 // ── One (channel, value) -> declarations ──────────────────────────────────────────────────────
@@ -93,43 +88,46 @@ fn _prism_ss_slot_hex(pal: PrismPalette, slot: string) -> Result<string>
     let c = prism_palette.prism_palette_slot(pal, slot)?
     ok(prism_color.prism_color_to_hex(c))
 
+// Each tone is named after the palette slot that paints it, so the slot IS the value. The list is
+// still explicit: a palette slot such as "bg" must never become a tone just because it exists.
 fn _prism_ss_tone(pal: PrismPalette, v: string) -> Result<string>
-    match v
-        "muted" => ok(_prism_ss_tone_decl(_prism_ss_slot_hex(pal, "muted")?))
-        "accent" => ok(_prism_ss_tone_decl(_prism_ss_slot_hex(pal, "accent")?))
-        "ok" => ok(_prism_ss_tone_decl(_prism_ss_slot_hex(pal, "ok")?))
-        "warn" => ok(_prism_ss_tone_decl(_prism_ss_slot_hex(pal, "warn")?))
-        _ => err("prism_stylesheet: no paint for tone '" + v + "'")
+    if not (v in ["muted", "accent", "ok", "warn"])
+        return err("prism_stylesheet: no paint for tone '" + v + "'")
+    ok(_prism_ss_tone_decl(_prism_ss_slot_hex(pal, v)?))
 
 // --prism-tone lets a shape (callout's edge and tint) follow the tone without re-deriving it.
 fn _prism_ss_tone_decl(hex: string) -> string
     "--prism-tone: " + hex + "; color: " + hex + ";"
 
 fn _prism_ss_text_step(v: string) -> Result<string>
+    let step = _prism_ss_type_step(v)?
+    ok(_prism_ss_type_decl(step))
+
+// The text_step vocabulary -> its type-scale token (the mapping, kept in one place).
+fn _prism_ss_type_step(v: string) -> Result<PrismTypeStep>
     match v
-        "caption" => ok(_prism_ss_type_decl(prism_tokens.prism_type_caption()))
-        "body" => ok(_prism_ss_type_decl(prism_tokens.prism_type_body()))
-        "title" => ok(_prism_ss_type_decl(prism_tokens.prism_type_title()))
-        "heading" => ok(_prism_ss_type_decl(prism_tokens.prism_type_heading()))
-        "display" => ok(_prism_ss_type_decl(prism_tokens.prism_type_display()))
+        "caption" => ok(prism_tokens.prism_type_caption())
+        "body" => ok(prism_tokens.prism_type_body())
+        "title" => ok(prism_tokens.prism_type_title())
+        "heading" => ok(prism_tokens.prism_type_heading())
+        "display" => ok(prism_tokens.prism_type_display())
         _ => err("prism_stylesheet: no paint for text_step '" + v + "'")
 
 fn _prism_ss_type_decl(step: PrismTypeStep) -> string
     "font-size: " + str(prism_tokens.prism_type_size_px(step)) + "px; line-height: " + str(prism_tokens.prism_type_leading_px(step)) + "px;"
 
 fn _prism_ss_weight(v: string) -> Result<string>
-    let n = _prism_ss_weight_num(v)
-    if n == 0
+    let css = _prism_ss_weight_css(v)
+    if css == ""
         return err("prism_stylesheet: no paint for weight '" + v + "'")
-    ok("font-weight: " + str(n) + ";")
+    ok(css)
 
-fn _prism_ss_weight_num(v: string) -> int
-    match v
-        "light" => 300
-        "normal" => 400
-        "medium" => 500
-        "bold" => 700
-        _ => 0
+// "" for a weight with no CSS number; shared by the weight channel and a role's `weight` prop.
+fn _prism_ss_weight_css(v: string) -> string
+    let numbers = {"light": 300, "normal": 400, "medium": 500, "bold": 700}
+    if not (v in numbers)
+        return ""
+    "font-weight: " + str(numbers[v]) + ";"
 
 fn _prism_ss_px(n: int) -> string
     str(n) + "px"
@@ -151,17 +149,12 @@ fn _prism_ss_shape(v: string) -> Result<string>
 // ── role: the theme's resolved look, property by property ─────────────────────────────────────
 fn _prism_ss_role(theme: PrismTheme, role: string) -> Result<string>
     let look = prism_theme.prism_theme_resolved(theme, role)?
-    let props = prism_look.prism_look_props(look)
-    let out = ""
-    for k in props
-        let d = _prism_ss_prop(role, k, prism_look.prism_look_value_str(look, k))?
-        if out == ""
-            out = d
-        else
-            out = out + " " + d
-    if out == ""
+    let decls = []
+    for k in prism_look.prism_look_props(look)
+        push(decls, _prism_ss_prop(role, k, prism_look.prism_look_value_str(look, k))?)
+    if len(decls) == 0
         return err("prism_stylesheet: role '" + role + "' resolved to an empty look")
-    ok(out)
+    ok(join(decls, " "))
 
 fn _prism_ss_prop(role: string, prop: string, v: string) -> Result<string>
     match prop
@@ -174,15 +167,13 @@ fn _prism_ss_prop(role: string, prop: string, v: string) -> Result<string>
         "leading" => ok("line-height: " + v + "px;")
         "tracking" => ok("letter-spacing: " + v + "px;")
         "weight" =>
-            let n = _prism_ss_weight_num(v)
-            if n == 0
+            let css = _prism_ss_weight_css(v)
+            if css == ""
                 return err("prism_stylesheet: role '" + role + "' has weight '" + v + "' with no CSS weight")
-            ok("font-weight: " + str(n) + ";")
+            ok(css)
         "cursor" =>
-            match v
-                "hand" => ok("cursor: pointer;")
-                "text" => ok("cursor: text;")
-                "grab" => ok("cursor: grab;")
-                "auto" => ok("cursor: auto;")
-                _ => err("prism_stylesheet: role '" + role + "' has cursor '" + v + "' with no CSS cursor")
+            let cursors = {"hand": "pointer", "text": "text", "grab": "grab", "auto": "auto"}
+            if not (v in cursors)
+                return err("prism_stylesheet: role '" + role + "' has cursor '" + v + "' with no CSS cursor")
+            ok("cursor: " + cursors[v] + ";")
         _ => err("prism_stylesheet: role '" + role + "' sets look property '" + prop + "', which has no CSS mapping yet")
