@@ -12,7 +12,7 @@ re-derived. If you change one, change the other.
 | Module | Status | Purpose |
 |---|---|---|
 | `prism_dom_emit.nova` | ✅ **all 22 primitives** | Vocabulary → real DOM elements (never a `div role="button"` shim — a real `<button>`), plus `prism_dom_mount_embed` for §17's escape hatch |
-| `prism_dom_host.js` | ✅ | Thin host shim — the ONLY JS in the whole project. **14 ops.** |
+| `prism_dom_host.js` | ✅ | Thin host shim — the ONLY JS in the whole project. **15 ops.** |
 | `prism_dom_patch.nova` | ✅ | The incremental update path — tracked tree + keyed reconciliation (keyed rows keep their element; fixed and gated 2026-12-12, see below) |
 | `prism_dom_a11y.nova` | ✅ | `aria-describedby` wiring, modal focus management, live-region announcement |
 | ~~`prism_dom_csp.nova`~~ | ✅ **not needed** | `forge/forge_csp.nova` already existed; the real gap was that `csp_strict()` omitted `'wasm-unsafe-eval'`, so a browser refused to instantiate the module at all. Fixed there as `csp_strict_wasm()` rather than duplicated here. |
@@ -35,7 +35,7 @@ instantiating and throws a named error listing anything unexpected.
 
 ## Verifying it
 
-`nova-compiler/test_programs/_prism_dom_run.js` implements just enough of the DOM for all fourteen ops,
+`nova-compiler/test_programs/_prism_dom_run.js` implements just enough of the DOM for all fifteen ops,
 records what the module builds, and serialises the result — so the backend is testable as an ordinary
 CI gate with no browser and no jsdom.
 
@@ -113,5 +113,8 @@ but a text `entry` whose change is confined to `value`/`prompt`, and a `flag` wh
 confined to `state`/`label` (plus style classes), are patched on the live element. The host mirrors
 `value` and `checked` into the element's properties (only when they differ, so echoing the typed
 value keeps the caret). A textarea, a `kind` or `on_input` change, or any other attr still rebuilds.
-The patch gate asserts both controls keep their element. Not yet in place: `press`, `pick`, `range`
-and label text (labels hold no focus, so rebuilding them is harmless).
+The patch gate asserts both controls keep their element.
+
+MD.12 (same day): a label's text and a text-only `press`'s caption ("Save" -> "Saving") change in
+place through a 15th host op, `prism_dom_set_own_text`, which refuses an element that has element
+children. A button with a visual composition (children) still rebuilds, as do `pick` and `range`.

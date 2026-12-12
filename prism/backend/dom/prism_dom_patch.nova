@@ -43,6 +43,9 @@ extern fn prism_dom_remove(parent: int, child: int) -> int
 extern fn prism_dom_insert_before(parent: int, child: int, before: int) -> int
 extern fn prism_dom_replace(parent: int, oldc: int, newc: int) -> int
 extern fn prism_dom_remove_attr(h: int, k: string) -> int
+// Replace the text of an element that holds ONLY text (a label's span, a text-only button). The
+// host refuses (returns 0) when the element has element children, so it can never wipe a subtree.
+extern fn prism_dom_set_own_text(h: int, txt: string) -> int
 
 // The node a DOM subtree was built from, paired with the handles that realise it.
 type PrismMounted
@@ -110,10 +113,10 @@ fn _patch_class(h: int, kind: string, old: PrismNode, new: PrismNode)
         let _ = prism_dom_emit.prism_dom_op_attr(h, "class", prism_dom_emit.prism_dom_node_class(new, prism_dom_emit.prism_dom_container_class(kind)))
 
 // ── Leaves patched in place (MD.11) ─────────────────────────────────────────────────────────
-// Leaves are mounted opaque. Rebuilding one is harmless for a label but not for a form control:
+// Leaves are mounted opaque. Rebuilding one is wasteful for a label and harmful for a control:
 // a rebuilt <input> loses focus, caret and selection, so an app that re-renders on every keystroke
 // (value echoed back from state) would be untypeable. For the controls below, a change confined to
-// the attrs listed is applied to the live element instead. Anything else -- another attr, a
+// the attrs listed is applied to the live element instead (MD.12 added label and text-only press). Anything else -- another attr, a
 // different `kind`, an `on_input` change (listeners cannot be detached), a textarea -- rebuilds.
 // Host side: prism_dom_host.js mirrors `value`/`checked` into the element's PROPERTY, because once
 // a user has typed or clicked, the attribute no longer drives what the control shows.
@@ -152,6 +155,18 @@ fn _patch_leaf(h: int, old: PrismNode, new: PrismNode) -> bool
         if "prompt" in changed
             let _ = prism_dom_emit.prism_dom_op_attr(h, "aria-label", prism_node.prism_node_attr_str(new, "prompt", ""))
         _patch_leaf_class(h, "prism-entry", old, new)
+        return true
+    if kind == "label" or kind == "press"
+        // A text-only button keeps focus while its caption changes ("Save" -> "Saving");
+        // a button with a visual composition (children) still rebuilds.
+        if len(prism_node.prism_node_children(old)) != 0 or len(prism_node.prism_node_children(new)) != 0
+            return false
+        if not _only(changed, ["text"])
+            return false
+        if "text" in changed
+            if unsafe prism_dom_set_own_text(h, prism_node.prism_node_attr_str(new, "text", "")) == 0
+                return false
+        _patch_leaf_class(h, "prism-" + kind, old, new)
         return true
     if kind == "flag"
         if not _only(changed, ["state", "label"])

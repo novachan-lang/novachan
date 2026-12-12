@@ -1,7 +1,7 @@
 // prism_dom_host -- the thin host shim for PRISM's DOM backend.
 //
 // This is THE ONLY JAVASCRIPT IN THE PROJECT (prism/backend/dom/README.md), so it stays small
-// enough to audit in one sitting. It implements fourteen operations and decides NOTHING: which
+// enough to audit in one sitting. It implements fifteen operations and decides NOTHING: which
 // element a primitive maps to, which attributes it carries, how children nest, what a sandbox
 // permits -- all of that lives in NOVA (prism_dom_emit, prism_dom_patch, prism_dom_a11y,
 // prism_embed). This file only executes.
@@ -67,6 +67,18 @@ export async function mountPrism(wasmUrl, { onError } = {}) {
       const n = get(h);
       if (!n || n.nodeType !== 3) return 0n;
       n.textContent = readCStr(txtPtr);
+      return 1n;
+    },
+
+    // Replace the text of an element whose content is ONLY text (a label, a text-only button) --
+    // the in-place caption update prism_dom_patch uses so a focused button keeps focus. Refuses an
+    // element with element children: textContent would delete them.
+    prism_dom_set_own_text(h, txtPtr) {
+      const n = el(h);
+      if (!n) return 0n;
+      for (const c of n.childNodes) if (c.nodeType !== 3) return 0n;
+      const t = readCStr(txtPtr);
+      if (n.textContent !== t) n.textContent = t;
       return 1n;
     },
 
