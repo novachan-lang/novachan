@@ -71,13 +71,13 @@ The compiler infers types, picks allocation strategy, derives capabilities, and 
 
 ## License
 
-Copyright 2026 John Bell. Licensed under the [Apache License 2.0](LICENSE).
+Copyright 2026 Mangesh Mane. Licensed under the [Apache License 2.0](LICENSE).
 
-NOVA is a trademark of John Bell. See [NOTICE](NOTICE) for details.
+NOVA is a trademark of Mangesh Mane. See [NOTICE](NOTICE) for details.
 
 ## Author
 
-**John Bell** — Creator and Lead Developer
+**Mangesh Mane** — Creator and Lead Developer
 - Email: novachan.lang@gmail.com
 - Website: [novachan.org](https://novachan.org)
 
