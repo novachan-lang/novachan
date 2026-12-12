@@ -48,7 +48,13 @@
 - [x] MD.13: sliders patch in place.
 - [x] MD.14: dropdowns patch in place when the selection moves (options tracked at mount).
 - [~] MD.16: coding-standard pass on today's PRISM code. `prism_stylesheet.nova` done (same CSS
-  output, byte for byte); `prism_dom_patch.nova` and the rest next.
+  output, byte for byte). `prism_dom_patch.nova` done, and it found two real bugs: dropdown options
+  rendered EMPTY on both the DOM and the HTML path (MD.14's gate compared two wrong outputs), and a
+  root that had to be rebuilt was never rebuilt. Both fixed and gated. The rest of today's files next.
+- [!] For the compiler owner: a field read on an untyped value (`o.pick_label` on a list element)
+  is resolved by name through the global field table. When the defining type was not registered
+  yet, the read silently took slot 0 (native: empty strings; wasm: a trap). It should be a compile
+  error. PRISM works around it by importing the defining module (prism_interact).
 - [x] Forge (FORGE_STATUS §0a): new `_forge_orm_kat_gate.sh`, 11/11 ORM KATs pass on Linux. The
   `_kat_orm_phase3` orm_ensure crash does not reproduce here (valgrind clean); `_kat_orm_stream`
   had never compiled (a constructor used above its type; compiler limitation, not fixed here).

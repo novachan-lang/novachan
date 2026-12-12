@@ -109,11 +109,24 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
 | C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **in progress: decision T, first code commit pushed as WIP** | 2026-12-12 21:00 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
-| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.14 + ORM gate done; MD.15 WIP; MD.16 coding-standard pass in progress) | 2026-12-12 20:48 |
+| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.14 + ORM gate done; MD.15 WIP; MD.16 coding-standard pass in progress) | 2026-12-12 21:07 |
 
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-12 21:07 IST — Duet PRISM thread — coding-standard pass: DOM patch module (and two bug fixes)
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
+- **Did:** PRISM_STATUS MD.16 (second file): `prism_dom_patch.nova` rewritten to the coding bar;
+  pick markup moved into `prism_dom_emit_pick_tracked`. Fixed dropdown options rendering empty on
+  both DOM and HTML (MD.14's row corrected) and a root that was never rebuilt. Patch gate gained a
+  root case and a check that the real option markup is present.
+- **Verified:** patch gate (tree + root), each fix load-bearing (reverting it fails the gate);
+  PRISM KAT 134/134; DOM style gate; build-web gate.
+- **For the compiler owner (not fixed here, compiler is out of scope):** an untyped field read whose
+  name is not yet in the global field table silently reads slot 0 (empty string native, trap on
+  wasm). It should be a compile error. See EXECUTION_STATE.
+- **Next step:** same pass on the other PRISM files touched today.
 
 ### 2026-12-12 20:48 IST — Duet PRISM thread — coding-standard pass: stylesheet module
 - **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).

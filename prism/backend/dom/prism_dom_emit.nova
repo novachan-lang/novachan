@@ -29,6 +29,12 @@
 //   prism_dom_mount(node, root_id)    -> Result<int>   clear #root_id and attach the tree to it
 
 import prism_node
+// prism_interact is imported for its TYPE: `o.pick_value`/`o.pick_label` below read an untyped list
+// element, and NOVA resolves such a field by name through a global table filled as types are
+// registered. Without this import the table could still lack `pick_label` when this module was
+// compiled, and the read silently took slot 0 (the value) -- on wasm a wild read that trapped
+// every `prism_dom_emit` of a pick (found 2026-12-12, MD.16).
+import prism_interact
 
 // ── Host operations (the channel to the browser peer process) ─────────────────────────────────
 // Every one returns i64: NOVA's extern ABI makes an `extern fn` return i64, and a void return
@@ -101,8 +107,9 @@ fn _add_text(parent: int, txt: string) -> Result<int>
     ok(parent)
 
 // The identity key, when the node carries one. Same data-* attribute the HTML renderer emits, so
-// a keyed row is recognisable by the same selector on both paths.
-fn _key(h: int, n: PrismNode)
+// a keyed row is recognisable by the same selector on both paths. Public because prism_dom_patch
+// builds container elements itself.
+fn prism_dom_op_key(h: int, n: PrismNode)
     match prism_node.prism_node_key(n)
         Some(k) => _set(h, "data-prism-key", k)
         None => {}
@@ -128,7 +135,7 @@ fn _prism_de_wrap(n: PrismNode, tag: string, cls: string) -> Result<int>
         return err(unwrap_err(e))
     let h = unwrap(e)
     _set(h, "class", prism_dom_node_class(n, cls))
-    _key(h, n)
+    prism_dom_op_key(h, n)
     let kids = _emit_children(h, n)
     if is_err(kids)
         return err(unwrap_err(kids))
@@ -241,7 +248,7 @@ fn _emit_label(n: PrismNode) -> Result<int>
         return err(unwrap_err(e))
     let h = unwrap(e)
     _set(h, "class", prism_dom_node_class(n, "prism-label"))
-    _key(h, n)
+    prism_dom_op_key(h, n)
     _add_text(h, prism_node.prism_node_attr_str(n, "text", ""))
 
 // `alt` is always set, never omitted: an <img> with no alt is an accessibility defect, and the
@@ -254,7 +261,7 @@ fn _emit_art(n: PrismNode) -> Result<int>
     _set(h, "class", prism_dom_node_class(n, "prism-art"))
     _set(h, "src", prism_node.prism_node_attr_str(n, "source", ""))
     _set(h, "alt", prism_node.prism_node_attr_str(n, "alt", ""))
-    _key(h, n)
+    prism_dom_op_key(h, n)
     ok(h)
 
 fn _emit_glyph(n: PrismNode) -> Result<int>
@@ -265,7 +272,7 @@ fn _emit_glyph(n: PrismNode) -> Result<int>
     _set(h, "class", prism_dom_node_class(n, "prism-glyph"))
     _set(h, "data-icon", prism_node.prism_node_attr_str(n, "icon", ""))
     _set(h, "aria-hidden", "true")
-    _key(h, n)
+    prism_dom_op_key(h, n)
     ok(h)
 
 // A placeholder element and no script: the paint callback is client-side by nature.
@@ -274,7 +281,7 @@ fn _emit_draw(n: PrismNode) -> Result<int>
     if is_err(e)
         return err(unwrap_err(e))
     _set(unwrap(e), "class", prism_dom_node_class(n, "prism-draw"))
-    _key(unwrap(e), n)
+    prism_dom_op_key(unwrap(e), n)
     ok(unwrap(e))
 
 // ── Interaction ───────────────────────────────────────────────────────────────────────────────
@@ -288,7 +295,7 @@ fn _emit_press(n: PrismNode) -> Result<int>
     let h = unwrap(e)
     _set(h, "class", prism_dom_node_class(n, "prism-press"))
     _set(h, "type", "button")
-    _key(h, n)
+    prism_dom_op_key(h, n)
     let t = _add_text(h, prism_node.prism_node_attr_str(n, "text", ""))
     if is_err(t)
         return err(unwrap_err(t))
@@ -314,7 +321,7 @@ fn _emit_entry(n: PrismNode) -> Result<int>
         let th = unwrap(ta)
         _set(th, "class", prism_dom_node_class(n, "prism-entry"))
         _set(th, "aria-label", prompt)
-        _key(th, n)
+        prism_dom_op_key(th, n)
         return _add_text(th, value)
     let e = _el("input")
     if is_err(e)
@@ -324,34 +331,35 @@ fn _emit_entry(n: PrismNode) -> Result<int>
     _set(h, "type", kind)
     _set(h, "aria-label", prompt)
     _set(h, "value", value)
-    _key(h, n)
+    prism_dom_op_key(h, n)
     let action = prism_node.prism_node_attr_str(n, "on_input", "")
     if action != ""
         let _ = unsafe prism_dom_on(h, "input", action)
     ok(h)
 
 fn _emit_pick(n: PrismNode) -> Result<int>
-    let e = _el("select")
-    if is_err(e)
-        return err(unwrap_err(e))
-    let h = unwrap(e)
+    let hs = prism_dom_emit_pick_tracked(n)?
+    ok(hs[0])
+
+// Build a pick and return its <select> handle followed by one handle per <option>, in order.
+// prism_dom_patch mounts picks through this to record the option handles, so a moved selection
+// is patched in place (MD.14) and the markup is defined once.
+fn prism_dom_emit_pick_tracked(n: PrismNode) -> Result<list>
+    let h = _el("select")?
     _set(h, "class", prism_dom_node_class(n, "prism-pick"))
-    _key(h, n)
+    prism_dom_op_key(h, n)
     let selected = prism_node.prism_node_attr_str(n, "selected_value", "")
+    let out = [h]
     if prism_node.prism_node_has_attr(n, "options")
         for o in n.attrs["options"]
-            let oe = _el("option")
-            if is_err(oe)
-                return err(unwrap_err(oe))
-            let oh = unwrap(oe)
+            let oh = _el("option")?
             _set(oh, "value", o.pick_value)
-            if o.pick_value == selected and selected != ""
+            if selected != "" and o.pick_value == selected
                 _set(oh, "selected", "selected")
-            let ot = _add_text(oh, o.pick_label)
-            if is_err(ot)
-                return err(unwrap_err(ot))
+            let _ = _add_text(oh, o.pick_label)?
             _add(h, oh)
-    ok(h)
+            push(out, oh)
+    ok(out)
 
 fn _emit_flag(n: PrismNode) -> Result<int>
     let e = _el("input")
@@ -363,7 +371,7 @@ fn _emit_flag(n: PrismNode) -> Result<int>
     _set(h, "aria-label", prism_node.prism_node_attr_str(n, "label", ""))
     if prism_node.prism_node_attr_bool(n, "state", false)
         _set(h, "checked", "checked")
-    _key(h, n)
+    prism_dom_op_key(h, n)
     ok(h)
 
 fn _emit_range(n: PrismNode) -> Result<int>
@@ -378,7 +386,7 @@ fn _emit_range(n: PrismNode) -> Result<int>
     _set(h, "step", str(prism_node.prism_node_attr_int(n, "step", 1)))
     _set(h, "value", str(prism_node.prism_node_attr_int(n, "value", 0)))
     _set(h, "aria-label", prism_node.prism_node_attr_str(n, "label", ""))
-    _key(h, n)
+    prism_dom_op_key(h, n)
     ok(h)
 
 // `rel` is added for EXTERNAL destinations only -- an in-app route cannot reach another origin,
@@ -392,7 +400,7 @@ fn _emit_link(n: PrismNode) -> Result<int>
     _set(h, "href", prism_node.prism_node_attr_str(n, "href", ""))
     if prism_node.prism_node_attr_str(n, "kind", "route") == "external"
         _set(h, "rel", "noopener noreferrer")
-    _key(h, n)
+    prism_dom_op_key(h, n)
     _add_text(h, prism_node.prism_node_attr_str(n, "text", ""))
 
 // ── Structure ─────────────────────────────────────────────────────────────────────────────────
@@ -425,7 +433,7 @@ fn _emit_grid(n: PrismNode) -> Result<int>
     let th = unwrap(t)
     _set(th, "class", prism_dom_node_class(n, "prism-grid"))
     _set(th, "role", "table")
-    _key(th, n)
+    prism_dom_op_key(th, n)
     let b = _el("tbody")
     if is_err(b)
         return err(unwrap_err(b))
@@ -436,7 +444,7 @@ fn _emit_grid(n: PrismNode) -> Result<int>
         if is_err(tr)
             return err(unwrap_err(tr))
         let rh = unwrap(tr)
-        _key(rh, row)
+        prism_dom_op_key(rh, row)
         for cell in prism_node.prism_node_children(row)
             let td = _el("td")
             if is_err(td)
@@ -465,7 +473,7 @@ fn _emit_hint(n: PrismNode) -> Result<int>
         return err(unwrap_err(e))
     let h = unwrap(e)
     _set(h, "class", prism_dom_node_class(n, "prism-hint"))
-    _key(h, n)
+    prism_dom_op_key(h, n)
     let kids = _emit_children(h, n)
     if is_err(kids)
         return err(unwrap_err(kids))
@@ -487,7 +495,7 @@ fn _emit_tabs(n: PrismNode) -> Result<int>
         return err(unwrap_err(e))
     let h = unwrap(e)
     _set(h, "class", prism_dom_node_class(n, "prism-tabs"))
-    _key(h, n)
+    prism_dom_op_key(h, n)
     let bar = _el("div")
     if is_err(bar)
         return err(unwrap_err(bar))

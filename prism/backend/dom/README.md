@@ -123,7 +123,13 @@ MD.13 (same day): a `range` slider whose bounds or value change is patched in pl
 before value, since a browser clamps value against the bounds in force).
 
 MD.14 (same day): a `pick` dropdown whose selection moves is patched in place. `prism_dom_patch`
-mounts a pick itself (`_mount_pick`, which must build exactly what `_emit_pick` builds; the patch
-gate's comparison with `render_html` catches drift) so it can record one handle per `<option>`; the
-host mirrors `selected` into the option's property. A changed option list still rebuilds.
+mounts a pick through `prism_dom_emit_pick_tracked`, the same builder `_emit_pick` uses, which also
+returns one handle per `<option>`; the host mirrors `selected` into the option's property. A changed
+option list still rebuilds.
+
+MD.16 (same day): the patch module was rewritten to the NOVA coding bar (one table of what each leaf
+kind may change in place, field access, `?`, comprehensions). It also fixed the ROOT: an opaque root
+that changed beyond an in-place patch, or a root `each`, used to be "patched" against its own handle
+as if that were its parent, so the DOM did not change. Both are now re-mounted at the mount point
+(`_prism_dom_patch_gate.sh` checks the opaque-root case).
 
