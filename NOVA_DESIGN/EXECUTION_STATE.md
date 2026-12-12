@@ -54,7 +54,7 @@
   `prism_dom_set_own_text`). Buttons with children still rebuild.
 - [x] MD.13: sliders patch in place.
 - [x] MD.14: dropdowns patch in place when the selection moves (options tracked at mount).
-- [~] MD.16: coding-standard pass on today's PRISM code. `prism_stylesheet.nova` done (same CSS
+- [~] MD.16 (PAUSED 2026-12-12, owner moved work to the compiler): coding-standard pass on today's PRISM code. `prism_stylesheet.nova` done (same CSS
   output, byte for byte). `prism_dom_patch.nova` done, and it found two real bugs: dropdown options
   rendered EMPTY on both the DOM and the HTML path (MD.14's gate compared two wrong outputs), and a
   root that had to be rebuilt was never rebuilt. Both fixed and gated. The same bug class made a
@@ -62,8 +62,9 @@
   `prism_render_html`, `prism_dom_emit` and `prism_forge` done (duplicated class and response code
   merged into one definition each). First six ui widgets done (steps, segment, error, result,
   chip, anchor: one builder each instead of copied loops). 46 copied node-list checks in 27
-  widgets are one `prism_node_all_nodes`; five gap-between loops are one `prism_spaced`. The
-  remaining widgets next.
+  widgets are one `prism_node_all_nodes`; five gap-between loops are one `prism_spaced`. Captions
+  and optional text parts come from the ui kit. Left for later: transfer, confirm, sort, carousel,
+  countdown, progress, skeleton; then the Forge test failures.
 - [!] For the compiler owner: a field read on an untyped value (`o.pick_label` on a list element)
   is resolved by name through the global field table. When the defining type was not registered
   yet, the read silently took slot 0 (native: empty strings; wasm: a trap). It should be a compile
