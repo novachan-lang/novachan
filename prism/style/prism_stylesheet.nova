@@ -1,0 +1,188 @@
+// prism_stylesheet -- the CSS that paints prism_node_style's presentation classes (PRISM_STATUS MD.7).
+//
+// ── THE GAP THIS CLOSES ────────────────────────────────────────────────────────────────────────
+// MD.1 gave widgets a closed presentation vocabulary (tone/text_step/weight/shape/role) and MD.3
+// made both renderers emit it as `prism-<channel>-<value>` classes. Nothing defined those classes,
+// so a styled tree rendered exactly like an unstyled one. This file turns a PrismTheme (palette +
+// role looks) and the style/ token scales into one stylesheet covering every class the vocabulary
+// can produce. A theme swap re-runs this function; the tree itself never changes.
+//
+// ── EVERY CLASS GETS A RULE, OR THIS FAILS ─────────────────────────────────────────────────────
+// The rule list is generated FROM prism_node_style_channels()/prism_node_style_values(), and each
+// (channel, value) dispatches through an exhaustive mapping that errors on anything it does not
+// know. So adding a value to the vocabulary without a paint for it is a build-time error here,
+// not a class that silently does nothing -- §11's axiom ("there is no way to write a style that
+// silently does nothing") applied to the class layer. The same holds for a role look: a look
+// property with no CSS mapping is an error, never dropped.
+//
+// ── WHERE EACH VALUE COMES FROM (nothing is a literal that a token already defines) ─────────────
+//   tone      -> the palette slot of the same name (muted/accent/ok/warn are all palette slots)
+//   text_step -> prism_type_size_px / prism_type_leading_px
+//   weight    -> 300/400/500/700 (CSS's own numeric weights for light/normal/medium/bold)
+//   shape     -> pill: prism_radius_pill + prism_space_sm side inset; callout: a tone-coloured
+//                start edge, prism_radius_sm, prism_space_sm/md inset, an 8% tint of the tone
+//   role      -> prism_theme_resolved(theme, role): fill/edge/ink/round/inset/cursor/...
+//
+// ── ORDER: role FIRST, then the narrower channels ─────────────────────────────────────────────
+// All selectors are single classes, so equal specificity and later-wins. A role is the broad paint
+// of a block (`danger` inks warn, `surface` inks ink); tone/text_step/weight/shape are narrower
+// statements about the same node. Emitting role first lets an explicit tone win over a role's ink,
+// which is the reading a widget author expects when they set both.
+//
+// ── SCOPE ─────────────────────────────────────────────────────────────────────────────────────
+// Only the presentation classes. Layout classes (prism-stack, prism-gap, ...) are the renderers'
+// structural vocabulary and are not themed here. Output is deterministic: same theme, same bytes.
+//
+// PUBLIC API
+//   prism_stylesheet_css(theme) -> Result<string>              one rule per presentation class
+//   prism_stylesheet_css_for(palette_name, dark) -> Result<string>
+//   prism_stylesheet_css_auto(palette_name) -> Result<string>  light rules, then the dark ones
+//                                                               under prefers-color-scheme: dark
+//   prism_stylesheet_selector(channel, value) -> string        ".prism-<channel>-<value>"
+import prism_node
+import prism_palette
+import prism_color
+import prism_look
+import prism_theme
+import prism_tokens
+
+fn prism_stylesheet_selector(channel: string, value: string) -> string
+    "." + prism_node.prism_node_style_class(channel, value)
+
+// role first -- see ORDER in the header.
+fn _prism_ss_channel_order() -> list
+    let out = ["role"]
+    for ch in prism_node.prism_node_style_channels()
+        if ch != "role"
+            push(out, ch)
+    out
+
+fn prism_stylesheet_css(theme: PrismTheme) -> Result<string>
+    let pal = prism_theme.prism_theme_palette(theme)
+    let out = ""
+    for ch in _prism_ss_channel_order()
+        for v in prism_node.prism_node_style_values(ch)
+            let decl = _prism_ss_decl(theme, pal, ch, v)?
+            out = out + prism_stylesheet_selector(ch, v) + " \{ " + decl + " }\n"
+    ok(out)
+
+fn prism_stylesheet_css_for(palette_name: string, dark: bool) -> Result<string>
+    let theme = prism_theme.prism_theme_from(palette_name, dark)?
+    prism_stylesheet_css(theme)
+
+fn prism_stylesheet_css_auto(palette_name: string) -> Result<string>
+    let light = prism_stylesheet_css_for(palette_name, false)?
+    let dark = prism_stylesheet_css_for(palette_name, true)?
+    let indented = ""
+    for line in split(dark, "\n")
+        if line != ""
+            indented = indented + "  " + line + "\n"
+    ok(light + "@media (prefers-color-scheme: dark) \{\n" + indented + "}\n")
+
+// ── One (channel, value) -> declarations ──────────────────────────────────────────────────────
+fn _prism_ss_decl(theme: PrismTheme, pal: PrismPalette, ch: string, v: string) -> Result<string>
+    match ch
+        "tone" => _prism_ss_tone(pal, v)
+        "text_step" => _prism_ss_text_step(v)
+        "weight" => _prism_ss_weight(v)
+        "shape" => _prism_ss_shape(v)
+        "role" => _prism_ss_role(theme, v)
+        _ => err("prism_stylesheet: no paint for style channel '" + ch + "'")
+
+fn _prism_ss_slot_hex(pal: PrismPalette, slot: string) -> Result<string>
+    let c = prism_palette.prism_palette_slot(pal, slot)?
+    ok(prism_color.prism_color_to_hex(c))
+
+fn _prism_ss_tone(pal: PrismPalette, v: string) -> Result<string>
+    match v
+        "muted" => ok(_prism_ss_tone_decl(_prism_ss_slot_hex(pal, "muted")?))
+        "accent" => ok(_prism_ss_tone_decl(_prism_ss_slot_hex(pal, "accent")?))
+        "ok" => ok(_prism_ss_tone_decl(_prism_ss_slot_hex(pal, "ok")?))
+        "warn" => ok(_prism_ss_tone_decl(_prism_ss_slot_hex(pal, "warn")?))
+        _ => err("prism_stylesheet: no paint for tone '" + v + "'")
+
+// --prism-tone lets a shape (callout's edge and tint) follow the tone without re-deriving it.
+fn _prism_ss_tone_decl(hex: string) -> string
+    "--prism-tone: " + hex + "; color: " + hex + ";"
+
+fn _prism_ss_text_step(v: string) -> Result<string>
+    match v
+        "caption" => ok(_prism_ss_type_decl(prism_tokens.prism_type_caption()))
+        "body" => ok(_prism_ss_type_decl(prism_tokens.prism_type_body()))
+        "title" => ok(_prism_ss_type_decl(prism_tokens.prism_type_title()))
+        "heading" => ok(_prism_ss_type_decl(prism_tokens.prism_type_heading()))
+        "display" => ok(_prism_ss_type_decl(prism_tokens.prism_type_display()))
+        _ => err("prism_stylesheet: no paint for text_step '" + v + "'")
+
+fn _prism_ss_type_decl(step: PrismTypeStep) -> string
+    "font-size: " + str(prism_tokens.prism_type_size_px(step)) + "px; line-height: " + str(prism_tokens.prism_type_leading_px(step)) + "px;"
+
+fn _prism_ss_weight(v: string) -> Result<string>
+    let n = _prism_ss_weight_num(v)
+    if n == 0
+        return err("prism_stylesheet: no paint for weight '" + v + "'")
+    ok("font-weight: " + str(n) + ";")
+
+fn _prism_ss_weight_num(v: string) -> int
+    match v
+        "light" => 300
+        "normal" => 400
+        "medium" => 500
+        "bold" => 700
+        _ => 0
+
+fn _prism_ss_px(n: int) -> string
+    str(n) + "px"
+
+fn _prism_ss_shape(v: string) -> Result<string>
+    let sm = _prism_ss_px(prism_tokens.prism_space_px(prism_tokens.prism_space_sm()))
+    let md = _prism_ss_px(prism_tokens.prism_space_px(prism_tokens.prism_space_md()))
+    match v
+        "pill" =>
+            let r = _prism_ss_px(prism_tokens.prism_radius_px(prism_tokens.prism_radius_pill()))
+            ok("display: inline-block; border-radius: " + r + "; padding: 0 " + sm + ";")
+        "callout" =>
+            let r = _prism_ss_px(prism_tokens.prism_radius_px(prism_tokens.prism_radius_sm()))
+            let edge = "border-inline-start: 3px solid var(--prism-tone, currentColor); "
+            let tint = "background: color-mix(in srgb, var(--prism-tone, currentColor) 8%, transparent);"
+            ok("display: block; " + edge + "border-radius: " + r + "; padding: " + sm + " " + md + "; " + tint)
+        _ => err("prism_stylesheet: no paint for shape '" + v + "'")
+
+// ── role: the theme's resolved look, property by property ─────────────────────────────────────
+fn _prism_ss_role(theme: PrismTheme, role: string) -> Result<string>
+    let look = prism_theme.prism_theme_resolved(theme, role)?
+    let props = prism_look.prism_look_props(look)
+    let out = ""
+    for k in props
+        let d = _prism_ss_prop(role, k, prism_look.prism_look_value_str(look, k))?
+        if out == ""
+            out = d
+        else
+            out = out + " " + d
+    if out == ""
+        return err("prism_stylesheet: role '" + role + "' resolved to an empty look")
+    ok(out)
+
+fn _prism_ss_prop(role: string, prop: string, v: string) -> Result<string>
+    match prop
+        "fill" => ok("background: " + v + ";")
+        "edge" => ok("border: 1px solid " + v + ";")
+        "ink" => ok("color: " + v + ";")
+        "round" => ok("border-radius: " + v + "px;")
+        "inset" => ok("padding: " + v + "px;")
+        "font" => ok("font-size: " + v + "px;")
+        "leading" => ok("line-height: " + v + "px;")
+        "tracking" => ok("letter-spacing: " + v + "px;")
+        "weight" =>
+            let n = _prism_ss_weight_num(v)
+            if n == 0
+                return err("prism_stylesheet: role '" + role + "' has weight '" + v + "' with no CSS weight")
+            ok("font-weight: " + str(n) + ";")
+        "cursor" =>
+            match v
+                "hand" => ok("cursor: pointer;")
+                "text" => ok("cursor: text;")
+                "grab" => ok("cursor: grab;")
+                "auto" => ok("cursor: auto;")
+                _ => err("prism_stylesheet: role '" + role + "' has cursor '" + v + "' with no CSS cursor")
+        _ => err("prism_stylesheet: role '" + role + "' sets look property '" + prop + "', which has no CSS mapping yet")

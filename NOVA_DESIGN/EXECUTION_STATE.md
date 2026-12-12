@@ -28,6 +28,8 @@
   DOM gate `_prism_dom_style_gate.sh` (wasm mount + patch must equal `render_html`): PASS.
 - [x] MD.5/MD.6: emit, patch, a11y and render_html now link into one program (duplicate host
   externs and a duplicate `_wrap` had made that impossible).
+- [x] MD.7: `style/prism_stylesheet.nova` turns a theme into CSS for every presentation class
+  (new `_kat_prism_stylesheet`). Not yet linked from a page (strict CSP blocks inline styles).
 - [!] MD.4 ⛔ **for the gap-2 owner:** under wasm32 every bool read back out of a dict or list is
   true (the box pointer escapes `unbox_elem`, because `nova_unbox_cannot_be_box`'s region is never
   reserved there). PRISM works around it in `prism_node_attr_bool`; the runtime fix is not made.

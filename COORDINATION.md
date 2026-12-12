@@ -109,11 +109,21 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
 | C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **claimed, paused on a design question (§7.6)** | 2026-12-12 18:45 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
-| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.6 done; next: theme stylesheet for the `prism-*` classes) | 2026-12-12 18:50 |
+| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.7 done; next: link the stylesheet from rendered pages) | 2026-12-12 19:15 |
 
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-12 19:15 IST — Duet PRISM thread — stylesheet for the presentation classes
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
+- **Did:** PRISM_STATUS MD.7: `prism/style/prism_stylesheet.nova` builds CSS for all 21 style classes
+  from a theme (light, dark, or both under a media query). Class names now come from one function.
+- **Verified (Linux):** full PRISM KAT via `_prism_kat_gate.sh` (count in the commit message), new
+  `_kat_prism_stylesheet` 18/18. **Not run:** the PowerShell gates. No compiler or runtime file touched.
+- **Stopped at:** done for this unit.
+- **Next step:** serve the sheet: a same-origin `<link>` from `prism_html_render_page` and a Forge
+  route for it (strict CSP has no `style-src`, so an inline `<style>` would be blocked).
 
 ### 2026-12-12 18:50 IST — Duet PRISM thread — renderers paint the style channel; DOM backend links and matches HTML
 - **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes). Earlier units of this
