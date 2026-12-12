@@ -1,19 +1,37 @@
 // NOVA Snake — Smart Auto-Play with ANSI Terminal
 // Zero type annotations. Smart AI. Real-time animation. Native speed.
+// Uses NOVA's high-level toolkit throughout: for-in ranges, filter/map/sort_by/
+// any_match, list_slice(), string interpolation, ternary, compound assignment,
+// real bool — instead of hand-rolled index loops and string concatenation.
+
+// Windows' classic console host (what you get double-clicking the .exe, or a
+// plain cmd.exe window) does NOT interpret ANSI/VT escape codes unless a program
+// asks it to — without this, chr(27)+"[...m" prints as literal "<ESC>[90m" text
+// instead of color. Windows Terminal/VS Code enable this for you already, which
+// is why it can look fine there and broken from a raw double-click. NOVA's
+// runtime doesn't enable this on your behalf (yet), so the demo does it itself.
+extern fn GetStdHandle(std_handle: i32) -> i64
+extern fn SetConsoleMode(console_handle: i64, mode: i32) -> i32
+
+fn enable_ansi_on_windows()
+    if os_name() == "windows"
+        let stdout_handle = unsafe GetStdHandle(-11)
+        // ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_ON_WRAP | ENABLE_VIRTUAL_TERMINAL_PROCESSING
+        unsafe SetConsoleMode(stdout_handle, 7)
 
 fn clear()
-    esc = chr(27)
-    print(esc + "[2J" + esc + "[H")
+    let esc = chr(27)
+    print("{esc}[2J{esc}[H")
 
 fn color(code, text)
-    esc = chr(27)
-    esc + "[" + str(code) + "m" + text + esc + "[0m"
+    let esc = chr(27)
+    "{esc}[{code}m{text}{esc}[0m"
 
 // ── Data Types ──────────────────────────
 
 type Point
-    x: Int
-    y: Int
+    x: int
+    y: int
 
 enum Direction
     Up()
@@ -22,14 +40,18 @@ enum Direction
     Right()
 
 type Game
-    snake: List
+    snake: list<Point>
     dir: Direction
     food: Point
-    score: Int
-    width: Int
-    height: Int
-    alive: Int
-    ticks: Int
+    score: int
+    width: int
+    height: int
+    alive: bool
+    ticks: int
+
+type Candidate
+    dir: Direction
+    score: int
 
 // ── Direction Helpers ───────────────────
 
@@ -50,44 +72,33 @@ fn is_opposite(d1, d2)
 
 // ── Grid Helpers ────────────────────────
 
-fn has_point(lst, px, py)
-    i = 0
-    while i < len(lst)
-        if lst[i].x == px and lst[i].y == py
-            return 1
-        i = i + 1
-    return 0
+fn has_point(snake, px, py)
+    snake.any_match(fn(p) p.x == px and p.y == py)
 
 fn is_safe(snake, x, y, w, h)
     if x < 0 or x >= w or y < 0 or y >= h
-        return 0
-    if has_point(snake, x, y)
-        return 0
-    return 1
+        return false
+    not has_point(snake, x, y)
 
 fn open_around(snake, x, y, w, h)
-    n = 0
-    if is_safe(snake, x - 1, y, w, h)
-        n = n + 1
-    if is_safe(snake, x + 1, y, w, h)
-        n = n + 1
-    if is_safe(snake, x, y - 1, w, h)
-        n = n + 1
-    if is_safe(snake, x, y + 1, w, h)
-        n = n + 1
-    n
+    let neighbors = [Point { x: x - 1, y: y }, Point { x: x + 1, y: y }, Point { x: x, y: y - 1 }, Point { x: x, y: y + 1 }]
+    neighbors.filter(fn(p) is_safe(snake, p.x, p.y, w, h)).len()
 
 // ── Food Spawning ───────────────────────
 
 fn place_food(snake, w, h)
-    t = 0
-    while t < 1000
-        fx = random_int(0, w - 1)
-        fy = random_int(0, h - 1)
-        if has_point(snake, fx, fy) == 0
-            return Point { x: fx, y: fy }
-        t = t + 1
-    Point { x: 0, y: 0 }
+    // Enumerate every free cell (deterministic — no giving up after N random tries).
+    let free = []
+    for y in 0..h
+        for x in 0..w
+            if not has_point(snake, x, y)
+                push(free, Point { x: x, y: y })
+    if len(free) == 0
+        // Board completely full — cannot happen within 3 rounds on a 20x15 grid;
+        // kept as a harmless fallback rather than plumbing Result through callers
+        // for a case that can't occur in practice.
+        return Point { x: 0, y: 0 }
+    free[random_int(0, len(free) - 1)]
 
 // ── Game State ──────────────────────────
 
@@ -95,144 +106,109 @@ fn make_game(snake, dir, food, score, w, h, alive, ticks)
     Game { snake: snake, dir: dir, food: food, score: score, width: w, height: h, alive: alive, ticks: ticks }
 
 fn new_game(w, h)
-    cx = w / 2
-    cy = h / 2
-    snake = [Point { x: cx, y: cy }, Point { x: cx - 1, y: cy }, Point { x: cx - 2, y: cy }]
-    food = place_food(snake, w, h)
-    make_game(snake, Right(), food, 0, w, h, 1, 0)
+    let cx = w / 2
+    let cy = h / 2
+    let snake = [Point { x: cx, y: cy }, Point { x: cx - 1, y: cy }, Point { x: cx - 2, y: cy }]
+    let food = place_food(snake, w, h)
+    make_game(snake, Right(), food, 0, w, h, true, 0)
 
 // ── Game Logic ──────────────────────────
 
 fn tick(g, new_dir)
-    if g.alive == 0
+    if not g.alive
         return g
 
-    dir = g.dir
-    if is_opposite(dir, new_dir) == 0
+    let mut dir = g.dir
+    if not is_opposite(dir, new_dir)
         dir = new_dir
 
-    head = g.snake[0]
-    nx = head.x + dir_dx(dir)
-    ny = head.y + dir_dy(dir)
+    let head = g.snake[0]
+    let nx = head.x + dir_dx(dir)
+    let ny = head.y + dir_dy(dir)
 
     if nx < 0 or nx >= g.width or ny < 0 or ny >= g.height
-        return make_game(g.snake, dir, g.food, g.score, g.width, g.height, 0, g.ticks + 1)
+        return make_game(g.snake, dir, g.food, g.score, g.width, g.height, false, g.ticks + 1)
 
     if has_point(g.snake, nx, ny)
-        return make_game(g.snake, dir, g.food, g.score, g.width, g.height, 0, g.ticks + 1)
+        return make_game(g.snake, dir, g.food, g.score, g.width, g.height, false, g.ticks + 1)
 
-    new_head = Point { x: nx, y: ny }
-    ate = new_head.x == g.food.x and new_head.y == g.food.y
+    let new_head = Point { x: nx, y: ny }
+    let ate = new_head.x == g.food.x and new_head.y == g.food.y
 
-    new_snake = [new_head]
-    limit = len(g.snake)
-    if ate == 0
-        limit = limit - 1
-    i = 0
-    while i < limit
-        new_snake = new_snake + [g.snake[i]]
-        i = i + 1
+    let limit = len(g.snake) if ate else len(g.snake) - 1
+    let new_snake = [new_head] + list_slice(g.snake, 0, limit)
 
-    new_score = g.score
-    new_food = g.food
+    let mut new_score = g.score
+    let mut new_food = g.food
     if ate
-        new_score = new_score + 10
+        new_score += 10
         new_food = place_food(new_snake, g.width, g.height)
 
-    make_game(new_snake, dir, new_food, new_score, g.width, g.height, 1, g.ticks + 1)
+    make_game(new_snake, dir, new_food, new_score, g.width, g.height, true, g.ticks + 1)
 
 // ── Smart AI ────────────────────────────
 
 fn smart_dir(g)
-    head = g.snake[0]
-    best = g.dir
-    best_score = 99999
-    found = 0
+    let head = g.snake[0]
+    let dirs = [Up(), Down(), Left(), Right()]
 
-    dirs = [Up(), Down(), Left(), Right()]
-    i = 0
-    while i < 4
-        d = dirs[i]
-        if is_opposite(g.dir, d) == 0
-            nx = head.x + dir_dx(d)
-            ny = head.y + dir_dy(d)
-            if is_safe(g.snake, nx, ny, g.width, g.height)
-                dist = abs(nx - g.food.x) + abs(ny - g.food.y)
-                open = open_around(g.snake, nx, ny, g.width, g.height)
-                s = dist * 10 - open
-                if found == 0 or s < best_score
-                    best = d
-                    best_score = s
-                    found = 1
-        i = i + 1
+    let safe_dirs = dirs.filter(fn(d) not is_opposite(g.dir, d)).filter(fn(d) is_safe(g.snake, head.x + dir_dx(d), head.y + dir_dy(d), g.width, g.height))
 
-    if found
-        return best
+    let candidates = safe_dirs.map(fn(d) Candidate { dir: d, score: (abs(head.x + dir_dx(d) - g.food.x) + abs(head.y + dir_dy(d) - g.food.y)) * 10 - open_around(g.snake, head.x + dir_dx(d), head.y + dir_dy(d), g.width, g.height) })
 
-    i = 0
-    while i < 4
-        d = dirs[i]
-        nx = head.x + dir_dx(d)
-        ny = head.y + dir_dy(d)
-        if is_safe(g.snake, nx, ny, g.width, g.height)
-            return d
-        i = i + 1
+    if len(candidates) > 0
+        return candidates.sort_by(fn(c) c.score)[0].dir
+
+    if len(safe_dirs) > 0
+        return safe_dirs[0]
 
     g.dir
 
 // ── Speed ───────────────────────────────
 
 fn speed(score)
-    ms = 150 - score / 2
-    if ms < 50
-        ms = 50
-    ms
+    max(150 - score / 2, 50)
 
 // ── Rendering ───────────────────────────
 
 fn render(g, round, best)
-    esc = chr(27)
-    print(esc + "[H")
+    let esc = chr(27)
+    print("{esc}[H")
 
-    ms = speed(g.score)
-    print(color(36, " NOVA SNAKE ") + color(90, "|") + color(33, " Score: " + str(g.score)) + " " + color(90, "|") + " Len: " + str(len(g.snake)) + " " + color(90, "|") + " Speed: " + str(ms) + "ms " + color(90, "|") + " Round: " + str(round) + "/3 " + color(90, "|") + color(35, " Best: " + str(best)) + "          ")
+    let ms = speed(g.score)
+    print(color(36, " NOVA SNAKE ") + color(90, "|") + color(33, " Score: {g.score}") + " " + color(90, "|") + " Len: {len(g.snake)} " + color(90, "|") + " Speed: {ms}ms " + color(90, "|") + " Round: {round}/3 " + color(90, "|") + color(35, " Best: {best}") + "          ")
     print("")
 
-    border = color(90, "+")
-    bi = 0
-    while bi < g.width
-        border = border + color(90, "--")
-        bi = bi + 1
-    border = border + color(90, "+")
+    let mut border = color(90, "+")
+    for x in 0..g.width
+        border += color(90, "--")
+    border += color(90, "+")
     print(border)
 
-    y = 0
-    while y < g.height
-        row = color(90, "|")
-        x = 0
-        while x < g.width
+    for y in 0..g.height
+        let mut row = color(90, "|")
+        for x in 0..g.width
             if x == g.snake[0].x and y == g.snake[0].y
-                row = row + color(92, "@@")
+                row += color(92, "@@")
             else if has_point(g.snake, x, y)
-                row = row + color(32, "##")
+                row += color(32, "##")
             else if x == g.food.x and y == g.food.y
-                row = row + color(91, "<>")
+                row += color(91, "<>")
             else
-                row = row + "  "
-            x = x + 1
-        row = row + color(90, "|")
+                row += "  "
+        row += color(90, "|")
         print(row)
-        y = y + 1
 
     print(border)
     if g.alive
         print(color(90, " AI: chase food + avoid walls/body + prefer open space      "))
     else
-        print(color(91, " CRASHED!") + " Final score: " + color(33, str(g.score)) + "                                  ")
+        print(color(91, "CRASHED!") + " Final score: " + color(33, "{g.score}") + "                                  ")
 
 // ── Main ────────────────────────────────
 
 fn main()
+    enable_ansi_on_windows()
     clear()
     print("")
     print(color(36, "  +======================================+"))
@@ -245,14 +221,13 @@ fn main()
     sleep(2000)
     clear()
 
-    best = 0
-    round = 1
-    while round <= 3
-        g = new_game(20, 15)
+    let mut best = 0
+    for round in 1..4
+        let mut g = new_game(20, 15)
 
         while g.alive
             render(g, round, best)
-            d = smart_dir(g)
+            let d = smart_dir(g)
             g = tick(g, d)
             sleep(speed(g.score))
 
@@ -267,12 +242,8 @@ fn main()
             sleep(3000)
             clear()
 
-        round = round + 1
-
     print("")
     print(color(36, "  +================================+"))
-    print(color(33, "  BEST SCORE: " + str(best)) + " across 3 rounds")
+    print(color(33, "  BEST SCORE: {best}") + " across 3 rounds")
     print(color(36, "  +================================+"))
     print("")
-
-main()

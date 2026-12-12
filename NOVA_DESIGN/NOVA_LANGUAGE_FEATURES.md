@@ -1622,6 +1622,13 @@ BEHAVIOUR DIFF caught it. **Compiling is not passing.**
    any code that emits or parses brace-delimited text: message templates, JSON, code generators,
    format strings. `prism/intl/prism_intl.nova` does exactly this and documents it in-file.
 
+   **Superseding update (verified 2026-09-08):** `\{` / `\}` now work as literal-brace escapes
+   inside a double-quoted string literal, matching the Quick Reference at the top of this file —
+   `"a \{ b \}"` compiles and yields the literal text `a { b }`. Prefer this over `chr()` for a
+   literal brace known at compile time; `chr()` is still needed only when the brace count is
+   itself dynamic. Confirmed while writing `nova_taskboard/_kat_json_parse.nova`, which embeds
+   raw JSON (`\{...\}`) as NOVA string literals.
+
 15. **`len()` ON A STRING COUNTS BYTES, NOT CHARACTERS** (verified 2026-08-16 by probe).
    `len("é") == 2`, `len("中") == 3`, `len("café") == 5`. `ord()` likewise returns the first
    BYTE (`ord("é") == 195`, i.e. 0xC3), and `chr()` masks to `& 0xFF`. Any code doing column
@@ -1644,6 +1651,50 @@ BEHAVIOUR DIFF caught it. **Compiling is not passing.**
    functions.** Types cross by bare name (trap 13's table), everything else needs a wrapper.
    `prism/obs/prism_obs.nova` mirrors §16's two ceiling constants as local literal-returning
    functions for exactly this reason.
+
+17. ★★ **A BARE `const` NAME USED AS A `match` PATTERN BINDS — IT DOES NOT COMPARE** (verified
+   2026-09-08 by execution probe, `_hl_probe2.nova`). The Quick Reference's own pattern-kind list
+   says it plainly — "a bare var binds" — and a `const` name is lexically indistinguishable from a
+   var at pattern-parse time, so it takes the SAME path: the first arm's pattern binds `c` to
+   whatever value is being matched and its body ALWAYS runs.
+
+   ```nova
+   const CH_A = 97
+   const CH_B = 98
+   fn dispatch(c: int) -> string
+       match c
+           CH_A => "A"
+           CH_B => "B"
+           _ => "other"
+
+   dispatch(97)    // "A"   ✅ looks right by accident
+   dispatch(98)    // "A"   ❌ should be "B" — CH_A bound, not compared
+   dispatch(120)   // "A"   ❌ should be "other"
+   ```
+
+   This compiles with **zero warnings** and passes any test that only exercises the first arm's
+   value — exactly the shape of a happy-path-only test suite. Every arm after the first becomes
+   dead code that nothing will ever report as unreachable.
+
+   **Fix — two verified-safe alternatives, never the bare form:**
+   ```nova
+   match c                        // (a) literal patterns — the constant's VALUE, inlined
+       97 => "A"
+       98 => "B"
+       _ => "other"
+
+   match c                        // (b) guard clause — a boolean expr, not a pattern position
+       _ if c == CH_A => "A"
+       _ if c == CH_B => "B"
+       _ => "other"
+   ```
+   (a) loses the named constant at the call site; (b) keeps it, at the cost of one `_ if` per arm.
+   Or-patterns have the identical trap and the identical fix: `CH_A | CH_B => ...` binds on the
+   first alternative rather than comparing either one — use two guard arms or literal `|` patterns
+   instead. `nova_taskboard/json_parse.nova`'s token dispatch uses form (b) throughout and
+   documents the trap in-file, specifically because the parser's whole point is dispatching on
+   named structural byte values (`CH_LBRACE`, `CH_QUOTE`, …) where the bare form is the natural
+   first draft everyone will reach for.
 
 ---
 
