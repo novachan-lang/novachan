@@ -491,3 +491,69 @@ differences, `j01_count` fails to link in both modes; the other 10 are item 2 (r
 cumsum, find_all_indices, enumerate, int split, zip, `for i, x`) or item 4 (annotated returns,
 int dict keys).
 
+### 8.9 Fourth T commit: builtins that return a stored int read both storage kinds (2026-12-12 ~22:35 IST)
+
+**Why it was needed.** §8.8 typed every `nt_int()`-registered builtin result as a raw int. That is
+right for a computed int (a count, an index) and wrong for one that returns a STORED element, or
+arithmetic over stored elements, while that element is uniform. With the gate on, `list_max_val`
+deopted its list to kind 0 (tagged) and returned the tagged maximum, which §8.8 then printed raw:
+`list_max_val([4, -9, 2, 7, -1])` printed 15. (Before §8.8 the same call was right on kind 0 and
+wrong on kind 1; neither typing was correct alone.) Design U's table (`ir_builtin_ret_raw`) left these
+out for the same reason; under T the fix belongs in the runtime instead, so the builtin's declared
+type stays the truth.
+
+**What changed (runtime only; gate off is unchanged by construction except the median fix):**
+- `nova_rt_list_sum_int`, `list_min_val`, `list_max_val`, `list_second_max`, `list_second_min`,
+  `list_product`, `list_product_int`, `list_dot_product`, `list_max_by_abs`, `list_min_by_abs`
+  read each element through `nova_list_int_at` (raw on kind 1, decoded on kind 0 under the gate) and
+  no longer deopt: they are read-only, so a kind-1 list stays kind 1. `list_sum_where` sums decoded
+  elements. Sums and products use unsigned (wrapping) arithmetic: NOVA ints wrap, and signed
+  overflow in C is undefined behaviour.
+- `dict_values_sum`, `dict_values_max`, `dict_values_min`, `dict_values_avg` decode each value through
+  the new `nova_uniform_to_int` (the reverse of `nova_int_to_uniform`; `nova_list_int_at` now uses it).
+- **`list_median` sorted the caller's list in place** (gate on AND off: `median(xs)` silently
+  reordered `xs`). It now sorts a copy, frees it, and adds the middle pair with wrapping arithmetic.
+
+**Verified:**
+- Golden: 3 new checks (stored-int results on both kinds, median keeps its input, dict aggregates);
+  32/32 in both modes. Negative control, the previous runtime: gate on fails all 3, gate off fails
+  the median check.
+- Runtime differential, all 4,458 programs, previous runtime vs this one, same compiler (`7310ca35`):
+  gate off 3,116 same, 46 differ, 1,295 skipped; after masking digits and binary names 14 still
+  differed, each inspected: backtrace addresses, random values, thread order, a killed run. Gate on
+  2,943 same, 219 differ, 1,296 skipped; every difference was timing or a run killed under memory
+  pressure, except **4 fixed** (`_kat_batch15`, `_kat_batch25_26`, `_kat_batch27_28`: 13 failing
+  checks fewer; `kvstorex` now passes). The four that looked worse were rerun one at a time and are
+  identical (`remote_test`, `_argon2id_kat`, `_xxh64_test`, `_dsu_weighted_test`). **0 broken.**
+- ASan + UBSan (gcc) on the golden, both modes: 0 reports.
+- Reconverge unchanged (`a9d60e9c9993cd70`; the compiler did not change).
+
+**Found, not fixed (pre-existing, gate off, master too):** `list_sum_by`, `list_min_by`, `list_max_by`,
+`list_group_by`, `list_partition`, `list_flat_map`, `list_index_where` and `dict_map_values` call their
+closure argument as a bare function pointer, while `list_sum_where` (and the compiler) use a closure
+record (`rec[0](rec, x)`). `list_sum_by(xs, fn(x) x * 2)` segfaults. Separate fix: one closure-call
+helper for every runtime HOF.
+
+### 8.10 U considered, T kept (decision record, 2026-12-12)
+
+Account A built design U (§7.6 point 2: every list element tagged, typed reads decode) on
+`claude/c01-gap2-m2a-uniform` (`54a66141`, parked as a patch in `c01_gap2_m2a_uniform/`). The owner left
+the choice to this account with one test: the better long-term solution. **T stays.** Reasons:
+
+1. **Measured speed (§8.2).** On compute-bound int-list loops, tagged reads cost 1.5x (AVX-512) to
+   3.1x (baseline x86-64), and 10x once ints past 2^62 are boxed (the check stops vectorization);
+   tagged writes cost 2.7-8x. Standard 1 asks for 1.2x of C. T's raw read with a hoisted kind check
+   measured 1.0-1.2x. U can never meet the bar on those loops; T can once C-23 lands.
+2. **Where computing is going.** Packed raw element storage is what SIMD vectorization, GPU transfer
+   and zero-copy FFI (C, numpy-style buffers, WASM linear memory) all need: a `list<int>` that is a
+   plain `int64_t[]` can be handed to any of them without a conversion pass. V8's element kinds
+   (PACKED_SMI / PACKED_DOUBLE / PACKED_ELEMENTS, with one-way transitions) and every fast systems
+   language store arrays this way.
+3. **It lines up with C-23.** Monomorphization makes typed lists the static default, so the common
+   case compiles straight to the raw path with no kind check at all; U would put a decode on it.
+
+What T costs, honestly: the runtime owns a storage kind and every list entry point must respect it
+(§8.3's edges, §8.6's deopt-on-entry, §8.9's readers). The golden test and the gate-on differential
+are how that is kept honest. **Parts of U worth porting under T** (its README): gap 3's overflow-safe
+tagging (next unit), the pfor/each_index callback indexes, and the comparison tagging.
+

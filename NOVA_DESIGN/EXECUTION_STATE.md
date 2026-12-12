@@ -7,7 +7,15 @@
 > **The gate (every change):** edit → precheck → build → **reconverge gen5==gen6 (compiler changes)** →
 > regression BOTH modes → ASAN on risk surface → commit. Kill-on-timeout always. No cracked foundations.
 
-## ▶ CURRENT FOCUS (2026-12-12 22:05 IST, branch `claude/c01-gap2-untag-pass`) — C-01 gap 2 milestone 2
+## ▶ ROADMAP (owner, 2026-12-12): the compiler is the focus, and "compiler complete" means the 7 standards
+
+The definition of done for the compiler is the **7 standards** in
+[`NOVA_VS_LANGUAGES_STUDY_2026_12_12.md`](NOVA_VS_LANGUAGES_STUDY_2026_12_12.md) (Account A's study of
+master 91f1c3b, 2026-12-12), each with its CI gate. Order: finish C-01 gap 2 (this block) and gap 3,
+then **standard 1** (no silent `any`: C-01 finished, then C-23 monomorphization), then **standard 2**
+(fail closed), then **standard 3** (memory), then 4-7. Every unit keeps the Definition of Done.
+
+## ▶ CURRENT FOCUS (2026-12-12 22:45 IST, branch `claude/c01-gap2-untag-pass`) — C-01 gap 2 milestone 2
 
 - [x] item 1 design: container storage invariant K (`C01_GAP2_UNTAG_PASS.md` §7, `fbedb7eb`)
 - [x] §7.6 conflict resolved: **decision T, typed int writes** (§8, `f6da85da`), chosen on measured
@@ -21,8 +29,13 @@
 - [~] item 1 code, T third commit (WIP, §8.8): builtin int results typed from their registrations
   (gate on only; gate-off IR identical on all 4,458). Socket handles added to the no-tag list.
   Gate on, all programs: 35 fixed, 0 broken. Golden 29/29 both modes. gen5 == gen6.
-- [ ] **next:** runtime raw-int builders (§8.7 item 2: cumsum, find_all_indices, enumerate, int
+- [~] item 1 code, T fourth commit (WIP, §8.9): 17 list/dict builtins that return a stored int
+  read both storage kinds; `list_median` no longer sorts the caller's list (gate off too). Golden
+  32/32 both modes. U considered and T kept: §8.10.
+- [ ] **next:** gap 3, ints of 2^62 and up (port Account A's overflow-safe tagging from `54a66141`)
+- [ ] then: runtime raw-int builders (§8.7 item 2: cumsum, find_all_indices, enumerate, int
   split, zip, `for i, x`): the 11 adversary probes that still differ
+- [ ] runtime HOFs that call a closure as a bare function pointer (`list_sum_by` segfaults; §8.9)
 - [ ] item 1 rest: E9 stragglers, the 11 functions §8.6 names
 - [ ] items 2-5: runtime HOF egress, `bool` into `any`, wasm symbols (incl. PRISM MD.4); plus gap 3
 - [~] alternative design U parked by Account A (WIP, not applied): `NOVA_DESIGN/c01_gap2_m2a_uniform/`,

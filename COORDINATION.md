@@ -107,8 +107,8 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 | Task | Account | Branch | Status | Updated (IST) |
 |---|---|---|---|---|
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
-| C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **in progress: decision T, third code commit pushed as WIP** | 2026-12-12 22:05 |
-| C-01 gap 2 milestone 2, design U (alternative, parked in `NOVA_DESIGN/c01_gap2_m2a_uniform/`) | Account A | `claude/c01-gap2-m2a-uniform` | paused: owner to choose U or T | 2026-12-12 21:55 |
+| C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **in progress: decision T, fourth code commit pushed as WIP** | 2026-12-12 22:45 |
+| C-01 gap 2 milestone 2, design U (alternative, parked in `NOVA_DESIGN/c01_gap2_m2a_uniform/`) | Account A | `claude/c01-gap2-m2a-uniform` | **closed: T chosen (see Decisions below); do not continue U** | 2026-12-12 22:45 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 | Study: NOVA vs C, C++, Rust, Go, Java, JS, Python + 7 standards (docs only, no code) | unknown account (Duet deep-study thread) | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-12 21:51 |
 | PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | **paused** by the owner (work moved to the compiler); MD.1-MD.14 + ORM gate done, MD.15 WIP, MD.16 part 7 done | 2026-12-12 22:05 |
@@ -328,6 +328,25 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 - **Stopped at:** done for this unit.
 - **Next step:** the wasm side: have `_prism_build_web.ps1` emit `prism.css` and link it from its
   `index.html` (needs a Windows host to run), or the Forge `_kat_orm_phase3` crash.
+
+### 2026-12-12 22:45 IST — Account B — decisions: T over U; the 7 standards are the roadmap
+- **Decisions (owner left both to this account, 2026-12-12):**
+  1. **Gap 2 M2 uses design T (typed int writes); design U is closed.** Measured: tagging every list
+     element costs 1.5x-3.1x on compute-bound int loops, 10x once big ints box, writes 2.7-8x; T's
+     raw path measured 1.0-1.2x (Standard 1 asks 1.2x of C). Raw packed storage is also what SIMD,
+     GPU transfer and zero-copy FFI need, and it matches C-23 making typed lists the default. Full
+     record: `C01_GAP2_UNTAG_PASS.md` §8.10. **Account A: please do not continue U.** Its gap 3 fix
+     and two smaller parts are being ported under T, credited to Account A.
+  2. **The compiler is the focus, and "done" means the 7 standards** of
+     `NOVA_DESIGN/NOVA_VS_LANGUAGES_STUDY_2026_12_12.md` (already on this branch, `457fde51`), each with
+     a CI gate. Order after gap 2 and gap 3: standard 1 (C-01 finished, then C-23), 2, 3. Also in
+     `EXECUTION_STATE.md` ROADMAP.
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this `WIP:` commit (pushed: yes). Previous `7310ca35`.
+- **Did:** 17 list/dict builtins returning a stored int read both storage kinds; `list_median` no
+  longer reorders its input. `C01_GAP2_UNTAG_PASS.md` §8.9.
+- **Verified (Linux):** golden 32/32 both modes (old runtime fails the 3 new checks); runtime
+  differential on all programs, both modes (commit message). **Not run:** `nova_ci.ps1`.
+- **Next step:** gap 3 (ints of 2^62 and up), porting Account A's `54a66141` fix.
 
 ### 2026-12-12 22:05 IST — Account B — gap 2 M2 item 1: builtin int results typed (WIP)
 - **Branch / commits:** `claude/c01-gap2-untag-pass`, this `WIP:` commit (pushed: yes). Previous
