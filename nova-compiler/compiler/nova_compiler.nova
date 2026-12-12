@@ -23690,50 +23690,11 @@ fn nova_emit_tags_active() -> bool
     let _net_v = env("NOVA_EMIT_TAGS")
     len(_net_v) > 0 and _net_v[0] == "1"
 
-// ── C-01 STAGE 2 PRODUCER helper: tag-encode a statically-proven `int` register ──────────
-// Emits `(n << 1) | 1` (NOVA_DESIGN/C01_TAGGED_VALUES_MIGRATION_PLAN.md §3's low-bit-tagging
-// scheme, mirroring nova_task_encode's existing `(gen<<N)|(slot<<1)|1` PID trick and the
-// runtime's already-implemented nova_tag_encode). Reuses the EXISTING "shl"/"bitor" IR ops
-// (same ones user `<<`/`|` expressions lower to, see :12311/:12315 and the ire_line emitter
-// at :25638/:25642) rather than inventing new LLVM text -- their lowering is already proven.
-//
-// ⛔ KNOWN, DELIBERATE LIMITATION (see C01_COMPILER_PRODUCER_AUDIT.md follow-up notes): this
-// helper does NOT implement the "box via NOVA_BOX_INT when n exceeds the 63-bit tagged range
-// [-2^62, 2^62-1]" half of the scheme. That half needs a RUNTIME CHECK on a value only known
-// at, well, runtime -- and every avenue to do it safely is blocked for this pass: (a) the C
-// runtime's own encode-or-box decision (nova_tag_or_box) is `static` -- no ABI-callable
-// wrapper is exported for the compiler to `call`, and this pass is forbidden from adding one
-// (nova_runtime.c is out of scope); (b) `ir_infer_block` rewrites ONE existing IrBlock into
-// ONE new IrBlock -- it has no mechanism to introduce new basic blocks/a real conditional
-// branch, so a correct branch-based lowering isn't achievable at this call site; (c) an LLVM
-// `select` between the tag and a `call @nova_rt_box_int` is branchless but NOT lazy -- both
-// operands are always materialized, so it would allocate a heap box on EVERY tagged int, a
-// GATE 4/5 perf regression far worse than the float-boxing cost it would mirror. So: emit the
-// fast path only. A runtime int outside the 63-bit range flowing through a tagged `any` slot
-// would have its top bit silently dropped once the gate is ever flipped -- inert today (this
-// whole file only runs when NOVA_EMIT_TAGS=1, which stays unset), but a REAL prerequisite
-// before Stage 2 can be called complete: either a one-line exported `nova_rt_tag_int` runtime
-// wrapper around the existing (unexported) nova_tag_or_box, or CFG-splitting support in
-// ir_infer_block. Tracked, not fixed, here.
-fn ir_tag_int_reg(rt: dict, new_insts: list, a: string, line: int) -> string
-    let tgc1 = 0
-    if contains(rt, "@wbox@")
-        tgc1 = rt["@wbox@"]
-    let tgr1 = "%wtag" + str(tgc1)
-    rt["@wbox@"] = tgc1 + 1
-    let tgc2 = rt["@wbox@"]
-    let tgr2 = "%wtag" + str(tgc2)
-    rt["@wbox@"] = tgc2 + 1
-    push(new_insts, IrInst("shl", tgr1, ir_type_int(), [a, "1"], "<<", 0, "pure", line))
-    push(new_insts, IrInst("bitor", tgr2, ir_type_int(), [tgr1, "1"], "|", 0, "pure", line))
-    rt[tgr2] = "any"
-    tgr2
-
 // ── C-01 GAP 2 CONSUMER helper: decode a register PROVEN to hold a uniform (`any`) value ──────
 // Emits `call @nova_rt_untag_int(a)` (runtime: odd -> arithmetic shift, NOVA_BOX_INT -> payload,
 // else unchanged). A call rather than an inline `ashr`: the decode must also recover a
 // NOVA_BOX_INT, and ir_infer_block cannot split the CFG to branch on that (the same constraint
-// ir_tag_int_reg documents). Callers MUST have proven `a` uniform -- typed any/val explicitly --
+// the old inline tagger had). Callers MUST have proven `a` uniform -- typed any/val explicitly --
 // because integer decode is not idempotent (a raw odd int IS a valid tag). See
 // NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md.
 fn ir_untag_int_reg(rt: dict, new_insts: list, a: string, line: int) -> string
@@ -23746,10 +23707,13 @@ fn ir_untag_int_reg(rt: dict, new_insts: list, a: string, line: int) -> string
     rt[utr] = "int"
     utr
 
-// ── C-01 GAP 2 helper: tag a raw int through the OVERFLOW-SAFE runtime entry point ────────────
-// `call @nova_rt_tag_int(a)` tags when |a| < 2^62 and boxes (NOVA_BOX_INT) otherwise, so unlike
-// ir_tag_int_reg's inline shl/or it never drops the top bit. Used by the new return-edge
-// producer; the existing producer rows keep ir_tag_int_reg until gap 3 moves them over.
+// ── C-01 PRODUCER helper: tag a statically-proven `int` register for an `any` slot ─────────────
+// `call @nova_rt_tag_int(a)` encodes (n<<1)|1 when |a| < 2^62 and boxes (NOVA_BOX_INT)
+// otherwise (NOVA_DESIGN/C01_TAGGED_VALUES_MIGRATION_PLAN.md §3). Every IR-level producer row
+// uses it. Gap 3 (C01_GAP2_UNTAG_PASS.md §8.11, ported from Account A's 54a66141) retired the
+// old inline shl/or helper, which dropped the top bit of an out-of-range int. The emitter turns
+// the call into the inlined fast path ire_tag_int_inl_name() names, so the common case costs
+// what the inline form did. Gated callers only.
 fn ir_tag_int_call(rt: dict, new_insts: list, a: string, line: int) -> string
     let tcc = 0
     if contains(rt, "@wbox@")
@@ -23931,7 +23895,7 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                         rt[nmr] = "float"
                                     push(new_args, nmr)
                                 else if do_tag
-                                    let tag_r = ir_tag_int_reg(rt, new_insts, a, line)
+                                    let tag_r = ir_tag_int_call(rt, new_insts, a, line)
                                     push(new_args, tag_r)
                                 else if do_untag
                                     let untag_r = ir_untag_int_reg(rt, new_insts, a, line)
@@ -23961,7 +23925,7 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 // inert while NOVA_EMIT_TAGS is unset. Fixed, non-FFI callee names
                                 // (NOVA's own channel/mailbox runtime) -- no raw-pointer exclusion
                                 // needed here, unlike row 1's ptr_*/memcpy_unsafe family.
-                                let p_tag = ir_tag_int_reg(rt, new_insts, args[1], line)
+                                let p_tag = ir_tag_int_call(rt, new_insts, args[1], line)
                                 push(new_insts, IrInst(op, dest, typ, [args[0], p_tag], value, num, effect, line))
                                 handled = true
                         else if op == "call" and (value == "nova_rt_format_one" or value == "nova_rt_ok" or value == "nova_rt_err" or value == "nova_rt_some") and len(args) >= 1
@@ -24001,7 +23965,7 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 // int rather than an ambiguous raw one. Same arg0-only, arg1-passthrough
                                 // shape as the float branch (format_one keeps its arg1 spec; ok/err/some
                                 // have no arg1). Gated -- inert while NOVA_EMIT_TAGS is unset.
-                                let r3_tag = ir_tag_int_reg(rt, new_insts, args[0], line)
+                                let r3_tag = ir_tag_int_call(rt, new_insts, args[0], line)
                                 let nb_args2 = [r3_tag]
                                 let nbi2 = 1
                                 while nbi2 < len(args)
@@ -24029,7 +23993,7 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 else if contains(fpt, mc_tgt) and contains(fpt[mc_tgt], str(mci))
                                     mc_view = fpt[mc_tgt][str(mci)]
                                 if mc_view != "int" and contains(rt, ma) and rt[ma] == "int"
-                                    push(mc_args, ir_tag_int_reg(rt, new_insts, ma, line))
+                                    push(mc_args, ir_tag_int_call(rt, new_insts, ma, line))
                                 else
                                     push(mc_args, ma)
                                 mci = mci + 1
@@ -24061,7 +24025,7 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                     // float-box arm above, else the trampoline reads a raw int where
                                     // a tagged any is expected. Gated -- inert while NOVA_EMIT_TAGS
                                     // is unset.
-                                    let dtag = ir_tag_int_reg(rt, new_insts, da, line)
+                                    let dtag = ir_tag_int_call(rt, new_insts, da, line)
                                     push(dc_args, dtag)
                                 else
                                     push(dc_args, da)
@@ -24109,7 +24073,7 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                         // correctly on a value that WAS actually tagged going in. Gated
                                         // -- inert while NOVA_EMIT_TAGS is unset (nova_emit_tags_active()
                                         // is env()-backed, never compiler-constant-folded).
-                                        let a_tag = ir_tag_int_reg(rt, new_insts, aa, line)
+                                        let a_tag = ir_tag_int_call(rt, new_insts, aa, line)
                                         push(a_args, a_tag)
                                     else
                                         push(a_args, aa)
@@ -24141,9 +24105,9 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 // never compiler-constant-folded (see its own comment), so with
                                 // NOVA_EMIT_TAGS unset this branch is a live but always-false
                                 // check -- the `if` runs, picks this `else`, and emits nothing
-                                // different from before. See ir_tag_int_reg's doc comment for the
-                                // known box-on-overflow limitation this fast path does not cover.
-                                let s6_tag = ir_tag_int_reg(rt, new_insts, args[0], line)
+                                // different from before. ir_tag_int_call boxes an out-of-range int (gap 3),
+                                // so no top bit is dropped (C01_GAP2_UNTAG_PASS.md §8.11).
+                                let s6_tag = ir_tag_int_call(rt, new_insts, args[0], line)
                                 push(new_insts, IrInst(op, dest, typ, [s6_tag], value, num, effect, line))
                                 handled = true
                         else if op == "make_struct"
@@ -24199,7 +24163,7 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                         push(new_insts, IrInst("call", nbr, ir_type_float(), [mk_a], "nova_rt_unbox", 0, "pure", line))
                                         push(mk_new, nbr)
                                     else if mk_do_tag
-                                        let mk_tagged = ir_tag_int_reg(rt, new_insts, mk_a, line)
+                                        let mk_tagged = ir_tag_int_call(rt, new_insts, mk_a, line)
                                         push(mk_new, mk_tagged)
                                     else
                                         push(mk_new, mk_a)
@@ -24232,7 +24196,7 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 // fs_ft is only ever resolved when fs_sty is a KNOWN struct name
                                 // (the `!= "any" and != "val"` receiver guard above), so this reads
                                 // the field's OWN declared type, not the receiver's.
-                                let fs_tag = ir_tag_int_reg(rt, new_insts, args[1], line)
+                                let fs_tag = ir_tag_int_call(rt, new_insts, args[1], line)
                                 push(new_insts, IrInst(op, dest, typ, [args[0], fs_tag], value, num, effect, line))
                                 handled = true
                         else if op == "not" or op == "and" or op == "or"
@@ -25543,15 +25507,6 @@ fn ire_fresh_tmp(e: IrEmitter, prefix: string) -> string
     e.ire_tc = e.ire_tc + 1
     name
 
-// C-01 Stage 2 producer rows 16/17 (C01_COMPILER_PRODUCER_AUDIT.md §3): shared mechanism-(C)
-// tag-encode helper for the eq/neq/lt/le/gt/ge dynamic-comparison sites below -- emits
-// `(n << 1) | 1` exactly like ir_tag_int_reg's mechanism-(B) equivalent, but as DIRECT LLVM
-// text (ire_indent) rather than new IrInst nodes, since ire_line has no shared-pass instruction
-// list to append to here. Shift amount is the compile-time constant 1 (always < 64), so no
-// UB-avoidance guard is needed (contrast ire_line's general "shl" op case, which guards a
-// VARIABLE shift amount against the 1<<64 poison case). `dest_prefix` must be unique per call
-// site (the comparison's own `dest` register, which is unique per instruction) so the two
-// temp names below never collide across sibling comparisons in the same function.
 // C-01 gap 2 M2 (C01_GAP2_UNTAG_PASS.md §8): the runtime callee for an index_set. The "iset"
 // marker (gated; a proven-intlist store of a raw int) is the TYPED int write nova_rt_list_set_i,
 // which keeps a raw-int list raw and tags into uniform storage or a non-list target.
@@ -25560,12 +25515,41 @@ fn ire_index_set_callee(marker: string) -> string
         return "nova_rt_list_set_i"
     return "nova_rt_index_set"
 
+// C-01 producer rows 13, 15-19 (C01_COMPILER_PRODUCER_AUDIT.md): the ONE text-level tag emitter,
+// for sites that write LLVM text directly (dynamic comparisons against an int literal, mixed list
+// literals, index_set into `any` storage, closure captures, lambda returns). Emits a call to the
+// overflow-safe inlined helper (ire_emit_tag_int_inl_def), which boxes |n| >= 2^62 instead of
+// dropping the top bit as the old inline shl/or did (gap 3, C01_GAP2_UNTAG_PASS.md §8.11, after
+// Account A's 54a66141). `dest_prefix` must be unique per call site. Every caller is gated, and
+// so is the helper's definition.
 fn ire_emit_tag_int(e: IrEmitter, src: string, dest_prefix: string) -> string
-    let t1 = dest_prefix + ".tg1"
     let t2 = dest_prefix + ".tg2"
-    ire_indent(e, t1 + " = shl i64 " + src + ", 1")
-    ire_indent(e, t2 + " = or i64 " + t1 + ", 1")
+    ire_indent(e, t2 + " = call i64 @" + ire_tag_int_inl_name() + "(i64 " + src + ")")
     t2
+
+// C-01 gap 3: the inlined fast path of nova_rt_tag_int. A bare call to the runtime cost ~20% on a
+// closure-call loop (gate on, 20M calls: 0.33 s inline shl/or vs 0.40 s call), so every tag site
+// calls this module-local `alwaysinline` helper instead: n fits the 63-bit tag range exactly when
+// n + 2^62 (wrapping) is non-negative, which LLVM turns into one add and one sign test; only an
+// out-of-range n takes the out-of-line call, which boxes it. Plain `add`, no nsw: the wrap is the
+// test. Emitted once per module next to the gated declares, so it is gated the same way.
+fn ire_tag_int_inl_name() -> string
+    "nova_tag_int_inl"
+
+fn ire_emit_tag_int_inl_def(e: IrEmitter)
+    ire_line(e, "define internal i64 @" + ire_tag_int_inl_name() + "(i64 %n) alwaysinline nounwind \{")
+    ire_line(e, "entry:")
+    ire_line(e, "  %biased = add i64 %n, 4611686018427387904")
+    ire_line(e, "  %fits = icmp sge i64 %biased, 0")
+    ire_line(e, "  br i1 %fits, label %tag, label %box")
+    ire_line(e, "tag:")
+    ire_line(e, "  %shifted = shl i64 %n, 1")
+    ire_line(e, "  %tagged = or i64 %shifted, 1")
+    ire_line(e, "  ret i64 %tagged")
+    ire_line(e, "box:")
+    ire_line(e, "  %boxed = call i64 @nova_rt_tag_int(i64 %n)")
+    ire_line(e, "  ret i64 %boxed")
+    ire_line(e, "\}")
 
 // LOCK-4 inc3b: wrap a raw i64 arithmetic result to a sized WIDTH `w`. Unsigned (u8/u16/u32) ->
 // mask to the low `bits`; signed (i8/i16/i32) -> sign-extend from `bits` (shl then arithmetic shr).
@@ -26469,6 +26453,9 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                     // marked as process-local, route to the _no_rc
                     // variant (skips nova_rc_inc on the element).
                     let call_name = value
+                    // C-01 gap 3: IR-level tag calls take the inlined fast path too.
+                    if value == "nova_rt_tag_int"
+                        call_name = ire_tag_int_inl_name()
                     if value == "nova_rt_list_append" and len(args) > 0
                         if contains(e.ire_local_lists, args[0])
                             call_name = "nova_rt_list_append_no_rc"
@@ -26700,11 +26687,8 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                         ev = bb
                     else if kc == "i"
                         // C-01 Stage 2 producer row 15 (C01_COMPILER_PRODUCER_AUDIT.md §2): tag an
-                        // int element of a MIXED literal list. Reuses ire_emit_tag_int (rows
-                        // 16/17's shared inline shl/or tag helper) rather than a runtime call --
-                        // no new declare needed, and it's the same fast-path-only tag encoding
-                        // used project-wide (see ir_tag_int_reg's own P1 note: no >63-bit box
-                        // fallback yet). The inference side never emits "i" for a proven all-int
+                        // int element of a MIXED literal list via the shared overflow-safe
+                        // emitter ire_emit_tag_int (gap 3). The inference side never emits "i" for a proven all-int
                         // literal (that stays the raw intlist fast path), so this is unreachable
                         // there.
                         ev = ire_emit_tag_int(e, args[i], dest + ".it" + str(i))
@@ -26914,9 +26898,8 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                     // C-01 Stage 2 producer row 13 (C01_COMPILER_PRODUCER_AUDIT.md §2): tag an int
                     // value before the store, same standalone-call-then-plain-callee shape as
                     // fbox/bbox above (the inference side already excludes the proven-safe
-                    // homogeneous-intlist case via the "itag" marker's own gating). Reuses
-                    // ire_emit_tag_int (rows 16/17's shared inline shl/or helper) -- no runtime
-                    // call, no new declare needed.
+                    // homogeneous-intlist case via the "itag" marker's own gating). Tags through
+                    // the shared overflow-safe ire_emit_tag_int (gap 3).
                     if value == "itag"
                         is_lv = ire_emit_tag_int(e, args[2], ire_fresh_tmp(e, "_is.ltag"))
                     let is_lcv = ire_fresh_tmp(e, "_is.lcv")
@@ -26971,7 +26954,7 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                         is_gv = is_gbbx
                     // C-01 Stage 2 producer row 13 (C01_COMPILER_PRODUCER_AUDIT.md §2): same shape
                     // as the list branch above, for the untyped/unknown-target case (target kind
-                    // not resolved to "list"/"dict" here). ire_emit_tag_int: no new declare.
+                    // not resolved to "list"/"dict" here). Tags through ire_emit_tag_int (gap 3).
                     if value == "itag"
                         is_gv = ire_emit_tag_int(e, args[2], ire_fresh_tmp(e, "_is.gtag"))
                     ire_indent(e, is_gtmp + " = call i64 @" + ire_index_set_callee(value) + "(i64 " + args[0] + ", i64 " + args[1] + ", i64 " + is_gv + ")")
@@ -27076,11 +27059,8 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                         // this pass's own byte-identical requirement. Only the int path is
                         // gated behind nova_emit_tags_active(); the float gap is left exactly as
                         // documented in the audit's row-19 note.
-                        let cap_tag1 = dest + ".c" + str(ci) + ".tag1"
-                        let cap_tag2 = dest + ".c" + str(ci) + ".tag2"
-                        ire_indent(e, cap_tag1 + " = shl i64 " + args[ci] + ", 1")
-                        ire_indent(e, cap_tag2 + " = or i64 " + cap_tag1 + ", 1")
-                        cap_val = cap_tag2
+                        // Gap 3: the shared overflow-safe emitter (boxes |n| >= 2^62).
+                        cap_val = ire_emit_tag_int(e, args[ci], dest + ".c" + str(ci))
                     ire_indent(e, "store i64 " + cap_val + ", ptr " + cap_gep + ", align 8")
                     // W5b soundness: every capture is now referenced by the
                     // closure, which can outlive this function. Mark source
@@ -27191,11 +27171,8 @@ fn ire_emit_terminator(e: IrEmitter, term: IrInst)
                         // UB-avoidance guard is needed here (contrast ire_line's general "shl"
                         // op case, which guards a VARIABLE shift amount against the 1<<64 poison
                         // case). Gated -- inert while NOVA_EMIT_TAGS is unset.
-                        let rtg1 = args[0] + ".rettag1"
-                        let rtg2 = args[0] + ".rettag2"
-                        ire_indent(e, rtg1 + " = shl i64 " + args[0] + ", 1")
-                        ire_indent(e, rtg2 + " = or i64 " + rtg1 + ", 1")
-                        rv = rtg2
+                        // Gap 3: the shared overflow-safe emitter (boxes |n| >= 2^62).
+                        rv = ire_emit_tag_int(e, args[0], args[0] + ".ret")
                     if target_needs_stack_guard(e.ire_target) == 1
                         ire_indent(e, "call void @nova_rt_stack_exit()")
                     ire_indent(e, "ret i64 " + rv)
@@ -28536,6 +28513,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     if nova_emit_tags_active()
         ire_line(e, "declare i64 @nova_rt_untag_int(i64) nounwind readonly")
         ire_line(e, "declare i64 @nova_rt_tag_int(i64) nounwind")
+        ire_emit_tag_int_inl_def(e)
         ire_line(e, "declare i64 @nova_rt_div_i64(i64, i64) nounwind readnone")
         ire_line(e, "declare i64 @nova_rt_mod_i64(i64, i64) nounwind readnone")
         // C-01 gap 2 M2 §7.3: kind-1 marking and the kind-aware typed int read. `nounwind` only:
@@ -30978,7 +30956,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
             ire_indent(e, "%boxed = call i64 @nova_rt_box_float(i64 %result)")
             ire_indent(e, "ret i64 %boxed")
         else if _tr_tags == 1
-            ire_indent(e, "%tagged = call i64 @nova_rt_tag_int(i64 %result)")
+            ire_indent(e, "%tagged = call i64 @" + ire_tag_int_inl_name() + "(i64 %result)")
             ire_indent(e, "ret i64 %tagged")
         else
             ire_indent(e, "ret i64 %result")

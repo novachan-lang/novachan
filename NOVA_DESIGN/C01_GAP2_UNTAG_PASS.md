@@ -452,7 +452,7 @@ operands); all 156 that link standalone print the same output with the same exit
    (registered through `nt_any()` or a non-list first parameter); extend E9 as each is found.
 4. HOF egress (item 2), `bool` into `any` (item 3), wasm (items 3/5, PRISM MD.4), gap 3.
 
-### 8.8 Third T commit: builtin int results take their type from the registration (2026-12-12 22:05 IST)
+### 8.8 Third T commit: builtin int results take their type from the registration (2026-12-12 21:55 IST)
 
 **What it does.** New `ir_seed_builtin_int_returns` reads `ti_build_stdlib()` once per compile,
 with the gate on only, and marks a runtime symbol `int` when every surface name that lowers to it
@@ -491,7 +491,7 @@ differences, `j01_count` fails to link in both modes; the other 10 are item 2 (r
 cumsum, find_all_indices, enumerate, int split, zip, `for i, x`) or item 4 (annotated returns,
 int dict keys).
 
-### 8.9 Fourth T commit: builtins that return a stored int read both storage kinds (2026-12-12 ~22:35 IST)
+### 8.9 Fourth T commit: builtins that return a stored int read both storage kinds (2026-12-12 22:26 IST)
 
 **Why it was needed.** §8.8 typed every `nt_int()`-registered builtin result as a raw int. That is
 right for a computed int (a count, an index) and wrong for one that returns a STORED element, or
@@ -557,3 +557,64 @@ What T costs, honestly: the runtime owns a storage kind and every list entry poi
 are how that is kept honest. **Parts of U worth porting under T** (its README): gap 3's overflow-safe
 tagging (next unit), the pfor/each_index callback indexes, and the comparison tagging.
 
+
+### 8.11 Gap 3: every tag site is overflow-safe (fifth T commit, 2026-12-12 23:35 IST)
+
+**Credit.** The fix is Account A's, from design U's commit `54a66141` on `claude/c01-gap2-m2a-uniform`
+(patch kept in `c01_gap2_m2a_uniform/`). That branch is untouched. Only the compiler half is ported:
+the runtime hunks of that patch (range, create_filled, intlist_to_str tagging every element) are
+U-specific, because under T an int list keeps raw storage.
+
+**The bug.** With tags on, an int that crosses into an `any` slot is encoded as `(n<<1)|1`. That only
+round-trips for n in [-2^62, 2^62-1]; outside it the runtime must box the int (NOVA_BOX_INT). The
+runtime entry point `nova_rt_tag_int` already did this, but most compiler sites emitted the inline
+`shl`/`or` form, which silently drops the top bit: `ident(2^62)` printed -2^62, `ident(2^63-1)`
+printed -1, a closure capturing 2^62+7 computed with -2^62+7.
+
+**The change.**
+- The IR-level producer rows (`any` params, channel/mailbox payloads, `some`/`ok`/`err`/format
+  payloads, method and `dyn_call` args, arithmetic on `any`, struct `any` fields at construction
+  and `obj.x = v`) now call `ir_tag_int_call`; the old inline helper `ir_tag_int_reg` is gone.
+- `ire_emit_tag_int` (the text-level rows: mixed list literals, `index_set` into `any` storage,
+  int literals compared against `any`) emits the call, and the closure-capture and lambda-return
+  rows now reuse it instead of their own inline copies.
+- **Kept fast.** A bare call to the runtime cost about 20% on a closure-call loop (gate on, 20M
+  calls through `apply(f, i)`: 0.32 s inline vs 0.40 s call). So every site, and the dyn-call
+  trampoline, calls a module-local `alwaysinline` helper `@nova_tag_int_inl`: it tests
+  `n + 2^62 >= 0` (wrapping add, no `nsw`, which is exactly "fits"), tags inline when it fits and
+  calls `nova_rt_tag_int` only to box. Measured back to 0.32 s. The helper is emitted next to the
+  gated declares, so gate-off output does not change.
+
+**New golden `c01_bigint_tag_golden.nova`** (11 checks, attempted == expected): pushes 2^62,
+-2^62-1, 2^63-1 and -2^63 through each producer site and reads them back.
+
+**Verified:**
+- gen5 == gen6 (`8a0c7592bfbbe8c5`).
+- Gate off: the compiler's output is byte-identical to the previous compiler's on all 4,458
+  programs (3,190 same, 1,268 fail to compile with both). Removing the old helper: identical
+  output on a 150-program sample in both modes plus the three goldens.
+- New golden 11/11 both modes; the previous compiler fails 9 of 11 with tags on (negative
+  control). `c01_list_kind_golden` 32/32 and `value_model_ptr_golden` 145/145, both modes.
+  ASan + UBSan on all three, both modes: 0 reports; leak reports identical with tags on and off.
+- Gate on, all 4,458 programs, previous compiler vs this one (same runtime): 2,941 same output,
+  1,295 skipped (fail to compile with the previous compiler), 222 changed. After masking
+  addresses and timings, 40 really changed: 2 now match the gate-off reference
+  (`value_model_ptr_golden`, `_lorem_test`), several get individual checks right (`_kat_asn1der`'s
+  i64max round trip, `_vm_probe`'s big-int line, `messagepack_adv_kat` gets further), **0 broken**,
+  and the rest were wrong before and are wrong differently. Programs killed by the host's memory limit were rerun one at a time; the
+  ones still killed are killed with both compilers.
+
+**What the gate-on run shows next (pre-existing, not caused by this change).** When an `any` value
+arrives in a parameter the compiler treats as a plain int, nothing decodes it. Before this change
+that printed 2n+1 (`rlp_encode(1000)` encodes 2001, and still does); now a value of 2^62 or more
+arrives as a box, so the same bug prints the box's address (`siphash_hex(want)`, `rlp_encode(2^63-1)`)
+or fails loudly (`_bt_combination_sum_test` overflows the stack, `_argon2id_kat` reports `+` on
+bytes). This is the consumer side of gap 2 (the 55 "both wrong" programs) and is the next blocker
+before the gate can turn on. Also next: an inlined fast path for `nova_rt_untag_int`, the same
+trick as the tag helper.
+
+**Found, not fixed (pre-existing, gate off):** a top-level `let A = -5` reads as 0 inside a
+function. `_fold_module_scalar` folds `+ - * / %` of int literals but not unary minus, and a module
+scalar it cannot fold reads back as 0 (the storage-model limitation recorded at the `tag == "const"`
+note). This breaks Standard 2 (no silent wrong output). Next unit: fold unary minus, then make an
+unfoldable module scalar read in a function a compile error rather than a silent 0.
