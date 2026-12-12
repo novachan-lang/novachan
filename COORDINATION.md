@@ -108,12 +108,26 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 |---|---|---|---|---|
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
 | C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **in progress: decision T, second code commit pushed as WIP** | 2026-12-12 22:30 |
+| C-01 gap 2 milestone 2, design U (alternative, parked in `NOVA_DESIGN/c01_gap2_m2a_uniform/`) | Account A | `claude/c01-gap2-m2a-uniform` | paused: owner to choose U or T | 2026-12-12 21:55 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 | PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.14 + ORM gate done; MD.15 WIP; MD.16 coding-standard pass in progress) | 2026-12-12 21:37 |
 
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-12 21:55 IST — Account A — design U parked as a patch folder (no code on this branch changed)
+- **Branch / commits:** this commit on `claude/c01-gap2-untag-pass` adds `NOVA_DESIGN/c01_gap2_m2a_uniform/`
+  only; the code is commit `54a66141` on `claude/c01-gap2-m2a-uniform` (pushed: yes).
+- **Did:** milestone 2 as design U (uniform list storage, §7.6 point 2), built in parallel with T before
+  this file was seen. Also closes gap 3 (all tagging through `nova_rt_tag_int`).
+- **Verified (Linux, on its own branch):** gate off, gen5 == gen6 and IR identical to master (full 4,453
+  before the review fixes, 1,587 after, 0 differ); gate on, core 58/64, ptr golden 145/145. **Not run:**
+  `nova_ci.ps1`, the full 4,453 after the review fixes.
+- **Stopped at:** WIP, at the owner's request. Nothing applied here, so T's code is untouched.
+- **Next step:** owner chooses U or T. Under T, port the folder README's items 1-3 (gap 3, the 457-entry
+  raw-result table, callback indexes) instead of re-deriving them.
+- **Don't-do:** don't apply `m2a_uniform.patch` on this branch; it conflicts with T in `nova_rt_range`.
 
 ### 2026-12-12 21:37 IST — Duet PRISM thread — coding-standard pass: first six ui widgets
 - **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).

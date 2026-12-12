@@ -22,6 +22,8 @@
   326 int-returning builtins typed `any`)
 - [ ] item 1 rest: runtime raw-int builders, E9 stragglers, the 11 functions §8.6 names
 - [ ] items 2-5: runtime HOF egress, `bool` into `any`, wasm symbols (incl. PRISM MD.4); plus gap 3
+- [~] alternative design U parked by Account A (WIP, not applied): `NOVA_DESIGN/c01_gap2_m2a_uniform/`,
+  code on `claude/c01-gap2-m2a-uniform`. Its gap 3 fix and builtin result-kind table can be ported under T.
 - Gate (`NOVA_EMIT_TAGS`) stays OFF.
 
 ## ▶ FRAMEWORK TRACK (2026-12-12 evening, same branch, prism/ + forge/ only) — PRISM presentation channel
