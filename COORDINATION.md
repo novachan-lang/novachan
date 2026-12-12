@@ -107,7 +107,7 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 | Task | Account | Branch | Status | Updated (IST) |
 |---|---|---|---|---|
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
-| C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **in progress: decision T, first code commit pushed as WIP** | 2026-12-12 21:00 |
+| C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **in progress: decision T, second code commit pushed as WIP** | 2026-12-12 22:30 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 | PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.14 + ORM gate done; MD.15 WIP; MD.16 coding-standard pass in progress) | 2026-12-12 21:26 |
 
@@ -262,6 +262,18 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 - **Stopped at:** done for this unit.
 - **Next step:** the wasm side: have `_prism_build_web.ps1` emit `prism.css` and link it from its
   `index.html` (needs a Windows host to run), or the Forge `_kat_orm_phase3` crash.
+
+### 2026-12-12 22:30 IST — Account B — gap 2 M2 item 1: int args, aggregates, equality (WIP)
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this `WIP:` commit (pushed: yes). Previous
+  unit `b7611b84`. `master` untouched at `d7524ed7`.
+- **Did:** edge E9 (tag int args to 21 list builtins), int aggregates, list equality across kinds,
+  and reset two emitter maps per function. Details and checks: `C01_GAP2_UNTAG_PASS.md` §8.7.
+- **Found:** the emitter's float/int literal marks leaked between functions (gate on: equal lists
+  compared unequal; gate off: needless float boxing on `==`, output unchanged on every program).
+- **Verified (Linux):** golden gate off 29/29, gate on 28/29 (negative control 9 fail), gen5 == gen6,
+  ASan/UBSan clean. **Not run:** `nova_ci.ps1`.
+- **Stopped at:** WIP, gate-on holes open (§8.7).
+- **Next step:** derive builtin result kinds from their registrations (§8.7 open item 1).
 
 ### 2026-12-12 21:00 IST — Account B — gap 2 M2 item 1: decision T, first code commit (WIP)
 - **Branch / commits:** `claude/c01-gap2-untag-pass`, design `f6da85da`, code in this `WIP:` commit

@@ -393,3 +393,61 @@ nested, alias, map/filter, `copy()` independence, pushed floats through the five
   5. HOF egress (map/filter return values), item 2.
   6. Wasm bool read-back (PRISM MD.4), items 3 and 5.
   Classes 1-3 are the same under tag-everything (U); they are gate-on holes, not a cost of T.
+
+### 8.7 Second T commit: int arguments, aggregates, equality, and a literal-mark leak (2026-12-12 22:30 IST)
+
+**E9, a new edge for §3's catalogue.** 21 list builtins take the list's element type `T` as a
+parameter (an insert value, a search needle, a default): `insert`, `remove`, `index_of`,
+`contains`/`in`, `list_count_val`, `list_replace_at`, and so on. Their runtime bodies deopt to uniform
+storage on entry and then store or compare the argument as a uniform value, so that parameter's ABI
+is uniform, the same as a literal `nt_any()` parameter. `ir_builtin_any_param` leaves `T`
+positions out on purpose (most `T` builtins are specialized per call site), so a proven-int
+argument reached them raw: `xs.insert(0, 5)` stored 2. New `ir_builtin_elem_param` lists them
+(derived from the registrations whose params include `nt_list(T)` and a bare `T`, mapped through
+`resolve_runtime_fn`), and producer row 1 tags a proven-int argument when either table says the
+position is uniform. On the runtime side, `nova_rt_contains` decodes an int needle once and keeps
+its kind-1 raw scan (no deopt), and its typed-array branch decodes it too.
+
+**Aggregates.** `sum`, `min`, `max` (typed and `_any`), `list_avg` and `list_mean` now read each
+element through `nova_list_int_at`: raw on kind 1, decoded on kind 0 under the gate, unchanged with
+the gate off. The `_any` variants return through `nova_int_to_uniform` (their result is typed
+`any`, so it must be uniform), and their "is there a float box" pre-scan no longer mistakes an
+int box (an int past the tag range) for a float.
+
+**List equality across kinds.** `nova_rt_eq` on two lists now handles kind 1: two ints compare
+exactly, an int against a float box numerically, anything else unequal; kind 1 against kind 2
+compares as doubles. No allocation on any path.
+
+**A compiler bug, gate on and gate off: literal marks leaked between functions.** The emitter keys
+`ire_const_float` and `ire_const_int` by register name (`%rN`), which restarts in every function,
+and never reset them, the same class as the `ire_proven_float` leak fixed on 2026-07-21. With the
+gate on, a list register in a later function was tagged as an int literal before `nova_rt_eq`, so
+`a == b` on two equal lists was false (the golden's "equal after pop" and "map and filter"
+failures were both this). With the gate off, the stale float mark boxed a non-float operand of
+`==`/`!=` as a float. Both maps are now reset per function. Gate-off effect, measured: 158 of the
+4,458 test programs emit different IR (only removed `nova_rt_box_float` calls on `==`/`!=`
+operands); all 156 that link standalone print the same output with the same exit code as before.
+
+**Verified:**
+- Golden (`c01_list_kind_golden.nova`, now 29 checks): gate off 29/29; gate on 28/29. Negative
+  control: the last pushed compiler and runtime (`b7611b84`) with the gate on fail 9 of them.
+- Gate on, 66-program set: 58/66 match gate off (was 57). Gate off: identical to the baseline.
+- Gate on, the adversary's 90 probes: 67 match, 11 differ (was 35), 12 do not compile.
+- Reconverge: gen5 == gen6, `cbec1970e8a7fc05`.
+- ASan + UBSan (gcc) on the golden, both modes: 0 reports.
+- Gate-off runtime differential on all 4,458 programs: see the commit message.
+- **Not run:** `nova_ci.ps1` (no PowerShell). No fresh adversary pass on this commit; the earlier
+  pass's 90 probes were replayed instead.
+
+**Still open with the gate on (gate stays OFF):**
+1. **Builtin int results typed `any` (new, the largest).** The IR gives a call's result a kind from
+   hand-kept `value == "nova_rt_..."` tables. 399 builtins are registered as returning `nt_int()`;
+   326 of their runtime symbols appear in none of those tables, so their raw int result is typed
+   `any` and a consumer decodes it (`str(list_count_val(xs, 3))` prints 0 for 1, the golden's one
+   gate-on failure). The fix is structural: derive a builtin call's result kind from its
+   registration instead of the tables. Next item.
+2. Runtime builders that append raw ints into kind-0 lists (`list_cumsum`, `list_find_all_indices`,
+   `list_enumerate`, int split, the index of `for i, x in`): build kind 1 or tag.
+3. `list_find_all_indices` and other element-taking builtins the E9 derivation did not catch
+   (registered through `nt_any()` or a non-list first parameter); extend E9 as each is found.
+4. HOF egress (item 2), `bool` into `any` (item 3), wasm (items 3/5, PRISM MD.4), gap 3.

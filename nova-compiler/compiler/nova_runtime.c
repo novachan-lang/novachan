@@ -2178,6 +2178,11 @@ static inline int nova_is_int_box(int64_t v) {
     if (!nova_is_box(v)) return 0;
     return ((const NovaBox*)(uintptr_t)v)->kind == NOVA_BOX_INT;
 }
+/* C-01 gap 2 M2 §8.7: is a UNIFORM value an int (tagged, or boxed when out of the tag range)?
+   Only meaningful on a value known to be uniform; a raw odd int also answers yes (§2). */
+static inline int nova_uniform_is_int(int64_t v) {
+    return NOVA_TAGS_ACTIVE && ((v & 1) || nova_is_int_box(v));
+}
 /* Unwrap a NOVA_BOX_INT to its raw int64 payload; identity for everything else (raw ints, tagged
    ints, float/bool/null boxes, heap pointers). Mirrors nova_null0's shape: a one-line coercion
    applied at the top of a dynamic entry point, folding to nothing while the gate is off. */
@@ -2344,6 +2349,16 @@ NOVA_NOINLINE static int64_t nova_rt_untag_int_slow(int64_t v) {
 int64_t nova_rt_untag_int(int64_t v) {
     if (v & 1) return nova_tag_decode(v);
     return nova_rt_untag_int_slow(v);
+}
+
+/* C-01 gap 2 M2 §8.7: an int result going out through a UNIFORM (`any`) return: tagged under the
+   gate (boxed past the tag range), the raw int with the gate off. */
+static inline int64_t nova_int_to_uniform(int64_t n) {
+    return NOVA_TAGS_ACTIVE ? nova_rt_tag_int(n) : n;
+}
+/* C-01 gap 2 M2 §8.7: a boxed FLOAT (or bool/null) element, i.e. a box that is not an int box. */
+static inline int nova_is_nonint_box(int64_t v) {
+    return nova_is_box(v) && !nova_is_int_box(v);
 }
 
 /* ── C-01 GAP 2: raw-int-ABI division and modulo ─────────────────────────────────────────────
@@ -4057,7 +4072,7 @@ int64_t nova_rt_list_set_i(int64_t handle, int64_t index, int64_t n) {
         l->data[i] = n;  /* raw int over raw int: no refcounts involved */
         return 0;
     }
-    return nova_rt_index_set(handle, index, NOVA_TAGS_ACTIVE ? nova_rt_tag_int(n) : n);
+    return nova_rt_index_set(handle, index, nova_int_to_uniform(n));
 }
 
 int64_t nova_rt_list_set(int64_t handle, int64_t index, int64_t value) {
@@ -6541,12 +6556,15 @@ int64_t nova_rt_list_slice(int64_t handle, int64_t start, int64_t end) {
 int64_t nova_rt_eq(int64_t a, int64_t b);  /* fwd decl: value equality (def below) */
 
 int64_t nova_rt_contains(int64_t container, int64_t item) {
-    /* C-01 design K: a kind-1 list holds raw ints and the needle of an int list is a raw int
-       (contains is not an any-param builtin), so compare raw without deopting the list. */
-    if (NOVA_TAGS_ACTIVE && container && nova_mem_find_tag((void*)(uintptr_t)container) == NOVA_MEM_LIST
+    /* C-01 gap 2 M2 §8.7 (E9): the needle is uniform (the compiler tags an int needle). A kind-1
+       list holds raw ints, so decode an int needle once and compare raw, without deopting the
+       list. A non-int needle takes the generic path below. */
+    if (nova_uniform_is_int(item) && container
+        && nova_mem_find_tag((void*)(uintptr_t)container) == NOVA_MEM_LIST
         && ((NovaList*)(uintptr_t)container)->elem_kind == 1) {
         NovaList* l1 = (NovaList*)(uintptr_t)container;
-        for (int64_t i = 0; i < l1->size; i++) if (l1->data[i] == item) return 1;
+        int64_t n = nova_rt_untag_int(item);
+        for (int64_t i = 0; i < l1->size; i++) if (l1->data[i] == n) return 1;
         return 0;
     }
     nova_list_deopt(container);  /* S4.2 */
@@ -6571,8 +6589,10 @@ int64_t nova_rt_contains(int64_t container, int64_t item) {
     if (tag == NOVA_MEM_TARRAY) {
         /* ELEMENT membership. Falling through to the string path would strstr the struct. */
         NovaTypedArray* ta = (NovaTypedArray*)ptr;
+        /* E9: a typed array stores raw elements; the needle is uniform, so decode an int needle. */
+        int64_t needle = nova_uniform_is_int(item) ? nova_rt_untag_int(item) : item;
         for (int64_t i = 0; i < ta->size; i++)
-            if (nova_rt_tarray_get((int64_t)(uintptr_t)ptr, i) == item) return 1;
+            if (nova_rt_tarray_get((int64_t)(uintptr_t)ptr, i) == needle) return 1;
         return 0;
     }
     if (tag == NOVA_MEM_BYTES) return 0;
@@ -9408,6 +9428,29 @@ int64_t nova_rt_gt(int64_t a, int64_t b) { return nova_rt_cmp(a, b) >  0 ? 1 : 0
 int64_t nova_rt_ge(int64_t a, int64_t b) { return nova_rt_cmp(a, b) >= 0 ? 1 : 0; }
 
 
+/* C-01 gap 2 M2 §8.7: element i as a raw int, if it is one. Kind 1 holds raw ints; a kind-0
+   element is uniform, so only a tagged or int-boxed value is an int. Kind 2 is not handled here. */
+static inline int nova_list_elem_as_int(const NovaList* l, int64_t i, int64_t* out) {
+    int64_t v = l->data[i];
+    if (l->elem_kind == 1) { *out = v; return 1; }
+    if (!nova_uniform_is_int(v)) return 0;
+    *out = nova_rt_untag_int(v);
+    return 1;
+}
+/* C-01 gap 2 M2 §8.7: equality of element i of two lists when at least one is kind 1 and neither
+   is kind 2. Two ints compare exactly; an int against a float box numerically, as nova_rt_eq's
+   tagged fast path does; anything else is unequal (a kind-1 element is always an int). */
+static int nova_list_elem_eq_k1(const NovaList* la, const NovaList* lb, int64_t i) {
+    int64_t x = 0, y = 0;
+    int xi = nova_list_elem_as_int(la, i, &x), yi = nova_list_elem_as_int(lb, i, &y);
+    if (xi && yi) return x == y;
+    int64_t other = xi ? lb->data[i] : la->data[i];
+    int64_t n = xi ? x : y;
+    if (nova_is_box(other) && ((NovaBox*)(uintptr_t)other)->kind == NOVA_BOX_FLOAT)
+        return (double)n == nova_to_double(other);
+    return 0;
+}
+
 int64_t nova_rt_eq(int64_t a, int64_t b) {
     /* C-01-S1: gated tag-tolerant fast path (see NOVA_TAGS_ACTIVE) -- deliberately confined to
        its own self-contained block instead of threading tagged/decoded state through the rest
@@ -9531,14 +9574,22 @@ int64_t nova_rt_eq(int64_t a, int64_t b) {
         NovaList* lb = (NovaList*)(uintptr_t)b;
         if (la->size != lb->size) return 0;
         int ka2 = (la->elem_kind == 2), kb2 = (lb->elem_kind == 2);
+        int ka1 = (la->elem_kind == 1), kb1 = (lb->elem_kind == 1);  /* kind 1 exists only under the gate */
         for (int64_t i = 0; i < la->size; i++) {
             if (ka2 || kb2) {
                 /* S4.2: a raw-double element compares NUMERICALLY; never find_tag raw bits.
-                   kind=2 -> reinterpret the inline bits as double; else extract via elem_to_double. */
+                   kind=2 -> reinterpret the inline bits as double; kind=1 -> the raw int;
+                   else extract via elem_to_double. */
                 double da, db2;
-                if (ka2) memcpy(&da, &la->data[i], sizeof(double)); else da = nova_elem_to_double(la->data[i]);
-                if (kb2) memcpy(&db2, &lb->data[i], sizeof(double)); else db2 = nova_elem_to_double(lb->data[i]);
+                if (ka2) memcpy(&da, &la->data[i], sizeof(double));
+                else if (ka1) da = (double)la->data[i];
+                else da = nova_elem_to_double(la->data[i]);
+                if (kb2) memcpy(&db2, &lb->data[i], sizeof(double));
+                else if (kb1) db2 = (double)lb->data[i];
+                else db2 = nova_elem_to_double(lb->data[i]);
                 if (da != db2) return 0;
+            } else if (ka1 || kb1) {
+                if (!nova_list_elem_eq_k1(la, lb, i)) return 0;
             } else if (!nova_rt_eq(la->data[i], lb->data[i])) return 0;
         }
         return 1;
@@ -20654,13 +20705,20 @@ int64_t nova_rt_all_match(int64_t handle, int64_t closure) {
 int64_t nova_rt_sum_f(int64_t handle);
 int64_t nova_rt_list_min_f(int64_t handle);
 int64_t nova_rt_list_max_f(int64_t handle);
+/* C-01 gap 2 M2 §8.7: element i of a non-float list as a raw int. Kind 1 stores raw ints; under the
+   gate a kind-0 element is uniform, so it is decoded. Gate off: the stored value, unchanged.
+   The caller bounds-checks i. */
+static inline int64_t nova_list_int_at(const NovaList* l, int64_t i) {
+    int64_t v = l->data[i];
+    return (NOVA_TAGS_ACTIVE && l->elem_kind != 1) ? nova_rt_untag_int(v) : v;
+}
 int64_t nova_rt_sum(int64_t handle) {
     NovaList* l = (NovaList*)(uintptr_t)handle;
     if (!l || l->size == 0) return 0;
     if (l->elem_kind == 2) return nova_rt_sum_f(handle);  /* raw doubles -> float sum */
     int64_t acc = 0;
     for (int64_t i = 0; i < l->size; i++) {
-        acc += l->data[i];
+        acc += nova_list_int_at(l, i);
     }
     return acc;
 }
@@ -20682,11 +20740,11 @@ int64_t nova_rt_sum_any(int64_t handle) {
     /* elem_kind 0/1: a boxed float may still be present in an Any/heterogeneous
        list, so only take the exact integer path when every element is a plain int. */
     for (int64_t i = 0; i < l->size; i++) {
-        if (nova_is_box(l->data[i])) return nova_rt_box_float(nova_rt_sum_f(handle));
+        if (nova_is_nonint_box(l->data[i])) return nova_rt_box_float(nova_rt_sum_f(handle));
     }
     int64_t acc = 0;
-    for (int64_t i = 0; i < l->size; i++) acc += l->data[i];
-    return acc;
+    for (int64_t i = 0; i < l->size; i++) acc += nova_list_int_at(l, i);
+    return nova_int_to_uniform(acc);
 }
 
 /* CYCLE 3-G (same class as nova_rt_sum_any): min()/max() over a list whose element
@@ -20697,11 +20755,14 @@ int64_t nova_rt_list_min_any(int64_t handle) {
     if (!l || l->size == 0) return 0;
     if (l->elem_kind == 2) return nova_rt_box_float(nova_rt_list_min_f(handle));
     for (int64_t i = 0; i < l->size; i++) {
-        if (nova_is_box(l->data[i])) return nova_rt_box_float(nova_rt_list_min_f(handle));
+        if (nova_is_nonint_box(l->data[i])) return nova_rt_box_float(nova_rt_list_min_f(handle));
     }
-    int64_t m = l->data[0];
-    for (int64_t i = 1; i < l->size; i++) if (l->data[i] < m) m = l->data[i];
-    return m;
+    int64_t m = nova_list_int_at(l, 0);
+    for (int64_t i = 1; i < l->size; i++) {
+        int64_t v = nova_list_int_at(l, i);
+        if (v < m) m = v;
+    }
+    return nova_int_to_uniform(m);
 }
 
 int64_t nova_rt_list_max_any(int64_t handle) {
@@ -20709,11 +20770,14 @@ int64_t nova_rt_list_max_any(int64_t handle) {
     if (!l || l->size == 0) return 0;
     if (l->elem_kind == 2) return nova_rt_box_float(nova_rt_list_max_f(handle));
     for (int64_t i = 0; i < l->size; i++) {
-        if (nova_is_box(l->data[i])) return nova_rt_box_float(nova_rt_list_max_f(handle));
+        if (nova_is_nonint_box(l->data[i])) return nova_rt_box_float(nova_rt_list_max_f(handle));
     }
-    int64_t m = l->data[0];
-    for (int64_t i = 1; i < l->size; i++) if (l->data[i] > m) m = l->data[i];
-    return m;
+    int64_t m = nova_list_int_at(l, 0);
+    for (int64_t i = 1; i < l->size; i++) {
+        int64_t v = nova_list_int_at(l, i);
+        if (v > m) m = v;
+    }
+    return nova_int_to_uniform(m);
 }
 
 int64_t nova_rt_index_of(int64_t handle, int64_t item) {
@@ -20758,9 +20822,10 @@ int64_t nova_rt_list_min(int64_t handle) {
     NovaList* l = (NovaList*)(uintptr_t)handle;
     if (!l || l->size == 0) return 0;
     if (l->elem_kind == 2) return nova_rt_list_min_f(handle);  /* S4 Stage-0: raw doubles -> float min */
-    int64_t min_val = l->data[0];
+    int64_t min_val = nova_list_int_at(l, 0);
     for (int64_t i = 1; i < l->size; i++) {
-        if (l->data[i] < min_val) min_val = l->data[i];
+        int64_t v = nova_list_int_at(l, i);
+        if (v < min_val) min_val = v;
     }
     return min_val;
 }
@@ -20769,9 +20834,10 @@ int64_t nova_rt_list_max(int64_t handle) {
     NovaList* l = (NovaList*)(uintptr_t)handle;
     if (!l || l->size == 0) return 0;
     if (l->elem_kind == 2) return nova_rt_list_max_f(handle);  /* S4 Stage-0: raw doubles -> float max */
-    int64_t max_val = l->data[0];
+    int64_t max_val = nova_list_int_at(l, 0);
     for (int64_t i = 1; i < l->size; i++) {
-        if (l->data[i] > max_val) max_val = l->data[i];
+        int64_t v = nova_list_int_at(l, i);
+        if (v > max_val) max_val = v;
     }
     return max_val;
 }
@@ -33188,7 +33254,7 @@ int64_t nova_rt_list_avg(int64_t handle) {
     if (!l || l->size == 0) return 0;
     int64_t sum = 0;
     for (int64_t i = 0; i < l->size; i++) {
-        sum += l->data[i];
+        sum += nova_list_int_at(l, i);
     }
     return sum / l->size;
 }
@@ -36379,7 +36445,7 @@ int64_t nova_rt_list_mean(int64_t handle) {
     NovaList* l = nova_as_list(handle);
     if (!l || l->size == 0) return 0;
     int64_t sum = 0;
-    for (int64_t i = 0; i < l->size; i++) sum += l->data[i];
+    for (int64_t i = 0; i < l->size; i++) sum += nova_list_int_at(l, i);
     return sum / l->size;
 }
 

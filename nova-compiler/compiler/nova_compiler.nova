@@ -23636,6 +23636,24 @@ fn ir_builtin_any_param(name: string, idx: int) -> int
         return 1
     0
 
+// C-01 gap 2 M2 §8.7, edge E9: list builtins whose ELEMENT parameter is the list's type variable
+// T (an insert value, a search needle, a fill or default value). Their runtime bodies deopt the
+// list to uniform storage on entry and then store or compare the argument as a uniform value, so
+// the parameter's ABI is uniform exactly like a literal nt_any() one, and a proven-int argument
+// must be tagged at the call. ir_builtin_any_param leaves T positions out on purpose (most T
+// builtins are specialized per call site); this list is the subset that is not. Derived from the
+// registrations whose params include nt_list(T) and a bare T, mapped through resolve_runtime_fn,
+// plus nova_rt_contains (`contains` and the `in` operator: container, needle). Push is not here:
+// its int append goes through nova_rt_list_append_itag (rows 11/13).
+fn ir_builtin_elem_param(name: string, idx: int) -> int
+    let e1 = "|nova_rt_contains|nova_rt_index_of|nova_rt_list_contains|nova_rt_list_count_eq|nova_rt_list_count_val|nova_rt_list_index_of_val|nova_rt_list_interpose|nova_rt_list_intersperse|nova_rt_list_last_index_of|nova_rt_list_prepend|nova_rt_list_remove|nova_rt_list_replace_all|nova_rt_list_without|"
+    if idx == 1 and find(e1, "|" + name + "|") != -1
+        return 1
+    let e2 = "|nova_rt_list_insert|nova_rt_list_insert_at|nova_rt_list_insert_at_index|nova_rt_list_nth|nova_rt_list_nth_or|nova_rt_list_replace_all|nova_rt_list_replace_at|nova_rt_list_zip_longest|"
+    if idx == 2 and find(e2, "|" + name + "|") != -1
+        return 1
+    0
+
 // ── C-01 STAGE 2 GATE (compiler side) ────────────────────────────────────────────────────
 // Mirrors nova_runtime.c's `#define NOVA_TAGS_ACTIVE 0` (NOVA_DESIGN/
 // C01_TAGGED_VALUES_MIGRATION_PLAN.md). Purpose: future producer edits (tagging an int at
@@ -23817,7 +23835,7 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                     //      ptr_write payload (M3: tag(42)=85 written to foreign memory).
                                     let akey3 = str(ai)
                                     if starts_with(value, "nova_rt_")
-                                        if ir_builtin_any_param(value, ai) == 1 and ir_tag_addr_param_unsafe(value, ai) == 0
+                                        if (ir_builtin_any_param(value, ai) == 1 or ir_builtin_elem_param(value, ai) == 1) and ir_tag_addr_param_unsafe(value, ai) == 0
                                             do_tag = true
                                     else if contains(frt, "@pdecl@" + value + "#" + akey3)
                                         // C-01 GAP 2: a DECLARED concrete param is the callee's ABI (its
@@ -27378,6 +27396,9 @@ fn ire_emit_function(e: IrEmitter, func: IrFunction)
     e.ire_owned = {}             // total-RC S1: per-function reset (owned provenance must not leak across fn boundaries)
     e.ire_fullrc_drop = {}       // total-RC S3: per-function reset (recomputed by the pre-pass below when NOVA_T8_FULLRC=1)
     e.ire_s5_struct_ptr = {}     // #15 S5 ABI: per-function reset (populated by make_struct emission for stackable dests)
+    e.ire_const_float = {}       // C-01 gap 2 M2 §8.7: literal marks are keyed by register name too, so they
+    e.ire_const_int = {}         // leak across functions like ire_proven_float did: a later function's %rN
+                                 // list was tagged as an int literal before nova_rt_eq (`a == b` was false).
     match func
         IrFunction(name, params, ret_type, blocks, type_params, is_extern) =>
             // Anonymous lambdas (__lambda_*) are always called via a closure (any
