@@ -19,6 +19,14 @@
 - [ ] items 2-5: runtime HOF egress, `bool` into `any`, wasm symbols; plus gap 3
 - Gate (`NOVA_EMIT_TAGS`) stays OFF.
 
+## ▶ FRAMEWORK TRACK (2026-12-12 evening, same branch, prism/ + forge/ only) — PRISM presentation channel
+
+- [x] 52 PRISM `ui/` edits from `1932b886` ported from `nova-compiler/lib/` into `prism/ui/`; the
+  never-committed `prism_node_style` written (`429d122d`). Linux PRISM KAT 131/131. Detail and gates:
+  [`PRISM_STATUS.md`](PRISM_STATUS.md) MD.1-MD.3.
+- [~] MD.3: renderers paint the channel (HTML + DOM classes).
+- No compiler or runtime file touched; gap 2 state above is unchanged.
+
 ## ▶ CHECKPOINT (2026-12-12) — TWO-ACCOUNT HANDOFF + TRACKER CATCH-UP (no code change)
 
 **Read [`COORDINATION.md`](../COORDINATION.md) first.** Two accounts now take turns on this repo; that
