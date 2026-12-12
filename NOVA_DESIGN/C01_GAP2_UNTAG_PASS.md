@@ -685,3 +685,19 @@ print(g_total[0] != EXPECTED)   // gate off: false; gate on: true
 tagged first and compares correctly, and the same code inside a function is correct. Same result
 with the compilers before gap 3 and before §8.12, so it is not caused by either. It belongs to the
 gate-on consumer list (§8.11): a raw int in an untyped top-level slot reaching an `any` comparison.
+
+### 8.14 Found: a range index inside a comprehension arrives tagged (gate on, pre-existing)
+
+Found while writing `closure_local_shadow_golden` (2026-12-13). With tags on, in any scope:
+
+```
+let xs = [1, 2, 3]
+print([xs[i] * 10 for i in 0..3])   // gate off: [10, 20, 30]; gate on: [20, 0, 0]
+print([x * 10 for x in xs])         // correct in both modes
+```
+
+The comprehension body is a lambda, and the range variable reaches it as a tagged `any` (0 becomes 1,
+1 becomes 3, 2 becomes 5). The lambda uses it as a raw index, so the first element reads `xs[1]` and
+the rest read past the end as 0, with no error. Same output with the compiler before the capture fix,
+so it is not caused by it. This is the gate-on consumer gap (§8.11): a tagged value reaching a
+parameter the compiler treats as int is not decoded. It is the next gate-on item to fix.

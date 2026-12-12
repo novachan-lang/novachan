@@ -107,7 +107,7 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 | Task | Account | Branch | Status | Updated (IST) |
 |---|---|---|---|---|
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
-| C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **in progress: decision T; gap 3 pushed; Standard 2 detour: module variables phase A (fail closed) pushed as WIP, phase B design next** | 2026-12-13 00:45 |
+| C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **in progress: decision T; gap 3 pushed; Standard 2 detour: module variables phase A (fail closed) pushed as WIP, closure capture fix done, phase B design next (write rule asked of the owner)** | 2026-12-13 01:12 |
 | C-01 gap 2 milestone 2, design U (alternative, parked in `NOVA_DESIGN/c01_gap2_m2a_uniform/`) | Account A | `claude/c01-gap2-m2a-uniform` | **closed: T chosen (see Decisions below); do not continue U.** Its gap 3 fix is ported, credited | 2026-12-12 23:35 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 | Study: NOVA vs C, C++, Rust, Go, Java, JS, Python + 7 standards (docs only, no code) | unknown account (Duet deep-study thread) | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-12 21:51 |
@@ -116,6 +116,18 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-13 01:12 IST — Account B — closures keep their own local over a same-named top-level name
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes). Previous `f69ff1a6`.
+- **Did:** `filter_captures` now keeps a captured local even when a top-level list or dict has the
+  same name (finding 2 of the module-storage review). Before, the closure silently read and wrote the
+  module's value. New golden `closure_local_shadow_golden.nova` (8 checks).
+- **Verified:** gen5 == gen6; old compiler fails 8/8, new passes 8/8 in NORMAL and FULLRC, gate off
+  and on; ASan/UBSan 0 errors (leaks only from start-up module state, unchanged); gate-off IR
+  identical on all 4,472 other test programs. **Not run:** `nova_ci.ps1`.
+- **Found:** gate on, `[xs[i] * 10 for i in 0..3]` gives `[20, 0, 0]` (C01 §8.14, consumer gap).
+- **Next step:** phase B waits on the owner's answer to the write rule (does `x = ...` in a function
+  change a top-level x); meanwhile the gate-on consumer gap.
 
 ### 2026-12-13 00:45 IST — Account B — module variables, phase A: fail closed (WIP, Standard 2)
 - **Branch / commits:** `claude/c01-gap2-untag-pass`, this `WIP:` commit (pushed: yes). Previous `ff931569`.

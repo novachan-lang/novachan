@@ -277,8 +277,12 @@ Each finding was checked against the code with probes (`/tmp/work/advprobe/`, no
 - **Write rule.** Does a bare `X = e` in a function write the module variable (JavaScript) or
   declare a local (today's `collect_locals`, Python without `global`)? This changes what existing
   programs mean, so the corpus decides: count functions that bare-assign a top-level name.
-- **Capture rule.** Fix `filter_captures` so a local always beats a module name, for baked names
-  too (a real bug today, finding 2), before adding any new module class.
+- **Capture rule.** DONE (2026-12-13): a local now always beats a module name in `filter_captures`,
+  baked names included (finding 2). A name is in `ir_locals` only when it has a real slot (baked
+  top-level lets are removed from `top_stmts`, and a bare write of a baked name goes through
+  `const_set` without touching `ir_locals`), so the old "not baked" guard was not needed for safety.
+  Golden `closure_local_shadow_golden` (8 checks): the old compiler fails all 8 and also corrupted
+  the module list through the closures; the new one passes 8/8 in both modes.
 - **Representation.** Store the register's own representation and record its IR type (including
   `ir_type_bool` and struct names via `ti_to_ir_stype`), not a lossy kind.
 - **Heap values.** Reads take their own reference under a lock-free protocol with acquire ordering,

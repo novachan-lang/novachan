@@ -1,0 +1,88 @@
+// Golden for closures capturing a local that shares its name with a top-level list or dict
+// (NOVA_DESIGN/MODULE_STORAGE_2026_12_13.md §8, finding 2).
+//
+// A top-level `let box = [100]` is baked into the shared module store. filter_captures used to
+// drop ANY baked name from a closure's capture list, even when the enclosing function had its
+// own `let box = [5]`. The closure then read the module's 100 instead of the local's 5, with
+// no error. Each check below has a function-local name that collides with a top-level one.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 8
+
+let box = [100]
+let table = {"k": 1}
+let items = [7, 8, 9]
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+fn local_list_in_closure() -> int
+    let box = [5]
+    let g = fn(k) box[0] + k
+    return g(1)
+
+fn local_dict_in_closure() -> int
+    let table = {"k": 40}
+    let g = fn(name) table[name] + 2
+    return g("k")
+
+// The comprehension body is a lambda, so `items` must be captured. (Indexing with a range
+// variable, `[items[i] for i in 0..3]`, also hits the separate gate-on bug in
+// C01_GAP2_UNTAG_PASS.md §8.14, so this check reads a fixed index instead.)
+fn comprehension_over_local() -> list
+    let items = [1, 2, 3]
+    return [items[0] * x for x in [10, 20, 30]]
+
+fn nested_closure() -> int
+    let box = [20]
+    let outer = fn(a) (fn(b) box[0] + a + b)(2)
+    return outer(1)
+
+fn add_into(b: list, n: int) -> int
+    b[0] = b[0] + n
+    return b[0]
+
+// A closure that writes through its captured local must leave the module list alone.
+fn write_through_local() -> int
+    let box = [0]
+    let bump = fn(n) add_into(box, n)
+    bump(3)
+    return bump(4)
+
+// Two counters built by one maker: each needs its own state, not one shared module box.
+fn make_counter()
+    let box = [0]
+    return fn() add_into(box, 1)
+
+// No local of that name here, so the closure must still reach the shared module list.
+fn module_list_in_closure() -> int
+    let g = fn(k) box[0] + k
+    return g(1)
+
+fn main()
+    check("local list beats a top-level list", str(local_list_in_closure()), "6")
+    check("local dict beats a top-level dict", str(local_dict_in_closure()), "42")
+    check("comprehension over a local", str(comprehension_over_local()), "[10, 20, 30]")
+    check("nested closure", str(nested_closure()), "23")
+    check("closure writes its own local", str(write_through_local()), "7")
+    let c1 = make_counter()
+    let c2 = make_counter()
+    c1()
+    c1()
+    check("two counters keep separate state", str(c1()) + " " + str(c2()), "3 1")
+    check("module list untouched by the locals", str(box[0]), "100")
+    check("no local: closure reads the module list", str(module_list_in_closure()), "101")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] != 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)
+    print("closure_local_shadow_golden PASS")

@@ -15,7 +15,7 @@ master 91f1c3b, 2026-12-12), each with its CI gate. Order: finish C-01 gap 2 (th
 then **standard 1** (no silent `any`: C-01 finished, then C-23 monomorphization), then **standard 2**
 (fail closed), then **standard 3** (memory), then 4-7. Every unit keeps the Definition of Done.
 
-## ▶ CURRENT FOCUS (2026-12-13 00:45 IST, branch `claude/c01-gap2-untag-pass`) — C-01 gap 2 milestone 2
+## ▶ CURRENT FOCUS (2026-12-13 01:12 IST, branch `claude/c01-gap2-untag-pass`) — C-01 gap 2 milestone 2
 
 - [x] item 1 design: container storage invariant K (`C01_GAP2_UNTAG_PASS.md` §7, `fbedb7eb`)
 - [x] §7.6 conflict resolved: **decision T, typed int writes** (§8, `f6da85da`), chosen on measured
@@ -52,9 +52,15 @@ then **standard 1** (no silent `any`: C-01 finished, then C-23 monomorphization)
   pasted into functions with its first value. 0 programs changed or newly rejected across 4,458 test
   programs and 9,499 files; 6 rejection tests (old compiler accepts all 6); scope golden 7/7 both
   modes. gen5 == gen6.
-- [ ] **next:** module variables phase B design (§10 questions first: write rule, capture fix,
+- [x] module variables, capture rule (§10 of that doc, finding 2): a closure's own local now beats a
+  same-named top-level list or dict. The old compiler fails all 8 checks of
+  `closure_local_shadow_golden` (and wrote through to the module list); new 8/8 in NORMAL and
+  FULLRC, gate off and on; ASan/UBSan 0 errors; 0 of 4,472 other programs' IR changed. gen5 == gen6.
+- [ ] **next:** module variables phase B design (§10 questions: write rule, asked of the owner;
   representation, heap values, initialization), then phase C (imports)
 - [ ] gate-on: a top-level int variable compared against a list element is wrong (C01 §8.13)
+- [ ] gate-on: a range index inside a comprehension arrives tagged, `[xs[i] for i in 0..3]` gives
+  `[20, 0, 0]` (C01 §8.14, part of the consumer gap)
 - [ ] then: runtime raw-int builders (§8.7 item 2: cumsum, find_all_indices, enumerate, int
   split, zip, `for i, x`): the 11 adversary probes that still differ
 - [ ] runtime HOFs that call a closure as a bare function pointer (`list_sum_by` segfaults; §8.9)

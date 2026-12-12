@@ -11414,10 +11414,12 @@ fn filter_captures(free: list, fnames: list, sdefs: dict, baked: dict, lvars: di
         // name collides with a builtin -- which is why it surfaced now, while raising the
         // standard library onto comprehensions.
         //
-        // Baked module-scope vars still take precedence: a closure loads those via const_get,
-        // and capturing one would slot_load a non-existent slot (garbage), which make_closure
-        // would then ref-count -> heap corruption / scheduler hang (the green_scale_test race).
-        if contains(lvars, v) and not contains(baked, v)
+        // A local beats a baked module var too. Baked top-level lets are removed from
+        // top_stmts and a bare `X = e` of a baked name goes through const_set without touching
+        // ir_locals, so a name IS in lvars only when it has a real slot here: a function's own
+        // `let box = [5]` beside a top-level `let box = [100]`. The old guard dropped that local,
+        // and the closure read the module's 100 instead of the local's 5 (MODULE_STORAGE §8).
+        if contains(lvars, v)
             push(result, v)
         else if not list_contains(fnames, v) and resolve_runtime_fn(v) == v and not contains(sdefs, v) and not contains(baked, v)
             push(result, v)
@@ -31848,14 +31850,14 @@ fn compile_module_ir(b: IrBuilder, mod_source: string, mod_name: string, visited
                     //
                     // ── GATED ON _mod_fn_refs, AND THAT GATE IS LOAD-BEARING ──────────────────
                     // Baking inserts `name` into b.ir_const_baked, which is a FLAT, PROGRAM-WIDE
-                    // map -- and filter_captures (12332) uses it to DROP a name from a lambda's
-                    // capture list on the grounds that a baked const is reachable globally. So
-                    // baking a name the module does not actually need makes every IMPORTER with a
-                    // same-named LOCAL silently lose that local from its lambda captures, and the
-                    // lambda then reads the imported module's value instead. Measured, not
-                    // theorized: baking ungated broke _coro_test, whose function-local `sbox` /
-                    // `fbox` / `abox` collided with top-level names in std/util/coro.nova's own
-                    // TEST section -- two generators silently shared one state box.
+                    // map. filter_captures used to DROP any baked name from a lambda's captures, so an
+                    // IMPORTER with a same-named LOCAL lost that local and the lambda read the imported
+                    // module's value instead: ungated baking broke _coro_test, whose local `sbox` /
+                    // `fbox` / `abox` met top-level names in std/util/coro.nova's TEST section. A local now
+                    // always wins in filter_captures (2026-12-13), but the gate stays: an unneeded baked
+                    // name still answers every NON-local read of that name in an importer, so a module's
+                    // top-level scaffolding must not leak into the whole program's namespace. (Measured,
+                    // not theorized; MODULE_STORAGE_2026_12_13.md §8 finding 2.)
                     // Restricting to names the module's own FUNCTIONS reference keeps genuine
                     // module state working (that is the whole point) while leaving a module's
                     // top-level test scaffolding out of every importer's namespace.
