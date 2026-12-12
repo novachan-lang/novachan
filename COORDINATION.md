@@ -52,6 +52,28 @@ If the owner tells you which account you are, use that label. If you can't tell,
 - Merging a branch into `master` is the owner's call unless they have said otherwise. Record the
   merge in the handoff log.
 
+## Pushing, and when a unit of work counts as completed (owner's rule, 2026-12-12)
+
+**Push after every completed unit**, not only at the end of a session. A unit is one finished step
+on the tracker: a design section, a gated code slice, an audit table, a fix. More than one session
+can commit to the same branch, so always `git pull --rebase` on that branch before you push, then
+check with `git ls-remote origin <branch>`.
+
+Only call a unit **completed** (in a commit message, the tracker, a handoff entry, or a message to
+the owner) when it meets CLAUDE.md's Definition of Done:
+
+1. Implemented to the standard, with no known wrong behaviour left in it.
+2. Gated green, at the tier the change needs (CLAUDE.md rule 4). For compiler or runtime work:
+   reconverge gen5 == gen6, regression in both memory modes, ASan clean on the touched paths.
+3. A known-answer test (KAT) or regression test wired in that proves the new behaviour.
+4. `EXECUTION_STATE.md`, this file's Claims row and a Handoff entry updated **in the same commit**.
+5. Any doc the work proved wrong is corrected in that commit too.
+
+Anything short of that is pushed as `WIP:` and the tracker says what is missing (which gate did not
+run, which test is not wired, which known hole is open). Write the missing items down; don't
+round them up to "done". If a gate cannot run on your host (for example `nova_ci.ps1` needs
+PowerShell), say so in the commit message and the handoff entry.
+
 ## End-of-session protocol (do this BEFORE the limit, not after)
 
 Your session can be cut off mid-sentence. Assume you have less time than you think.
@@ -92,6 +114,12 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-12 18:45 IST — Account B — added the push and "completed" rule
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, the commit adding the section above (pushed: yes).
+- **Did:** wrote down the owner's rule: push after every completed unit, pull --rebase first, and
+  "completed" means CLAUDE.md's Definition of Done. Docs only.
+- **Stopped at:** gap 2 milestone 2 is still paused on the §7.6 int-list question, waiting on the owner.
 
 ### 2026-12-12 18:45 IST — Account B — stopped: design K conflicts with intlist raw storage
 - **Branch / commits:** `claude/c01-gap2-untag-pass`, `4dc140b3` (WIP code) + the docs commit after it
