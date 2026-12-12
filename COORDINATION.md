@@ -109,11 +109,19 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
 | C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **in progress: decision T, first code commit pushed as WIP** | 2026-12-12 21:00 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
-| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.14 + ORM gate done; MD.15 WIP; MD.16 coding-standard pass in progress) | 2026-12-12 21:16 |
+| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | active (MD.1-MD.14 + ORM gate done; MD.15 WIP; MD.16 coding-standard pass in progress) | 2026-12-12 21:26 |
 
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-12 21:26 IST — Duet PRISM thread — coding-standard pass: node style, renderers, Forge pages
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
+- **Did:** PRISM_STATUS MD.16 (4): one `prism_node_class` replaces the two class composers in
+  render_html and emit; `prism_node` style helpers, `prism_html_sheet_path_ok` and `prism_forge`'s
+  three page response copies brought to the bar. MD.3's row updated to name the shared function.
+- **Verified:** PRISM KAT 134/134; DOM style, patch and build-web gates.
+- **Next step:** the ported ui widgets.
 
 ### 2026-12-12 21:16 IST — Duet PRISM thread — palette colours resolved to the wrong hex (fixed)
 - **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).

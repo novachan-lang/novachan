@@ -51,26 +51,34 @@ import prism_stylesheet as pss
 fn _prism_forge_error_body() -> string
     "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Error</title></head><body><p>The page could not be rendered.</p></body></html>"
 
-// Renders an already-built Result<PrismNode> into a Forge response.
-fn prism_forge_page(node_result, title: string) -> string
-    if is_err(node_result)
-        return forge.html(500, _prism_forge_error_body())
-    let body = rh.prism_html_render_page(unwrap(node_result), title)
-    if is_err(body)
-        return forge.html(500, _prism_forge_error_body())
-    forge.html(200, unwrap(body))
-
-// Same, but the failure detail reaches the SERVER rather than the client. `log_fn` takes one
-// string. Diagnostics belong in the log; the response body stays fixed.
-fn prism_forge_page_logged(node_result, title: string, log_fn) -> string
+// The one response path behind every page form below. A failed build or render answers the fixed
+// 500 body, never its detail; the detail goes to `log_fn`, which the unlogged forms pass as a no-op.
+fn _prism_forge_respond(node_result, render_fn, log_fn) -> string
     if is_err(node_result)
         log_fn("prism_forge: page build failed: " + unwrap_err(node_result))
         return forge.html(500, _prism_forge_error_body())
-    let body = rh.prism_html_render_page(unwrap(node_result), title)
+    let body = render_fn(unwrap(node_result))
     if is_err(body)
         log_fn("prism_forge: render failed: " + unwrap_err(body))
         return forge.html(500, _prism_forge_error_body())
     forge.html(200, unwrap(body))
+
+fn _prism_forge_page_render(title: string)
+    let r = fn(n) rh.prism_html_render_page(n, title)
+    r
+
+fn _prism_forge_quiet()
+    let q = fn(msg) msg
+    q
+
+// Renders an already-built Result<PrismNode> into a Forge response.
+fn prism_forge_page(node_result, title: string) -> string
+    _prism_forge_respond(node_result, _prism_forge_page_render(title), _prism_forge_quiet())
+
+// Same, but the failure detail reaches the SERVER rather than the client. `log_fn` takes one
+// string. Diagnostics belong in the log; the response body stays fixed.
+fn prism_forge_page_logged(node_result, title: string, log_fn) -> string
+    _prism_forge_respond(node_result, _prism_forge_page_render(title), log_fn)
 
 // Wraps a page-builder into a Forge handler. `build_fn(req) -> Result<PrismNode>` is called per
 // request, so the tree is rebuilt from live data each time rather than captured once.
@@ -91,12 +99,8 @@ fn prism_forge_catalog_handler()
 // Same error discipline as prism_forge_page: a failure never reaches the body. A bad sheet_path is
 // a programming error in the app, so it gets the fixed 500 like any other render failure.
 fn prism_forge_page_styled(node_result, title: string, sheet_path: string) -> string
-    if is_err(node_result)
-        return forge.html(500, _prism_forge_error_body())
-    let body = rh.prism_html_render_page_linked(unwrap(node_result), title, sheet_path)
-    if is_err(body)
-        return forge.html(500, _prism_forge_error_body())
-    forge.html(200, unwrap(body))
+    let render = fn(n) rh.prism_html_render_page_linked(n, title, sheet_path)
+    _prism_forge_respond(node_result, render, _prism_forge_quiet())
 
 fn prism_forge_handler_styled(build_fn, title: string, sheet_path: string)
     let h = fn(req) prism_forge_page_styled(build_fn(req), title, sheet_path)
