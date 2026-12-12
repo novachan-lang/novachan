@@ -238,3 +238,100 @@ What this means for the design (to settle before more code):
 
 Until this is settled, **the `4dc140b3` changes must not be built on**, and the gate stays off.
 Gate-off behaviour is unchanged (checked), so master and gate-off users are unaffected.
+
+## 8. Int list storage: typed int writes vs tag everything (decision, Account B, 2026-12-12)
+
+The owner asked for this to be thought through against the competition before more code. This
+section is written and pushed **before** the code that implements it.
+
+### 8.1 The three options
+
+- **T — typed int writes (chosen).** Keep the raw-int storage mode (kind 1), but make the runtime,
+  not the compiler's slot type, own it, exactly as S4.2 does for floats (kind 2): an int written
+  through a typed entry point (`nova_rt_list_append_itag`, new `nova_rt_list_set_i`) lands raw in a
+  kind-1 list and tagged in a uniform (kind 0) list; an empty kind-0 list is promoted to kind 1 by
+  its first typed int write. Typed reads (`nova_rt_list_get_i`) and generic reads (tag on egress)
+  are kind-aware. Any other write deopts kind 1 -> 0 (tag in place).
+- **U — tag everything.** Lists hold only uniform values; every int in a list is tagged; typed reads
+  untag (`>> 1`), typed writes tag (`<< 1 | 1`, with an overflow check because tagged ints are 63-bit).
+- **S — static representation (later, needs C-23).** The compiler decides storage statically from
+  monomorphized types plus escape analysis: a `list<int>` that never escapes to `any` is plain raw
+  storage with no runtime kind at all; anything else is uniform. Best possible, but it needs
+  monomorphization and escape analysis, neither of which exists yet.
+
+### 8.2 Measured cost of each representation (C, clang 18, this host; best of runs, noisy)
+
+Sum and fill loops over an int64 array, the shapes T and U would compile to once the read is inlined
+(`/tmp`-style microbench, source in the commit message of the code commit):
+
+| Loop | 1M elements (memory-bound) | 4K elements (in L1, compute-bound) |
+|---|---|---|
+| raw read (T, kind known or hoisted check) | 1.0x | 1.0x |
+| tagged read `>> 1` (U, no boxed ints possible) | 1.0-1.2x | 1.5x (AVX-512), 3.1x (baseline x86-64: no 64-bit vector shift) |
+| tagged read with box check (U while gap 3 boxes ints past 2^62) | 1.4-1.6x | 10x (check stops vectorization) |
+| hoisted kind check + raw read (T, loop versioned like the float view) | 1.0x | 1.2x |
+| raw write | 1.0x | 1.0x |
+| tagged write with overflow check (U) | 0.9-1.1x | 2.7-8x |
+
+Standard 1 asks for int-list loops within **1.2x of C**. U cannot meet that on compute-bound loops
+unless ints are capped at 63 bits with no boxing (then reads are 1.5-3x and writes still need an
+overflow check). T meets it once the read is inlined, by the same loop-versioning the float path
+already uses (`nova_rt_list_is_kind2` + view).
+
+Today's NOVA numbers (1M-element list, summed 300 times; C = 0.09 s): typed `list<int>` parameter
+7.5 s gate off, 2.9 s gate on (with T); untyped parameter the same; `for x in xs` 1.57 s both.
+**All are 17x to 83x off C before and after this change**, because the loop body calls the runtime
+(`nova_rt_add`, `nova_rt_list_get`) even when the parameter says `list<int>`. That gap is the
+existing C-23 / typed-code-speed work, not this decision. What this decision fixes is which
+representation the fast path can use once that work lands: T keeps a raw path; U removes it forever.
+
+### 8.3 Correctness: where T can go silently wrong, and how it is closed
+
+T's real risk is Standard 2: two representations, so any runtime reader or writer that ignores kind
+1 can produce wrong output silently. Today's `[3, 5, 7, 4]` was exactly that. Closing it:
+
+1. **One choke point for reads.** Generic reads (`list_get`, `list_iter_get`) tag kind-1 elements;
+   the long tail calls `nova_list_deopt` first (S4.2 already put it at the entry of sort, json,
+   contains, concat, slice, map, filter, insert, pop, remove, set_*). Writes go through typed entry
+   points or deopt.
+2. **Every place that copies or frees a list must know kind 1.** Found while checking this design:
+   - `nova_deep_copy_rec` (used by channel send and `deep_copy`) copies elements one by one into a
+     new kind-0 list, so a kind-1 list sent over a channel would arrive as raw ints in uniform
+     storage: silent wrong output on the receiving side. Fix: copy kind 1 raw and mark the copy kind 1.
+   - The free path rc-decrements every element of a non-kind-2 list. On a kind-1 list those are raw
+     ints, and a raw even int that happens to equal a live heap address would decrement someone
+     else's refcount. Fix: skip the decrement loop for kind 1, as it does for kind 2.
+3. **The remaining audit (§7.4)** is the 587 `->data[` sites in the runtime. Each must either be
+   behind a deopt, check the kind, or be proven unreachable for lists. This is the bulk of the
+   remaining milestone 2 item 1 work, and it is mechanical.
+4. **A fail-loud check for tests.** A test-only runtime check can verify the invariant "a uniform
+   list holds no raw int" for the even half of raw ints (an even value that is not a live heap
+   object is a raw int). This turns the class of bug found today into a crash in CI instead of
+   wrong output. Proposed for the gate, not yet built.
+
+### 8.4 The other cases the owner's standards ask about
+
+- **Mixed or unknown lists:** stay uniform (kind 0, tagged). An int pushed onto an empty list
+  promotes it to kind 1; a later string push deopts once (O(n), tags in place), same as floats.
+- **Lists passed through `any` or generic functions:** the callee's generic reads tag on egress, so
+  values are right. A generic append of an `any` int into a kind-1 list deopts the whole list to
+  kind 0: correct, but a performance cliff for that list. Improvement for later: a generic append of
+  a tagged int into kind 1 can untag and stay kind 1.
+- **Channels:** correct only with the deep-copy fix in 8.3; without it, wrong. Fixed in the code commit.
+- **Wasm:** the wasm runtime has no kind 1 and no tags yet (milestone 2 item 5). The PRISM session's
+  bug (every bool read from a list or map under wasm comes back true) is a wasm runtime bug in the
+  same area; it belongs to items 3 and 5 and is recorded there, not fixed here.
+- **Monomorphization (C-23):** T fits it. A monomorphized `list<int>` function versions its loop on
+  `kind == 1` once (hoisted), then runs a raw loop; the uniform fallback stays correct. Under U the
+  monomorphized loop would pay the untag forever. T is also the natural step towards S: S removes
+  the runtime kind only where the compiler can prove it, and T keeps working everywhere else.
+- **Concurrency:** deopt mutates the buffer in place. That is safe because process isolation means
+  a list is never read by two threads at once (channels copy). It would not be safe for a future
+  shared-memory list; the same is already true of kind 2.
+
+### 8.5 Decision
+
+**T (typed int writes)**, on the evidence above: U fails the 1.2x-of-C standard on compute-bound
+int loops by 1.5x to 10x and gives up the raw path permanently; T keeps it and is the stepping stone
+to S. T's cost is the audit in 8.3, which is finite (587 sites) and can be enforced by a CI check.
+If that audit turns out larger than it looks, S (after C-23) is the fallback, not U.
