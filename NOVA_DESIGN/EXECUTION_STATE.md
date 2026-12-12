@@ -7,6 +7,16 @@
 > **The gate (every change):** edit → precheck → build → **reconverge gen5==gen6 (compiler changes)** →
 > regression BOTH modes → ASAN on risk surface → commit. Kill-on-timeout always. No cracked foundations.
 
+## ▶ CURRENT FOCUS (2026-12-12 18:15 IST, branch `claude/c01-gap2-untag-pass`) — C-01 gap 2 milestone 2
+
+- [x] item 1 design: container storage invariant K (`C01_GAP2_UNTAG_PASS.md` §7, `fbedb7eb`)
+- [~] item 1 code, first slice (WIP commit after `fbedb7eb`): kind-1 raw-int lists, tagged generic
+  egress, `nova_rt_list_get_i`, deopt 1 -> 0, range + `contains`. Gate on 57/66 match (was 52), gate
+  off identical, gen5 == gen6, ASan/UBSan clean. `nova_ci.ps1` not run.
+- [ ] item 1 runtime audit (§7.4), starting with `nova_rt_list_insert_at`
+- [ ] items 2-5: runtime HOF egress, `bool` into `any`, wasm symbols; plus gap 3
+- Gate (`NOVA_EMIT_TAGS`) stays OFF.
+
 ## ▶ CHECKPOINT (2026-12-12) — TWO-ACCOUNT HANDOFF + TRACKER CATCH-UP (no code change)
 
 **Read [`COORDINATION.md`](../COORDINATION.md) first.** Two accounts now take turns on this repo; that

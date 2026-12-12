@@ -3712,6 +3712,16 @@ static void nova_list_deopt(int64_t handle) {
        would corrupt it. find_tag confirms the object kind before we touch any list field. */
     if (nova_mem_find_tag((void*)(uintptr_t)handle) != NOVA_MEM_LIST) return;
     NovaList* l = (NovaList*)(uintptr_t)handle;
+    /* C-01 gap 2 M2 (C01_GAP2_UNTAG_PASS.md §7): under the gate, kind 1 = raw int64 storage.
+       Deopting it to the uniform kind 0 TAGS every element in place (a raw odd int is
+       bit-identical to a tagged one, so kind 0 may never hold a raw int). Inert while
+       NOVA_TAGS_ACTIVE is 0: nothing sets kind 1 then. */
+    if (NOVA_TAGS_ACTIVE && l->elem_kind == 1) {
+        for (int64_t i = 0; i < l->size; i++)
+            l->data[i] = nova_rt_tag_int(l->data[i]);
+        l->elem_kind = 0;
+        return;
+    }
     if (l->elem_kind != 2) return;
     for (int64_t i = 0; i < l->size; i++)
         l->data[i] = nova_rt_box_float(l->data[i]);   /* raw double bits -> NOVA_BOX_FLOAT */
@@ -3756,7 +3766,7 @@ int64_t nova_rt_list_append(int64_t handle, int64_t elem) {
     /* S4.2: a GENERIC append (non-float, or unknown via escape) to a raw-double list must DEOPT it
        first -- storing a non-double into a kind=2 list would make the kind-aware reader misread the
        inline bits. This is the escape-appends-a-conflicting-kind safety net. */
-    if (list->elem_kind == 2) nova_list_deopt(handle);
+    if (list->elem_kind == 2 || (NOVA_TAGS_ACTIVE && list->elem_kind == 1)) nova_list_deopt(handle);
     if (list->size >= list->cap) {
         int64_t old_cap = list->cap;
         int64_t new_cap = old_cap * 2;
@@ -3955,7 +3965,29 @@ int64_t nova_rt_list_append_bbox(int64_t handle, int64_t v) {
    (`nounwind` only -- these allocate on the overflow path AND mutate the container; see the
    attribute contract spelled out at nova_rt_tag_int.) */
 int64_t nova_rt_list_append_itag(int64_t handle, int64_t n) {
+    /* C-01 gap 2 M2 §7.3 point 4: a raw int appended to a kind-1 (raw int64) list stays raw and
+       the list stays kind 1. Flip the kind to 0 around the plain append so it does not deopt;
+       the store is a verbatim i64 write and rc_inc of a raw int is a no-op either way. */
+    if (NOVA_TAGS_ACTIVE && nova_mem_find_tag((void*)(uintptr_t)handle) == NOVA_MEM_LIST
+            && ((NovaList*)(uintptr_t)handle)->elem_kind == 1) {
+        NovaList* l = (NovaList*)(uintptr_t)handle;
+        l->elem_kind = 0;
+        int64_t r = nova_rt_list_append(handle, n);
+        l->elem_kind = 1;
+        return r;
+    }
     return nova_rt_list_append(handle, nova_rt_tag_int(n));
+}
+
+/* C-01 gap 2 M2 §7.3 point 1: mark a list whose every element is a raw int64 as kind 1.
+   Emitted by the compiler only behind NOVA_EMIT_TAGS, right after an all-int literal is built.
+   Only a kind-0 list is marked (a kind-2 float list is never an int literal). */
+int64_t nova_rt_list_mark_int(int64_t handle) {
+    if (NOVA_TAGS_ACTIVE && handle && nova_mem_find_tag((void*)(uintptr_t)handle) == NOVA_MEM_LIST) {
+        NovaList* l = (NovaList*)(uintptr_t)handle;
+        if (l->elem_kind == 0) l->elem_kind = 1;
+    }
+    return handle;
 }
 
 int64_t nova_rt_list_get(int64_t handle, int64_t index) {
@@ -3976,7 +4008,27 @@ int64_t nova_rt_list_get(int64_t handle, int64_t index) {
        The compiler's TYPED float read (xs[j] in float context) uses a separate raw-load path. */
     if (list->elem_kind == 2)
         return nova_rt_box_float(list->data[index]);
+    /* C-01 gap 2 M2 §7.3 point 2: kind 1 stores raw ints; the generic read is uniform. */
+    if (NOVA_TAGS_ACTIVE && list->elem_kind == 1)
+        return nova_rt_tag_int(list->data[index]);
     return nova_rt_unbox_elem(list->data[index]);
+}
+
+/* C-01 gap 2 M2 §7.3 point 3: the compiler's TYPED int read (an index_get whose IR type is int).
+   Kind 1 -> the raw int as stored. Kind 0 -> the uniform element decoded to a raw int; sound only
+   because, under the gate, kind 0 never holds a raw int (§7.3). Kind 2 cannot reach a typed int
+   read; it is handled like the generic path's float egress for totality. Emitted only behind
+   NOVA_EMIT_TAGS. Same bounds/negative-index behaviour as nova_rt_list_get. */
+int64_t nova_rt_list_get_i(int64_t handle, int64_t index) {
+    void* p = (void*)(uintptr_t)handle;
+    if (!p || nova_mem_find_tag(p) != NOVA_MEM_LIST) return 0;
+    NovaList* list = (NovaList*)p;
+    if (list->elem_kind == 1) {
+        if (index < 0) index += list->size;
+        if (index < 0 || index >= list->size) return nova_rt_list_get(handle, index);  /* error path */
+        return list->data[index];
+    }
+    return nova_rt_untag_int(nova_rt_list_get(handle, index));
 }
 
 int64_t nova_rt_list_set(int64_t handle, int64_t index, int64_t value) {
@@ -4113,6 +4165,7 @@ int64_t nova_rt_list_iter_get(int64_t handle, int64_t index) {
     /* S4 Stage-0: kind=2 (raw double) -> box on egress so a generic for-in variable never
        receives raw IEEE-754 bits (for-in normally deopts first; this is defense-in-depth). */
     if (list->elem_kind == 2) return nova_rt_box_float(list->data[index]);
+    if (NOVA_TAGS_ACTIVE && list->elem_kind == 1) return nova_rt_tag_int(list->data[index]);  /* C-01 gap 2 M2 */
     return list->data[index];
 }
 
@@ -5506,6 +5559,8 @@ int64_t nova_rt_range_step(int64_t start, int64_t stop, int64_t step) {
     } else {
         for (int64_t i = start; i > stop; i += step) nova_rt_list_append(result, i);
     }
+    /* C-01 gap 2 m2 (design K): the elements are raw ints, so mark the list kind 1 under the gate. */
+    if (NOVA_TAGS_ACTIVE && result) ((NovaList*)(uintptr_t)result)->elem_kind = 1;
     return result;
 }
 
@@ -6138,6 +6193,7 @@ int64_t nova_rt_range(int64_t n) {
     list->cap  = n;
     list->elem_kind = 0;
     for (int64_t i = 0; i < n; i++) list->data[i] = i;
+    if (NOVA_TAGS_ACTIVE) list->elem_kind = 1;  /* C-01 design K: raw ints */
     return (int64_t)(uintptr_t)list;
 }
 
@@ -6154,6 +6210,7 @@ int64_t nova_rt_range_from_to(int64_t from, int64_t to) {
     list->cap  = n;
     list->elem_kind = 0;
     for (int64_t i = 0; i < n; i++) list->data[i] = from + i;
+    if (NOVA_TAGS_ACTIVE) list->elem_kind = 1;  /* C-01 design K: raw ints */
     return (int64_t)(uintptr_t)list;
 }
 
@@ -6395,6 +6452,14 @@ int64_t nova_rt_list_slice(int64_t handle, int64_t start, int64_t end) {
 int64_t nova_rt_eq(int64_t a, int64_t b);  /* fwd decl: value equality (def below) */
 
 int64_t nova_rt_contains(int64_t container, int64_t item) {
+    /* C-01 design K: a kind-1 list holds raw ints and the needle of an int list is a raw int
+       (contains is not an any-param builtin), so compare raw without deopting the list. */
+    if (NOVA_TAGS_ACTIVE && container && nova_mem_find_tag((void*)(uintptr_t)container) == NOVA_MEM_LIST
+        && ((NovaList*)(uintptr_t)container)->elem_kind == 1) {
+        NovaList* l1 = (NovaList*)(uintptr_t)container;
+        for (int64_t i = 0; i < l1->size; i++) if (l1->data[i] == item) return 1;
+        return 0;
+    }
     nova_list_deopt(container);  /* S4.2 */
     if (container == 0) return 0;
     void* ptr = (void*)(uintptr_t)container;

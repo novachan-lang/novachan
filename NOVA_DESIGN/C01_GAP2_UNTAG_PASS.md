@@ -159,3 +159,42 @@ The runtime has 519 `nova_rt_list_append(` call sites. Under K, each runtime bui
 raw int into a fresh list must mark it kind 1 (or tag). Each runtime function that reads `data[i]` and
 returns it as a uniform value must go through the kind-aware egress. That audit is the next step after
 the core primitives land; results go in a table here.
+
+### 7.5 First slice landed (Account B, 2026-12-12, WIP)
+
+What is in the code now, all behind the gate:
+
+| Piece | Where | What it does |
+|---|---|---|
+| Marking (compiler) | make_list inference + emitter | an all-int literal gets kind tag `I`; after its appends the emitter calls `nova_rt_list_mark_int` |
+| Marking (runtime) | `nova_rt_range`, `nova_rt_range_from_to`, `nova_rt_range_step` | built lists hold raw ints, so they are set to kind 1 |
+| `nova_rt_list_mark_int` | runtime | kind 0 -> kind 1 on a list handle |
+| Generic egress | `nova_rt_list_get`, `nova_rt_list_iter_get` | kind 1 -> `nova_rt_tag_int(data[i])` |
+| Typed read | emitter `index_get` with IR type `int` -> `nova_rt_list_get_i` | kind 1 -> raw `data[i]`; else `untag_int(list_get)`. Declared without `readonly` (it can set the error flag) |
+| Writes | `nova_rt_list_append` deopts kind 1 first; `nova_rt_list_append_itag` keeps kind 1 and stores raw | contract point 4 |
+| Deopt | `nova_list_deopt` kind 1 -> tag every element in place, kind 0 | contract point 5 |
+| `contains` | `nova_rt_contains` on kind 1 compares the raw needle without deopting | the needle of an int list is raw (`contains` is not an any-param builtin) |
+
+Measured (Linux, clang 18, seed built from `nova_compiler_linux.ll`):
+
+- Gate off: the 66-program set (62 CI core tests + 4 list/value-model tests) gives byte-identical
+  output to the milestone 1 baseline. Gate-off is unchanged by construction; this checks it.
+- Gate on vs gate off: **57 of 66 match** (milestone 1 baseline on the same set: 52). Newly matching:
+  `list_test`, `tuple_test`, `float_list_ops_test`, `nested_generics_test`, `_hexdump_test`.
+  No program that matched before now differs.
+- Still differing: `_logic_truthtable_test`, `generics_test`, `list_methods_test`, `map_filter_test`,
+  `match_advanced_test`, `stdlib_test`, `struct_advanced_test`, `struct_methods_test`,
+  `value_model_ptr_golden`. Not yet diagnosed one by one; HOF egress (§6 item 2) and gap 3 are the
+  likely owners of most of them.
+- Self-compile fixpoint with these edits: **gen5.ll == gen6.ll** (`2a1a1ff2d05528e5`).
+- ASan + UBSan (gcc 13 runtime build, gate on): 9 programs touching the new paths, 0 reports,
+  output identical. Negative control: a planted heap overflow is reported.
+- Not run: `nova_ci.ps1` (no PowerShell on this host), the full 4,453-program gate-off IR diff.
+
+Known holes found while doing this (to fix in the 7.4 audit, not yet fixed):
+
+- `nova_rt_list_insert_at` calls `nova_rt_list_append` (which now deopts kind 1 to tagged kind 0) and
+  then stores `val` raw; on a kind-1 list that writes a raw int into kind 0.
+- `contains` with a kind-1 list and a **tagged** needle (an int that went through `any`) compares raw
+  vs tagged and misses. Needs the needle's static type at the call site, or the gap 3 decision.
+- Every other runtime builder in the 519 `nova_rt_list_append(` sites is still unaudited.

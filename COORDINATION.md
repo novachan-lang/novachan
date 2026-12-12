@@ -85,12 +85,24 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 | Task | Account | Branch | Status | Updated (IST) |
 |---|---|---|---|---|
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
-| C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **claimed, in progress** | 2026-12-12 18:00 |
+| C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **claimed, in progress** | 2026-12-12 18:15 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-12 18:15 IST — Account B — gap 2 M2 item 1: first slice of the container contract (WIP)
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, design `fbedb7eb`, code in the `WIP:` commit
+  after it (pushed: yes).
+- **Did:** design K from `C01_GAP2_UNTAG_PASS.md` §7: kind-1 raw-int lists, tag on generic egress,
+  kind-aware typed read `nova_rt_list_get_i`, deopt 1 -> 0, range builders and `contains`. All gated.
+- **Verified:** gate-off output identical on 66 programs; gate on 57/66 match (was 52); reconverge
+  gen5 == gen6; ASan/UBSan clean on 9 programs. **Not run:** `nova_ci.ps1`, full IR diff.
+- **Stopped at:** WIP. Details and the two known holes are in §7.5.
+- **Next step:** the §7.4 runtime audit (raw-int builders and `data[i]` egress), starting with
+  `nova_rt_list_insert_at`; then diagnose the 9 still-differing programs.
+- **Open risks:** the gate is still OFF in master and on this branch; do not flip it.
 
 ### 2026-12-12 18:00 IST — Account B — claimed gap 2 milestone 2 on this branch
 - **Branch / commits:** `claude/c01-gap2-untag-pass`; `c773338c` cherry-picks the coordination file
