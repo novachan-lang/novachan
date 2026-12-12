@@ -8,7 +8,7 @@
 > regression BOTH modes → ASAN on risk surface → commit. Kill-on-timeout always. No cracked foundations.
 
 
-## ▶ CURRENT FOCUS (2026-09-27) — C-01 STAGE 2, GAP 1 OF 3 CLOSED (gate still OFF)
+## ▶ CURRENT FOCUS (2026-12-12) — C-01 STAGE 2, GAP 1 CLOSED, GAP 2 MILESTONE 1 LANDED (gate still OFF)
 
 The 2026-09-18 full-corpus tagged-gate trial (`ab9ae778`, diagnostic-only, no source touched)
 found Stage 2's "19 producer rows wired" was the wrong shape of done — three STRUCTURAL gaps,
@@ -26,9 +26,24 @@ not missing rows. Status:
    (gate off, zero behavior change); a `str_repeat("ab",3)` probe with `NOVA_EMIT_TAGS=1`
    reproduced the bug pre-fix (printed "ab" 7×, i.e. count 3 tagged to 7) and confirmed fixed
    post-fix (3×, correct).
-2. **No consumer/untag catalogue — OPEN.** Zero `ashr` (untag) instructions are emitted anywhere;
-   Stage 2 only ever built the "tag" half. Minimal repro: `fn show(got:int) print(str(got));
-   show(5)` prints 23 with the gate on. Exit 0, stderr empty. Silent.
+2. **No consumer/untag catalogue — MILESTONE 1 LANDED 2026-12-12 (branch
+   `claude/c01-gap2-untag-pass`); milestone 2 OPEN.** Full design + results:
+   [`C01_GAP2_UNTAG_PASS.md`](C01_GAP2_UNTAG_PASS.md). Core rule: int decode is NOT idempotent (a raw
+   odd int is bit-identical to a tagged one), so every fn param/return gets ONE ABI from the callee's
+   own view and each edge coerces to it; an untag only ever touches a register whose `rt` is
+   explicitly any/val. Eight gated edges: call args (declared kind beats the fpt union), returns,
+   trampoline int returns, dyn_call results, closure captures (audit row 19), f-string int->str,
+   typed-int `/` `%` (new raw `nova_rt_div_i64`/`mod_i64`), channel-send payload (row 2 was
+   unreachable). New runtime `nova_rt_untag_int`. `show(5)` now prints 5. Gate ON: core CI 54/64
+   match the gate-off reference (master gate-on 46), `value_model_ptr_golden` 127/145 (master 46;
+   all 18 left are gap 3). Gate OFF: self-compile fixpoint byte-identical; master vs new IR
+   byte-identical on the compiler source and on all 4,453 test programs (default RC mode, which is
+   now FULLRC; the `NOVA_NO_FULLRC=1` mode checked on the 64 core tests); runtime additions
+   ASAN+UBSAN clean. Adversarially reviewed (REJECT -> 3 findings fixed or attributed). **Milestone 2
+   (blocks the flip):** container egress contract (int lists / struct fields / dict values stored raw
+   but read as `any`), runtime HOF egress (raw elements into trampolines, which is why trampoline-arg
+   untag was tried and reverted), `bool` into `any`, wasm runtime symbols. Not yet run: full
+   `nova_ci.ps1` both modes (no PowerShell on the Linux host used).
 3. **`ir_tag_int_reg` emits raw `shl`/`bitor` instead of calling the exported overflow-safe
    `nova_rt_tag_int` — OPEN.** Why `nova_rt_tag_int` (C-01-P1) is called from zero sites today:
    nothing on the compiler side calls out to it. Tracked, not fixed (`ir_tag_int_reg`'s own doc
@@ -37,7 +52,8 @@ not missing rows. Status:
 
 `NOVA_EMIT_TAGS` stays unset (gate off) until all three close — see
 `NOVA_DESIGN/C01_TAGGED_VALUES_MIGRATION_PLAN.md` / `C01_COMPILER_PRODUCER_AUDIT.md` /
-`C01_FFI_NO_TAG_LIST.md` for full derivation detail. Next: gap 2 (consumer-pass design).
+`C01_FFI_NO_TAG_LIST.md` for full derivation detail. Next: gap 2 milestone 2 (container egress
+contract), then gap 3.
 
 ⚠️ **This file was last updated 2026-08-30, a month before this entry** — the deep-audit campaign
 (2026-09-11 to 2026-09-19, 50+ findings across `nova_compiler.nova`/`nova_runtime.c`, commits

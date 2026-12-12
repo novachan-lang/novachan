@@ -2304,6 +2304,71 @@ int64_t nova_rt_tag_int(int64_t n) {
     return nova_rt_tag_int_box(n);
 }
 
+/* ── C-01 GAP 2: nova_rt_untag_int -- the ABI-CALLABLE consumer, inverse of nova_rt_tag_int ───
+   The compiler calls this at a NARROWING edge: a value the compiler has PROVEN is in the uniform
+   (`any`) representation reaches a position whose ABI is a raw int -- a declared `int` parameter
+   of a direct callee, or the `ret` of a function whose callers read the result raw.
+   NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md has the edge catalogue.
+
+   ⛔ THE CALLER, NOT THIS FUNCTION, DECIDES WHETHER DECODING IS RIGHT. Integer decode is NOT
+   idempotent: a raw odd int (5) is bit-identical to a tagged int (tag(2) == 5), so there is no
+   "defensive" untag the way nova_rt_unbox is a harmless no-op on a raw double. Calling this on a
+   value that was never tagged silently halves it. The compiler therefore emits it ONLY where the
+   source register is typed `any`/`val` -- never on an unknown register "to be safe".
+
+   Cases, all total:
+     odd             -> tagged 63-bit int, decode (arithmetic shift; see nova_tag_decode).
+     NOVA_BOX_INT    -> the overflow escape hatch nova_rt_tag_int / nova_tag_or_box mint for
+                        |n| >= 2^62: return the full int64 payload.
+     anything else   -> returned unchanged. That is a raw int that missed a producer, or a
+                        non-int value narrowed to int by a type error; neither is decodable, and
+                        passing it through preserves exactly what the gate-off build does today.
+
+   GATE: deliberately NOT gated on NOVA_TAGS_ACTIVE, for the reason nova_rt_tag_int gives -- a
+   self-gating identity body would let a tagged-compiler run look green while doing nothing.
+   Inert while the gate is off because nothing calls it: the compiler emits calls only behind
+   NOVA_EMIT_TAGS.
+
+   ATTRIBUTES: declared `nounwind readonly` by the compiler. It reads a box header and payload and
+   writes nothing, so `readonly` is a true contract here (contrast nova_rt_tag_int, which can
+   allocate and therefore must not be readonly). The box path is NOVA_NOINLINE so the fast path
+   stays small. */
+NOVA_NOINLINE static int64_t nova_rt_untag_int_slow(int64_t v) {
+    if (nova_is_box(v)) {
+        const NovaBox* bx = (const NovaBox*)(uintptr_t)v;
+        if (bx->kind == NOVA_BOX_INT) return bx->payload;
+    }
+    return v;
+}
+
+int64_t nova_rt_untag_int(int64_t v) {
+    if (v & 1) return nova_tag_decode(v);
+    return nova_rt_untag_int_slow(v);
+}
+
+/* ── C-01 GAP 2: raw-int-ABI division and modulo ─────────────────────────────────────────────
+   nova_rt_div / nova_rt_mod serve TWO callers: dynamic (`any`) arithmetic, and statically-typed
+   `int` `/` and `%`, which call them only for their div-by-zero and INT64_MIN/-1 guards. Once
+   NOVA_TAGS_ACTIVE is on, both functions decode an odd operand as a tagged int -- correct for the
+   first caller, silently wrong for the second, whose operands are RAW (`17 % 5` printed 1, and a
+   `while` loop over `%` never ended). These two take and return raw int64 only, with the exact
+   integer semantics of the int path of nova_rt_div / nova_rt_mod: x/0 == 0, x%0 == 0,
+   INT64_MIN/-1 wraps, x%-1 == 0. No null, box, float or tag handling, because a statically-typed
+   int has none of those.
+
+   The compiler emits them only behind NOVA_EMIT_TAGS, so the gate-off build is unchanged. */
+int64_t nova_rt_div_i64(int64_t a, int64_t b) {
+    if (b == 0) return 0;
+    if (b == -1) return (int64_t)(0ULL - (uint64_t)a);
+    return a / b;
+}
+
+int64_t nova_rt_mod_i64(int64_t a, int64_t b) {
+    if (b == 0) return 0;
+    if (b == -1) return 0;
+    return a % b;
+}
+
 NOVA_NOINLINE static int64_t nova_rt_unbox_slow(int64_t handle) {
     /* C-01-OVERFLOW: this `payload` is CORRECT for a NOVA_BOX_INT and must stay -- do not
        "fix" it to mirror nova_rt_unbox_elem_slow's keep-it-boxed rule. This is the SCALAR
