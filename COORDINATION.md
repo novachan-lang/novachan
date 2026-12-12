@@ -84,6 +84,7 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 |---|---|---|---|---|
 | C-01 gap 2 (consumer/untag pass) | Account A | `claude/c01-gap2-untag-pass` | paused after milestone 1; milestone 2 not started | 2026-12-12 13:49 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
+| PRISM: port 12-12 UI edits into `prism/`, then M0.3 (click round-trip, incremental update) | unknown account (Duet thread, PRISM) | `claude/prism-ui-sync-and-m03` | active | 2026-12-12 18:35 |
 
 ---
 
