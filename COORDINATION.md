@@ -182,6 +182,12 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-14 00:18 IST — Account B — cross-language bench in CI (roadmap 0.2)
+
+- Job `cross-language-bench` runs `NOVA_DESIGN/nova_vs_languages_bench/ci_bench.py`: the 9 study
+  rows in NOVA, C, Rust and Go, answers checked, times and memory in the job summary. Wrong answers
+  fail unless the row is known_wrong; times are not gated. Cite its job summary for speed claims.
+
 ### 2026-12-14 00:13 IST — Account B — nova_ci sub-gates in CI (roadmap 0.6, second half)
 
 - New Windows job `windows-subgates` runs `_ci_subgates.ps1`, which takes the gate list from

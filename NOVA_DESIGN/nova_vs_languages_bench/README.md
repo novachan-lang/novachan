@@ -3,6 +3,19 @@
 The programs behind the scoreboard in [`../NOVA_VS_LANGUAGES_STUDY_2026_12_12.md`](../NOVA_VS_LANGUAGES_STUDY_2026_12_12.md).
 Measured on 2026-12-12 against `master` 91f1c3b, on Linux x64 with 4 cores and clang 18.
 
+## In CI (roadmap 0.2)
+
+`ci_bench.py` builds and runs the nine rows below in NOVA, C, Rust and Go, checks they all print the
+same answer, and posts best-of-3 wall time and peak RSS to the job summary of the
+`cross-language-bench` job (JSON artifact kept 30 days). Locally:
+
+```
+python3 ci_bench.py --compiler NOVA_BIN --runtime-obj RT.o
+```
+
+The C, Rust and Go `strcat` take the count as a second argument (default 200000); CI passes 50000,
+the count NOVA's `strcat2.nova` uses.
+
 ## How they were run
 
 Build the compiler from the bootstrap IR (the bootstrap script fails on Linux, see the study):

@@ -110,7 +110,20 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     Negative control: a planted loop in `nova_rt_int_to_str` (dict_set_100k 1.14x) fails it. The
     step was run locally against 74998c8e (passed, 5 compared); its first CI run is the check of
     the wiring. Building it found Fix 3 under 0.3 below (ints read as text at low addresses).
-  - [ ] 0.2 the 9 study benchmarks against C, Rust and Go as a CI job (waits on 0.1)
+  - [~] 0.2 the 9 study benchmarks against C, Rust and Go as a CI job (waits on 0.1)
+    Wired 2026-12-14: `NOVA_DESIGN/nova_vs_languages_bench/ci_bench.py` and CI job
+    `cross-language-bench` (needs linux-seed's compiler). Builds C (clang -O2), Rust (rustc -O),
+    Go and NOVA, runs each 3 times, records best wall time and that process's own peak RSS (pidfd
+    wait, so the time is exact), and writes the table to the job summary and a JSON artifact kept
+    30 days. Fails on any build/run error, C/Rust/Go disagreeing, NOVA printing another answer
+    (unless known_wrong: the generic add() row, C-23), a known_wrong row turning right, or a program
+    past 12 GB (killed, so a leak cannot take the runner down). Timing is recorded, not gated.
+    C/Rust/Go strcat now take the count as an argument so every language does the same 50k.
+    Local run with today's compiler (best of 3, NOVA / fastest): fib 1.04x; list<float> sum 1.58x;
+    untyped float sum 352x and 11.4 GB; dict 0.91x (NOVA fastest); string append 50k 687x and
+    1.77 GB; structs 46x and 919 MB; generic wrong answer; channel 4.5x; spawn 14x. Negative
+    controls: a 500 MB cap kills the untyped row; unmarking generic fails the run. Tick after the
+    first green CI run. Effect on the compiler, speed, memory: none (CI only).
   - [~] 0.3 correctness suite (2026-12-13): `nova-compiler/test_programs/correctness/`, 33 cases
     in `MANIFEST.txt` (name, kind, status, note), run by `run_correctness.py`. Kinds: `out` (stdout
     equals name.out), `err` (rejected, or stops with status 1..127; a signal or timeout is a crash;
