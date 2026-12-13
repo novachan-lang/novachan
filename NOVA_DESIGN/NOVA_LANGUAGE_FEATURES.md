@@ -1078,6 +1078,14 @@ fn outer(flag)
 ```
 Note: type inference refines the slot to the concrete Ok payload type after `?`, so downstream arithmetic/field access type-checks. Free stack-trace-like context, unlike Rust's bare `?` or Go's `if err != nil`.
 
+The operand can be any Result-valued expression: a call, or a Result already stored in a variable,
+field or list slot (`let r = if c ... else ...` then `r?`). Until 2026-12-14 the stored form was
+broken: the runtime decided "is this a Result" from a flag that only a Result built inside the
+operand set, so a stored Result passed through unwrapped and an Err in it was silently dropped
+(`ok(r?)` returned `ok(<the Result>)`). The runtime now checks the value itself, which also removes
+a wild read when a stale flag met a non-Result value. Cost: one object-header check per `?`;
+a 5-million-iteration `?` loop runs in the same time.
+
 ### Optional chaining (`?.`)
 Syntax: `OPTION_EXPR?.field` | `OPTION_EXPR?.method(args)` — always produces an Option; short-circuits to `none()` if the receiver is none. Chains with `??`. The receiver is evaluated exactly once (it lowers to one `match` on it).
 ```nova

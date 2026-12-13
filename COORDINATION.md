@@ -182,6 +182,16 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-14 02:00 IST — Account B — `r?` on a stored Result now unwraps (wrong-answer fix)
+
+- `nova_rt_try_unwrap_value` decides by checking the value (`nova_result_probe`), not the per-task
+  `is_result` flag. Before, `let r = f()` then `r?` passed the Result through and dropped an Err.
+  This was the real cause of `_branch_merge_test`. Runtime only; compiler IR unchanged, fixpoint
+  still 40a839e0d7e2bdbd. New correctness row `try_from_variable` (51 rows).
+- `tools/nova_sweep.py --gate-off-run` now also runs gate-off outputs when the two runtimes differ
+  (same IR proved nothing for a runtime-only change).
+- Open for Phase 4: a 5M-iteration `step(i)?` loop holds 0.23 GB (Result wrappers kept).
+
 ### 2026-12-14 01:15 IST — Account B — `@comptime` fails closed (3.5); unknown fields (3.6)
 
 - `@comptime` now runs on the same compile-time engine as `const X = f()`; the old `_ct_*`

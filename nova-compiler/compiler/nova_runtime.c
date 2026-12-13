@@ -23270,11 +23270,20 @@ int64_t nova_rt_result_tag(int64_t handle) {
     return r->tag;
 }
 
+/* `x?`. The answer is decided by what `handle` IS, not by the is_result flag.
+   The flag is set by ok/err/some/none and cleared just before the operand is
+   evaluated, so it is only right when the operand itself constructs the Result.
+   For a Result already held in a variable, field or list slot (`let r = f()` then
+   `r?`) the flag was clear, the Result passed through unwrapped, and an Err was
+   silently swallowed: `ok(r?)` returned ok(<the Result>). And a stale flag from an
+   inner ok() with a non-Result `any` operand cast that value to NovaResult* -- a
+   wild read. nova_result_probe checks the object itself, so both are gone; a
+   non-Result value is still its own answer, as before. */
 int64_t nova_rt_try_unwrap_value(int64_t handle) {
     NovaTaskState* t = nova_cur();
-    if (t->is_result) {
-        t->is_result = 0;
-        NovaResult* r = (NovaResult*)(uintptr_t)handle;
+    t->is_result = 0;
+    NovaResult* r = NULL;
+    if (nova_result_probe(handle, &r)) {
         if (r->tag == 0) {
             t->error_flag = 0;
             return r->value;

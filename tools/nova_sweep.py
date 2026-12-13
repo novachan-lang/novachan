@@ -483,7 +483,9 @@ class Sweep:
                 v = "FAILSAME" if a["log_sha"] == c["log_sha"] else "FAILDIFF"
             else:
                 v = "SAME" if a["ir_sha"] == c["ir_sha"] else "DIFF"
-            if v == "DIFF" and self.a.gate_off_run:
+            # Same IR proves nothing when the two runtimes differ (a runtime-only change): run both then.
+            rt_differs = self.builds["base"]["rt_sha"]["off"] != self.builds["cand"]["rt_sha"]["off"]
+            if (v == "DIFF" or (v == "SAME" and rt_differs)) and self.a.gate_off_run:
                 oa = self.run("base", prog, menv, False, menv, irs)
                 oc = self.run("cand", prog, menv, False, menv, irs)
                 v = "OFF-SAMEOUT" if same(oa, oc) else "OFF-CHANGED"

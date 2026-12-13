@@ -346,7 +346,19 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     forge, gate off and on): 16 changed outputs, 15 of them timing, nonce or backtrace-address noise.
     The one real change is `_branch_merge_test`: the open if-expression struct merge defect (a struct
     chosen by `let r = if ... else ...` then passed through `ok(r?)` loses its fields) used to print a
-    silent 0 and now panics loudly. That defect is a wrong-answer bug and is next on the list.
+    silent 0 and now panics loudly; fixed by the next entry.
+  - [x] Wrong-answer fix (owner's exception to the phase order, 2026-12-14): `r?` on a Result held in a
+    variable, field or list slot did nothing. `nova_rt_try_unwrap_value` trusted a per-task flag that
+    only ok/err/some/none set, and the `?` lowering clears it before evaluating the operand, so for a
+    stored Result the flag was 0 and the Result passed through: `let r = f(); ok(r?)` returned
+    ok(<the Result>) (printed heap addresses) and an Err was swallowed. This was the real cause of the
+    `_branch_merge_test` defect logged on 2026-09-04 as an if-expression payload problem. The runtime now
+    decides by `nova_result_probe` on the value (the check `x else d` already uses); a non-Result stays
+    its own answer, and a stale flag can no longer cast a non-Result to a Result. Proof: fixpoint
+    unchanged (40a839e0d7e2bdbd, the compiler never hit the case); correctness 51 of 51 in default,
+    NO_FULLRC and gate-on, new row `try_from_variable` fails on the old runtime; `_branch_merge_test`
+    now passes; instruction gate 1.000x; a 5M-iteration `?` loop runs in the same time. Open finding
+    for Phase 4: that loop holds 0.23 GB, so each `step(i)?` Result wrapper appears to be kept.
 - **Phase 4, correct and lean memory**: refcount fixes, `field_set` release, string append reuse,
   escape analysis, cycle collection, arena fixes. Gate: 0 LSan/ASan reports; peak memory within 1.5x of Rust.
 - **Phase 5, concurrency at Go's level**: work stealing, per-carrier locks, parking `select`,
