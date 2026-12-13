@@ -14093,6 +14093,21 @@ static void* nova_watchdog_thread(void* arg) {
 #endif
 }
 
+/* Process exit code from `fn main() -> int` (2026-12-13, owner decision; C/Rust/Zig semantics).
+   The compiler emits a call to nova_rt_set_main_exit with main's return value ONLY when main is
+   declared `-> int`; a main with no return type never calls it, so its exit code stays 0.
+   Thread safety: the value is written by the root task (on whichever carrier runs it) and read by the
+   C main() only after nova_rt_main_dispatch has joined every carrier (pthread_join /
+   WaitForSingleObject), which orders the write before the read; at one carrier it is the same thread.
+   Mapping (identical on every OS): 0..255 pass through; anything else becomes 1. POSIX keeps only the
+   low 8 bits, so `return 256` would otherwise exit 0 and read as success -- fail closed instead. */
+static int64_t nova_main_exit_value = 0;
+int64_t nova_rt_set_main_exit(int64_t v) { nova_main_exit_value = v; return v; }
+int32_t nova_rt_main_exit_code(void) {
+    int64_t v = nova_main_exit_value;
+    return (v >= 0 && v <= 255) ? (int32_t)v : 1;
+}
+
 int64_t nova_rt_cpu_count(void);  /* fwd: defined further down (Auto-Parallelization Primitives) */
 
 void nova_rt_main_dispatch(int64_t main_fn) {

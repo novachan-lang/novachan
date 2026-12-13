@@ -103,7 +103,9 @@ memory modes) for a candidate compiler against a base compiler. Each build is `C
   without a library install, so about 1,150 programs that import forge, prism or std failed to
   compile on BOTH builds and were never checked. With the install (now built by the tool), every
   one of them is checked: 4,349 compile instead of 3,201, and an empty-cache full run takes 39.5 min.
-  Rerun times (nothing changed; one compiler changed) are measured next and added here.
+  Rerun with nothing changed (same two builds, same cache): 39.6 min, no faster, because the cache
+  hit only 90 compiles and 38 runs. That is a cache-key bug in the tool, still to fix (roadmap
+  test-loop item c); until then a full rerun costs the same as a cold run.
 - **Proven not to hide a regression:** swapping base and candidate (old e21 as the candidate) gives
   15 BROKEN and exit 1; changing the runtime object, a NOVA_* variable, a data file, a library .nova
   file or the compiler each re-did exactly the steps that depend on it.
@@ -172,6 +174,23 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-13 21:40 IST — Account B — an int main's return value is the exit code (WIP)
+
+- **Owner decision, done:** `fn main() -> int` now exits with main's return value (explicit or the
+  implicit last expression), as C, Rust and Zig do; 0..255 pass through, anything else exits 1 so
+  `return 256` cannot read as success. A main with no return type exits 0 as before, and its IR is
+  byte-identical (gate-off sweep: 46 SAME). Spec: docs/LANGUAGE_SPEC.md section 6.
+- **Why:** 12 KATs report failure with `return 1` and were passing silently when they failed.
+  Repo scan of all 84 int mains in the repo (none in forge, prism, std or examples): only
+  `wasm_stackguard_test` returned a non-status value; it now prints the depth and returns 0.
+- **Checks:** fixpoint (rc_e48, eec0d449a1d85cca); exit 3, 0, 255, 300 -> 1, -1 -> 1, implicit 7,
+  value from a spawned process, top-level code + int main, panic -> 1, each with tags off and on,
+  FULLRC on and off, 1 and 4 carriers; all 73 int-main tests that compile exit 0; quick tier plus
+  every int-main test, gate off and on: SWEEP PASS.
+- **Speed, memory, safety:** two calls once per run, only for an int main; nothing else changes.
+  The exit value is written by the root task and read after every carrier is joined.
+- **Next:** fix the sweep cache miss, 6.1 builtin lookup, 6.3 lexer, Phase 0 items.
 
 ### 2026-12-13 21:00 IST — Account B — Windows result, readlink fix, CI sharded 8 ways, roadmap in repo
 

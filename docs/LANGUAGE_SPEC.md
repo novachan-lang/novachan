@@ -296,6 +296,27 @@ fn name(params) -> return_type
 - The return type is optional; omitted means inferred.
 - The body is a block.
 
+### `main` and the exit code
+
+`fn main()` is the program's entry point; without one, top-level statements run in order.
+
+- `fn main()` with no return type: the process exits 0 when main returns.
+- `fn main() -> int`: main's return value is the process exit code, as in C, Rust and Zig. This
+  includes an implicit return (the body's last expression). Values 0 to 255 are passed through;
+  any other value (negative, or 256 and up) exits 1. POSIX keeps only the low 8 bits, so `return 256`
+  would otherwise exit 0 and read as success; NOVA fails closed instead, the same way on every OS.
+- `exit(n)` still ends the program immediately with code `n` from anywhere.
+- A crash in main (an uncaught panic) exits 1 either way.
+- Under `--target wasm` the host calls main directly and receives its return value.
+
+```nova
+fn main() -> int
+    if run_checks() == 0
+        return 0
+    print("checks failed")
+    1
+```
+
 ### Function types
 
 `(T1, T2) -> R` is the type of a two-argument function returning `R`. Functions are first-class values and may be stored, passed, and returned.

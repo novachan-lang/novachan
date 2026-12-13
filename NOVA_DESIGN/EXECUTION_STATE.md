@@ -60,12 +60,21 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     3,571 of 3,571 in both memory modes, shard counts verified; `_kat_perms` passes on Windows
     (readlink fix confirmed). Wall time push to result 15.4 min, and it now covers Linux too; the
     previous unsharded run took 46 min for Windows alone. Slowest shard 6.6 min (Linux).
-  - [ ] **Finding (2026-12-13), needs an owner decision:** `fn main() -> int` discards its return
-    value; the process always exits 0 (`return 3` exits 0). C, Rust (`ExitCode`) and Zig use it as
-    the exit code; Python and Go do not have an int main. Tests rely on `exit(1)` instead. A test
-    that writes `return 1` to report failure passes silently. Recommendation: make main's int
-    return the exit code (3 tests return non-zero from main today: `_kat_azure` and `_kat_testing`
-    return 0/1 correctly, `wasm_stackguard_test` returns `deep(100000)` and would need `return 0`).
+  - [x] **main's exit code (owner decision 2026-12-13, done):** `fn main() -> int` used to discard its
+    return value, so `return 1` from a failing test exited 0 and passed silently. Now an int main's
+    return value (explicit or the implicit last expression) is the exit code, as in C, Rust and Zig;
+    0..255 pass through, anything else exits 1 (fail closed: POSIX would keep only the low 8 bits).
+    A main with no return type still exits 0, and its IR is byte-identical to before. Mechanism: the
+    compiler calls `nova_rt_set_main_exit` after main returns and the C `main` returns
+    `nova_rt_main_exit_code()` after every carrier is joined (so the write is ordered before the read).
+    Cost: two calls once per run, only in programs with an int main; no effect on speed or memory.
+    Repo scan (84 int mains): `wasm_stackguard_test` returned `deep(100000)` and now prints it and
+    returns 0; 12 KATs return 1 on failure and now really fail (`_kat_azure`, `_kat_testing`,
+    `_kat_perms`, `_kat_http_redirect_resolve`, `_kat_str_paren_arg`, `_kat_fresh_generic`,
+    `_kat_l7_loop`, `_kat_l7_wrap`, `_kat_l7_var`, `_kat_sort_by_keys`, `_kat_query_import`,
+    `_kat_http_cookie_jar`); the `_wasm_exec_cases` return their answer to the wasm host, which is
+    unchanged (the native side of that gate compares printed output, not the exit code). No int main
+    in forge, prism, std or examples. Spec: docs/LANGUAGE_SPEC.md section 6.
   - [ ] **Finding (2026-12-13):** the tracked `nova-compiler/lib/prism_ui_*.nova` copies (46 files)
     differ from `prism/` sources; any posix suite run overwrites them (it flattens prism into lib).
     The CI result is right (it always copies the newest), but the repo copies are stale.
