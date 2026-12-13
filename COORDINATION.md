@@ -174,7 +174,7 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 | C-01 gap 2 milestone 2, design U (alternative, parked in `NOVA_DESIGN/c01_gap2_m2a_uniform/`) | Account A | `claude/c01-gap2-m2a-uniform` | **closed: T chosen (see Decisions below); do not continue U.** Its gap 3 fix is ported, credited | 2026-12-12 23:35 |
 | Roadmap phase order written into this file and the tracker (docs only) | Account B | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-13 16:42 |
 | Phase 0 items 0.1-0.7, plus the faster test loop the owner approved (quick tier, unchanged-IR skip, all cores), plus 0.0 Windows built from source in CI (owner, 2026-12-13) | Account B | `claude/c01-gap2-untag-pass` | **in progress: 0.0 pushed and run (default mode green); 0.4, 0.5 and the test loop tool pushed; next: 0.1, 0.3, 0.6, 0.7** | 2026-12-13 20:20 |
-| Phase 0 item 0.8, compiler fuzzing (tools/fuzz/, nightly workflow) and fixes for what it finds (compiler `ir_finish_block`, `parse_pattern`; runtime `nova_oa_reserve`, `nova_rt_range*`) | Account B | `claude/c01-gap2-untag-pass` | **in progress: tools and nightly pushed, 4 fixes found by it; runs for a week before ticking** | 2026-12-14 04:12 |
+| Phase 0 item 0.8, compiler fuzzing (tools/fuzz/, nightly workflow) and fixes for what it finds (compiler `ir_finish_block`, `parse_pattern`, `arms_end`, constructor-vs-scalar check; runtime `nova_oa_reserve`, `nova_rt_range*`) | Account B | `claude/c01-gap2-untag-pass` | **in progress: tools and nightly pushed, 6 fixes found by it or near it; runs for a week before ticking** | 2026-12-14 04:21 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 | Study: NOVA vs C, C++, Rust, Go, Java, JS, Python + 7 standards (docs only, no code) | unknown account (Duet deep-study thread) | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-12 21:51 |
 | PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | **paused** by the owner (work moved to the compiler); MD.1-MD.14 + ORM gate done, MD.15 WIP, MD.16 part 7 done | 2026-12-12 22:05 |
@@ -182,6 +182,15 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-14 04:21 IST — Account B — two crashes in `match` found while probing the runaway
+
+Pushed the runaway fix as 36044c5e. Probing near it: a statement after `match s` at the same indent
+became the match's only arm (compiled, then segfaulted); `receive` the same (hung). A new helper
+`arms_end` in the parser makes arms need to be indented past the start of the keyword's line, for both. And the type
+checker now rejects a constructor pattern against int/float/bool/string/range/list/dict for any name,
+not only registered enum variants (it compiled and segfaulted). Rows `match_no_arms`,
+`receive_no_arms`, `match_ctor_on_int`. Fixpoint caca0032f1430c5c.
 
 ### 2026-12-14 04:12 IST — Account B — compiler runaway found by the fuzz smoke, fixed
 

@@ -3733,6 +3733,22 @@ fn parse_for_stmt(tokens: list, pos: int, pe: list, ref_col: int) -> StmtParseRe
             p2 = skip_nl(tokens, _fes.pos)
     StmtParseResult(Stmt("for", var_name, _for_iter_expr, body, [], _fe, [], ln), p2)
 
+// An arm list ends at the first token left of the arms' column, and it is EMPTY when the first
+// token after the head is not indented past the head's LINE (`match` can sit mid-line, as in
+// `_ => match n % 3`, whose arms are left of the keyword but right of `_`). Without the second test
+// a statement on the line after `match s` (same indent) became the match's only arm:
+// `print("after")` parses as a constructor pattern with an arrow-less block body, the program
+// compiled with no error and segfaulted when run.
+fn arms_end(tokens: list, p: int, arm_col: int, head_line_col: int) -> bool
+    arm_col <= head_line_col or tok_col(tokens, p) < arm_col
+
+// Column of the first token on the line that holds token `pos`.
+fn line_start_col(tokens: list, pos: int) -> int
+    let q = pos
+    while q > 0 and tk(tokens, q - 1) != "NEWLINE" and tl(tokens, q - 1) == tl(tokens, pos)
+        q = q - 1
+    tok_col(tokens, q)
+
 fn parse_match_stmt(tokens: list, pos: int, pe: list) -> StmtParseResult
     let ln = tl(tokens, pos)
     let p = pos + 1
@@ -3740,9 +3756,10 @@ fn parse_match_stmt(tokens: list, pos: int, pe: list) -> StmtParseResult
     let p2 = skip_nl(tokens, subject_r.pos)
     let arms = []
     let arm_ref_col = tok_col(tokens, p2)
+    let head_col = line_start_col(tokens, pos)
     let _arm_err = false
     while tk(tokens, p2) != "EOF"
-        if tok_col(tokens, p2) < arm_ref_col
+        if arms_end(tokens, p2, arm_ref_col, head_col)
             break
         let pat_start = p2
         let pat_r = parse_pattern(tokens, p2, pe)
@@ -3900,8 +3917,9 @@ fn parse_receive_stmt(tokens: list, pos: int, pe: list) -> StmtParseResult
     let p2 = skip_nl(tokens, pos + 1)
     let arms = []
     let arm_ref_col = tok_col(tokens, p2)
+    let head_col = line_start_col(tokens, pos)
     while tk(tokens, p2) != "EOF"
-        if tok_col(tokens, p2) < arm_ref_col
+        if arms_end(tokens, p2, arm_ref_col, head_col)
             break
         let cur_kind = tk(tokens, p2)
         let _neg = cur_kind == "OP" and tv(tokens, p2) == "-" and tk(tokens, p2 + 1) == "INT"
@@ -20081,11 +20099,13 @@ fn ti_infer_pattern(st: TiState, pat: Expr, expected: NType)
                     // variant" check waits on imported enums being registered here; see 3.7 notes.)
                     if (value == "some" or value == "none" or value == "ok" or value == "err") and not contains(st.ti_variant_enum, value)
                         ti_error(st, "'" + value + "' is a function, not a pattern; match an option or result with " + str_capitalize(value) + "(...)", eline)
-                    if contains(st.ti_variant_enum, value)
-                        match pc_w
-                            NType(pwk, pwn, pwp, pwi) =>
-                                if pwk == "int" or pwk == "float" or pwk == "bool" or pwk == "string" or pwk == "range" or pwk == "list" or pwk == "dict"
-                                    ti_error(st, "cannot match enum variant '" + value + "' against subject of type " + ti_type_str(pc_w), eline)
+                    // A constructor never matches a scalar, list or dict, whether or not its enum is
+                    // known here. This used to be checked only for registered variants, so `Foo(x)`
+                    // against an int compiled and the program segfaulted reading a tag from the int.
+                    match pc_w
+                        NType(pwk, pwn, pwp, pwi) =>
+                            if pwk == "int" or pwk == "float" or pwk == "bool" or pwk == "string" or pwk == "range" or pwk == "list" or pwk == "dict"
+                                ti_error(st, "cannot match constructor '" + value + "' against a value of type " + ti_type_str(pc_w), eline)
                     // enum payload typing: bind each positional payload binder to the variant's DECLARED field
                     // type (so payload misuse is caught) rather than a fresh var. Conservative — concrete types
                     // only; an empty/generic/unresolved annotation (kind "var") falls back to fresh (no regression).

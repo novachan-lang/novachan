@@ -217,7 +217,7 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     places below 64 KB, and `nova_is_readable_str` rejects everything below 64 KB before its exact
     cache test, so str(0..9999) was "" in every wasm program. The cache test now runs first (it
     is exact: inside the table and the magic in front). All 6 wasm cases match native locally.
-    Native: unchanged (the cache is high there). Suite: 57 cases, 45 pass, 12 xfail (63, 50, 13 with the 0.8 fuzzer rows), in all three
+    Native: unchanged (the cache is high there). Suite: 57 cases, 45 pass, 12 xfail (66, 53, 13 with the 0.8 fuzzer rows), in all three
     modes. Speed: unchanged (same reads). Memory: dir_walk no longer puts 1 MB on the stack.
     Safety: no token, key or UUID is ever built from rand().
   - [x] 0.4 two-mode regression really runs two modes (`NOVA_NO_FULLRC=1`): `nova_ci.ps1` stage 3,
@@ -321,7 +321,17 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     100 errors and returns the EOF position, so no other parse loop can run away the same way
     (`correctness/ctor_pattern_runaway`: old segfaults under a 2 GiB cap, new rejects it with
     "expected ','"). The correctness runner now compiles under a 4 GiB address cap on Linux.
-    Fixpoint 6b5317d5b22ae928.
+    Fixpoint 6b5317d5b22ae928. (h) TWO CRASHES IN `match`, fixed (found probing (g)): a statement on
+    the line after `match s` at the same indent became the match's only arm (`print("after")` parses
+    as a constructor pattern with a block body), so the program compiled and segfaulted; `receive`
+    had the same flaw and hung forever. Arms must now be indented past the start of the line holding the
+    keyword (one helper, `arms_end`, for both; a first try measured from the keyword itself rejected
+    `_ => match n % 3`, which the sweep caught), so these report "match/receive has no arms". And a constructor pattern
+    against an int, float, bool, string, range, list or dict is now a type error for ANY name: it was
+    checked only for enum variants the checker had registered, so `Foo(x)` on an int compiled and
+    segfaulted reading a tag from the int. Rows `match_no_arms`, `receive_no_arms`,
+    `match_ctor_on_int` (old crash or hang, new rejects). Fixpoint caca0032f1430c5c. Speed and
+    memory: no change (parse and type-check only).
     CI for a027e93a (run 49162817034) green on all 30 jobs, so 0.3, 0.4 and 0.6 are ticked.
   - Gate: a planted wrong checksum and a planted 10% slowdown each turn CI red. 2026-12-14:
     `bench/gate_selftest.py` proves it on every push (CI step "Phase 0 gate self-test", linux-seed

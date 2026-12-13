@@ -271,6 +271,8 @@ Covered in [Tutorial §4](TUTORIAL.md#4-control-flow). When used as a statement,
 
 `range(n)`, `a..b` and `range_step(start, stop, step)` give exactly the integers Python's `range` gives, for every int64 input (a `step` of 0 gives no elements). Today they build a list, so `for i in range(n)` holds `n` integers in memory; a range too large for memory stops the program with the error `range: out of memory for its elements` (or `too many elements`). Before 2026-12-14 any `range(n)` with `n` above 100,000,000 silently came back empty, so a loop over it ran zero times, and `range_step` near the int64 limits could loop forever. Lowering `for` over a range to a counted loop with no list is planned performance work.
 
+The arms of a `match` (and of `receive`) are indented past the start of the line that holds the keyword (so `_ => match n % 3` may put its arms under the `_`), and there must be at least one; a statement at that line's own indent ends the match, so a match with no indented arms is the error "match has no arms". A constructor pattern such as `Foo(x)` matches only an enum or struct value: against an int, float, bool, string, range, list or dict it is a type error, whatever the name. (Before 2026-12-14 both mistakes compiled: the following statement became the only arm, and a constructor against an int read a tag from the int, so the program crashed or, for `receive`, waited forever. Rows `match_no_arms`, `receive_no_arms`, `match_ctor_on_int`.)
+
 ### `return`
 
 Returns from the enclosing function. May appear in any block. The last expression of a block is an implicit return; explicit `return` is for early-exit.
