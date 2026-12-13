@@ -114,6 +114,41 @@ jobs:
           [ $b -eq 0 ] || echo "::error title=roadmap 0.1::bench gate failed (NOVA_NO_FULLRC=1)"
           [ $a -eq 0 ] && [ $b -eq 0 ]
         timeout-minutes: 30
+      # Roadmap 0.1, the slowdown half: every bench is run under valgrind (instruction counts, not
+      # wall time, so a shared runner's noise does not hide a 10% loss) by the compiler and runtime
+      # of the commit before this push and by this one; more than 1.10x the base's instructions
+      # fails, in both memory modes. The base compiler is the base's nova_compiler.nova built by
+      # this push's gen5 and linked with the base's runtime. If the base cannot be built (first
+      # push of a branch, or a base the new compiler rejects) the step warns and passes.
+      - name: Slowdown gate (roadmap 0.1)
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set +e -uo pipefail
+          sudo apt-get install -y -qq valgrind > /dev/null || { echo "::error title=roadmap 0.1::valgrind install failed"; exit 1; }
+          N="$PWD/nova-compiler/compiler/nova_gen5"
+          R="$PWD/nova-compiler/compiler/nova_runtime.c"
+          B="$RUNNER_TEMP/base"; mkdir -p "$B"
+          export NOVA_NO_CACHE=1
+          BASE="${BEFORE:-}"
+          case "$BASE" in ""|0000000000000000000000000000000000000000) BASE="$(git rev-parse HEAD^ 2>/dev/null)";; esac
+          git fetch -q --depth=1 origin "$BASE" 2>/dev/null
+          if ! git show "$BASE:nova-compiler/compiler/nova_compiler.nova" > "$B/nova_compiler.nova" 2>/dev/null \
+             || ! git show "$BASE:nova-compiler/compiler/nova_runtime.c" > "$B/nova_runtime.c" 2>/dev/null; then
+            echo "::warning title=roadmap 0.1::no base commit to compare against ($BASE); slowdown gate skipped"; exit 0
+          fi
+          ( cd "$B" && timeout -k 10 1800 "$N" nova_compiler.nova base.ll > emit.log 2>&1 \
+            && timeout -k 10 1200 clang -O2 -o nova_base base.ll nova_runtime.c -lpthread -ldl -lm -Wno-everything )
+          if [ ! -x "$B/nova_base" ]; then
+            echo "::warning title=roadmap 0.1::base $BASE did not build with this compiler; slowdown gate skipped"; exit 0
+          fi
+          G="bench/instr_gate.py"
+          timeout -k 10 1200 python3 "$G" --base-compiler "$B/nova_base" --base-runtime "$B/nova_runtime.c" --compiler "$N" --runtime "$R" --work "$RUNNER_TEMP/ig_a"; a=$?
+          NOVA_NO_FULLRC=1 timeout -k 10 1200 python3 "$G" --base-compiler "$B/nova_base" --base-runtime "$B/nova_runtime.c" --compiler "$N" --runtime "$R" --work "$RUNNER_TEMP/ig_b"; b=$?
+          [ $a -eq 0 ] || echo "::error title=roadmap 0.1::slowdown gate failed against $BASE (default memory mode)"
+          [ $b -eq 0 ] || echo "::error title=roadmap 0.1::slowdown gate failed against $BASE (NOVA_NO_FULLRC=1)"
+          [ $a -eq 0 ] && [ $b -eq 0 ]
+        timeout-minutes: 60
       # Roadmap 0.3: the correctness suite (test_programs/correctness/MANIFEST.txt). A pass row
       # that fails, an expected-fail row that starts passing, or a missing case turns CI red,
       # in both memory modes. Known bugs stay listed as xfail until their fix flips them.

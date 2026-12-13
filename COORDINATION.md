@@ -182,6 +182,12 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-13 23:58 IST — Account B — roadmap 0.1 slowdown gate
+
+- `bench/instr_gate.py` plus CI step "Slowdown gate": every bench under valgrind, built by the
+  commit before the push and by the push; above 1.10x the base's instructions fails, both modes.
+  Needs `bench/expected.txt` to stay right. Warns and passes when the base cannot be built.
+
 ### 2026-12-13 23:49 IST — Account B — ints read as text at low addresses fixed (runtime)
 
 - With tags off, an `any` int equal to the address of the small-int text cache (a .bss table) was

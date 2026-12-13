@@ -48,6 +48,17 @@ bench), or a fastest run of 0 ms. It never fails on timing: hosted CI machines a
 that, so speed is tracked in `history.jsonl` and compared by `regression_check.ps1`. CI runs it on
 Linux in both memory modes (`windows-source.yml`, step "Bench gate").
 
+## Slowdown gate (`instr_gate.py`)
+
+Wall time on a shared CI runner moves by more than 10%, so speed is gated on instruction counts
+instead: each bench is built by the commit before the push and by the push, run once each under
+`valgrind --tool=cachegrind --cache-sim=no`, and the push fails when it executes more than 1.10x
+the base's instructions (run-to-run spread is about 0.1%). The new build's answer must match
+`expected.txt`; a base whose answer is wrong under valgrind is reported and not compared. CI step
+"Slowdown gate" in `windows-source.yml`, both memory modes; it warns and passes when there is no
+base to build. A planted 50-iteration loop in `nova_rt_int_to_str` made `dict_set_100k` 1.14x and
+failed it.
+
 ## Why JSONL not a database
 
 Cross-platform, diff-friendly, grep-friendly, never corrupts on partial write. If we outgrow it later we can re-index.

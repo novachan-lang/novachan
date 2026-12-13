@@ -101,9 +101,15 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     Negative controls, each caught: wrong answer, 0 ms, no BENCH line, missing program, and a wrong
     expected value in the CI step. Times on this machine, fastest of 3, both modes: 11-65 ms.
     Older history.jsonl records of `fib_recursive` and `matmul_64` measured smaller work.
-    Still open from the Phase 0 gate: a planted 10% slowdown does not yet turn CI red. Wall time
-    on shared CI runners varies more than 10%, so the plan is to compare deterministic
-    instruction counts (valgrind, one run each) with the parent commit's build, not milliseconds.
+    Slowdown half (2026-12-13): `bench/instr_gate.py` runs each bench once under valgrind
+    (cachegrind, no cache simulation) built by the commit before the push and by the push, and
+    fails above 1.10x the base's instructions (spread run to run ~0.1%; wall time on shared
+    runners varies more than 10%). The new answer must equal expected.txt; a base that answers
+    wrong under valgrind is reported, not compared, and at least one bench must be compared. CI
+    step "Slowdown gate", both memory modes; it warns and passes when the base cannot be built.
+    Negative control: a planted loop in `nova_rt_int_to_str` (dict_set_100k 1.14x) fails it. The
+    step was run locally against 74998c8e (passed, 5 compared); its first CI run is the check of
+    the wiring. Building it found Fix 3 under 0.3 below (ints read as text at low addresses).
   - [ ] 0.2 the 9 study benchmarks against C, Rust and Go as a CI job (waits on 0.1)
   - [~] 0.3 correctness suite (2026-12-13): `nova-compiler/test_programs/correctness/`, 33 cases
     in `MANIFEST.txt` (name, kind, status, note), run by `run_correctness.py`. Kinds: `out` (stdout

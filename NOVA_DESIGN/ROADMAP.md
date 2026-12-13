@@ -185,7 +185,7 @@ Phase 0 makes CI able to fail on a wrong answer or a slowdown, which every later
 
 | Item | Where | Waits on |
 | --- | --- | --- |
-| [x] 0.1 Bench gate fails on a wrong checksum or a 0 ms result (matmul\_64 shows 0 ms in all 144 runs and passes) (done 2026-12-13: `bench/bench_gate.py`, `bench/expected.txt`, CI step in `windows-source.yml`) | `bench/` harness, `history.jsonl` | Nothing |
+| [x] 0.1 Bench gate fails on a wrong checksum or a 0 ms result (matmul\_64 shows 0 ms in all 144 runs and passes) (done 2026-12-13: `bench/bench_gate.py`, `bench/expected.txt`, CI step in `windows-source.yml`; slowdown half: `bench/instr_gate.py` fails above 1.10x the previous commit's valgrind instruction count, CI step "Slowdown gate") | `bench/` harness, `history.jsonl` | Nothing |
 | [ ] 0.2 The 9 study benchmarks, run against C, Rust and Go on the same CI machine | `NOVA_DESIGN/nova_vs_languages_bench/` as a CI job | 0.1 |
 | [~] 0.3 Correctness suite: the 5 probes, the generic `add()` program, and one KAT per bug in the study's bug table, each marked expected-fail until fixed (2026-12-13: 33 cases in `test_programs/correctness/`, CI step in both modes; 5 study bugs still need a harness: race detector, resurrection hook, network, failing OS random source, ASAN escape case) | `test_programs/`, KAT manifest | Nothing |
 | [~] 0.4 Two-mode regression really runs two modes: scripts set `NOVA_T8_FULLRC`, which nothing reads; switch them to `NOVA_NO_FULLRC=1` | `_run_final_regression.ps1`, `nova_ci.ps1`, CI workflow | Nothing |
