@@ -195,8 +195,9 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     second mode on branches. Still open: (a) the compiler's own .ll cache (`nova_compiler.nova` around
     line 32438, C-18) is not bypassed by `NOVA_NO_FULLRC` or `NOVA_EMIT_TAGS`, so outside the
     regression (which sets `NOVA_NO_CACHE=1`) a cached .ll from the other mode can be served; a
-    compiler change, so it goes through the full gates; (b) the one-off `_iterNN_gate.ps1` and
-    `_s*_gate.ps1` scripts still name `NOVA_T8_FULLRC`; they are historical and not part of nova_ci.
+    compiler change, so it goes through the full gates; (b) done 2026-12-14: the 12 one-off `_iterNN_gate.ps1`, `_s1_rtti_gate.ps1` and `_s2_gate.ps1`
+    scripts start in `NOVA_NO_FULLRC=1` and clear it for their FULLRC pass; no script sets the dead
+    variable now, and `NOVA_COMMANDS.md` describes the fix instead of an open defect.
     `master`'s CI has never run the second mode, so these jobs may turn red when this branch merges;
     the branch run of `windows-source.yml` shows the Windows answer first.
     (a) done 2026-12-14: `nova_compile_file` reuses a .ll only when its sidecar `<out>.key` matches
