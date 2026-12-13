@@ -14,6 +14,9 @@ Each MANIFEST.txt row is `name kind status note...`:
   status pass   must meet its kind, or the suite fails
          xfail  a known bug: must NOT meet its kind yet; if it does (XPASS) the suite fails
                 too, so a fix has to flip the row to pass in the same commit
+Optional name.link holds extra link flags, used on Linux only. `-no-pie` there loads the program
+image at 0x400000, so ordinary integers reach its addresses: the layout macOS and valgrind give
+every program, which a default PIE build at ~1e14 never shows.
 The suite also fails when any row's files are missing or when attempted != listed.
 Every compiler, clang and program run is killed on timeout.
 """
@@ -84,7 +87,11 @@ def check(name, kind, status, a, here, rt_obj):
             if pat.strip() and re.search(pat, text, re.M):
                 return False, "IR matches /%s/" % pat
         return True, "IR clean"
-    rc, out, err = run([a.cc, "-O1", "-w", "-o", exe, ll, rt_obj, "-lpthread", "-ldl", "-lm"], LINK_S)
+    extra = []
+    link_file = os.path.join(here, name + ".link")
+    if sys.platform.startswith("linux") and os.path.isfile(link_file):
+        extra = open(link_file).read().split()
+    rc, out, err = run([a.cc, "-O1", "-w"] + extra + ["-o", exe, ll, rt_obj, "-lpthread", "-ldl", "-lm"], LINK_S)
     if rc != 0:
         return False, "link failed: " + norm(err)[-200:]
     rc, out, err = run([exe], RUN_S, cwd=a.work)

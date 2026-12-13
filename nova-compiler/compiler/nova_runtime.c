@@ -1269,11 +1269,8 @@ static void nova_slab_free(NovaSlabPool* pool, void* ptr) {
 static void* nova_fast_alloc(size_t size) { return nova_oa_alloc(size); }
 static void nova_fast_free(void* ptr, size_t size) { (void)size; nova_oa_free(ptr); }
 
-/* ── String Pool (ultra-fast alloc/free for short strings, bypasses HT) ─── */
-
 /* Identity prefix shared by every header-less NOVA string: compiler-emitted literals, the
-   runtime's own NOVA_LIT() literals, the string pool below, and the small-int string cache.
-   Declared here because the string pool is the earliest user. */
+   runtime's own NOVA_LIT() literals, and the small-int string cache. */
 static const unsigned char nova_strlit_magic[8] = { 0xAB,'N','O','V','S','T','R',0xCD };
 #if defined(__GNUC__) || defined(__clang__)
 #define NOVA_ALIGN8 __attribute__((aligned(8)))
@@ -1281,117 +1278,8 @@ static const unsigned char nova_strlit_magic[8] = { 0xAB,'N','O','V','S','T','R'
 #define NOVA_ALIGN8
 #endif
 
-#define NOVA_STRPOOL_SLOT_SIZE 16
-#define NOVA_STRPOOL_COUNT     16384
-
-/* Each slot is [8-byte magic][NOVA_STRPOOL_SLOT_SIZE usable bytes]. The stride stays a
-   multiple of 8, so every pointer handed out is 8-aligned and its magic sits at ptr[-8]. */
-#define NOVA_STRPOOL_PREFIX 8
-#define NOVA_STRPOOL_STRIDE (NOVA_STRPOOL_PREFIX + NOVA_STRPOOL_SLOT_SIZE)
-static char     nova_strpool_data[NOVA_STRPOOL_COUNT][NOVA_STRPOOL_STRIDE] NOVA_ALIGN8;
-#define NOVA_STRPOOL_SLOT(i) (nova_strpool_data[i] + NOVA_STRPOOL_PREFIX)
-#define NOVA_STRPOOL_BASE    (nova_strpool_data[0] + NOVA_STRPOOL_PREFIX)
-#define NOVA_STRPOOL_END     ((const char*)&nova_strpool_data[NOVA_STRPOOL_COUNT])
-static int32_t  nova_strpool_rc[NOVA_STRPOOL_COUNT];
-static int      nova_strpool_stack[NOVA_STRPOOL_COUNT];
-static int      nova_strpool_top = -1;
-static int      nova_strpool_inited = 0;
-
-/* Forward-declared so the inline lock helpers below can read it. */
+/* Forward-declared so lock helpers further down can read it. */
 static volatile int nova_is_multithreaded;
-
-#ifdef _WIN32
-static CRITICAL_SECTION nova_strpool_lock;
-#else
-static pthread_mutex_t nova_strpool_lock = PTHREAD_MUTEX_INITIALIZER;
-#endif
-static int nova_strpool_lock_inited = 0;
-
-static void nova_strpool_lock_init(void) {
-    if (nova_strpool_lock_inited) return;
-#ifdef _WIN32
-    InitializeCriticalSection(&nova_strpool_lock);
-#endif
-    nova_strpool_lock_inited = 1;
-}
-
-static inline void nova_strpool_acquire(void) {
-    if (!nova_is_multithreaded) return;
-    if (!nova_strpool_lock_inited) nova_strpool_lock_init();
-#ifdef _WIN32
-    EnterCriticalSection(&nova_strpool_lock);
-#else
-    pthread_mutex_lock(&nova_strpool_lock);
-#endif
-}
-
-static inline void nova_strpool_release(void) {
-    if (!nova_is_multithreaded) return;
-#ifdef _WIN32
-    LeaveCriticalSection(&nova_strpool_lock);
-#else
-    pthread_mutex_unlock(&nova_strpool_lock);
-#endif
-}
-
-static void nova_strpool_init(void) {
-    for (int i = NOVA_STRPOOL_COUNT - 1; i >= 0; i--)
-        nova_strpool_stack[++nova_strpool_top] = i;
-    nova_strpool_inited = 1;
-}
-
-static inline int nova_strpool_contains(const void* ptr) {
-    /* CONTENT, not address. A bare integer whose value lands in this 256 KB array used to be
-       reported as NOVA_MEM_RAW -- i.e. "this is a string" -- which is the same unsoundness that
-       made macOS string-concatenate integers. The magic makes membership exact. */
-    const char* p = (const char*)ptr;
-    if (p < NOVA_STRPOOL_BASE || p >= NOVA_STRPOOL_END) return 0;
-    return memcmp(p - NOVA_STRPOOL_PREFIX, nova_strlit_magic, NOVA_STRPOOL_PREFIX) == 0;
-}
-
-static inline char* nova_strpool_alloc(void) {
-    nova_strpool_acquire();
-    if (!nova_strpool_inited) nova_strpool_init();
-    if (nova_strpool_top < 0) { nova_strpool_release(); return NULL; }
-    int idx = nova_strpool_stack[nova_strpool_top--];
-    nova_strpool_rc[idx] = 1;
-    memcpy(nova_strpool_data[idx], nova_strlit_magic, NOVA_STRPOOL_PREFIX);
-    char* result = NOVA_STRPOOL_SLOT(idx);
-    nova_strpool_release();
-    return result;
-}
-
-static inline void nova_strpool_free(char* ptr) {
-    nova_strpool_acquire();
-    int idx = (int)((ptr - NOVA_STRPOOL_BASE) / NOVA_STRPOOL_STRIDE);
-    nova_strpool_rc[idx] = 0;
-    nova_strpool_stack[++nova_strpool_top] = idx;
-    nova_strpool_release();
-}
-
-static inline void nova_strpool_rc_inc(const void* ptr) {
-    nova_strpool_acquire();
-    int idx = (int)(((const char*)ptr - NOVA_STRPOOL_BASE) / NOVA_STRPOOL_STRIDE);
-    nova_strpool_rc[idx]++;
-    nova_strpool_release();
-}
-
-static inline int nova_strpool_rc_dec(const void* ptr) {
-    nova_strpool_acquire();
-    int idx = (int)(((const char*)ptr - NOVA_STRPOOL_BASE) / NOVA_STRPOOL_STRIDE);
-    int freed = 0;
-    /* CORE_GAP 0.5: only free on the 1->0 transition, and NEVER re-push an already-freed slot.
-       The old `--rc <= 0` re-pushed a slot on every double-dec (handing the same slot out twice AND
-       driving nova_strpool_top past the end of nova_strpool_stack -> OOB write). Guard the double-dec
-       (rc already <= 0 is a no-op) and bound the push so top can never exceed the buffer. */
-    if (nova_strpool_rc[idx] > 0 && --nova_strpool_rc[idx] == 0) {
-        if (nova_strpool_top < NOVA_STRPOOL_COUNT - 1)
-            nova_strpool_stack[++nova_strpool_top] = idx;
-        freed = 1;
-    }
-    nova_strpool_release();
-    return freed;
-}
 
 /* ── Memory Registry (thread-safe hash map, O(1) lookup) ─────────────────── */
 
@@ -1717,7 +1605,17 @@ void nova_rc_dec(int64_t val);
 /* Same layout rule as the string pool: [8-byte magic][8 usable bytes] (4 digits + NUL max). */
 #define NOVA_INTSTR_PREFIX 8
 #define NOVA_INTSTR_STRIDE 16
-static char     nova_int_str_cache[10000][NOVA_INTSTR_STRIDE] NOVA_ALIGN8;
+/* ⛔ LIVES IN THE OBJECT AREA, NOT IN .bss. Every pointer into this table is a NOVA string
+   value, and an untagged `any` integer that EQUALS one of those addresses is the same 64 bits --
+   no check on the value can tell them apart (the literal-relocation note in nova_rt_lit_reloc_all
+   proves the same thing for literals). In .bss the table sits next to the program image, which a
+   non-PIE build loads at 0x400000 and valgrind loads at 0x108000: ordinary sums reach those
+   values. Measured: a 3000-key dict summed through `any` printed 587 for 4873056 (non-PIE) and
+   dict_set_100k's bench total came out 723 instead of 9999900000 under valgrind. The object area
+   is reserved high on purpose (see nova_oa_reserve), so moving the table there takes it out of
+   integer range the same way heap strings already are. Allocated once by nova_int_str_cache_init
+   and never freed; if that allocation fails the cache stays off and int_to_str allocates. */
+static char   (*nova_int_str_cache)[NOVA_INTSTR_STRIDE];
 #define NOVA_INTSTR_SLOT(i) (nova_int_str_cache[i] + NOVA_INTSTR_PREFIX)
 #define NOVA_INTSTR_BASE    (nova_int_str_cache[0] + NOVA_INTSTR_PREFIX)
 /* One past the last ROW, not row 0 plus the whole array size: `cache[0] + sizeof(cache)`
@@ -1725,7 +1623,7 @@ static char     nova_int_str_cache[10000][NOVA_INTSTR_STRIDE] NOVA_ALIGN8;
    "index 160000 out of bounds for type char[16]". &cache[COUNT] is the well-defined form. */
 #define NOVA_INTSTR_COUNT   10000
 #define NOVA_INTSTR_END     ((const char*)&nova_int_str_cache[NOVA_INTSTR_COUNT])
-static uint64_t nova_int_str_cache_hash[10000];
+static uint64_t nova_int_str_cache_hash[NOVA_INTSTR_COUNT];
 static int      nova_int_str_cache_inited;
 
 /* C-01-S0: find_tag ambiguity counter (NOVA_DESIGN/C01_TAGGED_VALUES_MIGRATION_PLAN.md §6).
@@ -1794,7 +1692,6 @@ static NovaMemTag nova_mem_find_tag(void* ptr) {
         (const char*)ptr >= (const char*)&nova_int_str_cache[0] &&
         (const char*)ptr < NOVA_INTSTR_END)
         return (NovaMemTag)-1;
-    if (nova_strpool_contains(ptr)) return NOVA_MEM_RAW;
     /* Cheap envelope pre-reject: outside the tracked extent nothing can be ours, and
        this rejects the overwhelming majority of non-pointer values with two compares. */
     /* ⛔ The freestanding static extent must be EXEMPT from this pre-reject, not merely accepted
@@ -4428,8 +4325,27 @@ int64_t nova_rt_str_concat(int64_t a, int64_t b) {
     return (int64_t)(uintptr_t)result;
 }
 
+/* Runs ONCE, even when two threads reach it together. It used to be a plain lazy fill of a
+   static table, where a duplicate fill only rewrote identical bytes. Now that the table is
+   allocated, a second fill would allocate a SECOND table and repoint the cache at it, after which
+   strings already handed out from the first table fail the range test and stop being strings.
+   The loser of the race waits for the winner; a failed allocation is final (the cache stays off). */
+static int nova_int_str_cache_claim = 0;    /* 0 free, 1 being filled, 2 settled (on or off) */
 static void nova_int_str_cache_init(void) {
-    for (int i = 0; i < 10000; i++) {
+    int expected = 0;
+    if (!__atomic_compare_exchange_n(&nova_int_str_cache_claim, &expected, 1, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        while (__atomic_load_n(&nova_int_str_cache_claim, __ATOMIC_ACQUIRE) != 2) { /* brief spin */ }
+        return;
+    }
+    char (*tbl)[NOVA_INTSTR_STRIDE] =
+        (char (*)[NOVA_INTSTR_STRIDE])nova_oa_alloc_align((size_t)NOVA_INTSTR_COUNT * NOVA_INTSTR_STRIDE, 8);
+    if (!tbl) {                          /* cache stays off; nova_rt_int_to_str allocates instead */
+        __atomic_store_n(&nova_int_str_cache_claim, 2, __ATOMIC_RELEASE);
+        return;
+    }
+    nova_int_str_cache = tbl;
+    for (int i = 0; i < NOVA_INTSTR_COUNT; i++) {
         memcpy(nova_int_str_cache[i], nova_strlit_magic, NOVA_INTSTR_PREFIX);
         snprintf(NOVA_INTSTR_SLOT(i), NOVA_INTSTR_STRIDE - NOVA_INTSTR_PREFIX, "%d", i);
         uint64_t h = 14695981039346656037ULL;
@@ -4439,13 +4355,14 @@ static void nova_int_str_cache_init(void) {
         }
         nova_int_str_cache_hash[i] = h;
     }
-    nova_int_str_cache_inited = 1;
+    __atomic_store_n(&nova_int_str_cache_inited, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&nova_int_str_cache_claim, 2, __ATOMIC_RELEASE);
 }
 
 int64_t nova_rt_int_to_str(int64_t v) {
-    if (v >= 0 && v < 10000) {
-        if (!nova_int_str_cache_inited) nova_int_str_cache_init();
-        return (int64_t)(uintptr_t)NOVA_INTSTR_SLOT(v);
+    if (v >= 0 && v < NOVA_INTSTR_COUNT) {
+        if (!__atomic_load_n(&nova_int_str_cache_inited, __ATOMIC_ACQUIRE)) nova_int_str_cache_init();
+        if (__atomic_load_n(&nova_int_str_cache_inited, __ATOMIC_ACQUIRE)) return (int64_t)(uintptr_t)NOVA_INTSTR_SLOT(v);
     }
     char tmp[32];
     int len = snprintf(tmp, 32, "%lld", (long long)v);
@@ -17247,16 +17164,7 @@ static inline int nova_rc_is_managed(void* ptr) {
        Routing through the hardened nova_mem_find_tag (8-alignment + rc>=1 +
        structural validation) closes that hole everywhere at once.
          find_tag -> -1        : not a managed object  -> 0
-         find_tag -> RAW (0)   : interned strpool str  -> -1
-         find_tag -> kind 1..7 : real managed object   -> 1 */
-    /* strpool-interned strings use a DISTINCT refcount table (nova_strpool_rc),
-       so they must be reported as -1 here. nova_mem_find_tag returns NOVA_MEM_RAW
-       for BOTH strpool strings AND heap-allocated NOVA_MEM_RAW strings (e.g.
-       str_concat results), which use the normal embedded refcount — so RAW alone
-       cannot disambiguate. The strpool membership test is the authority; check it
-       first, then route everything else (heap-RAW included) through the normal
-       embedded-rc path. */
-    if (nova_strpool_contains(ptr)) return -1;
+         otherwise             : real managed object   -> 1 */
     return nova_mem_find_tag(ptr) == (NovaMemTag)-1 ? 0 : 1;
 }
 
@@ -17271,7 +17179,6 @@ void nova_rc_inc(int64_t val) {
     void* ptr = (void*)(uintptr_t)val;
     int kind = nova_rc_is_managed(ptr);
     if (kind == 0) return;
-    if (kind == -1) { nova_strpool_rc_inc(ptr); return; }
     if (NOVA_RC_COUNT(ptr) & NOVA_RC_ARENA_BIT) return;   /* arena-owned: immortal, freed wholesale */
     if (g_carrier_count <= 1) nova_rc_inc_count++;   /* 0D: debug-only stat -> skip at N>1 (was a racy, unread count) */
     if (nova_is_multithreaded) {
@@ -17295,7 +17202,6 @@ static void nova_rc_dec_internal(int64_t val) {
     void* ptr = (void*)(uintptr_t)val;
     int kind = nova_rc_is_managed(ptr);
     if (kind == 0) return;
-    if (kind == -1) { nova_strpool_rc_dec(ptr); return; }
     if (NOVA_RC_COUNT(ptr) & NOVA_RC_ARENA_BIT) return;   /* arena-owned: immortal, freed wholesale */
     int32_t new_count;
     if (nova_is_multithreaded) {
@@ -23252,7 +23158,7 @@ int64_t nova_rt_unwrap(int64_t handle) {
     if (r->tag != 0) {
         if (r->value != 0) {
             void* vp = (void*)(uintptr_t)r->value;
-            if (nova_strpool_contains(vp)) {
+            if (nova_is_readable_str(vp)) {
                 fprintf(stderr, "nova: unwrap called on Err/None: %s\n", (const char*)vp);
             } else {
                 fprintf(stderr, "nova: unwrap called on Err/None (value=%lld)\n", (long long)r->value);
@@ -25849,8 +25755,8 @@ int64_t nova_rt_type_name(int64_t v) {
         case NOVA_MEM_FAT_STR: return nova_platform_str("string");
         default:               break;
     }
-    /* A string LITERAL is a static global (outside the managed heap, not in the
-       strpool), so it carries no mem tag. Detect it exactly as the renderers do
+    /* A string LITERAL is a static global (outside the managed heap), so it carries
+       no mem tag. Detect it exactly as the renderers do
        (nova_rt_elem_to_str): a readable pointer whose first byte is NUL or
        printable ASCII is text. This keeps type_name consistent with print() --
        if a value renders as a string, type_name reports "string". */

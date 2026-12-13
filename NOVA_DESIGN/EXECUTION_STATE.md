@@ -144,6 +144,22 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     compiler rebuild byte-identical. Speed and memory: unchanged (dict_clear now frees memory it
     used to leak). Still open: the TOML parser reads lines of up to 1023 bytes, so a longer line
     is split in two; a missing format argument prints 0; neither is an error yet (Phase 3).
+    Fix 3 (2026-12-13), found by the 0.1 instruction gate: with tags off, an `any` int whose value
+    equals the address of a runtime string table was read AS that string. The small-int text cache
+    (`str(0)`..`str(9999)`) was a static table in .bss; a non-PIE build loads the image at
+    0x400000 and valgrind at 0x108000, so ordinary sums land on it (3000 dict values summed printed
+    587 for 4873056; dict_set_100k's bench total was 723 under valgrind instead of 9999900000).
+    The table now lives in the object area, which is reserved high on purpose, like every other
+    heap string; its fill runs once even when two threads get there together. The string pool next
+    to it was never allocated from (no caller of its allocator), so it is removed, with its
+    membership test on the find_tag, rc_inc and rc_dec paths. New row `int_low_address` (linked
+    `-no-pie` on Linux through the runner's new `name.link` file) fails on the old runtime and
+    passes now. Suite: 24 pass, 16 xfail, in all three modes. Checks: compiler rebuild
+    byte-identical (2d9fdc5e6248e77a), probes clean under ASan, 8 processes racing the first
+    `str()` on 8 carriers 20 times all right. Speed: find_tag, rc_inc and rc_dec drop one range
+    test each. Memory: the 400 KB of unused pool tables in .bss are gone; the 160 KB cache is
+    allocated on first `str()` of a small int instead of sitting in .bss. Still open: an image
+    literal handed back by NOVA_LIT when interning fails under OOM (documented there).
   - [~] 0.4 two-mode regression really runs two modes (`NOVA_NO_FULLRC=1`): `nova_ci.ps1` stage 3,
     `_forge_ci.ps1`, and `cross-platform.yml`'s `windows-fullrc` and `posix-fullrc` now set
     `NOVA_NO_FULLRC=1` (2026-12-13). Before, they set `NOVA_T8_FULLRC`, which no compiler reads (the

@@ -182,6 +182,13 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-13 23:49 IST — Account B — ints read as text at low addresses fixed (runtime)
+
+- With tags off, an `any` int equal to the address of the small-int text cache (a .bss table) was
+  treated as that string. Non-PIE builds and valgrind put the image in ordinary integer range, so
+  the dict bench summed wrong under valgrind. The cache now lives in the high object area; the
+  never-used string pool is removed. New correctness row `int_low_address` (links `-no-pie`).
+
 ### 2026-12-13 23:32 IST — Account B — dict_clear, flatten, format, TOML fixed (runtime)
 
 - `dict_clear` releases entries and resets the index; `list_flatten_all/once` use one helper that
