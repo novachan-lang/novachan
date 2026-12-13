@@ -25062,6 +25062,25 @@ fn ir_returns_raw_double(func: IrFunction, frt: dict, fpt: dict, addr_taken: dic
 // chg       OUT : chg["n"] = how many entries differ from prev_fpt, so the driver's fixpoint keeps
 //                 iterating while param types are still moving. Without it the loop stops as soon
 //                 as RETURN types settle, which dropped a param type mid-propagation.
+// True when two parameter-type maps (function -> {param index -> kind}) hold exactly the same
+// entries with values of the same type. Order does not matter: the maps are only ever read by key.
+fn ir_fpt_same(a: dict, b: dict) -> bool
+    if len(keys(a)) != len(keys(b))
+        return false
+    for f in keys(a)
+        if not contains(b, f)
+            return false
+        let am = a[f]
+        let bm = b[f]
+        if len(keys(am)) != len(keys(bm))
+            return false
+        for k in keys(am)
+            if not contains(bm, k)
+                return false
+            if type_of(am[k]) != type_of(bm[k]) or am[k] != bm[k]
+                return false
+    return true
+
 fn ir_collect_param_types(all_fns: list, frt: dict, tramp_map: dict, prev_fpt: dict, chg: dict) -> dict
     let fpt = {}
     // C-23-M1 (prerequisite for monomorphization, Milestone 1: preserve the information,
@@ -31091,9 +31110,11 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                                     if _g2at == "ann" and (_g2av == "export" or _g2av == "cdecl")
                                         frt["@cabi@" + _g2n] = 1
     let _pfpt_chg = {}
+    let _pfpt_in = {}
     while changed and pass_count < 6
         changed = false
         pass_count = pass_count + 1
+        _pfpt_in = fpt
         fpt = ir_collect_param_types(all_fns, frt, _s5_tramp_map, fpt, _pfpt_chg)
         if contains(_pfpt_chg, "n")
             if _pfpt_chg["n"] > 0
@@ -31127,7 +31148,13 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                     if new_type != old_type and new_type != "any" and not contains(ti_state.ti_fn_hetero, fname) and not contains(_decl_bool, fname)
                         frt[fname] = new_type
                         changed = true
-    fpt = ir_collect_param_types(all_fns, frt, _s5_tramp_map, fpt, _pfpt_chg)
+    // The closing collection pass sees the final return types. It is skipped only when it would
+    // repeat the last pass exactly: the loop stopped because nothing moved (so frt is as that pass
+    // saw it) and that pass's parameter map came back identical to the one it was given (so its
+    // inputs are identical, and its output with them). Measured: a third of the param-type work
+    // when the loop converges. NOVA_EXPLAIN_BOXING prints per pass, so it keeps the extra pass.
+    if changed or pass_count == 0 or env("NOVA_EXPLAIN_BOXING") == "1" or not ir_fpt_same(fpt, _pfpt_in)
+        fpt = ir_collect_param_types(all_fns, frt, _s5_tramp_map, fpt, _pfpt_chg)
 
     // PERF P1 (beat-C struct math): mark every float-returning user fn that PROVABLY
     // returns raw double bits as "@raw@<fn>" in frt. ir_infer_one then types calls to

@@ -163,6 +163,14 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     both memory modes. Self-compile, 3 runs each, same machine: 26.9 s to 21.0 s wall (-22%),
     peak memory 9.78 GB to 7.09 GB (-27%). Compiled programs are unchanged, so their speed, memory and
     safety are unchanged.
+    Second step (same day): the closing parameter-type pass is skipped when it would repeat the last
+    pass exactly (the loop converged and the map came back identical; `ir_fpt_same`). -4.7%
+    instructions compiling `_kat_prism_ui_profile.nova` (2.896 G to 2.759 G; the two steps together:
+    4.08 G to 2.76 G, -32%); no change on self-compile, whose pass loop stops at its 6-pass cap
+    instead of converging (worth a look: it means some parameter types are still moving at pass 6).
+    Output byte-identical for the compiler; quick sweep 138 programs IR SAME in both modes.
+    Still the largest cost: `nova_mem_find_tag`, 43% of instructions, called about 19 M times from
+    untyped runtime helpers; that goes with 1.9 (sniffers off typed paths), not a micro-tweak.
 - **Phase 7, every platform and honest numbers**: portable launch, bootstraps, release pipeline,
   ARM layout, docs audit. Gate: CI green on Linux, macOS and Windows; no uncited performance claim.
 - Workstreams beside the phases: A memory safety without lifetimes, B ecosystem (C headers,

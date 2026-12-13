@@ -182,6 +182,16 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-13 22:45 IST — Account B — closing param-type pass skipped when it would repeat (WIP)
+
+- Exact: skipped only when the pass loop converged and the parameter map came back identical
+  (`ir_fpt_same`). -4.7% instructions on `_kat_prism_ui_profile.nova` (with 6.0: -32% total);
+  self-compile unchanged because its loop stops at the 6-pass cap. RECONVERGED 605eb2c11c1139f3;
+  old and new compilers emit byte-identical IR for the compiler; quick sweep (138 programs incl.
+  map/filter users) IR SAME in both modes, gate on SAMEOUT. Full suite: CI.
+- Profile now: `nova_mem_find_tag` 43% (goes with roadmap 1.9), inference 56% inclusive.
+- **Next:** 6.3 lexer, then Phase 0 items.
+
 ### 2026-12-13 22:08 IST — Account B — 0.7 toolchain exit codes; inference rounds stop once settled (WIP)
 
 - **0.7 done:** `nova run` on Linux always exited 0 (Windows launch path, and `system()` returned
