@@ -183,6 +183,12 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-14 05:35 IST — Account B — first clean fuzz run; Phase 0 waits on the nightly week
+
+CI for a3529a4e green; the fuzz run on it found nothing beyond the known gate-on class (9,425
+generated programs, 2,020 mutants). The nightly cron only fires from master, so the week of runs
+starts when the owner merges (asked). Branch head a3529a4e plus this docs commit.
+
 ### 2026-12-14 04:55 IST — Account B — `dup_extern` fixed
 
 Local fuzzing on f714c566 found only the known repeated-extern case, so I fixed it: the type

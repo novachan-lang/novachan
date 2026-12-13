@@ -336,7 +336,10 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     beside the duplicate-function check); `dup_extern` flips xfail to pass and its line leaves
     `tools/fuzz/known.txt`, so a regression shows as new. The fuzzer also counts ASan's own
     "failed to allocate" (shadow memory exhausted by a mutant spawning thousands of tasks) as a
-    tool error, like its out-of-memory cases.
+    tool error, like its out-of-memory cases. CI for a3529a4e green (windows-source 49177664329); the fuzz
+    run on it (49177664428) is the first clean one: 9,425 generated programs and 2,020 mutants, no
+    finding beyond the known gate-on class. Phase 0 now waits only on a week of nightly runs, which
+    start once the workflow is on master (the cron runs from the default branch).
     CI for a027e93a (run 49162817034) green on all 30 jobs, so 0.3, 0.4 and 0.6 are ticked.
   - Gate: a planted wrong checksum and a planted 10% slowdown each turn CI red. 2026-12-14:
     `bench/gate_selftest.py` proves it on every push (CI step "Phase 0 gate self-test", linux-seed
