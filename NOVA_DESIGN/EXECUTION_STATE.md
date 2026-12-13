@@ -217,7 +217,7 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     places below 64 KB, and `nova_is_readable_str` rejects everything below 64 KB before its exact
     cache test, so str(0..9999) was "" in every wasm program. The cache test now runs first (it
     is exact: inside the table and the magic in front). All 6 wasm cases match native locally.
-    Native: unchanged (the cache is high there). Suite: 57 cases, 45 pass, 12 xfail (62, 49, 13 with the 0.8 fuzzer rows), in all three
+    Native: unchanged (the cache is high there). Suite: 57 cases, 45 pass, 12 xfail (63, 50, 13 with the 0.8 fuzzer rows), in all three
     modes. Speed: unchanged (same reads). Memory: dir_walk no longer puts 1 MB on the stack.
     Safety: no token, key or UUID is ever built from rand().
   - [x] 0.4 two-mode regression really runs two modes (`NOVA_NO_FULLRC=1`): `nova_ci.ps1` stage 3,
@@ -312,7 +312,16 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     limits and 1e8+1 elements; `range_huge`, a clear error under a 2 GiB cap; both fail old, pass new
     in default, NO_FULLRC and gate-on; ASan/UBSan clean). Speed, memory: unchanged for ranges that
     fit; the list itself is roadmap 2.8 (counted loop, no allocation). Fixpoint unchanged
-    (c9664d576091a456, the compiler's IR does not depend on the runtime).
+    (c9664d576091a456, the compiler's IR does not depend on the runtime). CI for a54a5548
+    (49171388052) green on every job. (g) COMPILER RUNAWAY, fixed: the next smoke run (no runner
+    lost this time) found a line swap in `_enum_float_payload_test` that made the compiler eat all
+    memory: in a constructor pattern `Name(... "a" + n ...)` the field loop failed `expect(",")`,
+    resynced to a statement start, parsed nothing there and looped forever, pushing an error each
+    turn. The loop now stops when a turn makes no progress, and `syntax_error` stops reporting after
+    100 errors and returns the EOF position, so no other parse loop can run away the same way
+    (`correctness/ctor_pattern_runaway`: old segfaults under a 2 GiB cap, new rejects it with
+    "expected ','"). The correctness runner now compiles under a 4 GiB address cap on Linux.
+    Fixpoint 6b5317d5b22ae928.
     CI for a027e93a (run 49162817034) green on all 30 jobs, so 0.3, 0.4 and 0.6 are ticked.
   - Gate: a planted wrong checksum and a planted 10% slowdown each turn CI red. 2026-12-14:
     `bench/gate_selftest.py` proves it on every push (CI step "Phase 0 gate self-test", linux-seed

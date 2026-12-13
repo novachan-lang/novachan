@@ -41,6 +41,9 @@ Every compiler, clang and program run is killed on timeout.
 import argparse, os, re, shlex, subprocess, sys
 
 COMPILE_S, LINK_S, RUN_S = 120, 300, 20
+# The compiler runs under an address cap on Linux, so a compile that runs away (the parser loop in
+# ctor_pattern_runaway did) fails this row instead of taking the machine's memory.
+COMPILE_MEM_MB = 4096
 LINUX = sys.platform.startswith("linux")
 SAN_REPORT = re.compile(r"ERROR: AddressSanitizer|WARNING: ThreadSanitizer|runtime error:")
 
@@ -125,7 +128,8 @@ def check(name, kind, status, a, here, rt_obj):
             return None, "missing file " + os.path.basename(need)
     if not LINUX and any(os.path.exists(os.path.join(here, name + e)) for e in (".sanitize", ".preload.c", ".memlimit")):
         return "skip", "needs a Linux sanitizer, LD_PRELOAD or rlimit"
-    rc, out, err = run([a.compiler, src, ll], COMPILE_S, cwd=here)
+    rc, out, err = run([a.compiler, src, ll], COMPILE_S, cwd=here,
+                       limit_mb=COMPILE_MEM_MB if LINUX else None)
     if rc != 0 or not os.path.isfile(ll):
         if kind == "err" and rc is not None and rc > 0:
             return err_ok(here, name, err + out, "compiler rejected it")

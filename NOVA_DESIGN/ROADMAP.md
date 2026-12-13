@@ -192,7 +192,7 @@ Phase 0 makes CI able to fail on a wrong answer or a slowdown, which every later
 | --- | --- | --- |
 | [x] 0.1 Bench gate fails on a wrong checksum or a 0 ms result (matmul\_64 shows 0 ms in all 144 runs and passes) (done 2026-12-13: `bench/bench_gate.py`, `bench/expected.txt`, CI step in `windows-source.yml`; slowdown half: `bench/instr_gate.py` fails above 1.10x the previous commit's valgrind instruction count, CI step "Slowdown gate") | `bench/` harness, `history.jsonl` | Nothing |
 | [x] 0.2 The 9 study benchmarks, run against C, Rust and Go on the same CI machine (2026-12-14: `ci_bench.py` + job `cross-language-bench`; first green run 49150597652, its job summary is the citable table) | `NOVA_DESIGN/nova_vs_languages_bench/` as a CI job | 0.1 |
-| [x] 0.3 Correctness suite: the 5 probes, the generic `add()` program, and one KAT per bug in the study's bug table, each marked expected-fail until fixed (2026-12-14: 62 cases (5 added by the 0.8 fuzzer) in `test_programs/correctness/`, CI step in both modes; the 5 study bugs that need a tool now have rows, with ThreadSanitizer, ASan, a failing-OS-random shim and a local TLS server; first green CI run 49162817034, 2026-12-14) | `test_programs/`, KAT manifest | Nothing |
+| [x] 0.3 Correctness suite: the 5 probes, the generic `add()` program, and one KAT per bug in the study's bug table, each marked expected-fail until fixed (2026-12-14: 63 cases (6 added by the 0.8 fuzzer) in `test_programs/correctness/`, CI step in both modes; the 5 study bugs that need a tool now have rows, with ThreadSanitizer, ASan, a failing-OS-random shim and a local TLS server; first green CI run 49162817034, 2026-12-14) | `test_programs/`, KAT manifest | Nothing |
 | [x] 0.4 Two-mode regression really runs two modes: scripts set `NOVA_T8_FULLRC`, which nothing reads; switch them to `NOVA_NO_FULLRC=1` (2026-12-14: the compiler's .ll cache is now keyed on every flag that changes the .ll, checked by `tools/check_cache_key.py` in CI; the last 12 old gate scripts that still set the dead variable now use `NOVA_NO_FULLRC=1`, and `NOVA_COMMANDS.md` no longer lists it as an open defect; tick with 0.6 on the first green run) | `_run_final_regression.ps1`, `nova_ci.ps1`, CI workflow | Nothing |
 | [x] 0.5 `NOVA_TAGS_ACTIVE` becomes `#ifndef` so `-D` works | runtime line 2,095 | Nothing |
 | [x] 0.6 PRISM KATs and the main `nova_ci` sub-gates run in GitHub CI on Linux (2026-12-14: all 134 Prism KATs run on Linux in both modes, `tools/run_kat_dir.py`; the 40 sub-gates are wired into a Windows job `windows-subgates`, read from nova_ci.ps1 by `_ci_subgates.ps1`; tick after its first green run) | `.github/workflows/cross-platform.yml` | 0.4 |
@@ -213,7 +213,9 @@ day, and a duplicate-extern crash, filed. Capping the fuzzer's children (a runaw
 runner down) found two more, both fixed the same day: every program crashed under an address-space
 cap (fixed 16 GiB reservation; now it halves until accepted), and `range(n)` above 100 million came
 back empty, so such loops silently ran zero times (now a clear error when it cannot fit; `range_step`
-is exact at the int64 limits). Tick after a week of nightly runs meets the gate.
+is exact at the int64 limits). The next smoke run found a parser loop that ran until memory ran out
+on a malformed constructor pattern; fixed, and syntax errors are now capped at 100. Tick after a week
+of nightly runs meets the gate.
 
 Fuzzing finds the miscompiles that hand-written tests miss, which is why it goes first: it protects every later phase. It runs as a nightly CI job and never blocks a commit by itself; what it finds becomes a permanent test that does.
 

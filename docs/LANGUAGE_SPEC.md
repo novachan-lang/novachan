@@ -534,7 +534,7 @@ The `unsafe` keyword is currently advisory at the source level; future work will
 Stages:
 
 1. **Lexer** — tokenizes UTF-8 source into a stream.
-2. **Parser** — Pratt-style precedence parser builds an AST.
+2. **Parser** — Pratt-style precedence parser builds an AST. It reports at most 100 syntax errors, then one line saying it stopped (2026-12-14: a malformed constructor pattern used to loop, adding an error each turn until memory ran out; that loop now stops when it makes no progress, and the cap bounds any other).
 3. **Type inferrer** — Hindley-Milner with constraint solving, plus trait conformance.
 4. **IR builder** — lowers AST to a basic-block IR with named registers.
 5. **Optimizer** — tail-call optimization, dead-block elimination, dead-instruction elimination, constant folding, escape analysis.

@@ -1050,7 +1050,17 @@ fn tok_filename(tokens: list) -> string
 
 // Records a syntax error (accumulate all, not exit-on-first).
 // Returns the position of the next top-level sync token for recovery.
+// Past this many syntax errors the parser stops: every later syntax_error returns the EOF position,
+// so any parse loop that keeps failing without moving (the 0.8 fuzzer found one in constructor
+// patterns that pushed errors until the machine ran out of memory) ends at EOF instead.
+fn syntax_error_limit() -> int
+    100
+
 fn syntax_error(tokens: list, pos: int, msg: string, pe: list) -> int
+    if len(pe) >= syntax_error_limit()
+        if len(pe) == syntax_error_limit()
+            push(pe, "error[E0001]: too many syntax errors (" + str(syntax_error_limit()) + "); stopping here\n")
+        return len(tokens) - 1
     let ln = tok_line(tokens, pos)
     let cl = tok_col(tokens, pos)
     let raw_fname = tok_filename(tokens)
@@ -2147,6 +2157,7 @@ fn parse_pattern(tokens: list, pos: int, pe: list) -> ParseResult
             let p = pos + 2
             let fields = []
             while not (tk(tokens, p) == "DELIM" and tv(tokens, p) == ")") and tk(tokens, p) != "EOF"
+                let _fp_start = p
                 if len(fields) > 0
                     p = expect(tokens, p, ",", pe)
                     if tk(tokens, p) == "EOF"
@@ -2161,6 +2172,10 @@ fn parse_pattern(tokens: list, pos: int, pe: list) -> ParseResult
                 let _fp_r = parse_pattern(tokens, p, pe)
                 push(fields, _fp_r.expr)
                 p = _fp_r.pos
+                // A field the parser cannot move past (an error resyncs to a statement start, where
+                // no pattern begins) looped here forever, one error per turn. Stop at no progress.
+                if p <= _fp_start
+                    break
             p = expect(tokens, p, ")", pe)
             ParseResult(Expr("pat_ctor", name, 0, fields, [], ln), p)
         else if val == "_"
