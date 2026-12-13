@@ -171,6 +171,20 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     Output byte-identical for the compiler; quick sweep 138 programs IR SAME in both modes.
     Still the largest cost: `nova_mem_find_tag`, 43% of instructions, called about 19 M times from
     untyped runtime helpers; that goes with 1.9 (sniffers off typed paths), not a micro-tweak.
+    Third step (runtime, same day): a generic `s[i]` on a string looked the string's tag up four
+    times (`nova_rt_index_get`, `nova_is_readable_str`, `nova_str_safe`, the length helper); it now
+    reuses the tag it already has (`nova_str_char_at_known`), and a direct `nova_rt_str_char_at` on
+    a heap string looks it up once. -1.9% instructions on the same compile (2.759 G to 2.706 G).
+    Exact: 1,310 programs (quick tier plus every program that indexes), gate off, both memory
+    modes: identical output; gate on: no new failure. The only visible difference is the
+    `g_findtag_diag_on` diagnostic counter, which counts fewer lookups.
+  - Found while measuring (recorded for Phase 4, not fixed here): a string built with `+` is a plain
+    NUL-terminated string with no length header, so `len(s)` and every `s[i]` run `strlen` over
+    the whole string. A loop `while i < len(s): ... s[i]` over an 88 KB string spent 70% of its
+    time in strlen (O(n^2); 740 ns per character). Fix: `nova_rt_str_concat` returns a
+    length-headered (FAT) string. Not a one-line change: several runtime paths test only for the
+    plain tag (`list` sum via atof at nova_runtime.c ~5375, json and term encoders ~8396, ~8556,
+    ~8718), and FAT strings from `str(x)` may already take the wrong branch there; audit those first.
 - **Phase 7, every platform and honest numbers**: portable launch, bootstraps, release pipeline,
   ARM layout, docs audit. Gate: CI green on Linux, macOS and Windows; no uncited performance claim.
 - Workstreams beside the phases: A memory safety without lifetimes, B ecosystem (C headers,

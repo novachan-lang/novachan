@@ -182,6 +182,15 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-13 23:20 IST — Account B — string character read looks its type up once (WIP)
+
+- Runtime only: a generic `s[i]` on a string called `nova_mem_find_tag` four times; now once.
+  -1.9% instructions compiling `_kat_prism_ui_profile.nova`. Quick sweep with every program that
+  indexes (1,310 programs): gate off identical in both modes; gate on SAMEOUT except the known
+  BOTHWRONG list and 2 timing-noise programs. Compiler unchanged (gen5 identical).
+- Found: strings built with `+` have no length header, so `len(s)` and `s[i]` are O(n) and an
+  index loop over one is O(n^2). Recorded in EXECUTION_STATE (Phase 4) with the sites to audit.
+
 ### 2026-12-13 22:45 IST — Account B — closing param-type pass skipped when it would repeat (WIP)
 
 - Exact: skipped only when the pass loop converged and the parameter map came back identical

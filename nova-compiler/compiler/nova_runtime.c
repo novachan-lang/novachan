@@ -3172,12 +3172,6 @@ static const char* nova_str_safe(int64_t handle) {
     return "";
 }
 
-static inline int64_t nova_str_len_fast(const char* s) {
-    NovaMemTag tag = nova_mem_find_tag((void*)s);
-    if (tag == NOVA_MEM_FAT_STR) return NOVA_FAT_LEN(s);
-    return (int64_t)strlen(s);
-}
-
 /* nova_rt_init is defined later (after all lock declarations) */
 
 /* int_to_str cache declared above (before nova_mem_find_tag) */
@@ -22850,10 +22844,15 @@ int64_t nova_rt_file_read_bytes(int64_t h, int64_t n) {
     return result;
 }
 
-int64_t nova_rt_str_char_at(int64_t str_val, int64_t index) {
-    const char* s = nova_str_safe(str_val);
-    if (!s) return NOVA_LIT("");
-    int64_t len = nova_str_len_fast(s);
+/* The one-character string at `index` of `s`, whose tag `tag` is nova_mem_find_tag(s) and which
+   is known to be readable (a headered string, a literal, or the safe "").
+   Why this split exists (measured 2026-12-13, callgrind, the compiler compiling a PRISM program):
+   one generic `s[i]` on a string looked its tag up FOUR times -- nova_rt_index_get, then
+   nova_is_readable_str, then nova_str_safe inside nova_rt_str_char_at, then nova_str_len_fast --
+   and nova_mem_find_tag was 43% of all instructions. Passing the tag already in hand removes the
+   repeats; every caller computes `tag` from this very pointer, so the result is identical. */
+static int64_t nova_str_char_at_known(const char* s, NovaMemTag tag, int64_t index) {
+    int64_t len = (tag == NOVA_MEM_FAT_STR) ? NOVA_FAT_LEN(s) : (int64_t)strlen(s);
     int64_t idx = index;
     if (idx < 0) idx += len;
     if (idx < 0 || idx >= len) return NOVA_LIT("");
@@ -22862,6 +22861,18 @@ int64_t nova_rt_str_char_at(int64_t str_val, int64_t index) {
     result[0] = s[idx];
     result[1] = '\0';
     return (int64_t)(uintptr_t)result;
+}
+
+int64_t nova_rt_str_char_at(int64_t str_val, int64_t index) {
+    /* A headered runtime string (RAW / FAT_STR) is exactly what nova_str_safe passes through
+       unchanged, so one lookup settles it. Anything else (a literal, the small-int cache, a
+       non-string) takes the original path: nova_str_safe, then the tag of what it returned. */
+    NovaMemTag t = nova_mem_find_tag((void*)(uintptr_t)str_val);
+    if (t == NOVA_MEM_RAW || t == NOVA_MEM_FAT_STR)
+        return nova_str_char_at_known((const char*)(uintptr_t)str_val, t, index);
+    const char* s = nova_str_safe(str_val);
+    if (!s) return NOVA_LIT("");
+    return nova_str_char_at_known(s, nova_mem_find_tag((void*)s), index);
 }
 
 /* The dynamic read, given the container's tag: nova_rt_index_get and its raw-key form below share
@@ -22897,6 +22908,10 @@ static NOVA_ALWAYS_INLINE int64_t nova_index_get_at(int64_t obj, NovaMemTag tag,
        otherwise be dereferenced as a char* -> wild read / segfault. Return 0 (null) for a non-indexable
        value, consistent with dict_get's missing-key result. nova_is_readable_str is the hardened gate
        (bare ints < 0x10000 and non-string-tagged addresses both fail it). */
+    /* `tag` is nova_mem_find_tag(obj), so a headered string needs no second lookup. */
+    if (tag == NOVA_MEM_RAW || tag == NOVA_MEM_FAT_STR) {
+        return nova_str_char_at_known((const char*)ptr, tag, index);
+    }
     if (nova_is_readable_str(ptr)) {
         return nova_rt_str_char_at(obj, index);
     }
