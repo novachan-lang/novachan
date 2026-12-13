@@ -220,6 +220,11 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     full suite are already their own jobs), runs one at a time as a child pwsh with a 20 min kill,
     and fails on a non-zero exit, a timeout, a SKIP line not listed in `_ci_subgates_skip.txt` with
     its reason, fewer than 30 gates found, or attempted != selected. Tick once its first run is green.
+    First run: 37 of 40 passed. It caught 3 real breaks nobody had seen: (1) the wasm runtime no
+    longer compiled (the 0.7 exit-code fix used WIFSIGNALED/WTERMSIG, which the wasm shim did not
+    define; both added to nova_runtime_wasm.c with glibc's encoding), which failed both wasm gates;
+    (2) `_neg_type_tests.ps1` read `_mtrue_repro.nova`, which was never committed (recreated; it
+    gives exactly the one expected error). Passing gates now print their output, folded, in the log.
     Effect on the compiler, speed, memory: none (CI only).
   - [x] 0.7 a failed link exits non-zero; `nova run` finds the runtime on Linux (2026-12-13). Two
     bugs made `nova run` on Linux always exit 0: it launched the program as `".\x.exe"` (a Windows
@@ -253,6 +258,24 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
   annotations; generic `add()` prints 199999990000000.
 - **Phase 3, fail closed**: bounds, unmatched match, division by zero, overflow, unknown
   `@comptime` name, unknown field, `??`/`?.` once, LLVM attributes, the crashing HOF builtins.
+  - [x] 3.8 LLVM attributes on runtime declarations (2026-12-14, pulled forward). A wrong
+    `readonly` is a miscompile: LLVM merged two `d.keys()` calls into one list, so pushing to one
+    grew the other (`a.push("z")` then `len(b)` printed 4, not 3; new case `dict_keys_twice`).
+    Found by compiling nova_runtime.c to IR at -O2 and comparing clang's inferred memory effects
+    with every `readonly`/`readnone` the compiler declares. 18 functions marked `readonly` reach
+    an allocator or the error flag (list_get, index_get, dict_get/has/keys/values/items, eq, neq,
+    hash, contains, index_of, set_has, any/all_truthy, path_name/parent; abs was `readnone`): the
+    attribute is gone. 41 marked `readnone` read a boxed float through nova_float_arg (sqrt, sin,
+    ..., to_int, round): now `readonly`, the honest bound (libm may set errno, which NOVA code never
+    reads). path_exists lost `readonly` (the file system changes under it). New check
+    `tools/check_ir_attrs.py` (CI step "Runtime declaration attributes", both tag modes): 106
+    declarations, 40 confirmed by clang, 66 that clang cannot confirm listed in
+    `tools/ir_attrs_debt.txt` with a reason each; the list may only shrink. 47 of those are blocked
+    only by nova_mem_find_tag's diagnostics counter and one volatile read; making find_tag provably
+    read-only is the follow-up. Proof: fixpoint e8f3fc967a81236a; correctness suite 41 of 41 in
+    all three modes (the 2 IR rows now pass, the old compiler fails all 3 new rows); negative
+    controls (a restored `readonly` on list_get, a stale debt line) fail the check. Speed:
+    instruction counts vs the previous compiler 0.976x to 1.003x on all six benches. Memory: none.
 - **Phase 4, correct and lean memory**: refcount fixes, `field_set` release, string append reuse,
   escape analysis, cycle collection, arena fixes. Gate: 0 LSan/ASan reports; peak memory within 1.5x of Rust.
 - **Phase 5, concurrency at Go's level**: work stealing, per-carrier locks, parking `select`,

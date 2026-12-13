@@ -182,6 +182,14 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-14 00:31 IST — Account B — runtime declaration attributes (roadmap 3.8); sub-gate fixes
+
+- Compiler: 18 runtime calls lost a wrong `readonly`, 41 went `readnone` to `readonly`. A new
+  `readonly`/`readnone` must be confirmed by `tools/check_ir_attrs.py` (CI) or listed with a
+  reason in `tools/ir_attrs_debt.txt`. Fixpoint e8f3fc967a81236a.
+- The first `windows-subgates` run found the wasm runtime broken (WIFSIGNALED missing from the
+  wasm shim, fixed) and `_mtrue_repro.nova` never committed (recreated).
+
 ### 2026-12-14 00:18 IST — Account B — cross-language bench in CI (roadmap 0.2)
 
 - Job `cross-language-bench` runs `NOVA_DESIGN/nova_vs_languages_bench/ci_bench.py`: the 9 study

@@ -95,6 +95,11 @@ foreach ($inv in $selected) {
     if ($status -notmatch '^(PASS|SKIP-OK)$') {
         Write-Host "---- last 25 lines of $name ----"
         $out | Select-Object -Last 25 | ForEach-Object { Write-Host "    $_" }
+    } else {
+        # The whole output of a passing gate too, folded, so a pass can be read back from the job log.
+        Write-Host "::group::output of $name"
+        $out | ForEach-Object { Write-Host "    $_" }
+        Write-Host "::endgroup::"
     }
     $rows += [pscustomobject]@{ Gate = $inv; Status = $status; Secs = $secs }
 }

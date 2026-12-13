@@ -104,6 +104,8 @@ struct dirent { unsigned long d_ino; char d_name[256]; };
 #define FD_ISSET(fd,s) (((s)->fds_bits[(fd)>>6]>>((fd)&63))&1UL)
 #define WIFEXITED(s)   (((s)&0x7f)==0)
 #define WEXITSTATUS(s) (((s)>>8)&0xff)
+#define WTERMSIG(s)    ((s)&0x7f)                                  /* glibc's encoding, as above */
+#define WIFSIGNALED(s) (((signed char)(((s)&0x7f)+1)>>1)>0)        /* nova_rt_system decodes both */
 extern int errno;
 int errno = 0;
 extern FILE* stdin;  FILE* stdin  = (FILE*)0;
