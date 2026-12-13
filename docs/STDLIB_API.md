@@ -225,7 +225,7 @@ The runtime functions are implemented in `nova-compiler/test_programs/output/nov
 
 | Function | Signature | Description |
 |---|---|---|
-| `system(cmd)` | `string -> int` | Run via shell, return exit code. |
+| `system(cmd)` | `string -> int` | Run via shell, return the command's exit code (0 to 255) on every OS. On Linux and macOS a command killed by signal N returns 128 + N, as shells report it; -1 if the shell could not start. |
 | `exec(cmd)` | `string -> string` | Run, capture stdout. |
 | `shell(cmd)` | `string -> string` | Same as `exec`. |
 | `env(name)` | `string -> string` | Get environment variable. |

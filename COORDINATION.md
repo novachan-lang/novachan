@@ -103,9 +103,16 @@ memory modes) for a candidate compiler against a base compiler. Each build is `C
   without a library install, so about 1,150 programs that import forge, prism or std failed to
   compile on BOTH builds and were never checked. With the install (now built by the tool), every
   one of them is checked: 4,349 compile instead of 3,201, and an empty-cache full run takes 39.5 min.
-  Rerun with nothing changed (same two builds, same cache): 39.6 min, no faster, because the cache
-  hit only 90 compiles and 38 runs. That is a cache-key bug in the tool, still to fix (roadmap
-  test-loop item c); until then a full rerun costs the same as a cold run.
+  A rerun measured on 12-13 (39.6 min, 90 compile hits) was not a clean rerun: during the run
+  before it, a local posix-suite run rewrote nova-compiler/lib and a harness file was edited, and
+  both are (correctly) cache inputs, so nearly every key changed. The clean back-to-back pair was
+  stopped unfinished: since CI runs the full suite in about 15 min on 35 jobs, a local full sweep
+  is no longer a routine step (see below).
+- **Where each check runs (2026-12-13, coordinator note after the owner asked why testing is
+  slow):** locally, run the quick tier plus the programs nearest the change (`--grep`), then push
+  and let CI's sharded run be the full gate; a red CI run is a failed gate and is fixed before the
+  next item. Run a local full sweep only for what CI does not cover yet (gate-on comparisons).
+  Every check is as strict as before; only where it runs changed.
 - **Proven not to hide a regression:** swapping base and candidate (old e21 as the candidate) gives
   15 BROKEN and exit 1; changing the runtime object, a NOVA_* variable, a data file, a library .nova
   file or the compiler each re-did exactly the steps that depend on it.
@@ -175,6 +182,25 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-13 22:08 IST — Account B — 0.7 toolchain exit codes; inference rounds stop once settled (WIP)
+
+- **0.7 done:** `nova run` on Linux always exited 0 (Windows launch path, and `system()` returned
+  the raw wait status). One helper `nova_run_exe_cmd` now launches the program on every OS (run,
+  test, coverage, bench, debug, repl; four copies of Windows-only code removed); `system()` returns
+  the real exit code on Linux and macOS. New CI step "Toolchain exit codes on Linux" in
+  `windows-source.yml`, checked locally and with a negative control (the previous build fails it).
+  New `_kat_system_exit`. Left for 7.1: `watch`, and the `cmd /c set` compile step of cov and debug.
+- **Compile speed (roadmap 6.0, pulled forward):** measured before changing anything. Roadmap 6.1's
+  target (`resolve_runtime_fn`) is under 1% of compile time; repeated type-inference rounds were
+  38%. `ir_infer_rounds` now stops after the first round that changes nothing, which is exact.
+  Self-compile 26.9 s to 21.0 s (-22%), peak memory 9.78 GB to 7.09 GB (-27%); the old and new
+  compilers produce byte-identical IR for the compiler itself.
+- **Checks:** reconverge RECONVERGED e06a6ab29ca876c4 (110 s, was 130 s); quick sweep plus every
+  program that calls `system(`, both memory modes, gate off and on: SWEEP PASS, all IR SAME
+  (FAILSAME are the old compiler copies, BOTHWRONG are the known gate-on cases). Full suite: CI.
+- **Speed, memory, safety:** compiled programs unchanged; the compiler is faster and smaller.
+- **Next:** CI result, 6.3 lexer, `nova_mem_find_tag` cost (1.9), Phase 0 items.
+
 ### 2026-12-13 21:40 IST — Account B — an int main's return value is the exit code (WIP)
 
 - **Owner decision, done:** `fn main() -> int` now exits with main's return value (explicit or the
@@ -190,7 +216,7 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
   every int-main test, gate off and on: SWEEP PASS.
 - **Speed, memory, safety:** two calls once per run, only for an int main; nothing else changes.
   The exit value is written by the root task and read after every carrier is joined.
-- **Next:** fix the sweep cache miss, 6.1 builtin lookup, 6.3 lexer, Phase 0 items.
+- **Next:** 0.7 toolchain exit codes, compile speed, 6.3 lexer, Phase 0 items.
 
 ### 2026-12-13 21:00 IST — Account B — Windows result, readlink fix, CI sharded 8 ways, roadmap in repo
 

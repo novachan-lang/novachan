@@ -24743,6 +24743,43 @@ fn ir_absent_sym(base: str) -> str
         return base + "_abs"
     base
 
+// True when `st` holds exactly the keys and values snapshotted before an inference round.
+// Inference only adds keys to `st` or rewrites their (scalar) values, never removes one, so
+// equal size plus equal values means the round changed nothing.
+fn ir_st_same(st: dict, old_keys: list, old_vals: list) -> bool
+    if len(keys(st)) != len(old_keys)
+        return false
+    let i = 0
+    while i < len(old_keys)
+        if not contains(st, old_keys[i])
+            return false
+        if st[old_keys[i]] != old_vals[i]
+            return false
+        i = i + 1
+    return true
+
+// Runs ir_infer_block over `blocks` for at most `max_rounds` rounds and returns the register
+// types of the last round run. It stops after the first round that leaves `st` unchanged.
+// That is exact, not a heuristic: a round's effects depend only on `st`, `frt` and the blocks
+// (register types start empty every round and no parameter map is passed), so once a round
+// changes nothing every later round would repeat it bit for bit. Measured (callgrind, compiling
+// _kat_prism_ui_profile.nova): these repeated rounds were 38% of all compile time.
+fn ir_infer_rounds(st: dict, frt: dict, blocks: list, max_rounds: int) -> dict
+    let rt = {}
+    let n = 0
+    while n < max_rounds
+        n = n + 1
+        let old_keys = keys(st)
+        let old_vals = []
+        for k in old_keys
+            push(old_vals, st[k])
+        rt = {}
+        for block in blocks
+            ir_infer_block(rt, st, frt, {}, block)
+        if ir_st_same(st, old_keys, old_vals)
+            return rt
+    return rt
+
 fn ir_infer_types(func: IrFunction, frt: dict, fpt: dict) -> IrFunction
     match func
         IrFunction(name, params, ret_type, blocks, type_params, is_extern) =>
@@ -24798,20 +24835,12 @@ fn ir_infer_types(func: IrFunction, frt: dict, fpt: dict) -> IrFunction
                 new_blocks = []
                 for block in blocks
                     push(new_blocks, ir_infer_block(rt, st, frt, fpt, block))
-                converged = true
-                let i = 0
-                while i < len(old_keys)
-                    if contains(st, old_keys[i])
-                        if st[old_keys[i]] != old_vals[i]
-                            converged = false
-                    i = i + 1
-                // NEW slots added this pass (e.g. a loop-carried accumulator whose
-                // type only widens to "any" once the back-edge store is seen) mean the
-                // types have NOT settled — run another pass so the loop body is re-typed
-                // with the converged slot type, else codegen emits stale per-pass types
+                // Unchanged values AND no new slots. A new slot (e.g. a loop-carried
+                // accumulator whose type only widens to "any" once the back-edge store is seen)
+                // means the types have NOT settled: run another pass so the loop body is
+                // re-typed with the converged slot type, else codegen emits stale per-pass types
                 // (a float accumulator that is actually boxed -> double-box at runtime).
-                if len(keys(st)) != len(old_keys)
-                    converged = false
+                converged = ir_st_same(st, old_keys, old_vals)
             // C-01 §8.22: a param its callers pass RAW (typed int or bool) whose slot later widened
             // to uniform (`i = gp` with gp uniform) is read uniform on every path, the entry value
             // included, so it is tagged once on entry -- the emitter stores %pN into the slot before
@@ -24866,12 +24895,7 @@ fn ir_analyze_return_type(func: IrFunction, frt: dict, fpt: dict, addr_taken: di
                                 else
                                     st[pname] = "any"
                 pidx = pidx + 1
-            let pass_n = 0
-            while pass_n < 3
-                pass_n = pass_n + 1
-                rt = {}
-                for block in blocks
-                    ir_infer_block(rt, st, frt, {}, block)
+            rt = ir_infer_rounds(st, frt, blocks, 3)
             // TIER 1: JOIN all return types (mirror of the ti_-level tolerant return join) —
             // genuinely heterogeneous CONCRETE returns (e.g. int in one branch, string in another)
             // widen to "any" so callers dispatch print_any / box correctly, instead of narrowing to
@@ -25003,12 +25027,7 @@ fn ir_returns_raw_double(func: IrFunction, frt: dict, fpt: dict, addr_taken: dic
                                 else
                                     st[pname] = "any"
                 pidx = pidx + 1
-            let pass_n = 0
-            while pass_n < 3
-                pass_n = pass_n + 1
-                rt = {}
-                for block in blocks
-                    ir_infer_block(rt, st, frt, {}, block)
+            rt = ir_infer_rounds(st, frt, blocks, 3)
             // Defining op + value for every dest (the op never changes during inference;
             // the inferred TYPE is read from rt, populated as a side-effect of the passes).
             let defop = {}
@@ -25154,15 +25173,10 @@ fn ir_collect_param_types(all_fns: list, frt: dict, tramp_map: dict, prev_fpt: d
                     //
                     // Three rounds matches ir_infer_types, and rt is reset each round for the same
                     // reason it is there: register types are per-round, only `st` carries over.
-                    let _wu = 0
-                    while _wu < 3
-                        _wu = _wu + 1
-                        rt = {}
-                        for block in fblocks
-                            ir_infer_block(rt, st, frt, {}, block)
-                    rt = {}
-                    for block in fblocks
-                        ir_infer_block(rt, st, frt, {}, block)
+                    //
+                    // Three warm-up rounds plus the harvest round = at most 4 (ir_infer_rounds
+                    // stops as soon as a round leaves `st` unchanged; the result is identical).
+                    rt = ir_infer_rounds(st, frt, fblocks, 4)
                     for block in fblocks
                         match block
                             IrBlock(label, insts, terminator) =>
@@ -32716,6 +32730,23 @@ fn _win_wrap_cmd(cmd: string) -> string
         return "\"" + cmd + "\""
     return cmd
 
+// The shell command that runs a program just built in or below the current folder (roadmap 0.7).
+// A bare name is not looked up in the current folder by either shell, so a relative path gets
+// `.\` (cmd) or `./` (sh). The POSIX form is single-quoted, so spaces and `$` in a path are
+// literal. It used to build the Windows form everywhere, so `nova run` could not start the
+// program it had just built on Linux or macOS.
+fn nova_run_exe_cmd(exe: string) -> string
+    if os_name() == "windows"
+        let w = replace(exe, "/", "\\")
+        let wprefix = ".\\"
+        if starts_with(w, "\\") or starts_with(w, ".\\") or (len(w) >= 2 and slice(w, 1, 2) == ":")
+            wprefix = ""
+        return chr(34) + wprefix + w + chr(34)
+    let pprefix = "./"
+    if starts_with(exe, "/") or starts_with(exe, "./") or starts_with(exe, "../")
+        pprefix = ""
+    return "'" + replace(pprefix + exe, "'", "'\\''") + "'"
+
 fn nova_warmup_runtime() -> int
     let rt = nova_find_runtime()
     let rt_o = replace(rt, ".c", ".o")
@@ -34194,7 +34225,7 @@ fn nova_pkg_test()
             print("  FAIL link: " + tf)
             failed = failed + 1
         else
-            let run_ret = system(chr(34) + exe_path + chr(34))
+            let run_ret = system(nova_run_exe_cmd(exe_path))
             if run_ret == 0
                 print("  PASS: " + tf)
                 passed = passed + 1
@@ -37444,13 +37475,7 @@ fn compiler_main()
         if cret != 0
             print("error: coverage link failed")
             exit(1)
-        let cnorm = replace(cov_exe, "/", "\\")
-        let cprefix = ".\\"
-        if starts_with(cnorm, "\\") or starts_with(cnorm, ".\\")
-            cprefix = ""
-        if len(cnorm) >= 2 and slice(cnorm, 1, 2) == ":"
-            cprefix = ""
-        exit(system(chr(34) + cprefix + cnorm + chr(34)))
+        exit(system(nova_run_exe_cmd(cov_exe)))
     if cmd == "bench"
         // Build once -O2, then run N times and report wall-time stats.
         // Useful for verifying NOVA's perf claims on real workloads without
@@ -37480,13 +37505,10 @@ fn compiler_main()
         if bret != 0
             print("error: bench link failed")
             exit(1)
-        let bnorm = replace(bench_exe, "/", "\\")
-        let bprefix = ".\\"
-        if starts_with(bnorm, "\\") or starts_with(bnorm, ".\\")
-            bprefix = ""
-        if len(bnorm) >= 2 and slice(bnorm, 1, 2) == ":"
-            bprefix = ""
-        let bcmd = chr(34) + bprefix + bnorm + chr(34) + " >nul 2>&1"
+        let bnull = " >/dev/null 2>&1"
+        if os_name() == "windows"
+            bnull = " >nul 2>&1"
+        let bcmd = nova_run_exe_cmd(bench_exe) + bnull
         print("Running " + str(bench_iters) + " iterations of " + bench_exe + "...")
         let times = []
         let bk = 0
@@ -37530,13 +37552,7 @@ fn compiler_main()
             exit(1)
         print("NOVA interactive debugger")
         print("  Commands:  s=step  n=next  o=out  c=continue  bt=backtrace  locals  p VAR  bp LINE  q=quit")
-        let dnorm = replace(dbg_exe, "/", "\\")
-        let dprefix = ".\\"
-        if starts_with(dnorm, "\\") or starts_with(dnorm, ".\\")
-            dprefix = ""
-        if len(dnorm) >= 2 and slice(dnorm, 1, 2) == ":"
-            dprefix = ""
-        exit(system(chr(34) + dprefix + dnorm + chr(34)))
+        exit(system(nova_run_exe_cmd(dbg_exe)))
     if cmd == "repl"
         // Bundled interactive shell. Looks for repl.nova via the same
         // discovery convention as the runtime: NOVA_HOME first, then a few
@@ -37563,13 +37579,7 @@ fn compiler_main()
         if lret != 0
             print("error: repl link failed (exit " + str(lret) + ")")
             exit(1)
-        let norm_exe = replace(exe, "/", "\\")
-        let prefix = ".\\"
-        if starts_with(norm_exe, "\\") or starts_with(norm_exe, ".\\")
-            prefix = ""
-        if len(norm_exe) >= 2 and slice(norm_exe, 1, 2) == ":"
-            prefix = ""
-        exit(system(chr(34) + prefix + norm_exe + chr(34)))
+        exit(system(nova_run_exe_cmd(exe)))
     if cmd == "get"
         if len(arguments) < 3
             print("Usage: nova get <package>[@version]")
@@ -37777,15 +37787,7 @@ fn compiler_main()
             if ret != 0
                 print("error: linking failed (exit " + str(ret) + ")")
                 exit(1)
-            let norm_exe = replace(exe, "/", "\\")
-            let prefix = ".\\"
-            if starts_with(norm_exe, "\\") or starts_with(norm_exe, ".\\")
-                prefix = ""
-            if len(norm_exe) >= 2 and slice(norm_exe, 1, 2) == ":"
-                prefix = ""
-            let run_cmd = chr(34) + prefix + norm_exe + chr(34)
-            let run_ret = system(run_cmd)
-            exit(run_ret)
+            exit(system(nova_run_exe_cmd(exe)))
         exit(0)
     // Legacy mode: nova <file.nova> [output.ll]
     // C-17: the --old flag (legacy non-IR backend: no type checking, discarded parse

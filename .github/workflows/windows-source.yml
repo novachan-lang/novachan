@@ -77,6 +77,30 @@ jobs:
           grep -q 'target triple = "x86_64-pc-windows-msvc"' win_seed.ll || { echo "::error::cross-emitted IR is not Windows-targeted"; exit 1; }
           echo "Windows seed IR: $(sha256sum win_seed.ll)"
         timeout-minutes: 60
+      # Roadmap 0.7: the toolchain reports the real exit code on Linux. `nova run` passes the
+      # program's own exit code through (before, POSIX system() returned the raw wait status and
+      # 3 became 768, which exit() truncated to 0), `nova test` fails on a failing test, and a
+      # failed link exits non-zero instead of running a stale binary.
+      - name: Toolchain exit codes on Linux (roadmap 0.7)
+        run: |
+          set -uo pipefail
+          N="$PWD/nova-compiler/compiler/nova_gen5"
+          T="$(mktemp -d)"; cd "$T"; mkdir tests
+          printf 'fn main() -> int\n    print("hello from run")\n    return 3\n' > r3.nova
+          printf 'fn main()\n    print("ok")\n' > r0.nova
+          printf 'fn main() -> int\n    return 0\n' > tests/ok_test.nova
+          printf 'fn main() -> int\n    return 2\n' > tests/bad_test.nova
+          python3 -c "open('broken_rt.c','w').write('/* ' + 'x' * 200 + ' */\nnot C;\n')"
+          fail=0
+          check() { if [ "$2" = "$3" ]; then echo "ok   $1 exit $2"; else echo "::error title=roadmap 0.7::$1 exited $2, expected $3"; fail=1; fi; }
+          out=$(timeout -k 10 300 "$N" run r3.nova 2>&1); check "nova run (main returns 3)" $? 3
+          echo "$out" | grep -q "hello from run" || { echo "::error title=roadmap 0.7::nova run lost the program output"; fail=1; }
+          timeout -k 10 300 "$N" run r0.nova >/dev/null 2>&1; check "nova run (no return type)" $? 0
+          timeout -k 10 300 "$N" test >/dev/null 2>&1; check "nova test (one failing test)" $? 1
+          NOVA_RUNTIME="$T/broken_rt.c" timeout -k 10 300 "$N" run r0.nova >/dev/null 2>&1; check "nova run (failed link)" $? 1
+          NOVA_RUNTIME="$T/broken_rt.c" timeout -k 10 300 "$N" build r0.nova >/dev/null 2>&1; check "nova build (failed link)" $? 1
+          exit $fail
+        timeout-minutes: 15
       - uses: actions/upload-artifact@v4
         with:
           name: win-seed-ll

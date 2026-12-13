@@ -7443,10 +7443,22 @@ void nova_rt_exit(int64_t code) {
 
 /* ── Process execution ────────────────────────────────────────────────────── */
 
+/* system(cmd) -> the command's exit code, the same number on every OS (roadmap 0.7).
+   Windows' system() already returns the exit code. POSIX returns a wait status, so a command
+   that exited 3 read as 768 here, and `nova run` passed 768 to exit(), which the OS truncates
+   to 0: a failing program "succeeded". Decode it the way POSIX shells report it in $?: the exit
+   code, or 128 + the signal number for a command killed by a signal. -1 (no shell, fork
+   failure) is returned unchanged. */
 int64_t nova_rt_system(int64_t cmd_str) {
     const char* cmd = (const char*)(uintptr_t)cmd_str;
     if (!cmd) return -1;
     int ret = system(cmd);
+#ifndef _WIN32
+    if (ret != -1) {
+        if (WIFEXITED(ret)) return (int64_t)WEXITSTATUS(ret);
+        if (WIFSIGNALED(ret)) return (int64_t)(128 + WTERMSIG(ret));
+    }
+#endif
     return (int64_t)ret;
 }
 

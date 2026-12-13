@@ -110,7 +110,20 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     to the old one at -O1 and -O2, and the `-D` build is byte-identical to the hand-edited gate-on
     copy used for every earlier sweep. Effect on speed, memory, safety: none (same machine code).
   - [ ] 0.6 PRISM KATs and the main nova_ci sub-gates in GitHub CI on Linux (waits on 0.4)
-  - [ ] 0.7 a failed link exits non-zero; `nova run` finds the runtime on Linux
+  - [x] 0.7 a failed link exits non-zero; `nova run` finds the runtime on Linux (2026-12-13). Two
+    bugs made `nova run` on Linux always exit 0: it launched the program as `".\x.exe"` (a Windows
+    path, so the shell could not find it), and POSIX `system()` returned the raw wait status (exit 3
+    came back as 768, which `exit()` truncated to 0). Fixed: one helper `nova_run_exe_cmd` builds the
+    launch command for each OS (quoted, `./` added only for a bare name) and replaces four copies of
+    the Windows-only code in `run`, coverage, `bench`, `debug` and `repl`, plus `nova test`; the
+    runtime's `system()` now decodes the wait status (exit code, or 128 + signal), so it means the same
+    on every OS. The runtime was already found on Linux (exe-relative). A failed link already exited 1
+    in `run` and `build`; now proven. New CI step "Toolchain exit codes on Linux" in
+    `windows-source.yml` (run returns 3 -> 3, failing test -> 1, failed link -> 1 for run and build);
+    negative control: the previous build fails it. New `_kat_system_exit` (in the orphan manifest).
+    Still Windows-only, left for 7.1: `watch`, and the `cmd /c set X=1` wrapper that `cov` and `debug`
+    use to compile. Speed, memory, safety: no effect on compiled programs; `system()` results on
+    Linux and macOS change from wait status to exit code (a test of `!= 0` is unaffected).
   - Gate: a planted wrong checksum and a planted 10% slowdown each turn CI red.
 - **Phase 1, finish C-01: exact tags everywhere** (branch `claude/c01-gap2-untag-pass`, decision T)
   - [~] 1.1 true/false tagged values (C01 §8.21-8.22): pushed as WIP 2026-12-13 (every gate here green; `nova_ci.ps1` not run)
@@ -135,6 +148,21 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
   ownership-moving channels. Gate: 0 TSan reports; spawn 100k within 2x of Go.
 - **Phase 6, fast compiles**: builtin hash lookup, dead backend removed, lexer quadratic fix,
   only used declarations, LTO with the runtime, per-module compilation. Gate: self-compile under 10 s and 1 GB.
+  - Measured first (2026-12-13, callgrind, compiling `_kat_prism_ui_profile.nova`, 4.08 G
+    instructions): `resolve_runtime_fn`, the target of 6.1, is under 1% of compile time, so 6.1 as
+    written gains almost nothing. The real costs: `nova_mem_find_tag` 41% (the runtime's address
+    sniffer, removed from typed paths by 1.9), and type inference re-run in fixed rounds 38%.
+  - [x] 6.0 inference rounds stop once settled (pulled forward, 2026-12-13): `ir_collect_param_types`
+    ran 4 inference rounds per function on every pass, and `ir_analyze_return_type` and
+    `ir_returns_raw_double` ran 3, whether or not the types had settled. One helper,
+    `ir_infer_rounds`, now stops after the first round that leaves the slot types unchanged. Exact:
+    a round depends only on the slot types, the function-return table and the blocks, so a round
+    that changes nothing would repeat forever (`ir_infer_types` already stopped this way; the check
+    is now one shared `ir_st_same`). Proof: the previous compiler and this one produce byte-identical
+    IR for the compiler itself, the fixpoint holds, and the quick sweep shows identical IR (SAME) in
+    both memory modes. Self-compile, 3 runs each, same machine: 26.9 s to 21.0 s wall (-22%),
+    peak memory 9.78 GB to 7.09 GB (-27%). Compiled programs are unchanged, so their speed, memory and
+    safety are unchanged.
 - **Phase 7, every platform and honest numbers**: portable launch, bootstraps, release pipeline,
   ARM layout, docs audit. Gate: CI green on Linux, macOS and Windows; no uncited performance claim.
 - Workstreams beside the phases: A memory safety without lifetimes, B ecosystem (C headers,
