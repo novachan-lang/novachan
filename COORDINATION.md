@@ -193,7 +193,8 @@ smoke pass). **Wrong-answer fix (compiler, RED):** statements after `break`/`con
 were prepended to the next block and ran on the other path (`ir_finish_block`, `ir_start_block`).
 Fixpoint holds (rc_e62, c9664d576091a456). Proof that nothing else changes: a scratch build that logs
 every dropped instruction found 0 drops compiling the compiler and all 4,543 test programs (tags
-off); the same scan with tags on is running and its result goes in the next entry. Golden `dead_after_jump` fails old, passes
+off); the same scan run again in both tag modes (logging any block closed with no label or
+started with leftover instructions) flagged only the new golden `dead_after_jump` itself. Golden `dead_after_jump` fails old, passes
 new, in default, `NOVA_NO_FULLRC=1` and gate-on. Filed: `dup_extern` (xfail). Gate-on `list_reduce`
 ignores the closure: Phase 1 item 1.4. CI run 49162817034 for a027e93a was green on all 30 jobs:
 0.3, 0.4, 0.6 ticked. Phase 0 gate: `bench/gate_selftest.py` (new CI step after the slowdown

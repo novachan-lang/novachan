@@ -294,7 +294,8 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     `ir_insts` and prepended to the next block (endif, loop exit), so they ran on the path that did
     NOT jump (`ir_finish_block`/`ir_start_block` now drop them; `correctness/dead_after_jump`, fails
     on the old build, passes on the new; a scratch build that logs every dropped instruction found 0 drops
-    over the compiler and all 4,543 test programs with tags off; tags-on scan to follow). (b) `extern` declared twice reaches LLVM twice: `correctness/dup_extern`
+    over the compiler and all 4,543 test programs; rerun in both tag modes, it flagged only the new
+    golden `dead_after_jump`, so no other program's IR changes). (b) `extern` declared twice reaches LLVM twice: `correctness/dup_extern`
     xfail. (c) tags-on `list_reduce` ignores the closure: Phase 1 item 1.4, counted as gate-on.
     CI for a027e93a (run 49162817034) green on all 30 jobs, so 0.3, 0.4 and 0.6 are ticked.
   - Gate: a planted wrong checksum and a planted 10% slowdown each turn CI red. 2026-12-14:
