@@ -182,6 +182,17 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-14 00:35 IST — Account B — Prism KATs in Linux CI (roadmap 0.6, first half)
+
+- `tools/run_kat_dir.py` + CI step "Prism KATs on Linux": all 134 `prism/kat/_kat_*.nova`, both
+  modes (81 had no Linux run before). Adding a KAT to prism/kat is enough to have it gated.
+
+### 2026-12-14 00:15 IST — Account B — compiler .ll cache keyed on flags (roadmap 0.4 a)
+
+- `nova_compile_file` writes `<out>.key` (compiler binary + mtime, target, 23 NOVA_* flag values)
+  and reuses a .ll only when it matches. A new `env("NOVA_...")` read in the compiler must be added
+  to `nova_cache_key`'s list or to NOT_KEYED in `tools/check_cache_key.py`, or CI fails.
+
 ### 2026-12-13 23:58 IST — Account B — roadmap 0.1 slowdown gate
 
 - `bench/instr_gate.py` plus CI step "Slowdown gate": every bench under valgrind, built by the

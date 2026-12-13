@@ -178,11 +178,30 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     `_s*_gate.ps1` scripts still name `NOVA_T8_FULLRC`; they are historical and not part of nova_ci.
     `master`'s CI has never run the second mode, so these jobs may turn red when this branch merges;
     the branch run of `windows-source.yml` shows the Windows answer first.
+    (a) done 2026-12-14: `nova_compile_file` reuses a .ll only when its sidecar `<out>.key` matches
+    `nova_cache_key`: the compiler binary's path and mtime, the target, and the values of the 23
+    NOVA_* variables that can change the .ll (before, 4 of them bypassed the cache and the other 19,
+    NOVA_NO_FULLRC and NOVA_EMIT_TAGS among them, were ignored; a compiler upgrade was ignored too).
+    The key is cleared before the .ll is replaced and written after it. `tools/check_cache_key.py`
+    fails when the compiler reads a NOVA_* variable that is neither keyed nor listed as naming only
+    files or tools, and, given a compiler, checks that a tags-on or NOVA_NO_FULLRC rebuild after a
+    default build equals a cache-off build and that a repeat is served from the cache. CI step
+    "Build cache key". Negative controls: the previous compiler fails all 4 dynamic checks; a
+    dropped key name fails the static check. Effect: one small `.key` file beside each cached .ll;
+    no change to emitted IR, speed or memory.
   - [x] 0.5 `NOVA_TAGS_ACTIVE` becomes `#ifndef` so `-D` works (2026-12-13): `-DNOVA_TAGS_ACTIVE=1`
     now builds the gate-on runtime; the default stays 0. Proven: the runtime object is byte-identical
     to the old one at -O1 and -O2, and the `-D` build is byte-identical to the hand-edited gate-on
     copy used for every earlier sweep. Effect on speed, memory, safety: none (same machine code).
-  - [ ] 0.6 PRISM KATs and the main nova_ci sub-gates in GitHub CI on Linux (waits on 0.4)
+  - [~] 0.6 PRISM KATs and the main nova_ci sub-gates in GitHub CI on Linux (waits on 0.4)
+    Prism half done 2026-12-14: `tools/run_kat_dir.py` discovers every `prism/kat/_kat_*.nova`
+    (134), builds each against a scratch NOVA_HOME with forge/ and prism/ flattened into lib/ and
+    std/ copied (as posix_full_suite.sh arranges), runs it with a 60 s timeout, and fails on a
+    non-zero exit, a line starting with FAIL, an empty KAT set, or attempted != found. 81 of the
+    134 have no copy in test_programs, so no Linux job ran them before. CI step "Prism KATs on
+    Linux", both memory modes. Locally: 134 of 134 pass in both modes. Negative controls: a KAT
+    printing FAIL, one exiting 3, and an empty directory each fail it. Still open: the nova_ci
+    sub-gates (stages 2b-2r in nova_ci.ps1), which are PowerShell scripts written for Windows.
   - [x] 0.7 a failed link exits non-zero; `nova run` finds the runtime on Linux (2026-12-13). Two
     bugs made `nova run` on Linux always exit 0: it launched the program as `".\x.exe"` (a Windows
     path, so the shell could not find it), and POSIX `system()` returned the raw wait status (exit 3

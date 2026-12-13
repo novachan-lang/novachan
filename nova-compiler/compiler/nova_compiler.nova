@@ -32578,15 +32578,18 @@ fn nova_compile_file(input_path: string, output_path: string, use_ir: int, targe
     // parse — the whole point of this check is to run BEFORE parsing, and a scan is
     // enough to find the file set. It fails SAFE: an import that cannot be resolved
     // makes the scan return 0, which forces a rebuild rather than trusting the cache.
-    // C-18: build-affecting env vars (NOVA_DBG, NOVA_STRUCT_RET, NOVA_TI_STRICT,
-    // NOVA_DWARF_VARS; NOVA_COV was already handled) change the emitted .ll but are
-    // NOT part of the mtime-only cache key -- a cached .ll built under different
-    // flags was silently served. If ANY of them is set, bypass the cache entirely.
-    let _cache_env_set = env("NOVA_DBG") != "" or env("NOVA_STRUCT_RET") != "" or env("NOVA_TI_STRICT") != "" or env("NOVA_DWARF_VARS") != ""
-    if file_exists(output_path) and env("NOVA_NO_CACHE") != "1" and env("NOVA_COV") != "1" and not _cache_env_set
+    // C-18 / roadmap 0.4: the .ll is reused only when it was built by THIS compiler binary, for
+    // this target, under the same values of every NOVA_* variable that can change the emitted
+    // .ll. Those are recorded in a sidecar `<output>.key` (see nova_cache_key). Before, only
+    // NOVA_DBG, NOVA_STRUCT_RET, NOVA_TI_STRICT and NOVA_DWARF_VARS bypassed the cache, so a .ll
+    // built with NOVA_NO_FULLRC=1 or NOVA_EMIT_TAGS=1 was served to a build without them (and the
+    // reverse), and a .ll from an older compiler was served after an upgrade.
+    let cache_key = nova_cache_key(target)
+    let key_path = output_path + ".key"
+    if file_exists(output_path) and env("NOVA_NO_CACHE") != "1" and env("NOVA_COV") != "1"
         let in_mt = nova_newest_source_mtime(input_path)
         let out_mt = build_file_mtime(output_path)
-        if in_mt > 0 and out_mt >= in_mt
+        if in_mt > 0 and out_mt >= in_mt and read_file(key_path) == cache_key
             return output_path
     let source = read_file(input_path)
     let base_dir = path_dir(input_path)
@@ -32594,8 +32597,23 @@ fn nova_compile_file(input_path: string, output_path: string, use_ir: int, targe
     // C-17: use_ir is retained in the signature for call-site compatibility, but the
     // IR pipeline is the ONLY backend -- the legacy compile() path was removed.
     let llvm_ir = compile_ir_core_named(source, base_dir, input_path, target)
+    // Key cleared before the .ll is replaced and written after, so a key on disk never
+    // vouches for a .ll other than the one written with it.
+    write_file(key_path, "")
     write_file(output_path, llvm_ir)
+    write_file(key_path, cache_key)
     return output_path
+
+// The build-cache key for nova_compile_file. Every env("NOVA_...") read in this file is either
+// listed here, because it can change the emitted .ll, or listed in tools/check_cache_key.py as
+// only naming where files and tools are; that script fails CI when a new read is in neither.
+fn nova_cache_key(target: string) -> string
+    let keyed = ["NOVA_AUTO_ARENA", "NOVA_CHECK_IMPORTS", "NOVA_COV", "NOVA_DBG", "NOVA_DWARF_VARS", "NOVA_EMIT_TAGS", "NOVA_ESCAPE_STATS", "NOVA_EXPLAIN_ANY", "NOVA_EXPLAIN_BOXING", "NOVA_EXP_DBG", "NOVA_EXP_NOMARK", "NOVA_FIRSTCLASS_NULL", "NOVA_NO_FULLRC", "NOVA_NO_SROA", "NOVA_NO_TRACK8", "NOVA_S4_ESCAPE", "NOVA_S5_ABI", "NOVA_S5_HOF", "NOVA_STRUCT_RET", "NOVA_T8_NO_DROP", "NOVA_T8_W8", "NOVA_TI_STRICT", "NOVA_TRACK8"]
+    let exe = self_exe_path()
+    let key = "nova-ll-cache 1\ntarget=" + target + "\ncompiler=" + exe + " " + str(build_file_mtime(exe))
+    for name in keyed
+        key = key + "\n" + name + "=" + env(name)
+    key
 
 // nova check — fast pre-flight: parse + type-check only, no IR generation.
 // Returns the number of errors. Useful for IDEs and CI that just want to

@@ -99,6 +99,19 @@ jobs:
           NOVA_RUNTIME="$T/broken_rt.c" timeout -k 10 300 "$N" build r0.nova >/dev/null 2>&1; check "nova build (failed link)" $? 1
           exit $fail
         timeout-minutes: 15
+      # Roadmap 0.4: the compiler's .ll build cache is keyed on the compiler binary, the target and
+      # every NOVA_* flag that can change the .ll, so a .ll built in one memory or tag mode is never
+      # served to a build in another. Static half: every env("NOVA_...") read is keyed or listed
+      # as file/tool-only. Dynamic half: rebuilds under NOVA_EMIT_TAGS=1 / NOVA_NO_FULLRC=1 after
+      # a default build must equal a cache-off build, and a repeat must be served from the cache.
+      - name: Build cache key (roadmap 0.4)
+        run: |
+          set +e -uo pipefail
+          timeout -k 10 600 python3 tools/check_cache_key.py --compiler "$PWD/nova-compiler/compiler/nova_gen5" --work "$RUNNER_TEMP/ck"
+          rc=$?
+          [ $rc -eq 0 ] || echo "::error title=roadmap 0.4::compiler build cache serves a .ll built under other flags"
+          exit $rc
+        timeout-minutes: 15
       # Roadmap 0.1: every benchmark must give its exact answer (bench/expected.txt) and measure
       # something (a fastest run of 0 ms fails), in both memory modes. Timing is printed, never
       # gated: hosted runners are too noisy for that. bench/README.md has the rules.
@@ -165,6 +178,20 @@ jobs:
           [ $b -eq 0 ] || echo "::error title=roadmap 0.3::correctness suite failed (NOVA_NO_FULLRC=1)"
           [ $a -eq 0 ] && [ $b -eq 0 ]
         timeout-minutes: 45
+      # Roadmap 0.6: the Prism KATs (prism/kat/_kat_*.nova, discovered, not listed) on Linux, both
+      # memory modes. 81 of them are not copies in test_programs, so no other Linux job runs them.
+      # Same rule as _prism_kat_gate.ps1: exit 0 and no line starting with FAIL; an empty set fails.
+      - name: Prism KATs on Linux (roadmap 0.6)
+        run: |
+          set +e -uo pipefail
+          N="$PWD/nova-compiler/compiler/nova_gen5"
+          R="$PWD/nova-compiler/compiler/nova_runtime.c"
+          timeout -k 10 1500 python3 tools/run_kat_dir.py --compiler "$N" --runtime "$R" --jobs 4 --work "$RUNNER_TEMP/pk_a"; a=$?
+          NOVA_NO_FULLRC=1 timeout -k 10 1500 python3 tools/run_kat_dir.py --compiler "$N" --runtime "$R" --jobs 4 --work "$RUNNER_TEMP/pk_b"; b=$?
+          [ $a -eq 0 ] || echo "::error title=roadmap 0.6::Prism KATs failed (default memory mode)"
+          [ $b -eq 0 ] || echo "::error title=roadmap 0.6::Prism KATs failed (NOVA_NO_FULLRC=1)"
+          [ $a -eq 0 ] && [ $b -eq 0 ]
+        timeout-minutes: 60
       - uses: actions/upload-artifact@v4
         with:
           name: win-seed-ll
