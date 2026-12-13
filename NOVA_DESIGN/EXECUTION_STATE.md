@@ -200,8 +200,14 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     non-zero exit, a line starting with FAIL, an empty KAT set, or attempted != found. 81 of the
     134 have no copy in test_programs, so no Linux job ran them before. CI step "Prism KATs on
     Linux", both memory modes. Locally: 134 of 134 pass in both modes. Negative controls: a KAT
-    printing FAIL, one exiting 3, and an empty directory each fail it. Still open: the nova_ci
-    sub-gates (stages 2b-2r in nova_ci.ps1), which are PowerShell scripts written for Windows.
+    printing FAIL, one exiting 3, and an empty directory each fail it.
+    Sub-gate half wired 2026-12-14: the sub-gates are PowerShell written for Windows, so they run in
+    a new Windows job `windows-subgates` (3 shards) with the from-source compiler, not on Linux.
+    `_ci_subgates.ps1` reads the gate list from nova_ci.ps1 itself (40 gates; the fixpoint and the
+    full suite are already their own jobs), runs one at a time as a child pwsh with a 20 min kill,
+    and fails on a non-zero exit, a timeout, a SKIP line not listed in `_ci_subgates_skip.txt` with
+    its reason, fewer than 30 gates found, or attempted != selected. Tick once its first run is green.
+    Effect on the compiler, speed, memory: none (CI only).
   - [x] 0.7 a failed link exits non-zero; `nova run` finds the runtime on Linux (2026-12-13). Two
     bugs made `nova run` on Linux always exit 0: it launched the program as `".\x.exe"` (a Windows
     path, so the shell could not find it), and POSIX `system()` returned the raw wait status (exit 3

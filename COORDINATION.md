@@ -182,12 +182,18 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
-### 2026-12-14 00:35 IST — Account B — Prism KATs in Linux CI (roadmap 0.6, first half)
+### 2026-12-14 00:13 IST — Account B — nova_ci sub-gates in CI (roadmap 0.6, second half)
+
+- New Windows job `windows-subgates` runs `_ci_subgates.ps1`, which takes the gate list from
+  nova_ci.ps1, so a new `& .\_x.ps1` line there is gated in CI with no second list. A gate that
+  prints SKIP fails unless `_ci_subgates_skip.txt` names it with a reason.
+
+### 2026-12-14 00:09 IST — Account B — Prism KATs in Linux CI (roadmap 0.6, first half)
 
 - `tools/run_kat_dir.py` + CI step "Prism KATs on Linux": all 134 `prism/kat/_kat_*.nova`, both
   modes (81 had no Linux run before). Adding a KAT to prism/kat is enough to have it gated.
 
-### 2026-12-14 00:15 IST — Account B — compiler .ll cache keyed on flags (roadmap 0.4 a)
+### 2026-12-14 00:05 IST — Account B — compiler .ll cache keyed on flags (roadmap 0.4 a)
 
 - `nova_compile_file` writes `<out>.key` (compiler binary + mtime, target, 23 NOVA_* flag values)
   and reuses a .ll only when it matches. A new `env("NOVA_...")` read in the compiler must be added
