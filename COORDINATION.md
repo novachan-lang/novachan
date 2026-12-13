@@ -182,6 +182,12 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-13 23:32 IST — Account B — dict_clear, flatten, format, TOML fixed (runtime)
+
+- `dict_clear` releases entries and resets the index; `list_flatten_all/once` use one helper that
+  checks the memory tag; `format()` and `{x:spec}` interpolation share `nova_format_value`; the TOML
+  section buffer no longer overflows. Four more correctness rows flipped to pass.
+
 ### 2026-12-13 23:25 IST — Account B — closure builtins fixed (runtime)
 
 - 14 runtime HOFs (list_partition/flat_map/reduce/zip_with/scan/min_by/max_by/sum_by/index_where,

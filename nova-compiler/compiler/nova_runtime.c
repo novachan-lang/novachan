@@ -5120,10 +5120,18 @@ int64_t nova_rt_list_extend(int64_t dst, int64_t src) {
     return dst;
 }
 
+/* Empty the dict. Like dict_del for every entry: release each key and value, then reset the hash
+   index too -- clearing only `size` left the index pointing at the old entries, so a lookup of an
+   old key still found it (study 2026-12-12; correctness row dict_clear). */
 int64_t nova_rt_dict_clear(int64_t handle) {
     if (nova_mem_find_tag((void*)(uintptr_t)handle) != NOVA_MEM_DICT) return 0;
     NovaDict* d = (NovaDict*)(uintptr_t)handle;
+    for (int64_t i = 0; i < d->size; i++) {
+        nova_rc_dec(d->keys[i]);
+        nova_rc_dec(d->vals[i]);
+    }
     d->size = 0;
+    dict_rebuild_index(d);
     return 0;
 }
 
@@ -23418,6 +23426,8 @@ static void fmt_pad(char* out, int* pos, int max, const char* val, int vlen,
     }
 }
 
+static void nova_format_value(int64_t val, const char* spec, char* out, int* pos, int max);
+
 int64_t nova_rt_format(int64_t template_s, int64_t args_handle) {
     nova_list_deopt(args_handle);  /* C-01 gap 2 M2 §8.6: uniform storage on entry (kind 1 and kind 2) */
     const char* tmpl = (const char*)(uintptr_t)template_s;
@@ -23450,112 +23460,11 @@ int64_t nova_rt_format(int64_t template_s, int64_t args_handle) {
                 memcpy(spec, tmpl + spec_start, (size_t)slen);
             i = spec_end;
 
+            /* Text before ':' (an argument name or index) is not used; the spec after it is.
+               A placeholder with no argument left formats 0, as before (Phase 3: an error). */
             int64_t val = (args && arg_idx < args->size) ? args->data[arg_idx++] : 0;
-            /* C-01-OVERFLOW: this formatter is the CRUDE one -- unlike nova_rt_format_one it
-               unboxes nothing at all (a boxed float under `{:d}` already prints its box address
-               today; pre-existing, not this pass's to change). `nval` is therefore applied ONLY to
-               the branches that read `val` as a NUMBER, and deliberately NOT to the 's' / string
-               branches: those strlen() the handle, and handing them an overflow int's payload
-               (~2^62, a non-canonical address) would turn a garbage-but-in-bounds read of the box
-               cell into a genuine wild read. 'f' needs nothing -- it goes through nova_float_arg,
-               which is box-aware and yields (double)payload for this kind. */
-            int64_t nval = nova_int_box_val(val);
-
-            char fill = ' ';
-            char align = '<';
-            int width = 0;
-            int precision = -1;
-            char type_ch = 's';
-            int zero_pad = 0;
-
-            char* sp = spec;
-            if (*sp == ':') sp++;
-            if (sp[0] && sp[1] && (sp[1] == '<' || sp[1] == '>' || sp[1] == '^')) {
-                fill = sp[0];
-                align = sp[1];
-                sp += 2;
-            } else if (*sp == '<' || *sp == '>' || *sp == '^') {
-                align = *sp;
-                sp++;
-            }
-            if (*sp == '0') {
-                zero_pad = 1;
-                fill = '0';
-                align = '>';
-                sp++;
-            }
-            while (*sp >= '0' && *sp <= '9') {
-                width = width * 10 + (*sp - '0');
-                sp++;
-            }
-            if (*sp == '.') {
-                sp++;
-                precision = 0;
-                while (*sp >= '0' && *sp <= '9') {
-                    precision = precision * 10 + (*sp - '0');
-                    sp++;
-                }
-            }
-            if (*sp == 'd' || *sp == 'f' || *sp == 's' || *sp == 'x' || *sp == 'o' || *sp == 'b') {
-                type_ch = *sp;
-            } else if (*sp == 0 && slen == 0) {
-                type_ch = 0;
-            }
-
-            char vbuf[256];
-            int vlen = 0;
-
-            if (type_ch == 0 && precision < 0) {
-                int is_str = 0;
-                if (val != 0 && (uint64_t)val > 0x10000) {
-                    void* vp = (void*)(uintptr_t)val;
-                    NovaMemTag mt = nova_mem_find_tag(vp);
-                    if (mt == NOVA_MEM_RAW || mt == NOVA_MEM_FAT_STR) {
-                        is_str = 1;
-                    } else if (mt == (NovaMemTag)-1 && nova_is_readable_str(vp)) {
-                        is_str = 1;
-                    }
-                }
-                if (is_str) {
-                    const char* s = (const char*)(uintptr_t)val;
-                    if (s) { vlen = (int)strlen(s); if (vlen > 255) vlen = 255; memcpy(vbuf, s, (size_t)vlen); vbuf[vlen] = 0; }
-                } else {
-                    vlen = snprintf(vbuf, sizeof(vbuf), "%lld", (long long)nval);  /* C-01-OVERFLOW */
-                }
-            } else if (type_ch == 'd') {
-                vlen = snprintf(vbuf, sizeof(vbuf), "%lld", (long long)nval);      /* C-01-OVERFLOW */
-            } else if (type_ch == 'x') {
-                vlen = snprintf(vbuf, sizeof(vbuf), "%llx", (long long)nval);      /* C-01-OVERFLOW */
-            } else if (type_ch == 'o') {
-                vlen = snprintf(vbuf, sizeof(vbuf), "%llo", (long long)nval);      /* C-01-OVERFLOW */
-            } else if (type_ch == 'b') {
-                int64_t v = nval;                                                  /* C-01-OVERFLOW */
-                if (v == 0) { vbuf[0] = '0'; vlen = 1; }
-                else {
-                    char tmp[66];
-                    int ti = 0;
-                    int64_t uv = v < 0 ? -v : v;
-                    while (uv > 0) { tmp[ti++] = '0' + (int)(uv & 1); uv >>= 1; }
-                    if (v < 0) { vbuf[0] = '-'; vlen = 1; }
-                    for (int j = ti - 1; j >= 0; j--) vbuf[vlen++] = tmp[j];
-                }
-                vbuf[vlen] = 0;
-            } else if (type_ch == 'f') {
-                double d = nova_float_arg(val);
-                if (precision < 0) precision = 6;
-                vlen = snprintf(vbuf, sizeof(vbuf), "%.*f", precision, d);
-            } else if (type_ch == 's' || type_ch == 0) {
-                const char* s = (const char*)(uintptr_t)val;
-                if (s) {
-                    vlen = (int)strlen(s);
-                    if (precision >= 0 && vlen > precision) vlen = precision;
-                    if (vlen > 255) vlen = 255;
-                    memcpy(vbuf, s, (size_t)vlen);
-                    vbuf[vlen] = 0;
-                }
-            }
-
-            fmt_pad(out, &pos, max, vbuf, vlen, width, fill, align);
+            const char* colon = strchr(spec, ':');
+            nova_format_value(val, colon ? colon + 1 : "", out, &pos, max);
         } else {
             out[pos++] = tmpl[i];
         }
@@ -23565,9 +23474,10 @@ int64_t nova_rt_format(int64_t template_s, int64_t args_handle) {
     return result ? (int64_t)(uintptr_t)result : 0;
 }
 
-int64_t nova_rt_format_one(int64_t val, int64_t spec_str) {
-    const char* spec = (const char*)(uintptr_t)spec_str;
-    if (!spec || *spec == 0) return nova_rt_any_to_str(val);
+/* Format one value by a spec (the text after ':' in "{:>8.2f}": fill, align, width, precision,
+   type) and append it to out[*pos..max). The one formatter behind format() and format_one():
+   format() had its own copy that read an int with no type as a string and crashed. */
+static void nova_format_value(int64_t val, const char* spec, char* out, int* pos, int max) {
 
     char fill = ' ';
     char align_ch = '<';
@@ -23633,7 +23543,9 @@ int64_t nova_rt_format_one(int64_t val, int64_t spec_str) {
         if (precision < 0) precision = 6;
         vlen = snprintf(vbuf, sizeof(vbuf), "%.*f", precision, d);
     } else if (type_ch == 's') {
-        const char* s = (const char*)(uintptr_t)val;
+        /* Only a string is read as one; anything else is shown as str() shows it. Reading an
+           int as a char pointer crashed (study 2026-12-12: format("{:>5}", [42])). */
+        const char* s = (const char*)(uintptr_t)(nova_elem_is_str(val) ? val : nova_rt_any_to_str(val));
         if (s) {
             vlen = (int)strlen(s);
             if (precision >= 0 && vlen > precision) vlen = precision;
@@ -23663,9 +23575,15 @@ int64_t nova_rt_format_one(int64_t val, int64_t spec_str) {
         }
     }
 
+    fmt_pad(out, pos, max, vbuf, vlen, width, fill, align_ch);
+}
+
+int64_t nova_rt_format_one(int64_t val, int64_t spec_str) {
+    const char* spec = (const char*)(uintptr_t)spec_str;
+    if (!spec || *spec == 0) return nova_rt_any_to_str(val);
     char out[512];
     int pos = 0;
-    fmt_pad(out, &pos, (int)sizeof(out), vbuf, vlen, width, fill, align_ch);
+    nova_format_value(val, spec, out, &pos, (int)sizeof(out));
     out[pos] = 0;
     char* r = nova_fat_str_create(out, (size_t)pos);
     return r ? (int64_t)(uintptr_t)r : 0;
@@ -27956,7 +27874,9 @@ int64_t nova_rt_build_toml_parse(int64_t path_val) {
     FILE* f = fopen(path, "r");
     if (!f) return result;
     char line[1024];
-    char section[256] = "";
+    /* Sized from `line`: a section name is part of one line, so it always fits. It was 256
+       bytes, and a longer [section] overflowed the stack (study 2026-12-12). */
+    char section[sizeof(line)] = "";
     while (fgets(line, sizeof(line), f)) {
         /* strip trailing newline/cr */
         size_t len = strlen(line);
@@ -27984,7 +27904,7 @@ int64_t nova_rt_build_toml_parse(int64_t path_val) {
         /* strip surrounding quotes if present */
         if (vlen >= 2 && v[0] == '"' && v[vlen-1] == '"') { v[vlen-1] = '\0'; v++; vlen -= 2; }
         /* build full_key = "section.key" if section is set */
-        char full_key[512];
+        char full_key[sizeof(section) + 1 + sizeof(line)];
         if (section[0]) snprintf(full_key, sizeof(full_key), "%s.%s", section, k);
         else            snprintf(full_key, sizeof(full_key), "%s", k);
         int64_t k_str = nova_rt_create_string((void*)full_key);
@@ -35689,27 +35609,30 @@ int64_t nova_rt_list_zip_with_index(int64_t handle) {
     return out;
 }
 
-/* nova_rt_list_flatten_all: recursively flatten nested lists */
+/* Append l's elements to out, descending into nested lists while `depth` (levels left; negative =
+   no limit) allows. An element is a nested list when the memory tag says so: the old test,
+   `(val & 7) == 3`, never holds for a list pointer, so nothing was ever flattened (study
+   2026-12-12). Deeper than NOVA_FLATTEN_MAX_DEPTH, a cycle (a list that holds itself) included,
+   is an error, not a stack overflow. Elements are read uniform, so a typed inner list works too. */
+#define NOVA_FLATTEN_MAX_DEPTH 10000
+static void nova_flatten_into(int64_t out, const NovaList* l, int64_t depth, int64_t level) {
+    for (int64_t i = 0; i < l->size; i++) {
+        int64_t val = nova_list_uniform_at(l, i);
+        NovaList* sub = depth != 0 ? nova_as_list(val) : NULL;
+        if (!sub) { nova_rt_list_append(out, val); continue; }
+        if (level >= NOVA_FLATTEN_MAX_DEPTH) {
+            nova_set_error("list nesting is too deep to flatten (does a list contain itself?)");
+            return;
+        }
+        nova_flatten_into(out, sub, depth - 1, level + 1);
+    }
+}
+
+/* nova_rt_list_flatten_all: flatten every level of nesting */
 int64_t nova_rt_list_flatten_all(int64_t handle) {
-    nova_list_deopt(handle);  /* C-01 gap 2 M2 §8.6: uniform storage on entry (kind 1 and kind 2) */
     NovaList* l = nova_as_list(handle);
     int64_t out = (int64_t)(uintptr_t)nova_rt_list_create();
-    if (!l) return out;
-    for (int64_t i = 0; i < l->size; i++) {
-        int64_t val = l->data[i];
-        int tag = (int)(val & 7);
-        if (tag == 3) {
-            int64_t sub = nova_rt_list_flatten_all(val);
-            NovaList* sl = nova_as_list(sub);
-            if (sl) {
-                for (int64_t j = 0; j < sl->size; j++) {
-                    nova_rt_list_append(out, sl->data[j]);
-                }
-            }
-        } else {
-            nova_rt_list_append(out, val);
-        }
-    }
+    if (l) nova_flatten_into(out, l, -1, 0);
     return out;
 }
 
@@ -36279,24 +36202,9 @@ int64_t nova_rt_dict_filter_values(int64_t handle, int64_t target) {
 
 /* nova_rt_list_flatten_once: flatten one level of nesting */
 int64_t nova_rt_list_flatten_once(int64_t handle) {
-    nova_list_deopt(handle);  /* C-01 gap 2 M2 §8.6: uniform storage on entry (kind 1 and kind 2) */
     NovaList* l = nova_as_list(handle);
     int64_t out = (int64_t)(uintptr_t)nova_rt_list_create();
-    if (!l) return out;
-    for (int64_t i = 0; i < l->size; i++) {
-        int64_t val = l->data[i];
-        int tag = (int)(val & 7);
-        if (tag == 3) {
-            NovaList* sub = nova_as_list(val);
-            if (sub) {
-                for (int64_t j = 0; j < sub->size; j++) {
-                    nova_rt_list_append(out, nova_list_uniform_at(sub, j));
-                }
-            }
-        } else {
-            nova_rt_list_append(out, val);
-        }
-    }
+    if (l) nova_flatten_into(out, l, 1, 0);
     return out;
 }
 

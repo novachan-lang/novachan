@@ -131,6 +131,19 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     one passes a named fn). Suite now 39 cases: 18 pass, 21 xfail. Checks: ASan+UBSan clean on all
     15, tags-on run passes them too, nearest-programs sweep (145) SWEEP PASS, compiler rebuild
     byte-identical (2d9fdc5e6248e77a). Speed and memory: one extra load per callback, as map does.
+    Fix 2 (2026-12-13), four runtime bugs: `dict_clear` now releases every key and value and
+    resets the hash index (it kept the index, so old keys were still found); `list_flatten_all`
+    and `list_flatten_once` share `nova_flatten_into`, which tests the memory tag (the old
+    `(val & 7) == 3` never held for a list, so nothing flattened) and stops with an error past
+    10,000 levels (a list that holds itself); `format()` and interpolation specs share one
+    formatter, `nova_format_value` (format() had its own copy that read an int as a string and
+    crashed on `{:>5}`, printed a float under `{}` as its box address and `{:.3}` as nothing;
+    `{:s}` of a non-string now prints str() of it); the TOML parser's section and key buffers
+    are sized from its line buffer (a 1000-char section overflowed 256 bytes of stack). Suite:
+    23 pass, 16 xfail. ASan+UBSan clean, nearest-programs sweeps pass (82 and 152 programs),
+    compiler rebuild byte-identical. Speed and memory: unchanged (dict_clear now frees memory it
+    used to leak). Still open: the TOML parser reads lines of up to 1023 bytes, so a longer line
+    is split in two; a missing format argument prints 0; neither is an error yet (Phase 3).
   - [~] 0.4 two-mode regression really runs two modes (`NOVA_NO_FULLRC=1`): `nova_ci.ps1` stage 3,
     `_forge_ci.ps1`, and `cross-platform.yml`'s `windows-fullrc` and `posix-fullrc` now set
     `NOVA_NO_FULLRC=1` (2026-12-13). Before, they set `NOVA_T8_FULLRC`, which no compiler reads (the

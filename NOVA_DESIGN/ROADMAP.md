@@ -261,7 +261,7 @@ Phase 3 turns every silent 0 into a compile error or a clear runtime error, so N
 | [ ] 3.6 Unknown struct field is an error, not slot 0 | line 13,538 | Nothing |
 | [ ] 3.7 `??` and `?.` evaluate their left side once; defers run once at `break`; parse errors in imports are reported | lines 1,219 to 1,227, 14,684, 3,753 | Nothing |
 | [ ] 3.8 Correct LLVM attributes: `list_get` is not `readonly`, math functions are not `readnone` | runtime `declare` table, lines 28,267 and 28,305 | Nothing |
-| [ ] 3.9 The 9 crashing higher-order builtins call closures properly; `dict_clear`, `flatten`, `format` fixed | runtime 4,709 to 5,747, 4,893, 35,064, 35,634 | Phase 1 |
+| [~] 3.9 The 9 crashing higher-order builtins call closures properly; `dict_clear`, `flatten`, `format` fixed (2026-12-13, pushed as WIP: 14 builtins fixed through `nova_clo1`/`nova_clo2`, plus `dict_clear`, `flatten_all/once`, `format`, and the TOML section buffer; correctness rows flipped to pass; [x] once the full two-mode gate has run) | runtime 4,709 to 5,747, 4,893, 35,064, 35,634 | Phase 1 |
 
 **Gate:** the correctness suite from Phase 0 is 100% green with no expected-fail entries left; every program whose output changes is listed and shown to have been wrong before; checks cost at most 3% on the bench (the contract), with range analysis carrying the hot loops.
 
