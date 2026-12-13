@@ -728,3 +728,75 @@ both different run to run), 314 still wrong as before. Top-level shapes (`xs[k]`
 from a dict, `ys[k] = v`) now match gate off; the old compiler got 4 of 7 wrong. Still open on this edge: builtins that take a raw int position (`slice`, `insert`, ...)
 called with a uniform value; they belong to the general call-edge consumer list. Dict keys are
 string-only in NOVA (`{1: "a"}` is a loud E1000), so a uniform int dict key does not arise today.
+
+### 8.21–8.22 DESIGN (committed before code): one uniform boundary for callbacks, bools and null (2026-12-13)
+
+**Why a design step.** Four independent reviews of a gate-on null fix (`x == null`, §8.21 in the
+working tree, not yet pushed) each found a new class of wrong answers, and every class came back
+to the same two holes. Patching each case moved the bug somewhere else, so this section fixes the
+holes themselves. Gate off nothing changes: every rule below is behind `NOVA_EMIT_TAGS=1` or
+`NOVA_TAGS_ACTIVE`, and the gate-off runtime must keep byte-identical machine code apart from new
+functions (checked by disassembly diff, as for §8.19).
+
+**Hole 1: true/false are raw 0/1 in uniform slots.** Under the gate a raw `true` (1) has the bits
+of a tagged 0, and a raw `false` (0) is `none`. Gate off, a bool that lands in a uniform slot *is
+the int 0/1* (measured: `str(xs[0])` with `xs = [true]` prints `1`, `type_of` says `int`, `id(true)`
+prints `1`); only a whole-container print says `true`, and that comes from the bool BOX the
+container stores. So the gate-on rule is: **a bool entering a uniform slot is the tagged int 0/1**,
+the same value gate off shows.
+- B1. Call edge (user fns): a `bool` register passed to a uniform parameter is tagged (done in the
+  §8.21 working tree). Builtins, externs and declared params keep their raw ABI.
+- B2. Return edge: a `bool` register returned where the function's kind is uniform is tagged, like
+  an `int` register (`ir_infer_block`'s RETURN EDGE).
+- B3. Container egress: `nova_rt_unbox_elem` turns a bool box into raw 0/1 gate off; under the gate
+  it returns `nova_int_to_uniform(payload)`. (Today a read of `[true][0]` hands a raw 1, i.e. a
+  tagged 0, to an `any` register: `xs[0] == len("a")` is false gate on.)
+- B4. Declared `bool` parameters are recorded as `@pdecl@` like `int`, so no edge tags into them.
+
+**Hole 2: function values have no uniform result/argument ABI.** A lambda's int or bool result is
+left raw (§8.16) because about 35 runtime HOFs (`filter`, `any`, `all`, `find`, `count_if`,
+`take_while`, `drop_while`, `partition`, dict filters, iterator `filter`, `pfilter`, ...) test the
+callback's result as a raw C truth value. Meanwhile a NAMED fn's trampoline already tags an int
+result, and a named fn with a declared `int` parameter reads its trampoline argument raw while
+every HOF passes uniform elements: `map([1, 2, 3], dbl)` with `fn dbl(x: int) -> int` prints
+`[13, 21, 29]` gate on (old build too). Rule: **the trampoline is the one uniform boundary of
+every function value.**
+- T1. Arguments: for each parameter the target declares `int` or `bool` (`@pdecl@`), the
+  trampoline decodes the uniform argument (`nova_rt_untag_int`) before the call. Undeclared
+  parameters of an address-taken fn are already read as `any` (`ir_analyze_return_type`,
+  `ir_infer_types`), so they take the uniform value as is.
+- T2. Results: the trampoline tags an `int` or `bool` result for EVERY target, lambdas included
+  (today: named `int` only), and keeps boxing a `float` result. A lambda whose kind is uniform
+  tags its own int/bool registers at its return edge (the lambda exclusion goes, B2 covers bools).
+- T3. Runtime consumers read the uniform result: every site that tests a callback's result for
+  truth uses `nova_cb_truth(x)` = `NOVA_TAGS_ACTIVE && (x & 1) ? (x >> 1) != 0 : x != 0`. Gate
+  off it is the same `x != 0` test the code makes today, and gate on it differs only for a tagged
+  int, whose truth is its decoded value. Results that are stored, returned, compared with each
+  other (`sort_by` keys, `min_by`/`max_by` scores: the tag is monotonic for |n| < 2^62) or fed
+  back (`reduce`) need no change. Env-less legacy sites (`fn(l->data[i])` without a closure
+  record) are not trampolines and stay as they are.
+- T4. `map` over a named int fn stops routing to `nova_rt_list_map_itag` under the gate (the
+  trampoline now tags, so the variant would tag twice).
+
+**Hole 3 (found by the same reviews): ops that read a uniform operand raw.** Bitwise `& | ^ << >>`
+with a uniform operand compute on the tagged bits (`[1, 0, 1, 1]` each `& 1` gives `[0, 0, 0, 0]`
+gate on, old build too); the operand is decoded first. A `for i in 0..n` bound read from a dict is
+passed to the range builtin tagged (a 2x2 loop ran 9 times); it goes through the builtin call
+edge decode (§8.15).
+
+**Null (§8.21, kept):** `null` stays a typed-int 0 (tagged when stored, as the old build did) with
+an `@null@` mark; `x == null` on a uniform or pointer-kind `x` calls `nova_rt_eq_null`; `u == n`
+with a raw int `n` calls `nova_rt_eq_int` (a raw 0 `u` is none/missing/false, which gate off is
+0). A function whose FIRST return is `null` and a later return is a pointer kind or uniform is
+typed `any` (not the pointer kind: `str(f())` on a null then crashes), int/float/bool keep `int`.
+
+**Effect.** Speed: gate off none (same machine code); gate on, one inlined test per callback
+result in the HOFs and one decode per declared-int trampoline argument, against calls that
+already cost a function-pointer call. Memory: none (bool boxes are the existing shared
+singletons; tags allocate nothing). Safety: removes a class of silent wrong answers (truth of a
+tagged 0, raw true read as tagged 0, tagged args read raw); the gate stays off by default.
+
+**Gates for the code.** Fixpoint gen5 == gen6; gate-off output identical on the full corpus and
+gate-off runtime machine code unchanged except new functions; gate on, no program and no check
+inside a program worse than the old gate-on build (rc_e21 + rt10); ASan clean; perf31b-style
+timing not slower; an independent adversarial review defaulting to REJECT.
