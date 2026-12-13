@@ -174,7 +174,7 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 | C-01 gap 2 milestone 2, design U (alternative, parked in `NOVA_DESIGN/c01_gap2_m2a_uniform/`) | Account A | `claude/c01-gap2-m2a-uniform` | **closed: T chosen (see Decisions below); do not continue U.** Its gap 3 fix is ported, credited | 2026-12-12 23:35 |
 | Roadmap phase order written into this file and the tracker (docs only) | Account B | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-13 16:42 |
 | Phase 0 items 0.1-0.7, plus the faster test loop the owner approved (quick tier, unchanged-IR skip, all cores), plus 0.0 Windows built from source in CI (owner, 2026-12-13) | Account B | `claude/c01-gap2-untag-pass` | **in progress: 0.0 pushed and run (default mode green); 0.4, 0.5 and the test loop tool pushed; next: 0.1, 0.3, 0.6, 0.7** | 2026-12-13 20:20 |
-| Phase 0 item 0.8, compiler fuzzing (tools/fuzz/, nightly workflow; no compiler or runtime edits) | Account B | `claude/c01-gap2-untag-pass` | **in progress: design, tools/fuzz/ and the nightly workflow pushed; runs for a week before ticking** | 2026-12-14 04:10 |
+| Phase 0 item 0.8, compiler fuzzing (tools/fuzz/, nightly workflow) and fixes for what it finds (compiler `ir_finish_block`; runtime `nova_oa_reserve`, `nova_rt_range*`) | Account B | `claude/c01-gap2-untag-pass` | **in progress: tools and nightly pushed, 3 fixes found by it; runs for a week before ticking** | 2026-12-14 03:45 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 | Study: NOVA vs C, C++, Rust, Go, Java, JS, Python + 7 standards (docs only, no code) | unknown account (Duet deep-study thread) | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-12 21:51 |
 | PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | **paused** by the owner (work moved to the compiler); MD.1-MD.14 + ORM gate done, MD.15 WIP, MD.16 part 7 done | 2026-12-12 22:05 |
@@ -183,7 +183,23 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
-### 2026-12-14 04:10 IST — Account B — 0.8 fuzz tools + a wrong-answer fix they found
+### 2026-12-14 03:45 IST — Account B — two more bugs found by capping the fuzzer (both fixed)
+
+The first CI fuzz smoke lost shard 1: a mutated test ran away and the runner shut down. `nova_fuzz.py`
+now caps every child (output 256 MiB to files, 1 MiB read back; address space 3 GiB; under ASan
+`hard_rss_limit_mb=2048`, `allocator_may_return_null`). Capping exposed:
+**(1) runtime, wrong behaviour:** a fixed 16 GiB address reservation meant every program crashed
+under any lower `ulimit -v`, and the compiler printed usage and exited 0. `nova_oa_reserve` halves
+to 64 MiB (`correctness/memcap_start`, run under a 1 GiB cap through the new `.memlimit` sidecar).
+**(2) runtime, wrong answer:** `range(n)`/`a..b` returned [] above n = 1e8 (or on OOM), so such
+loops ran zero times; `range_step`'s `i += step` overflowed (UB, endless) near the int64 limits.
+Now `nova_range_count` (exact) + `nova_range_list` (panics when it cannot hold the list):
+`correctness/range_edges` (Python-exact at the limits) and `range_huge` (clear error). Old fails,
+new passes, in default, NO_FULLRC and gate-on; ASan/UBSan clean; fixpoint unchanged. The list a
+range loop still builds is new roadmap item 2.8 (counted loop). The entry below first said 04:10, a
+wrong clock reading; its commits are 1ca3f8d5 (03:14) and 0980c259 (03:21).
+
+### 2026-12-14 03:14 IST — Account B — 0.8 fuzz tools + a wrong-answer fix they found
 
 `tools/fuzz/nova_gen.py` writes NOVA programs and computes their answers itself (oracle);
 `tools/fuzz/nova_fuzz.py gen` builds each with six builds and shrinks any difference on the AST;

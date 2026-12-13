@@ -709,7 +709,8 @@ static void nova_oa_ensure_init(void) {
 #define NOVA_OA_UNLOCK() pthread_mutex_unlock(&g_oa_lock)
 #endif
 
-#define NOVA_OA_RESERVE_BYTES ((size_t)16 << 30)   /* 16 GiB of ADDRESS SPACE */
+#define NOVA_OA_RESERVE_BYTES ((size_t)16 << 30)   /* 16 GiB of ADDRESS SPACE, preferred */
+#define NOVA_OA_RESERVE_MIN   ((size_t)64 << 20)   /* smallest region tried (nova_oa_reserve) */
 static uintptr_t g_oa_region_base = 0;
 static volatile uintptr_t g_oa_region_end = 0;     /* base + committed */
 static uintptr_t g_oa_region_cap  = 0;
@@ -738,11 +739,11 @@ static int nova_oa_owns(uintptr_t addr) {
    prefix of the committed region, and any pointer it can legitimately hold lies
    inside that prefix. */
 
-static int nova_oa_reserve(void) {
-    if (g_oa_region_base) return 1;
+/* Map `bytes` of inaccessible address space for the object region; NULL when the OS refuses. */
+static void* nova_oa_map(size_t bytes) {
 #ifdef _WIN32
-    void* p = VirtualAlloc(NULL, NOVA_OA_RESERVE_BYTES, MEM_RESERVE, PAGE_READWRITE);
-    if (!p) return 0;
+    void* p = VirtualAlloc(NULL, bytes, MEM_RESERVE, PAGE_READWRITE);
+    if (!p) return NULL;
 #else
     /* PLACE THE ARENA NUMERICALLY OUT OF THE WAY OF ORDINARY INTEGERS.
        nova_is_box() decides int-vs-pointer by testing membership of [g_box_lo, g_box_hi] and
@@ -800,45 +801,61 @@ static int nova_oa_reserve(void) {
         uintptr_t want = kCandidates[ci];
 #if defined(NOVA_HAVE_MACH_VM)
         mach_vm_address_t addr = (mach_vm_address_t)want;
-        if (mach_vm_allocate(mach_task_self(), &addr, (mach_vm_size_t)NOVA_OA_RESERVE_BYTES,
+        if (mach_vm_allocate(mach_task_self(), &addr, (mach_vm_size_t)bytes,
                              VM_FLAGS_FIXED) == KERN_SUCCESS) {
             /* Match the mmap path's contract: reserved but inaccessible until nova_oa_commit
                mprotects each arena in. */
-            mach_vm_protect(mach_task_self(), addr, (mach_vm_size_t)NOVA_OA_RESERVE_BYTES,
+            mach_vm_protect(mach_task_self(), addr, (mach_vm_size_t)bytes,
                             0, VM_PROT_NONE);
             p = (void*)(uintptr_t)addr;
             break;
         }
 #elif defined(MAP_FIXED_NOREPLACE)
-        p = mmap((void*)want, NOVA_OA_RESERVE_BYTES, PROT_NONE,
+        p = mmap((void*)want, bytes, PROT_NONE,
                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
         if (p != MAP_FAILED && (uintptr_t)p == want) break;
-        if (p != MAP_FAILED) { munmap(p, NOVA_OA_RESERVE_BYTES); p = MAP_FAILED; }
+        if (p != MAP_FAILED) { munmap(p, bytes); p = MAP_FAILED; }
 #else
-        p = mmap((void*)want, NOVA_OA_RESERVE_BYTES, PROT_NONE,
+        p = mmap((void*)want, bytes, PROT_NONE,
                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (p != MAP_FAILED && (uintptr_t)p >= kMinSafeBase) break;
-        if (p != MAP_FAILED) { munmap(p, NOVA_OA_RESERVE_BYTES); p = MAP_FAILED; }
+        if (p != MAP_FAILED) { munmap(p, bytes); p = MAP_FAILED; }
 #endif
     }
     if (p == MAP_FAILED) {
         /* Every high candidate refused -- take the kernel's choice rather than fail to start. */
-        p = mmap(NULL, NOVA_OA_RESERVE_BYTES, PROT_NONE,
+        p = mmap(NULL, bytes, PROT_NONE,
                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     }
-    if (p == MAP_FAILED) return 0;
+    if (p == MAP_FAILED) return NULL;
     /* Say so when the arena could NOT be placed safely, so a silent fallback is never mistaken
        for a fix -- the failure mode this whole change exists to prevent. */
     if ((uintptr_t)p < kMinSafeBase && getenv("NOVA_DEBUG_ARENA"))
         fprintf(stderr, "level=WARN event=arena detail=\"arena at %p is BELOW the safe base; "
                         "integer/pointer collisions are possible\"\n", p);
 #endif
-    /* Align the usable base up to an arena boundary so arena ids stay exact. */
-    uintptr_t b = ((uintptr_t)p + NOVA_OA_ARENA_SIZE - 1) & ~(uintptr_t)(NOVA_OA_ARENA_SIZE - 1);
-    g_oa_region_base = b;
-    g_oa_region_end  = b;
-    g_oa_region_cap  = (uintptr_t)p + NOVA_OA_RESERVE_BYTES;
-    return 1;
+    return p;
+}
+
+/* The reservation shrinks until the OS accepts it. A fixed 16 GiB made every NOVA program fail
+   to allocate at all where address space is capped (ulimit -v / RLIMIT_AS, some containers and
+   sandboxes): the compiler printed its usage text and exited 0, and an ordinary program
+   segfaulted (found 2026-12-14 while capping the fuzzer's children). Halving keeps the largest
+   region the limit allows; only the region's ceiling, never correctness, depends on the size:
+   past it, allocation reports out of memory as it would at 16 GiB. */
+static int nova_oa_reserve(void) {
+    if (g_oa_region_base) return 1;
+    for (size_t bytes = NOVA_OA_RESERVE_BYTES; bytes >= NOVA_OA_RESERVE_MIN; bytes >>= 1) {
+        void* p = nova_oa_map(bytes);
+        if (!p) continue;
+        /* Align the usable base up to an arena boundary so arena ids stay exact. */
+        uintptr_t b = ((uintptr_t)p + NOVA_OA_ARENA_SIZE - 1) & ~(uintptr_t)(NOVA_OA_ARENA_SIZE - 1);
+        g_oa_region_base = b;
+        g_oa_region_end  = b;
+        g_oa_region_cap  = (uintptr_t)p + bytes;
+        return 1;
+    }
+    return 0;
 }
 
 /* Commit the next `bytes` (arena-multiple) of the reservation. Caller holds the lock. */
@@ -5611,17 +5628,12 @@ int64_t nova_rt_str_escape(int64_t s) {
     return (int64_t)(uintptr_t)out;
 }
 
+static int64_t nova_range_list(int64_t start, uint64_t count, int64_t step);
+static uint64_t nova_range_count(int64_t start, int64_t stop, int64_t step);
+/* range(start, stop, step); step 0 gives an empty list, as before. */
 int64_t nova_rt_range_step(int64_t start, int64_t stop, int64_t step) {
-    int64_t result = nova_rt_list_create();
-    if (step == 0) return result;
-    if (step > 0) {
-        for (int64_t i = start; i < stop; i += step) nova_rt_list_append(result, i);
-    } else {
-        for (int64_t i = start; i > stop; i += step) nova_rt_list_append(result, i);
-    }
-    /* C-01 gap 2 m2 (design K): the elements are raw ints, so mark the list kind 1 under the gate. */
-    if (NOVA_TAGS_ACTIVE && result) ((NovaList*)(uintptr_t)result)->elem_kind = 1;
-    return result;
+    if (step == 0) return nova_range_list(start, 0, 1);
+    return nova_range_list(start, nova_range_count(start, stop, step), step);
 }
 
 int64_t nova_rt_list_insert_at(int64_t handle, int64_t index, int64_t val) {
@@ -6245,37 +6257,48 @@ int64_t nova_rt_list_concat(int64_t a, int64_t b) {
     return new_list;
 }
 
-int64_t nova_rt_range(int64_t n) {
-    if (n < 0) n = 0;
-    if (n > 100000000) return 0;
-    if (n > 0 && (size_t)n > SIZE_MAX / sizeof(int64_t)) return 0;
+/* range(n), a..b and range(start, stop, step) all build their list here. `count` comes from
+   nova_range_count, so every value start + i*step lies between start and stop and the unsigned
+   arithmetic below never wraps past them.
+   A list that cannot be allocated PANICS. It used to come back empty (and range() refused any n
+   above 1e8 outright), so `for i in range(400000000)` ran zero times and printed a wrong total
+   with exit 0 (found 2026-12-14). */
+static int64_t nova_range_list(int64_t start, uint64_t count, int64_t step) {
+    if (count > (uint64_t)(SIZE_MAX / sizeof(int64_t)) || count > (uint64_t)INT64_MAX)
+        nova_panic("range: too many elements to hold in memory");
     NovaList* list = (NovaList*)nova_heap_alloc(sizeof(NovaList), NOVA_MEM_LIST);
-    if (!list) return 0;
-    list->data = (n > 0) ? (int64_t*)malloc(n * sizeof(int64_t)) : NULL;
-    if (n > 0 && !list->data) return 0;
-    list->size = n;
-    list->cap  = n;
-    list->elem_kind = 0;
-    for (int64_t i = 0; i < n; i++) list->data[i] = i;
-    if (NOVA_TAGS_ACTIVE) list->elem_kind = 1;  /* C-01 design K: raw ints */
+    int64_t* data = count ? (int64_t*)malloc((size_t)count * sizeof(int64_t)) : NULL;
+    if (!list || (count && !data)) {
+        free(data);
+        nova_panic("range: out of memory for its elements");
+    }
+    for (uint64_t i = 0; i < count; i++)
+        data[i] = (int64_t)((uint64_t)start + i * (uint64_t)step);
+    list->data = data;
+    list->size = (int64_t)count;
+    list->cap  = (int64_t)count;
+    list->elem_kind = NOVA_TAGS_ACTIVE ? 1 : 0;   /* C-01 design K: raw ints */
     return (int64_t)(uintptr_t)list;
 }
 
+/* Elements of start, start+step, ... strictly before stop; exact for every int64 input
+   (differences are taken as unsigned, where stop - start cannot overflow). */
+static uint64_t nova_range_count(int64_t start, int64_t stop, int64_t step) {
+    if (step > 0) {
+        if (stop <= start) return 0;
+        return ((uint64_t)stop - (uint64_t)start - 1) / (uint64_t)step + 1;
+    }
+    if (stop >= start) return 0;
+    uint64_t mag = (uint64_t)(-(step + 1)) + 1;   /* |step| without negating INT64_MIN */
+    return ((uint64_t)start - (uint64_t)stop - 1) / mag + 1;
+}
+
+int64_t nova_rt_range(int64_t n) {
+    return nova_range_list(0, nova_range_count(0, n, 1), 1);
+}
+
 int64_t nova_rt_range_from_to(int64_t from, int64_t to) {
-    int64_t n = to - from;
-    if (n < 0) n = 0;
-    if (n > 100000000) return 0;
-    if (n > 0 && (size_t)n > SIZE_MAX / sizeof(int64_t)) return 0;
-    NovaList* list = (NovaList*)nova_heap_alloc(sizeof(NovaList), NOVA_MEM_LIST);
-    if (!list) return 0;
-    list->data = (n > 0) ? (int64_t*)malloc(n * sizeof(int64_t)) : NULL;
-    if (n > 0 && !list->data) return 0;
-    list->size = n;
-    list->cap  = n;
-    list->elem_kind = 0;
-    for (int64_t i = 0; i < n; i++) list->data[i] = from + i;
-    if (NOVA_TAGS_ACTIVE) list->elem_kind = 1;  /* C-01 design K: raw ints */
-    return (int64_t)(uintptr_t)list;
+    return nova_range_list(from, nova_range_count(from, to, 1), 1);
 }
 
 int64_t nova_rt_list_reverse(int64_t handle) {

@@ -217,7 +217,7 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     places below 64 KB, and `nova_is_readable_str` rejects everything below 64 KB before its exact
     cache test, so str(0..9999) was "" in every wasm program. The cache test now runs first (it
     is exact: inside the table and the magic in front). All 6 wasm cases match native locally.
-    Native: unchanged (the cache is high there). Suite: 57 cases, 45 pass, 12 xfail (59, 46, 13 with the 0.8 fuzzer rows), in all three
+    Native: unchanged (the cache is high there). Suite: 57 cases, 45 pass, 12 xfail (62, 49, 13 with the 0.8 fuzzer rows), in all three
     modes. Speed: unchanged (same reads). Memory: dir_walk no longer puts 1 MB on the stack.
     Safety: no token, key or UUID is ever built from rand().
   - [x] 0.4 two-mode regression really runs two modes (`NOVA_NO_FULLRC=1`): `nova_ci.ps1` stage 3,
@@ -297,14 +297,31 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     over the compiler and all 4,543 test programs; rerun in both tag modes, it flagged only the new
     golden `dead_after_jump`, so no other program's IR changes). (b) `extern` declared twice reaches LLVM twice: `correctness/dup_extern`
     xfail. (c) tags-on `list_reduce` ignores the closure: Phase 1 item 1.4, counted as gate-on.
+    (d) The first CI smoke run lost a shard: a mutated test ran away and the runner shut down. The
+    fuzzer now gives every child a 256 MiB output cap (RLIMIT_FSIZE, output read back from files,
+    1 MiB tail), a 3 GiB address cap, and under ASan hard_rss_limit_mb=2048 with
+    allocator_may_return_null (running out of memory is the program's own error, not a finding).
+    Capping showed (e) WRONG BEHAVIOUR, fixed: the runtime reserved a fixed 16 GiB of address
+    space, so under any `ulimit -v` below that every program segfaulted and the compiler printed its
+    usage and exited 0; `nova_oa_reserve` now halves down to 64 MiB (`correctness/memcap_start`,
+    1 GiB cap, crashes old, passes new). (f) WRONG ANSWER, fixed: `range(n)` and `a..b` returned an
+    empty list above n = 1e8 or on allocation failure, so `for i in range(400000000)` ran zero
+    times and printed 0; `range_step` used `i += step`, which overflows (C UB, an endless loop in
+    practice) near the int64 limits. All three now share `nova_range_count` (exact, unsigned) and
+    `nova_range_list`, which panics when the list cannot be held (`range_edges`, Python-exact at the
+    limits and 1e8+1 elements; `range_huge`, a clear error under a 2 GiB cap; both fail old, pass new
+    in default, NO_FULLRC and gate-on; ASan/UBSan clean). Speed, memory: unchanged for ranges that
+    fit; the list itself is roadmap 2.8 (counted loop, no allocation). Fixpoint unchanged
+    (c9664d576091a456, the compiler's IR does not depend on the runtime).
     CI for a027e93a (run 49162817034) green on all 30 jobs, so 0.3, 0.4 and 0.6 are ticked.
   - Gate: a planted wrong checksum and a planted 10% slowdown each turn CI red. 2026-12-14:
     `bench/gate_selftest.py` proves it on every push (CI step "Phase 0 gate self-test", linux-seed
     job): it plants a checksum one off (bench gate must FAIL, the right value must PASS) and a
     runtime whose constructor burns +15% of the bench's instructions (slowdown gate must FAIL at
     ratio 1.10-1.25, base vs base must PASS). Local run PASSED (ratio 1.150). The non-FULLRC mode
-    is in every gate's log and the correctness suite runs on every push. Tick on its first green CI
-    run; 0.8 then ticks after its first week of nightly runs.
+    is in every gate's log and the correctness suite runs on every push. [x] MET on CI run
+    49167969206 (1ca3f8d5, every job green; self-test: plant caught at ratio 1.150, controls pass).
+    Phase 0 now waits only on 0.8's week of nightly runs (cron fires from master, the owner's merge).
 - **Phase 1, finish C-01: exact tags everywhere** (branch `claude/c01-gap2-untag-pass`, decision T)
   - [~] 1.1 true/false tagged values (C01 §8.21-8.22): pushed as WIP 2026-12-13 (every gate here green; `nova_ci.ps1` not run)
   - [~] 1.2 land §8.15-8.21 with the null edge fixed: pushed with 1.1 as WIP 2026-12-13

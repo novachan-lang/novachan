@@ -52,12 +52,38 @@ def builds(have_prev):
     return b
 
 
-def run(cmd, cwd, timeout, env=None):
-    """Run with kill-on-timeout. Returns (status, stdout, stderr); status None on timeout."""
+# Limits for every child. A mutated test can loop printing or allocating; with output captured in
+# memory and no cap, four of those at once exhausted a CI runner (2026-12-14). Output goes to files
+# capped by RLIMIT_FSIZE (a write past it kills the child with SIGXFSZ) and only a bounded tail is
+# read back; address space is capped by RLIMIT_AS, except under ASan, whose shadow memory needs a
+# huge mapping: there ASAN_OPTIONS caps resident memory instead (see SAN_ENV).
+FILE_LIMIT = 256 << 20
+MEM_LIMIT = 3 << 30
+READ_LIMIT = 1 << 20
+
+
+def _limits(mem):
+    import resource
+    resource.setrlimit(resource.RLIMIT_FSIZE, (FILE_LIMIT, FILE_LIMIT))
+    if mem:
+        resource.setrlimit(resource.RLIMIT_AS, (mem, mem))
+
+
+def run(cmd, cwd, timeout, env=None, mem=MEM_LIMIT):
+    """Run with kill-on-timeout and the limits above. Returns (status, stdout, stderr); status None
+    on timeout. Pass mem=0 for a sanitizer build."""
     full = ["timeout", "-k", "5", str(timeout)] + cmd
-    p = subprocess.run(full, cwd=cwd, env=env, capture_output=True, text=True, errors="replace")
+    with tempfile.TemporaryFile(dir=cwd) as fo, tempfile.TemporaryFile(dir=cwd) as fe:
+        p = subprocess.run(full, cwd=cwd, env=env, stdout=fo, stderr=fe,
+                           preexec_fn=lambda: _limits(mem))
+        outs = []
+        for f in (fo, fe):
+            f.flush()
+            size = os.fstat(f.fileno()).st_size
+            f.seek(max(0, size - READ_LIMIT))
+            outs.append(f.read().decode("utf-8", "replace"))
     status = None if p.returncode in (124, 137) else p.returncode
-    return status, p.stdout, p.stderr
+    return status, outs[0], outs[1]
 
 
 def compile_ll(compiler, src, ll, cwd, tags):
@@ -291,7 +317,11 @@ EDGE_LITS = ["0", "-1", "9223372036854775807", "(-9223372036854775807 - 1)", "64
 OP_SWAPS = [("+", "-"), ("*", "+"), ("<", "<="), (">", ">="), ("==", "!="), ("and", "or")]
 SAN_RE = re.compile(r"(ERROR: AddressSanitizer|runtime error:|ERROR: LeakSanitizer)")
 FRAME_RE = re.compile(r"#\d+ 0x[0-9a-f]+ in (\S+)")
-STACK_OVERFLOW_RE = re.compile(r"AddressSanitizer: stack-overflow")
+OWN_ERROR_RE = re.compile(r"AddressSanitizer: (stack-overflow|hard rss limit exhausted|out of memory"
+                          r"|requested allocation size|allocation-size-too-big)")
+SAN_ENV = dict(os.environ, UBSAN_OPTIONS="print_stacktrace=1",
+               ASAN_OPTIONS="detect_leaks=0:abort_on_error=0:hard_rss_limit_mb=2048"
+                            ":max_allocation_size_mb=1024:allocator_may_return_null=1")
 
 
 def mutate_text(text, rng):
@@ -346,13 +376,13 @@ def san_build_run(cfg, text, wd):
     st, out, err = run(["gcc", san, "-o", "m", "m.o", cfg.rt_san, *LIBS], wd, COMPILE_TIMEOUT)
     if st != 0:
         return "link-error", (out + err)[-2000:], None
-    env = dict(os.environ, ASAN_OPTIONS="detect_leaks=0:abort_on_error=0",
-               UBSAN_OPTIONS="print_stacktrace=1")
-    st, out, rerr = run(["./m"], wd, RUN_TIMEOUT, env)
+    st, out, rerr = run(["./m"], wd, RUN_TIMEOUT, SAN_ENV, mem=0)
     m = SAN_RE.search(rerr)
-    if not m or STACK_OVERFLOW_RE.search(rerr[m.start():m.start() + 200]):
-        # Unbounded recursion is the program's own error; in a normal build NOVA's guard reports
-        # it, but ASan takes the signal first. Not a compiler or runtime defect.
+    if not m or OWN_ERROR_RE.search(rerr[m.start():m.start() + 200]):
+        # Unbounded recursion or memory use is the program's own error (an edit made a loop or a
+        # size huge); in a normal build NOVA's guards report it, but ASan acts first. Not a
+        # compiler or runtime defect. A NULL from the allocator (allocator_may_return_null) that
+        # the runtime then dereferences is still reported, as a SEGV.
         return None, "", None
     frames = FRAME_RE.findall(rerr)
     top = next((fr for fr in frames if not fr.startswith("__")), "?")

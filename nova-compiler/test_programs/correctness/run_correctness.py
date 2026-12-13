@@ -28,6 +28,8 @@ which is reported but never counts as a pass):
                   service fail (e.g. the random source) so the program's handling of it is seen
   name.setup      one command (split like a shell line, no shell) run in the work dir before the
                   program, e.g. to make a throwaway certificate, so no key is ever committed
+  name.memlimit   an address-space limit in MiB (RLIMIT_AS, as `ulimit -v` sets) for the program's
+                  run, so a program that cannot start or allocate under a capped sandbox is seen
 A sidecar that cannot be built or run (runtime, sanitizer, shim, setup) is a FAIL even on an xfail row, so a
 missing tool can never pass as the known bug. Rows with a sanitizer or extra runtime flags build
 their own runtime from source: --runtime when it
@@ -43,10 +45,15 @@ LINUX = sys.platform.startswith("linux")
 SAN_REPORT = re.compile(r"ERROR: AddressSanitizer|WARNING: ThreadSanitizer|runtime error:")
 
 
-def run(cmd, timeout, cwd=None, env=None):
-    """Return (rc, stdout, stderr); rc is None on timeout or when the program can't start."""
+def run(cmd, timeout, cwd=None, env=None, limit_mb=None):
+    """Return (rc, stdout, stderr); rc is None on timeout or when the program can't start.
+    limit_mb caps the child's address space (Linux)."""
+    def cap():
+        import resource
+        resource.setrlimit(resource.RLIMIT_AS, (limit_mb << 20, limit_mb << 20))
     try:
-        p = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, timeout=timeout)
+        p = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, timeout=timeout,
+                           preexec_fn=cap if limit_mb else None)
         return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
     except subprocess.TimeoutExpired:
         return None, "", "timeout after %d s" % timeout
@@ -116,8 +123,8 @@ def check(name, kind, status, a, here, rt_obj):
     for need in [src] + ([os.path.join(here, side)] if side else []):
         if not os.path.isfile(need):
             return None, "missing file " + os.path.basename(need)
-    if not LINUX and any(os.path.exists(os.path.join(here, name + e)) for e in (".sanitize", ".preload.c")):
-        return "skip", "needs a Linux sanitizer or LD_PRELOAD"
+    if not LINUX and any(os.path.exists(os.path.join(here, name + e)) for e in (".sanitize", ".preload.c", ".memlimit")):
+        return "skip", "needs a Linux sanitizer, LD_PRELOAD or rlimit"
     rc, out, err = run([a.compiler, src, ll], COMPILE_S, cwd=here)
     if rc != 0 or not os.path.isfile(ll):
         if kind == "err" and rc is not None and rc > 0:
@@ -164,7 +171,8 @@ def check(name, kind, status, a, here, rt_obj):
             return "broken", "setup failed (rc=%s): %s" % (rc, norm(err or out)[-200:])
     if san:
         env = dict(env or os.environ, ASAN_OPTIONS="detect_leaks=0", TSAN_OPTIONS="halt_on_error=0")
-    rc, out, err = run([exe], RUN_S, cwd=a.work, env=env)
+    limit = sidecar(here, name, ".memlimit")
+    rc, out, err = run([exe], RUN_S, cwd=a.work, env=env, limit_mb=int(limit) if limit else None)
     if san:
         found = san_reports(err, san_pat)
         if found:

@@ -53,7 +53,12 @@ the reducer can cut a file to one unit. Batching amortises the compile and link 
 
 Fuzzing runs the default memory mode only; both modes are the regression suite's job. Outcome per (file, build): `ok`, `mismatch` (unit numbers differ from the oracle),
 `compile-error`, `compile-crash` (the compiler died on a signal), `run-crash`, `timeout`. Anything but `ok`
-is a finding. Kill-on-timeout on every binary (`timeout -k`).
+is a finding. Kill-on-timeout on every binary (`timeout -k`). Every child is also capped (added 2026-12-14, after a
+runaway mutant shut a CI runner down): output goes to files limited to 256 MiB (RLIMIT_FSIZE) and only
+the last 1 MiB is read back; address space is limited to 3 GiB (RLIMIT_AS), or under ASan resident
+memory to 2 GiB (`hard_rss_limit_mb`), with `allocator_may_return_null` so the runtime's own
+out-of-memory paths are exercised. Running out of memory is the program's own error, not a finding;
+a crash after a NULL from the allocator still is.
 
 Gate-on findings are expected while Phase 1 is open (the gate-on trial is known to differ). They are
 recorded as **known gate-on** with their reduced form, not dropped, and counted separately, so the
