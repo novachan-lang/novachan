@@ -9,6 +9,11 @@
 
 ## ▶ ROADMAP (2026-12-13): eight phases, in this order, each ending at a measured CI gate
 
+**Work order (owner, 2026-12-14):** finish Phase 0 completely (every item, including 0.8 fuzzing and the
+0.3 suite's missing harnesses, and its gate) before starting any other phase; then go strictly phase by
+phase in roadmap order, finishing each phase's gate before the next. One exception: a newly found bug
+that gives wrong answers is fixed right away, whatever phase it belongs to.
+
 The order of work is the roadmap Claude Doc "NOVA roadmap" (written 2026-12-13 from the study
 [`NOVA_VS_LANGUAGES_STUDY_2026_12_12.md`](NOVA_VS_LANGUAGES_STUDY_2026_12_12.md); the owner told us on
 2026-12-13 to work through it in order). It replaces the 2026-12-12 order below; the 7 standards are
@@ -301,6 +306,47 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     run (1M defers: 36 ms vs 20 ms; closure allocation), the price of running it correctly; a
     per-task record pool is the follow-up if a hot path needs it. Memory: the closure is freed after
     it runs.
+  - [x] 3.5 `@comptime` fails closed (2026-12-14). `@comptime` had its own toy evaluator
+    (`_ct_eval_expr`) that turned anything it did not understand into 0: an unknown name, a
+    runtime variable, a body ending in a bare expression (`16 * 4` folded to 0). The function was
+    then deleted, so nothing at runtime could catch it. Now `@comptime` calls run on the 2.5
+    engine that `const X = f()` uses (kinds tracked, a 2,000,000 step budget, fails closed), and
+    a call it cannot fold stops the build with `error[E1323]` plus the engine's reason (unknown
+    name, runtime-only builtin, no value on some path, budget). The toy is deleted, so there is
+    one compile-time evaluator. Added to the engine: `upper`, `lower`, `slice`, `contains`
+    (each calls NOVA's own function, so compile time equals runtime), and a body may end in an
+    `if`/`else` whose branches all end in an expression (`ce_tail_ok`); an `if` with no `else`
+    is still refused, because a path with no value would read a stale one. This also lets more
+    `const X = f()` initializers fold. Proof (shared with 3.6): fixpoint 40a839e0d7e2bdbd;
+    correctness 50 of 50 in default, NOVA_NO_FULLRC=1 and gate-on; the previous compiler fails 7
+    of the 8 new rows (the 8th checks valid reads stay valid); the old evaluator also printed
+    `1`/`0` for a bool. Instruction gate 1.000x on all six benches. Speed: compile time only; no runtime change.
+    Memory: none.
+  - [x] 3.6 Unknown field through an untyped receiver is an error (2026-12-14). With the
+    receiver's type unknown (an untyped parameter), lowering read a flat name-to-slot map. Two
+    silent bugs: `p.zz` where NO type declares `zz` read slot 0 (the type hash), and `p.z` where
+    only ANOTHER type declares `z` read that type's slot on this object, past its end (a probe
+    printed a heap address). Now: (1) a name no struct or variant declares is
+    `error[E1007]: no type declares a field named 'zz' [line N]` at compile time, except inside a
+    `{...}` string part whose root is not a local (literal braces in JSON or template strings
+    keep compiling, the W1002 rule); (2) the read first compares the receiver's slot-0 type hash
+    with each type that declares the name (one compare when one type does), and on no match
+    `nova_rt_field_missing` panics naming the field and the receiver's type. A null receiver
+    still reads 0 (C-13c). (3) A name two types declare at different slots was read by name
+    (`nova_rt_field_get`) and a type lacking it gave a silent 0; that read is now
+    `nova_rt_field_get_strict`, which panics the same way. Typed receivers are unchanged.
+    Proof (fixpoint 40a839e0d7e2bdbd, ASan clean in both modes on the new rows): the compiler compiles itself with zero guards emitted (every read in it is typed);
+    correctness 50 of 50 (4 rows added or flipped for 3.6, 4 for 3.5); a compile of all 9,611 repo programs
+    found 3 programs that now fail with E1007, all outside CI and all already wrong: two legacy
+    tests read dict literals with `c.name` (the old compiler printed heap addresses) and a
+    syntax sketch reads `files.length`; the message now says a dict is read with `x["k"]`; probes cover generic structs, float fields, enum variant fields, a null
+    receiver and a spawned task (the panic is contained). Speed: one load and compare per
+    untyped field read, none for typed reads. Memory: none.
+    Sweep against the 3.7 build (1,673 programs matching comptime, field, struct, reflect, prism or
+    forge, gate off and on): 16 changed outputs, 15 of them timing, nonce or backtrace-address noise.
+    The one real change is `_branch_merge_test`: the open if-expression struct merge defect (a struct
+    chosen by `let r = if ... else ...` then passed through `ok(r?)` loses its fields) used to print a
+    silent 0 and now panics loudly. That defect is a wrong-answer bug and is next on the list.
 - **Phase 4, correct and lean memory**: refcount fixes, `field_set` release, string append reuse,
   escape analysis, cycle collection, arena fixes. Gate: 0 LSan/ASan reports; peak memory within 1.5x of Rust.
 - **Phase 5, concurrency at Go's level**: work stealing, per-carrier locks, parking `select`,

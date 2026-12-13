@@ -8974,7 +8974,9 @@ int64_t nova_rt_field_types(int64_t val) {
    caller's point of view "this value has no such field" is the same answer as "this struct
    has no such field", and returning 0 for one and null for the other would make the
    distinction depend on the receiver's type rather than on presence. */
-static int64_t nova_field_get_or(int64_t val, int64_t name, int64_t missing) {
+/* Looks up field `name` by name; *found says whether the struct declares it. */
+static int64_t nova_field_lookup(int64_t val, int64_t name, int64_t missing, int* found) {
+    *found = 0;
     if (!nova_rt_is_struct_value(val)) return missing;
     if ((uint64_t)name <= 0x10000ULL) return missing;
     const char* want = (const char*)(uintptr_t)name;      /* NOVA string: NUL-terminated */
@@ -8984,6 +8986,7 @@ static int64_t nova_field_get_or(int64_t val, int64_t name, int64_t missing) {
     for (int i = 0; i < fc; i++) {
         const char* fn = nova_struct_meta_fname(h, i);
         if (fn && strcmp(want, fn) == 0) {
+            *found = 1;
             int64_t fv = slots[i + 1];                    /* slot 0 = type hash */
             const char* ft = nova_struct_meta_ftype(h, i);
             if (ft && strcmp(ft, "float") == 0 && nova_mem_find_tag((void*)(uintptr_t)fv) != NOVA_MEM_BOX)
@@ -8996,8 +8999,41 @@ static int64_t nova_field_get_or(int64_t val, int64_t name, int64_t missing) {
     return missing;
 }
 
+static int64_t nova_field_get_or(int64_t val, int64_t name, int64_t missing) {
+    int found;
+    return nova_field_lookup(val, name, missing, &found);
+}
+
 int64_t nova_rt_field_get(int64_t val, int64_t name) {
     return nova_field_get_or(val, name, 0);            /* LEGACY: unknown field -> raw 0 */
+}
+
+/* 3.6: a field read through a receiver whose type the compiler could not resolve found, at run
+   time, a value whose type does not declare that field (the compiled guard compares slot 0
+   against every declaring type first). Reading the flat-map slot anyway was an out-of-bounds or
+   foreign-field read; this names the field and the receiver's type and panics instead. A null
+   receiver returns, so the guarded read keeps its documented null -> 0 result. */
+int64_t nova_rt_field_missing(int64_t val, int64_t name) {
+    if (val == 0) return 0;   /* null: the field read that follows yields 0 (C-13c, null is absence) */
+    const char* want = ((uint64_t)name > 0x10000ULL) ? (const char*)(uintptr_t)name : "?";
+    const char* tn = NULL;
+    if (nova_rt_is_struct_value(val)) tn = nova_struct_meta_name(((const int64_t*)(uintptr_t)val)[0]);
+    char msg[256];
+    if (tn) snprintf(msg, sizeof msg, "field '%s' does not exist on a value of type '%s'", want, tn);
+    else snprintf(msg, sizeof msg, "field '%s' read from a value that is not a struct (a dict is read with x[\"%s\"])", want, want);
+    fprintf(stderr, "nova: panic: %s\n", msg);
+    nova_panic(msg);
+    return 0;                                 /* unreachable */
+}
+
+/* 3.6: the compiler's by-name read for a field name two types declare at different slots. A
+   struct that lacks the field panics (nova_rt_field_missing) instead of reading a silent 0;
+   null and non-struct receivers keep the legacy 0. */
+int64_t nova_rt_field_get_strict(int64_t val, int64_t name) {
+    int found;
+    int64_t v = nova_field_lookup(val, name, 0, &found);
+    if (!found && nova_rt_is_struct_value(val)) nova_rt_field_missing(val, name);
+    return v;
 }
 
 /* 1.6 ABSENT-AS-NULL field read. See nova_rt_dict_get_abs. */

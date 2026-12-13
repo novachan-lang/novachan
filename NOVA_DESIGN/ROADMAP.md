@@ -181,6 +181,11 @@ Phase 1 is the hinge: monomorphization, fail-closed errors, exact reference coun
 
 ### Phase 0: measure honestly
 
+**Work order (owner, 2026-12-14):** finish Phase 0 completely (every item, including 0.8 fuzzing and the
+0.3 suite's missing harnesses, and its gate) before starting any other phase; then go strictly phase by
+phase in roadmap order, finishing each phase's gate before the next. One exception: a newly found bug
+that gives wrong answers is fixed right away, whatever phase it belongs to.
+
 Phase 0 makes CI able to fail on a wrong answer or a slowdown, which every later gate relies on. It changes scripts and CI only, so it can run beside the C-01 work.
 
 | Item | Where | Waits on |
@@ -257,8 +262,8 @@ Phase 3 turns every silent 0 into a compile error or a clear runtime error, so N
 | [ ] 3.2 Unmatched match is fatal by default; exhaustiveness covers ints, strings and nested enums; a bare `const` pattern compares instead of binding | `nova_rt_match_fail` (407), `ti_check_exhaustive` (20,160), `parse_pattern` (2,107) | Nothing |
 | [ ] 3.3 Division and modulo by zero stop with an error | `nova_rt_div` (9,021), `nova_rt_div_i64` and `mod_i64` | Nothing |
 | [ ] 3.4 Integer overflow checked by default with explicit `wrapping_*` operations as the opt-out; range analysis removes checks it can prove safe | `nova_rt_checked_*` (26,839), `ire_emit_inst`, a new range pass in `ir_optimize` (22,432) | Phase 1 (63-bit tagged ints) |
-| [ ] 3.5 `@comptime` unknown name is an error, not 0 and a deleted function | `_ct_eval_expr` (5,332), line 5,339 | Nothing |
-| [ ] 3.6 Unknown struct field is an error, not slot 0 | line 13,538 | Nothing |
+| [x] 3.5 `@comptime` unknown name is an error, not 0 and a deleted function (2026-12-14: `@comptime` runs on the fail-closed `const` engine; an unevaluable call is E1323 with the reason; tail expressions and if/else values fold) | `_ct_eval_expr` (5,332), line 5,339 | Nothing |
+| [x] 3.6 Unknown struct field is an error, not slot 0 (2026-12-14: through an untyped receiver, a field name no type declares is E1007; a name only other types declare is a run-time type check that panics; typed receivers already were) | line 13,538 | Nothing |
 | [x] 3.7 `??` and `?.` evaluate their left side once; defers run once at `break`; parse errors in imports are reported (2026-12-14: `??`/`?.` lower to one match; defer is a by-value closure on the task defer stack, run once per registration at function exit and on panic; `some(x) =>` / `none =>` patterns are errors; import parse errors were already reported) | lines 1,219 to 1,227, 14,684, 3,753 | Nothing |
 | [x] 3.8 Correct LLVM attributes: `list_get` is not `readonly`, math functions are not `readnone` (2026-12-14: 18 writers lost `readonly`, 41 box readers went `readnone` to `readonly`, `tools/check_ir_attrs.py` gates every one against clang's inference; 66 unproved ones listed with reasons in `tools/ir_attrs_debt.txt`) | runtime `declare` table, lines 28,267 and 28,305 | Nothing |
 | [~] 3.9 The 9 crashing higher-order builtins call closures properly; `dict_clear`, `flatten`, `format` fixed (2026-12-13, pushed as WIP: 14 builtins fixed through `nova_clo1`/`nova_clo2`, plus `dict_clear`, `flatten_all/once`, `format`, and the TOML section buffer; correctness rows flipped to pass; [x] once the full two-mode gate has run) | runtime 4,709 to 5,747, 4,893, 35,064, 35,634 | Phase 1 |

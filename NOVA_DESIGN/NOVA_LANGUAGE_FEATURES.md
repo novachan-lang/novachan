@@ -627,6 +627,14 @@ Syntax: `obj.field` — erases to a typed struct-slot load when the type is know
 ```nova
 print(p.x)
 ```
+A field name is always checked. When the receiver's type is known, a missing field is
+`error[E1007]: struct 'P' has no field 'zz'`. When it is not known (an untyped parameter), a name
+that no type in the program declares is `error[E1007]: no type declares a field named 'zz'`
+(3.6; before, the read silently returned slot 0, the struct's type hash). When some type does
+declare the name, the read checks the receiver's type at run time and panics with
+`field 'z' does not exist on a value of type 'B'` instead of reading another type's slot. A
+null receiver reads 0. A name that several types declare at different slots is resolved by
+name at run time, with the same panic when the receiver's type lacks it.
 
 ### Automatic structural show / print / str()
 Syntax: zero annotation — every struct prints as `TypeName { f: v, ... }`, recursing into nested fields.
@@ -1480,16 +1488,12 @@ BEHAVIOUR DIFF caught it. **Compiling is not passing.**
    function defined after it becomes invisible to importers, with no error naming the cause.
    This is very likely why generics went years effectively unused.
 
-2. **⚠️ OPEN BUG — `@comptime` folds to 0 when the body ends in a BARE EXPRESSION.**
-   ```nova
-   @comptime
-   fn size() -> int
-       return 16 * 4      // 64  ✅
-   @comptime
-   fn size() -> int
-       16 * 4             // 0   ❌ silently wrong
-   ```
-   Always write an explicit `return` in a `@comptime` function until this is fixed.
+2. ~~**`@comptime` folds to 0 when the body ends in a bare expression**~~ — fixed (3.5). A
+   `@comptime` function now runs on the same checked compile-time engine as `const X = f()`.
+   A body may end in an expression, or in an `if`/`else` whose branches all end in one. Anything
+   the engine cannot run (an unknown name, a runtime-only builtin, a path with no value, more
+   than 2,000,000 steps) stops the build with `error[E1323]` naming the reason, instead of
+   folding a wrong constant.
 
 3. **`else` fallback is statement-level only** — not usable inside an argument expression.
 
@@ -2491,7 +2495,7 @@ fn compare(a: int, b: int) -> int
 ```
 Use case: FFI callbacks, C-callable function pointers.
 
-**`@comptime`** — Compile-time evaluation. The function body is evaluated at compile time; calls are replaced with computed constants. Requires an explicit `return` statement (bare expression bodies fold to 0 — see Trap 2).
+**`@comptime`** — Compile-time evaluation. The function body is evaluated at compile time; calls are replaced with computed constants. The body may end in `return`, an expression, or an `if`/`else` whose branches end in one. It runs on the checked compile-time engine (integers, floats, strings, bools, lists, `upper`/`lower`/`slice`/`contains`/`len`/`str`/`int`/`abs`/`min`/`max`/`range`/`push`); if it cannot be evaluated the build stops with `error[E1323]` and the reason. Before 3.5 an unknown name silently became 0.
 ```nova
 @comptime
 fn table_size() -> int
@@ -2813,7 +2817,7 @@ The compiler scans for `spawn`. If none found, ALL concurrency overhead is erase
 
 #### 19.B.9 Constant folding and `@comptime`
 
-Three levels: (1) Module-level `let` with literals auto-inlined everywhere. (2) IR-level arithmetic on constants folded. (3) `@comptime` functions evaluated by a mini-interpreter. Also: `type_of(x)` folds to a constant string when the static type is known.
+Three levels: (1) Module-level `let` with literals auto-inlined everywhere. (2) IR-level arithmetic on constants folded. (3) `@comptime` functions evaluated by the same fail-closed engine as `const` (an unevaluable call is `error[E1323]`, never a silent 0). Also: `type_of(x)` folds to a constant string when the static type is known.
 
 #### 19.B.10 UFCS (Uniform Function Call Syntax)
 
@@ -3050,7 +3054,7 @@ For developers coming from other languages — these features are absent by desi
 | Memory management | Not needed | **Never** — RC is automatic |
 | Error context in `?` | Automatic | **Never** wrap manually — compiler threads fn+line |
 | `@redact` on sensitive fields | Optional | **Write** — hides passwords/tokens from show/json |
-| `return` in `@comptime` | Required | **Write** — bare expression folds to 0 (Trap 2) |
+| `return` in `@comptime` | Optional | **Either** — a tail expression or if/else value works (3.5) |
 | `let mut` for mutation | Yes if you reassign | **Write** — `let mut counter = 0` |
 | Import for builtins | Not needed | **Never** — 1335 builtins are global |
 | Import for std/ modules | Yes | **Write** — `import std/data/json` |

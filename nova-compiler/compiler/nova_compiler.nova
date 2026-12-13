@@ -5061,7 +5061,7 @@ fn parse_program(tokens: list, pe: list) -> list
     let _p0b = inject_memo(inject_ensures(_p0))
     check_face_annotations(_p0b, pe)
     let _p1 = inject_routes(inject_tests(_p0b, pe), pe)
-    let _p2 = inject_entity(inject_service(inject_middleware(inject_inject(inject_deprecated(inject_comptime(_p1))))))
+    let _p2 = inject_entity(inject_service(inject_middleware(inject_inject(inject_deprecated(inject_comptime(_p1, pe))))))
     let _p3 = inject_builder(inject_validate(inject_log(inject_retry(inject_timeout(inject_singleton(_p2))))))
     let _p4 = inject_observable(inject_async(inject_cache(inject_event(_p3))))
     let _p5 = inline_module_consts(expand_derives(_p4))
@@ -5343,231 +5343,54 @@ fn inject_middleware(stmts: list) -> list
         push(out, g)
     out
 
-fn _ct_eval_expr(expr: any, env: dict, ct_fns: dict) -> any
+// `@comptime fn` (roadmap 3.5): every call to one is evaluated by the 2.5 compile-time engine
+// (ce_eval_expr) and replaced by its literal, and the function itself is dropped. The author
+// asked for compile time, so there is no runtime fallback: anything the engine cannot evaluate
+// EXACTLY -- an unknown name, an argument only known at run time, a side effect, division by
+// zero, the step budget, or a float result (no exact literal form yet) -- is error E1323. This
+// replaced a second, toy evaluator that turned every one of those into a silent 0.
+fn _ct_replace_expr(expr: Expr, ct_fns: dict, fns: dict, pe: list) -> Expr
     match expr
         Expr(tag, val, num, children, fields, ln) =>
-            if tag == "str"
-                return val
-            if tag == "int"
-                return num
-            if tag == "ident"
-                if contains(env, val) == true
-                    return env[val]
-                return 0
-            if tag == "binop"
-                let left = _ct_eval_expr(children[0], env, ct_fns)
-                let right = _ct_eval_expr(children[1], env, ct_fns)
-                if val == "+"
-                    if type_of(left) == "string"
-                        return left + right
-                    let il = int(str(left))
-                    let ir = int(str(right))
-                    return il + ir
-                if val == "-"
-                    let sl = int(str(left))
-                    let sr = int(str(right))
-                    return sl - sr
-                if val == "*"
-                    let ml = int(str(left))
-                    let mr = int(str(right))
-                    return ml * mr
-                if val == "/"
-                    let dl = int(str(left))
-                    let dr = int(str(right))
-                    if dr != 0
-                        return dl / dr
-                    return 0
-                if val == "=="
-                    if str(left) == str(right)
-                        return 1
-                    return 0
-                if val == "!="
-                    if str(left) != str(right)
-                        return 1
-                    return 0
-                if val == ">"
-                    let gl = int(str(left))
-                    let gr = int(str(right))
-                    if gl > gr
-                        return 1
-                    return 0
-                if val == "<"
-                    let ll = int(str(left))
-                    let lr = int(str(right))
-                    if ll < lr
-                        return 1
-                    return 0
-                if val == ">="
-                    let gel = int(str(left))
-                    let ger = int(str(right))
-                    if gel >= ger
-                        return 1
-                    return 0
-                if val == "<="
-                    let lel = int(str(left))
-                    let ler = int(str(right))
-                    if lel <= ler
-                        return 1
-                    return 0
-                if val == "and"
-                    if left != 0 and right != 0
-                        return 1
-                    return 0
-                if val == "or"
-                    if left != 0 or right != 0
-                        return 1
-                    return 0
-                return 0
-            if tag == "unary" and val == "-"
-                let operand = _ct_eval_expr(children[0], env, ct_fns)
-                return 0 - int(str(operand))
-            if tag == "unary" and val == "not"
-                let operand = _ct_eval_expr(children[0], env, ct_fns)
-                if operand == 0
-                    return 1
-                return 0
-            if tag == "call"
-                if val == "len"
-                    if len(children) > 0
-                        let larg = _ct_eval_expr(children[0], env, ct_fns)
-                        if type_of(larg) == "string"
-                            return len(larg)
-                        return 0
-                if val == "str"
-                    if len(children) > 0
-                        let sarg = _ct_eval_expr(children[0], env, ct_fns)
-                        return str(sarg)
-                    return ""
-                if val == "contains"
-                    if len(children) >= 2
-                        let carg1 = _ct_eval_expr(children[0], env, ct_fns)
-                        let carg2 = _ct_eval_expr(children[1], env, ct_fns)
-                        if type_of(carg1) == "string" and type_of(carg2) == "string"
-                            if contains(carg1, carg2) == true
-                                return 1
-                            return 0
-                    return 0
-                if val == "slice"
-                    if len(children) >= 3
-                        let slarg = _ct_eval_expr(children[0], env, ct_fns)
-                        let slstart = int(str(_ct_eval_expr(children[1], env, ct_fns)))
-                        let slend = int(str(_ct_eval_expr(children[2], env, ct_fns)))
-                        if type_of(slarg) == "string"
-                            return slice(slarg, slstart, slend)
-                    return ""
-                if val == "upper"
-                    if len(children) > 0
-                        let uarg = _ct_eval_expr(children[0], env, ct_fns)
-                        if type_of(uarg) == "string"
-                            return upper(uarg)
-                    return ""
-                if val == "lower"
-                    if len(children) > 0
-                        let larg2 = _ct_eval_expr(children[0], env, ct_fns)
-                        if type_of(larg2) == "string"
-                            return lower(larg2)
-                    return ""
-                if contains(ct_fns, val) == true
-                    let ct_fn = ct_fns[val]
-                    let fn_env = {}
-                    match ct_fn
-                        Stmt(ft, fn2, fe, fb, fp, feb, fa, fl) =>
-                            let pi = 0
-                            for p in fp
-                                match p
-                                    Param(pn, pt, pd) =>
-                                        if pi < len(children)
-                                            fn_env[pn] = _ct_eval_expr(children[pi], env, ct_fns)
-                                        pi = pi + 1
-                            return _ct_eval_body(fb, fn_env, ct_fns)
-                return 0
-    return 0
+            let nc = []
+            for c in children
+                push(nc, _ct_replace_expr(c, ct_fns, fns, pe))
+            let cur = Expr(tag, val, num, nc, fields, ln)
+            if tag == "call" and contains(ct_fns, val)
+                let ctl = ce_new_ctl()
+                let cv = ce_eval_expr(ctl, {}, fns, cur)
+                if not ctl["failed"] and ce_lit_exact(cv)
+                    let lit = ce_lit_of(cv, cur)
+                    match lit
+                        Expr(lt, lv, lnum, lc, lf, lln) =>
+                            return Expr(lt, lv, lnum, lc, lf, ln)
+                let why = "the value is a float, which has no exact literal form yet"
+                if ctl["failed"]
+                    why = ctl["why"]
+                push(pe, "error[E1323]: @comptime function '" + val + "' cannot be evaluated at compile time: " + why + " [line " + str(ln) + "]")
+            return cur
+    expr
 
-fn _ct_eval_body(body: list, env: dict, ct_fns: dict) -> any
-    let _ct_sentinel = "__ct_no_return__"
-    for s in body
-        match s
-            Stmt(tag, name, expr, sb, sp, seb, sa, sl) =>
-                if tag == "assign"
-                    if name != ""
-                        env[name] = _ct_eval_expr(expr, env, ct_fns)
-                    else if len(sa) > 0
-                        match sa[0]
-                            Expr(et, ev, en, ec, ef, el) =>
-                                if et == "ident"
-                                    env[ev] = _ct_eval_expr(expr, env, ct_fns)
-                if tag == "return"
-                    return _ct_eval_expr(expr, env, ct_fns)
-                if tag == "if"
-                    let cond = _ct_eval_expr(expr, env, ct_fns)
-                    if cond != 0
-                        let r = _ct_eval_body(sb, env, ct_fns)
-                        if type_of(r) != "string" or r != _ct_sentinel
-                            return r
-                    else
-                        if len(seb) > 0
-                            let r2 = _ct_eval_body(seb, env, ct_fns)
-                            if type_of(r2) != "string" or r2 != _ct_sentinel
-                                return r2
-                if tag == "while"
-                    let _ct_iters = 0
-                    while _ct_iters < 10000
-                        let wc = _ct_eval_expr(expr, env, ct_fns)
-                        if wc == 0
-                            break
-                        let wr = _ct_eval_body(sb, env, ct_fns)
-                        if type_of(wr) != "string" or wr != _ct_sentinel
-                            return wr
-                        _ct_iters = _ct_iters + 1
-                if tag == "expr"
-                    _ct_eval_expr(expr, env, ct_fns)
-    return _ct_sentinel
-
-fn _ct_replace_expr(expr: any, ct_fns: dict) -> any
-    match expr
-        Expr(tag, val, num, children, fields, ln) =>
-            if tag == "call" and contains(ct_fns, val) == true
-                let env = {}
-                let result = _ct_eval_expr(expr, env, ct_fns)
-                if type_of(result) == "string" and result != "__ct_no_return__"
-                    return Expr("str", result, 0, [], [], ln)
-                if type_of(result) == "string" and result == "__ct_no_return__"
-                    return Expr("int", "0", 0, [], [], ln)
-                let int_str = str(result)
-                return Expr("int", int_str, int(int_str), [], [], ln)
-            if len(children) > 0
-                let nc = []
-                let ci = 0
-                while ci < len(children)
-                    push(nc, _ct_replace_expr(children[ci], ct_fns))
-                    ci = ci + 1
-                return Expr(tag, val, num, nc, fields, ln)
-            return expr
-    return expr
-
-fn _ct_replace_in_stmt(s: any, ct_fns: dict) -> any
+fn _ct_replace_in_stmt(s: Stmt, ct_fns: dict, fns: dict, pe: list) -> Stmt
     match s
         Stmt(tag, name, expr, body, params, else_body, anns, sline) =>
-            let new_expr = _ct_replace_expr(expr, ct_fns)
             let new_body = []
-            let bi = 0
-            while bi < len(body)
-                push(new_body, _ct_replace_in_stmt(body[bi], ct_fns))
-                bi = bi + 1
+            for b in body
+                push(new_body, _ct_replace_in_stmt(b, ct_fns, fns, pe))
             let new_else = []
-            let ei = 0
-            while ei < len(else_body)
-                push(new_else, _ct_replace_in_stmt(else_body[ei], ct_fns))
-                ei = ei + 1
-            return Stmt(tag, name, new_expr, new_body, params, new_else, anns, sline)
-    return s
+            for e in else_body
+                push(new_else, _ct_replace_in_stmt(e, ct_fns, fns, pe))
+            return Stmt(tag, name, _ct_replace_expr(expr, ct_fns, fns, pe), new_body, params, new_else, anns, sline)
+    s
 
-fn inject_comptime(stmts: list) -> list
+fn inject_comptime(stmts: list, pe: list) -> list
     let ct_fns = {}
+    let fns = {}
     for s in stmts
         match s
             Stmt(tag, name, expr, body, params, else_body, anns, sline) =>
                 if tag == "fn"
+                    fns[name] = s
                     for an in anns
                         match an
                             Expr(at, av, an2, ac, af, al) =>
@@ -5577,13 +5400,12 @@ fn inject_comptime(stmts: list) -> list
         return stmts
     let out = []
     for s in stmts
-        let is_ct = 0
+        let is_ct = false
         match s
             Stmt(tag, name, expr, body, params, else_body, anns, sline) =>
-                if tag == "fn" and contains(ct_fns, name) == true
-                    is_ct = 1
-        if is_ct == 0
-            push(out, _ct_replace_in_stmt(s, ct_fns))
+                is_ct = tag == "fn" and contains(ct_fns, name)
+        if not is_ct
+            push(out, _ct_replace_in_stmt(s, ct_fns, fns, pe))
     out
 
 fn inject_validate(stmts: list) -> list
@@ -12040,9 +11862,13 @@ type IrBuilder
     // built-in Result/Option constructor. Empty for any program declaring no enums (the
     // compiler itself included), so the non-shadowed path is unchanged.
     ir_enum_variants: dict
+    // 3.6: depth of `{...}` interpolation parts being lowered. NOVA keeps literal braces in
+    // strings compiling (`"{a.b}"` in a JSON or template string is not an error, see W1002), so
+    // the "no type declares this field" error is not raised for a part whose root is not a local.
+    ir_in_interp: int
 
 fn new_ir_builder() -> IrBuilder
-    IrBuilder([], 0, [], "entry", {}, [], {}, 0, [], {}, {}, {}, {}, "", "", [], 0, {}, {}, [], {}, {}, {}, {}, [], {}, {}, 0, {}, {}, {}, {}, {}, {}, [], {}, {}, "", "", {}, {}, {}, [], {}, {}, {}, {}, {}, {}, {}, {}, {})
+    IrBuilder([], 0, [], "entry", {}, [], {}, 0, [], {}, {}, {}, {}, "", "", [], 0, {}, {}, [], {}, {}, {}, {}, [], {}, {}, 0, {}, {}, {}, {}, {}, {}, [], {}, {}, "", "", {}, {}, {}, [], {}, {}, {}, {}, {}, {}, {}, {}, {}, 0)
 
 // When `match r { Ok(s) => s.field }` runs and `r` was bound `let r: Result<Struct> = ...`, the Ok
 // payload IS that struct -- but the binding defaulted to `any`, so a FLOAT field read via str()/arith
@@ -12283,7 +12109,9 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                                 idx = idx + 1
                                 idx = idx - 1
                             else
+                                b.ir_in_interp = b.ir_in_interp + 1
                                 let val_reg = ir_lower_expr(b, part)
+                                b.ir_in_interp = b.ir_in_interp - 1
                                 let str_reg = ir_fresh_reg(b)
                                 let _fspec = ""
                                 if idx + 1 < len(children)
@@ -13323,10 +13151,33 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                 if (recv_stype == "" or not contains(b.ir_sdefs, recv_stype)) and contains(b.ir_fmap_collision, value) and not contains(b.ir_fmap_reprc, value)
                     let _amb_name = ir_lower_expr(b, Expr("str", value, 0, [], [], 0))
                     let _amb_dest = ir_fresh_reg(b)
-                    ir_emit_side(b, "call", _amb_dest, ir_type_any(), [obj, _amb_name], ir_absent_sym("nova_rt_field_get"), 0)
+                    // 3.6: `_strict` panics (naming field and type) when the receiver is a struct that
+                    // lacks the field, where the plain lookup returned a silent 0.
+                    let _amb_sym = "nova_rt_field_get_strict"
+                    if env("NOVA_FIRSTCLASS_NULL") == "1"
+                        _amb_sym = "nova_rt_field_get_abs"
+                    ir_emit_side(b, "call", _amb_dest, ir_type_any(), [obj, _amb_name], _amb_sym, 0)
                     return _amb_dest
-                let dest = ir_fresh_reg(b)
+                // 3.6: the receiver's type is unknown here AND no struct or variant in the program
+                // declares a field with this name, so no value this read could ever see has it.
+                // The flat-map fallback would return slot 0, which on a struct is the type hash:
+                // silent wrong output. Stop instead. (A name some type does declare still goes
+                // through the guess or the by-name path above; this only catches names nothing has.)
+                if (recv_stype == "" or not contains(b.ir_sdefs, recv_stype)) and not contains(b.ir_fmap, value) and not starts_with(value, "__") and (b.ir_in_interp == 0 or ir_chain_root_is_local(b, c0))
+                    print("error[E1007]: no type declares a field named '" + value + "' [line " + str(b.ir_cur_line) + "]")
+                    print("  --> <source>")
+                    print("  = help: a dict is read with x[\"" + value + "\"], and a length with len(x)")
+                    print("compilation failed: 1 error(s)")
+                    exit(1)
                 let fi = get_ir_field_index_for(b, recv_stype, value)
+                // 3.6: the slot `fi` is right for every type that declares `value` (a name two types
+                // declare at different slots took the by-name path above), but nothing guaranteed
+                // the receiver IS one of them: `fn getz(p) p.z` given a type without `z` read past
+                // the object. Check the receiver's slot-0 type hash against the declaring types
+                // first: a compare per declaring type (usually one), no call on the success path.
+                if recv_stype == "" or not contains(b.ir_sdefs, recv_stype)
+                    ir_guard_field_owner(b, obj, value)
+                let dest = ir_fresh_reg(b)
                 ir_emit_inst(b, "field_get", dest, fld_type, [obj], value, fi)
                 return dest
             else if tag == "if"
@@ -13664,6 +13515,60 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
             let dest = ir_fresh_reg(b)
             ir_emit_inst(b, "const_int", dest, ir_type_any(), [], "0", 0)
             return dest
+
+// 3.6: true when the root of a `a.b.c` chain is an identifier bound in the current function.
+fn ir_chain_root_is_local(b: IrBuilder, e: Expr) -> bool
+    match e
+        Expr(t, v, n, ch, f, l) =>
+            if (t == "field" or t == "member") and len(ch) > 0
+                return ir_chain_root_is_local(b, ch[0])
+            if t == "ident"
+                return contains(b.ir_locals, v)
+    false
+
+// 3.6: the non-@repr(C) types that declare a field named `name`, in declaration order.
+fn ir_field_owners(b: IrBuilder, name: string) -> list
+    let owners = []
+    for sname in keys(b.ir_sdefs)
+        if not contains(b.ir_repr_c_types, sname)
+            for sp in b.ir_sdefs[sname]
+                match sp
+                    Param(spn, spt, spd) =>
+                        if spn == name
+                            push(owners, sname)
+    owners
+
+// 3.6: before reading field `name` from `obj` at its flat-map slot, check that obj's type hash
+// is one of the types declaring `name`; otherwise stop with a message naming the field and the
+// receiver's type (nova_rt_field_missing). Emits: compare chain -> ok block, else fail block.
+fn ir_guard_field_owner(b: IrBuilder, obj: string, name: string)
+    let owners = ir_field_owners(b, name)
+    if len(owners) == 0
+        return
+    let ok_l = ir_fresh_label(b, "fld_ok")
+    let bad_l = ir_fresh_label(b, "fld_bad")
+    let h = ir_fresh_reg(b)
+    ir_emit_inst(b, "field_get", h, ir_type_int(), [obj], "__type_hash", 0)
+    let oi = 0
+    while oi < len(owners)
+        let hv = type_name_hash(owners[oi])
+        let hr = ir_fresh_reg(b)
+        ir_emit_inst(b, "const_int", hr, ir_type_int(), [], str(hv), hv)
+        let cmp = ir_fresh_reg(b)
+        ir_emit_inst(b, "eq", cmp, ir_type_int(), [h, hr], "==", 0)
+        let next_l = bad_l
+        if oi + 1 < len(owners)
+            next_l = ir_fresh_label(b, "fld_chk")
+        ir_finish_block(b, IrInst("branch", "", ir_type_void(), [cmp, next_l], ok_l, 0, "pure", b.ir_cur_line))
+        if next_l != bad_l
+            ir_start_block(b, next_l)
+        oi = oi + 1
+    ir_start_block(b, bad_l)
+    let nm = ir_lower_expr(b, Expr("str", name, 0, [], [], 0))
+    let fr = ir_fresh_reg(b)
+    ir_emit_side(b, "call", fr, ir_type_int(), [obj, nm], "nova_rt_field_missing", 0)
+    ir_finish_block(b, IrInst("goto", "", ir_type_void(), [], ok_l, 0, "pure", b.ir_cur_line))
+    ir_start_block(b, ok_l)
 
 fn get_ir_field_index(b: IrBuilder, field_name: string) -> int
     if contains(b.ir_fmap, field_name)
@@ -30179,6 +30084,8 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     // C-04: unmatched-match handler. NOT readnone/readonly -- it writes stderr and may
     // abort, so the optimiser must never sink, CSE or delete a call to it.
     ire_line(e, "declare i64 @nova_rt_match_fail(i64) nounwind")
+    ire_line(e, "declare i64 @nova_rt_field_missing(i64, i64) nounwind")   // 3.6: panics
+    ire_line(e, "declare i64 @nova_rt_field_get_strict(i64, i64) nounwind")   // 3.6: panics on a missing field
     ire_line(e, "declare i64 @nova_rt_fiber_create(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_fiber_resume(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_fiber_yield() nounwind")
@@ -36816,15 +36723,34 @@ fn ce_max_list() -> int
     65536
 
 fn ce_fail(ctl: dict) -> CeVal
+    ce_fail_why(ctl, "it uses something the compile-time evaluator cannot run (a side effect, an unsupported statement or operation, or division by zero)")
+
+// The first reason wins: later failures are consequences of it.
+fn ce_fail_why(ctl: dict, why: string) -> CeVal
+    if not ctl["failed"]
+        ctl["why"] = why
     ctl["failed"] = true
     CeVal("fail", 0)
+
+fn ce_new_ctl() -> dict
+    let ctl = {}
+    ctl["budget"] = 2000000
+    ctl["failed"] = false
+    ctl["why"] = ""
+    ctl["ret"] = false
+    ctl["brk"] = false
+    ctl["cont"] = false
+    ctl["haslast"] = false
+    ctl["last"] = CeVal("int", 0)
+    ctl["retval"] = CeVal("int", 0)
+    ctl
 
 fn ce_budget_ok(ctl: dict) -> bool
     if ctl["failed"]
         return false
     let b = ctl["budget"]
     if b <= 0
-        ctl["failed"] = true
+        ce_fail_why(ctl, "it ran past the step budget of 2,000,000")
         return false
     ctl["budget"] = b - 1
     true
@@ -36851,7 +36777,7 @@ fn ce_eval_expr(ctl: dict, env: dict, fns: dict, e: Expr) -> CeVal
                     return CeVal("bool", false)
                 if contains(env, ev)
                     return env[ev]
-                return ce_fail(ctl)
+                return ce_fail_why(ctl, "'" + ev + "' is not known at compile time (an unknown name, a runtime variable, or a top-level value)")
             if et == "unary"
                 let u = ce_eval_expr(ctl, env, fns, ec[0])
                 if ctl["failed"]
@@ -37101,7 +37027,41 @@ fn ce_eval_builtin(ctl: dict, env: dict, fns: dict, fname: string, argexprs: lis
             return ce_fail(ctl)
         push(_pt.v, _pv)
         return CeVal("int", len(_pt.v))
-    ce_fail(ctl)
+    // String builtins (3.5: the old @comptime evaluator had these). Each calls NOVA's own
+    // function, so the compile-time result is the runtime result by construction.
+    if (fname == "upper" or fname == "lower") and n == 1
+        let _ua = ce_eval_expr(ctl, env, fns, argexprs[0])
+        if ctl["failed"]
+            return _ua
+        if _ua.kind != "str"
+            return ce_fail(ctl)
+        if fname == "upper"
+            return CeVal("str", upper(_ua.v))
+        return CeVal("str", lower(_ua.v))
+    if fname == "contains" and n == 2
+        let _ch = ce_eval_expr(ctl, env, fns, argexprs[0])
+        if ctl["failed"]
+            return _ch
+        let _cn = ce_eval_expr(ctl, env, fns, argexprs[1])
+        if ctl["failed"]
+            return _cn
+        if _ch.kind != "str" or _cn.kind != "str"
+            return ce_fail(ctl)
+        return CeVal("bool", contains(_ch.v, _cn.v))
+    if fname == "slice" and n == 3
+        let _ss = ce_eval_expr(ctl, env, fns, argexprs[0])
+        if ctl["failed"]
+            return _ss
+        let _sa = ce_eval_expr(ctl, env, fns, argexprs[1])
+        if ctl["failed"]
+            return _sa
+        let _sb = ce_eval_expr(ctl, env, fns, argexprs[2])
+        if ctl["failed"]
+            return _sb
+        if _ss.kind != "str" or _sa.kind != "int" or _sb.kind != "int"
+            return ce_fail(ctl)
+        return CeVal("str", slice(_ss.v, _sa.v, _sb.v))
+    ce_fail_why(ctl, "'" + fname + "' cannot run at compile time (only pure builtins the evaluator knows can)")
 
 fn ce_eval_call(ctl: dict, env: dict, fns: dict, fname: string, argexprs: list) -> CeVal
     // A USER function of the same name WINS over a builtin, matching the runtime's own
@@ -37114,7 +37074,7 @@ fn ce_eval_call(ctl: dict, env: dict, fns: dict, fname: string, argexprs: list) 
         match fstmt
             Stmt(st, sn, se, sb, sp, sel, san, sl) =>
                 if len(sp) != len(argexprs)
-                    return ce_fail(ctl)
+                    return ce_fail_why(ctl, "'" + fname + "' takes " + str(len(sp)) + " argument(s) but got " + str(len(argexprs)))
                 let callenv = {}
                 let ai = 0
                 for p in sp
@@ -37158,24 +37118,15 @@ fn ce_eval_call(ctl: dict, env: dict, fns: dict, fname: string, argexprs: list) 
                     // value from an earlier statement whenever the body ends in an
                     // assignment, i.e. it would fold a wrong constant into the program.
                     //
-                    // A body ending in `if`/`match` (each branch yielding a value) is NOT
-                    // accepted and falls back to runtime. Sound, and correct to leave: the
-                    // executed branch's own trailing expression is not distinguishable here
-                    // from an unrelated earlier one.
-                    if not ctl["haslast"]
+                    // A body may also end in an `if` that has an `else`, when every branch
+                    // itself ends that way (ce_tail_ok). Exactly one branch runs, and its
+                    // trailing expression runs after anything earlier, so ctl["last"] is
+                    // that branch's value. An `if` without `else`, or a `match`, is still
+                    // refused: some path would leave a stale earlier value in ctl["last"].
+                    if not ctl["haslast"] or not ce_tail_ok(sb)
                         ctl["haslast"] = _sv_hl
                         ctl["last"] = _sv_lv
-                        return ce_fail(ctl)
-                    if len(sb) == 0
-                        ctl["haslast"] = _sv_hl
-                        ctl["last"] = _sv_lv
-                        return ce_fail(ctl)
-                    let _lastst = ""
-                    match sb[len(sb) - 1]
-                        Stmt(_lt, _ln2, _le, _lb, _lp, _lel, _lan, _lsl) =>
-                            _lastst = _lt
-                    if _lastst != "expr"
-                        return ce_fail(ctl)
+                        return ce_fail_why(ctl, "its body does not end in a value; end it with an expression or write return")
                     let _iv = ctl["last"]
                     ctl["haslast"] = _sv_hl
                     ctl["last"] = _sv_lv
@@ -37186,6 +37137,20 @@ fn ce_eval_call(ctl: dict, env: dict, fns: dict, fname: string, argexprs: list) 
                 ctl["last"] = _sv_lv
                 return rv
     ce_fail(ctl)
+
+// True when running `stmts` always ends by evaluating an expression statement: the last
+// statement is an expression, or an if/else whose branches both satisfy this. That is the
+// condition under which the evaluator's "last expression value" is the block's value.
+fn ce_tail_ok(stmts: list) -> bool
+    if len(stmts) == 0
+        return false
+    match stmts[len(stmts) - 1]
+        Stmt(tag, name, expr, body, params, else_body, annotations, sline) =>
+            if tag == "expr"
+                return true
+            if tag == "if"
+                return ce_tail_ok(body) and ce_tail_ok(else_body)
+    false
 
 fn ce_eval_block(ctl: dict, env: dict, fns: dict, stmts: list)
     for s in stmts
@@ -37211,7 +37176,7 @@ fn ce_eval_block(ctl: dict, env: dict, fns: dict, stmts: list)
                         // Only simple-ident targets that are ALREADY a known local
                         // (param/prior let) — globals/index/member targets fail closed.
                         if len(san) != 1
-                            ctl["failed"] = true
+                            ce_fail(ctl)
                             return
                         let tname = ""
                         match san[0]
@@ -37219,7 +37184,7 @@ fn ce_eval_block(ctl: dict, env: dict, fns: dict, stmts: list)
                                 if tt == "ident"
                                     tname = tv
                         if tname == "" or not contains(env, tname)
-                            ctl["failed"] = true
+                            ce_fail(ctl)
                             return
                         env[tname] = av
                 else if st == "return"
@@ -37267,13 +37232,13 @@ fn ce_eval_block(ctl: dict, env: dict, fns: dict, stmts: list)
                         // for..else: the semantics are not re-derived here. Guessing them
                         // would produce a program that means something different at
                         // compile time than at run time, so it falls back to runtime.
-                        ctl["failed"] = true
+                        ce_fail(ctl)
                         return
                     let _fit = ce_eval_expr(ctl, env, fns, se)
                     if ctl["failed"]
                         return
                     if _fit.kind != "list"
-                        ctl["failed"] = true
+                        ce_fail(ctl)
                         return
                     for _fel in _fit.v
                         if ctl["failed"] or ctl["ret"]
@@ -37292,13 +37257,13 @@ fn ce_eval_block(ctl: dict, env: dict, fns: dict, stmts: list)
                     // treating a labelled break as an unlabelled one would break the wrong
                     // loop -- a wrong answer rather than a slower one.
                     if sn != ""
-                        ctl["failed"] = true
+                        ce_fail(ctl)
                         return
                     ctl["brk"] = true
                     return
                 else if st == "continue"
                     if sn != ""
-                        ctl["failed"] = true
+                        ce_fail(ctl)
                         return
                     ctl["cont"] = true
                     return
@@ -37314,7 +37279,7 @@ fn ce_eval_block(ctl: dict, env: dict, fns: dict, stmts: list)
                     ctl["last"] = _lastv
                     ctl["haslast"] = true
                 else
-                    ctl["failed"] = true
+                    ce_fail(ctl)
                     return
 
 // Try to fold a top-level const initializer. Only attempts call-rooted initializers
@@ -37334,17 +37299,8 @@ fn ce_try_fold_const(expr: Expr, stmts: list) -> Expr
             Stmt(st, sn, se, sb, sp, sel, san, sl) =>
                 if st == "fn"
                     fns[sn] = s
-    let ctl = {}
-    ctl["budget"] = 2000000
-    ctl["failed"] = false
-    ctl["ret"] = false
-    ctl["brk"] = false
-    ctl["cont"] = false
-    ctl["haslast"] = false
-    ctl["last"] = CeVal("int", 0)
-    ctl["retval"] = CeVal("int", 0)
-    let env = {}
-    let cv = ce_eval_expr(ctl, env, fns, expr)
+    let ctl = ce_new_ctl()
+    let cv = ce_eval_expr(ctl, {}, fns, expr)
     if ctl["failed"]
         return expr
     return ce_lit_of(cv, expr)

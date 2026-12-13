@@ -182,6 +182,17 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-14 01:15 IST — Account B — `@comptime` fails closed (3.5); unknown fields (3.6)
+
+- `@comptime` now runs on the same compile-time engine as `const X = f()`; the old `_ct_*`
+  evaluator is deleted. A call it cannot fold is `error[E1323]` with the reason. Tail
+  expressions and if/else values fold; the engine gained `upper`/`lower`/`slice`/`contains`.
+- Untyped field reads: a name no type declares is `E1007` at compile time; otherwise the read
+  checks the receiver's type hash and panics (`nova_rt_field_missing`) instead of reading past
+  the object. Ambiguous names now go through `nova_rt_field_get_strict`. New runtime symbols:
+  `nova_rt_field_missing`, `nova_rt_field_get_strict`. `IrBuilder` gained `ir_in_interp`.
+- Fixpoint 40a839e0d7e2bdbd. CI for 3.7 (1a61b3a4) failed only on GitHub artifact downloads.
+
 ### 2026-12-14 00:48 IST — Account B — `??`/`?.` once, defer once per registration (roadmap 3.7)
 
 - `defer EXPR` is now a by-value closure pushed on the task's defer stack and run LIFO at every
