@@ -282,6 +282,11 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     Still Windows-only, left for 7.1: `watch`, and the `cmd /c set X=1` wrapper that `cov` and `debug`
     use to compile. Speed, memory, safety: no effect on compiled programs; `system()` results on
     Linux and macOS change from wait status to exit code (a test of `!= 0` is unaffected).
+  - [~] 0.8 compiler fuzzing, nightly (2026-12-14): design committed first,
+    [`FUZZ_0_8_DESIGN.md`](FUZZ_0_8_DESIGN.md). Csmith-style generated programs, but the generator is
+    also the oracle (it evaluates its own AST with NOVA's int rules), so a bug all builds share is
+    still caught; six builds (new/previous x tags off/on x -O0/-O2); AST-level shrinking; mutation of
+    real tests under ASan; nightly job that never blocks. Next: `tools/fuzz/`, then the workflow.
   - Gate: a planted wrong checksum and a planted 10% slowdown each turn CI red.
 - **Phase 1, finish C-01: exact tags everywhere** (branch `claude/c01-gap2-untag-pass`, decision T)
   - [~] 1.1 true/false tagged values (C01 §8.21-8.22): pushed as WIP 2026-12-13 (every gate here green; `nova_ci.ps1` not run)

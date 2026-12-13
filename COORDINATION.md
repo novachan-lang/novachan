@@ -174,6 +174,7 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 | C-01 gap 2 milestone 2, design U (alternative, parked in `NOVA_DESIGN/c01_gap2_m2a_uniform/`) | Account A | `claude/c01-gap2-m2a-uniform` | **closed: T chosen (see Decisions below); do not continue U.** Its gap 3 fix is ported, credited | 2026-12-12 23:35 |
 | Roadmap phase order written into this file and the tracker (docs only) | Account B | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-13 16:42 |
 | Phase 0 items 0.1-0.7, plus the faster test loop the owner approved (quick tier, unchanged-IR skip, all cores), plus 0.0 Windows built from source in CI (owner, 2026-12-13) | Account B | `claude/c01-gap2-untag-pass` | **in progress: 0.0 pushed and run (default mode green); 0.4, 0.5 and the test loop tool pushed; next: 0.1, 0.3, 0.6, 0.7** | 2026-12-13 20:20 |
+| Phase 0 item 0.8, compiler fuzzing (tools/fuzz/, nightly workflow; no compiler or runtime edits) | Account B | `claude/c01-gap2-untag-pass` | **in progress: design committed (NOVA_DESIGN/FUZZ_0_8_DESIGN.md); generator next** | 2026-12-14 02:45 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 | Study: NOVA vs C, C++, Rust, Go, Java, JS, Python + 7 standards (docs only, no code) | unknown account (Duet deep-study thread) | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-12 21:51 |
 | PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | **paused** by the owner (work moved to the compiler); MD.1-MD.14 + ORM gate done, MD.15 WIP, MD.16 part 7 done | 2026-12-12 22:05 |
@@ -181,6 +182,14 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-14 02:45 IST — Account B — 0.8 fuzzing design committed
+
+Design first, as the roadmap asks: `NOVA_DESIGN/FUZZ_0_8_DESIGN.md`. The generator evaluates its own
+programs with NOVA's int rules, so it is the oracle as well as the source (Csmith only compares builds).
+Six builds per file, AST-level shrinking, mutation under ASan, nightly and non-blocking. Side finding:
+the old `emit`/`codegen_*` backend (~10,900-11,040) has no callers and emits a raw `shl` (poison for
+large counts); the live `ire_line` backend guards shifts. It is dead code, to remove under the standards.
 
 ### 2026-12-14 02:21 IST — Account B — 0.3 harnesses for the 5 study bugs; 3 runtime fixes found on the way
 

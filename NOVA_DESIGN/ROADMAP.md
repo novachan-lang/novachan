@@ -204,6 +204,8 @@ Phase 0 makes CI able to fail on a wrong answer or a slowdown, which every later
 
 #### Item 0.8: compiler fuzzing, every night
 
+Status (2026-12-14): [~] design committed, [`FUZZ_0_8_DESIGN.md`](FUZZ_0_8_DESIGN.md); tools next.
+
 Fuzzing finds the miscompiles that hand-written tests miss, which is why it goes first: it protects every later phase. It runs as a nightly CI job and never blocks a commit by itself; what it finds becomes a permanent test that does.
 
 1. **Random program generator:** writes valid NOVA programs that print a checksum of every value they compute, the method Csmith uses on C compilers (Yang et al., PLDI 2011).
