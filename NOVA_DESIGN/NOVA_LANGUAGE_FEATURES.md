@@ -1071,14 +1071,14 @@ fn outer(flag)
 Note: type inference refines the slot to the concrete Ok payload type after `?`, so downstream arithmetic/field access type-checks. Free stack-trace-like context, unlike Rust's bare `?` or Go's `if err != nil`.
 
 ### Optional chaining (`?.`)
-Syntax: `OPTION_EXPR?.field` | `OPTION_EXPR?.method(args)` — always produces an Option; short-circuits to `none()` if the receiver is none. Chains with `??`.
+Syntax: `OPTION_EXPR?.field` | `OPTION_EXPR?.method(args)` — always produces an Option; short-circuits to `none()` if the receiver is none. Chains with `??`. The receiver is evaluated exactly once (it lowers to one `match` on it).
 ```nova
 let name = u?.name              // Option<User> -> Option<string>
 let age = find_user(1)?.age ?? -1
 ```
 
 ### Null-coalescing (`??`)
-Syntax: `OPTION_EXPR ?? default` — unwraps `Some(x)` or returns the lazily-evaluated default.
+Syntax: `OPTION_EXPR ?? default` — unwraps `Some(x)` or returns the lazily-evaluated default. The left side is evaluated exactly once.
 ```nova
 let s2 = get_score(-1) ?? 42    // none() -> 42
 ```
@@ -1120,6 +1120,11 @@ if x < 0
 
 ### defer
 Syntax: `defer EXPR` — schedules EXPR to run at FUNCTION exit (function-scoped, LIFO across every return path).
+Each time the `defer` statement runs it schedules one run: a defer in an untaken branch never runs, a
+defer in a loop runs once per iteration that reached it, and `break`/`continue` run nothing. The
+variables EXPR uses are captured by value when the statement runs (Go's rule; NOVA closures capture
+by value), so `let x = 1` / `defer print(x)` / `x = 2` prints 1. Deferred calls also run when the task
+panics, each in its own fault boundary.
 ```nova
 fn process_file(path)
     let f = open(path)
@@ -1419,8 +1424,8 @@ on_exit_send(pool, db)        // released even if this task dies by a contained 
 send(pool, db)
 cancel_on_exit_val(pool, db)  // normal path releases eagerly and cancels
 ```
-Needed because **`defer` is compile-time**: it inlines at the function's exit points, so a panic
-longjmps straight past it. This registry is drained on *every* exit path.
+`defer` also runs on a panic now (3.7); this registry remains for releasing a value that is not
+tied to one function's exit. It is drained on *every* exit path.
 
 ### 6.11 Struct-by-value FFI — `byval<T>`
 ```nova
@@ -1488,7 +1493,7 @@ BEHAVIOUR DIFF caught it. **Compiling is not passing.**
 
 3. **`else` fallback is statement-level only** — not usable inside an argument expression.
 
-4. **`defer` does not survive a panic** (compile-time construct) — use `on_exit_send` (6.10).
+4. ~~**`defer` does not survive a panic**~~ — fixed: deferred calls run on a panic, each fault-isolated (3.7).
 
 5. **Strings interpolate a bare `{`** — escape as `\{` in literals containing braces
    (JSON/YAML/format templates).

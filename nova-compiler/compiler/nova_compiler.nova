@@ -1210,21 +1210,26 @@ fn parse_expr(tokens: list, pos: int, min_bp: int, pe: list) -> ParseResult
             left = Expr("try_unwrap", "", 0, [left], [], ln)
             cur = cur + 1
         else if tk(tokens, cur) == "QDOT"
+            // 3.7: `a?.f` / `a?.m(args)` and `a ?? b` lower to ONE match on `a`, so `a` is
+            // evaluated exactly once. The old `if is_some(a) then ... unwrap(a)` spelling ran it
+            // twice -- a call with side effects (or a cost) ran twice. The binder name carries the
+            // token position, so nested and repeated uses never collide.
+            let _qd_tmp = "__optv" + str(cur)
             cur = cur + 1
             let _qd_mn = tv(tokens, cur)
             cur = cur + 1
-            let _qd_unwrapped = Expr("call", "unwrap", 0, [left], [], ln)
+            let _qd_member = Expr("member", _qd_mn, 0, [Expr("ident", _qd_tmp, 0, [], [], ln)], [], ln)
+            let _qd_val = _qd_member
             if cur < len(tokens) and tk(tokens, cur) == "DELIM" and tv(tokens, cur) == "("
-                let _qd_mcall = parse_call_args(tokens, cur, Expr("member", _qd_mn, 0, [_qd_unwrapped], [], ln), pe)
-                left = Expr("if", "", 0, [Expr("call", "is_some", 0, [left], [], ln), Expr("call", "some", 0, [_qd_mcall.expr], [], ln), Expr("call", "none", 0, [], [], ln)], [], ln)
+                let _qd_mcall = parse_call_args(tokens, cur, _qd_member, pe)
+                _qd_val = _qd_mcall.expr
                 cur = _qd_mcall.pos
-            else
-                let _qd_fld = Expr("member", _qd_mn, 0, [_qd_unwrapped], [], ln)
-                left = Expr("if", "", 0, [Expr("call", "is_some", 0, [left], [], ln), Expr("call", "some", 0, [_qd_fld], [], ln), Expr("call", "none", 0, [], [], ln)], [], ln)
+            left = opt_match(left, _qd_tmp, Expr("call", "some", 0, [_qd_val], [], ln), Expr("call", "none", 0, [], [], ln), ln)
         else if tk(tokens, cur) == "QQUEST"
+            let _qq_tmp = "__optv" + str(cur)
             cur = cur + 1
             let _qq_rhs = parse_expr(tokens, cur, 2, pe)
-            left = Expr("if", "", 0, [Expr("call", "is_some", 0, [left], [], ln), Expr("call", "unwrap", 0, [left], [], ln), _qq_rhs.expr], [], ln)
+            left = opt_match(left, _qq_tmp, Expr("ident", _qq_tmp, 0, [], [], ln), _qq_rhs.expr, ln)
             cur = _qq_rhs.pos
         else if tk(tokens, cur) == "KW" and tv(tokens, cur) == "not" and cur + 1 < len(tokens) and tk(tokens, cur + 1) == "KW" and tv(tokens, cur + 1) == "in" and min_bp <= 15
             cur = cur + 2
@@ -2050,6 +2055,13 @@ fn parse_index(tokens: list, pos: int, target: Expr, pe: list) -> ParseResult
         return ParseResult(Expr("slice", "", 0, [target, idx_r.expr, end_r.expr], [], ln), p2)
     p = expect(tokens, idx_r.pos, "]", pe)
     ParseResult(Expr("index", "", 0, [target, idx_r.expr], [], ln), p)
+
+// `match subject { Some(tmp) => on_some, None => on_none }` -- the one-evaluation form that
+// `?.` and `??` desugar to (3.7).
+fn opt_match(subject: Expr, tmp: string, on_some: Expr, on_none: Expr, ln: int) -> Expr
+    let _om_some = Expr("arm", "", 0, [Expr("pat_ctor", "Some", 0, [Expr("pat_var", tmp, 0, [], [], ln)], [], ln), on_some, null_expr()], [], ln)
+    let _om_none = Expr("arm", "", 0, [Expr("pat_ctor", "None", 0, [], [], ln), on_none, null_expr()], [], ln)
+    Expr("match", "", 0, [subject, _om_some, _om_none], [], ln)
 
 fn parse_if_expr(tokens: list, pos: int, pe: list) -> ParseResult
     let ln = tl(tokens, pos)
@@ -11316,6 +11328,19 @@ fn stmts_has_yield(stmts: list) -> bool
                         return true
     false
 
+// Does this function body register a defer? Nested `fn` and `spawn` bodies are lowered as
+// functions of their own, so their defers belong to them.
+fn stmts_has_defer(stmts: list) -> bool
+    for s in stmts
+        match s
+            Stmt(tag, name, expr, body, params, else_body, annotations, sline) =>
+                if tag == "defer"
+                    return true
+                if tag != "fn" and tag != "spawn"
+                    if stmts_has_defer(body) or stmts_has_defer(else_body)
+                        return true
+    false
+
 fn list_contains(lst: list, item: string) -> bool
     for x in lst
         if x == item
@@ -11667,6 +11692,7 @@ fn ir_lift_lambda(b: IrBuilder, lam_params: list, body: Expr, captures: list) ->
     let save_clabel = b.ir_clabel
     let save_rc = b.ir_rc
     let save_locals = b.ir_locals
+    let save_defers = b.ir_defers
 
     // Lower as function: body is a single expression → implicit return
     let body_stmt = Stmt("expr", "", body, [], [], [], [], body.eline)
@@ -11688,6 +11714,7 @@ fn ir_lift_lambda(b: IrBuilder, lam_params: list, body: Expr, captures: list) ->
     b.ir_clabel = save_clabel
     b.ir_rc = save_rc
     b.ir_locals = save_locals
+    b.ir_defers = save_defers
 
     tname
 
@@ -11707,6 +11734,7 @@ fn ir_lift_nested_fn(b: IrBuilder, orig_name: string, fn_params: list, fn_body: 
     let save_clabel = b.ir_clabel
     let save_rc = b.ir_rc
     let save_locals = b.ir_locals
+    let save_defers = b.ir_defers
     let fn_stmt = Stmt("fn", lname, null_expr(), fn_body, all_params, [], [], 0)
     let ir_fn = ir_lower_function(b, fn_stmt)
     push(b.ir_lambdas, ir_fn)
@@ -11721,6 +11749,7 @@ fn ir_lift_nested_fn(b: IrBuilder, orig_name: string, fn_params: list, fn_body: 
     b.ir_clabel = save_clabel
     b.ir_rc = save_rc
     b.ir_locals = save_locals
+    b.ir_defers = save_defers
     tname
 
 fn llvm_escape_string(s: string) -> string
@@ -14301,31 +14330,16 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                 ir_emit_defers(b)
                 ir_finish_block(b, IrInst("return", "", ir_type_void(), [val], "", 0, "pure", b.ir_cur_line))
             else if tag == "defer"
-                push(b.ir_defers, expr)
-                match expr
-                    Expr(_dft, _dfv, _dfn, _dfc, _dff, _dfl) =>
-                        if _dft == "call" and _dfv != "" and not contains(b.ir_locals, _dfv) and not contains(b.ir_sdefs, _dfv)
-                            let _df_rt = _dfv
-                            if not list_contains(b.ir_fnames, _dfv)
-                                _df_rt = resolve_runtime_fn(_dfv)
-                            if _df_rt != _dfv or list_contains(b.ir_fnames, _dfv)
-                                let _df_fp = ir_fresh_reg(b)
-                                ir_emit_inst(b, "fn_ptr_of", _df_fp, ir_type_int(), [], _df_rt, 0)
-                                let _df_a1 = ir_fresh_reg(b)
-                                ir_emit_inst(b, "const_int", _df_a1, ir_type_int(), [], "0", 0)
-                                let _df_a2 = ir_fresh_reg(b)
-                                ir_emit_inst(b, "const_int", _df_a2, ir_type_int(), [], "0", 0)
-                                let _df_nc = len(_dfc)
-                                if _df_nc >= 1
-                                    _df_a1 = ir_lower_expr(b, _dfc[0])
-                                if _df_nc >= 2
-                                    _df_a2 = ir_lower_expr(b, _dfc[1])
-                                if _df_nc > 2
-                                    _df_nc = 2
-                                let _df_na = ir_fresh_reg(b)
-                                ir_emit_inst(b, "const_int", _df_na, ir_type_int(), [], str(_df_nc), _df_nc)
-                                let _df_tok = ir_fresh_reg(b)
-                                ir_emit_side(b, "call", _df_tok, ir_type_any(), [_df_fp, _df_a1, _df_a2, _df_na], "nova_rt_defer_push", 0)
+                // 3.7: `defer EXPR` registers a closure over EXPR's free variables, captured BY VALUE
+                // at this point (Go's rule, and what NOVA closures already do), on the task's defer
+                // stack. Every exit of the function runs the closures it registered, LIFO, once each
+                // (ir_emit_defers). So a defer runs only if it was reached, once per time it was
+                // reached, never at break/continue, and the panic drain runs the very same closures.
+                let _df_clo = ir_lower_expr(b, Expr("lambda", "", 0, [expr], [], sline))
+                let _df_fp = ir_fresh_reg(b)
+                ir_emit_inst(b, "field_get", _df_fp, ir_type_any(), [_df_clo], "__fn_ptr", 0)
+                let _df_tok = ir_fresh_reg(b)
+                ir_emit_side(b, "call", _df_tok, ir_type_any(), [_df_fp, _df_clo], "nova_rt_defer_push", 0)
             else if tag == "const"
                 b.ir_consts[name] = expr
             else if tag == "yield"
@@ -14775,14 +14789,12 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                 if name != "" and contains(b.ir_label_exits, name)
                     _brk_target = b.ir_label_exits[name]
                 if _brk_target != ""
-                    ir_emit_defers(b)
                     ir_finish_block(b, IrInst("goto", "", ir_type_void(), [], _brk_target, 0, "pure", b.ir_cur_line))
             else if tag == "continue"
                 let _cnt_target = b.ir_loop_hdr
                 if name != "" and contains(b.ir_label_hdrs, name)
                     _cnt_target = b.ir_label_hdrs[name]
                 if _cnt_target != ""
-                    ir_emit_defers(b)
                     ir_finish_block(b, IrInst("goto", "", ir_type_void(), [], _cnt_target, 0, "pure", b.ir_cur_line))
             else if tag == "fn"
                 let fn_bound = []
@@ -15123,13 +15135,15 @@ fn ir_lower_assign_target(b: IrBuilder, target: Expr, val_reg: string)
                     ir_lower_assign_target(b, tc, elem_reg)
                     ti = ti + 1
 
+// Every return path of a function that registers defers runs them here: the runtime pops and
+// calls each closure this frame pushed, LIFO, down to the mark taken at entry. b.ir_defers is
+// [mark slot] for such a function and [] otherwise, so defer-free functions emit nothing.
 fn ir_emit_defers(b: IrBuilder)
-    let di = len(b.ir_defers) - 1
-    while di >= 0
-        let _df = ir_lower_expr(b, b.ir_defers[di])
-        let _dp = ir_fresh_reg(b)
-        ir_emit_side(b, "call", _dp, ir_type_any(), [], "nova_rt_defer_pop", 0)
-        di = di - 1
+    if len(b.ir_defers) > 0
+        let _dm = ir_fresh_reg(b)
+        ir_emit_inst(b, "slot_load", _dm, ir_type_any(), [], b.ir_defers[0], 0)
+        let _dr = ir_fresh_reg(b)
+        ir_emit_side(b, "call", _dr, ir_type_any(), [_dm], "nova_rt_defer_run_to", 0)
 
 fn ir_flush_pending_block(b: IrBuilder)
     if b.ir_clabel != ""
@@ -15699,6 +15713,12 @@ fn ir_lower_function(b: IrBuilder, stmt: Stmt) -> IrFunction
                 ir_emit_defers(b)
                 ir_finish_block(b, IrInst("return", "", ir_type_void(), [gen_fib], "", 0, "pure", b.ir_cur_line))
             else
+                if stmts_has_defer(body)
+                    b.ir_defers = ["__defer_mark"]
+                    b.ir_locals["__defer_mark"] = 1
+                    let _dmk = ir_fresh_reg(b)
+                    ir_emit_side(b, "call", _dmk, ir_type_any(), [], "nova_rt_defer_mark", 0)
+                    ir_emit_inst(b, "slot_store", "", ir_type_void(), [_dmk], "__defer_mark", 0)
                 // S4.2 escape-versioning pre-pass. DEFAULT-ON (transparent perf): wraps a hot loop over an
                 // escaped float array in a list_is_kind2 guard + fast clone -> auto ~160x->~1.2x C on
                 // escaped float-array reads, sound (guard yields the fast path only for a runtime kind-2
@@ -20049,6 +20069,9 @@ fn ti_infer_pattern(st: TiState, pat: Expr, expected: NType)
                         NType(pvk, pvn, pvp, pvi) =>
                             if pvk == "int" or pvk == "float" or pvk == "bool" or pvk == "string" or pvk == "range" or pvk == "list" or pvk == "dict"
                                 ti_error(st, "cannot match enum variant '" + value + "' against subject of type " + ti_type_str(pv_w), eline)
+                // 3.7: lowercase `none =>` is a BINDER that matches everything, not the None case.
+                else if value == "none"
+                    ti_error(st, "'none' here is a new variable that matches every value; write None to match an empty option", eline)
                 // C-22: match-arm binder (e.g. `x` in `Ok(x) =>` or a bare `n =>`) -- declared here.
                 // Logged directly too: no text-scan fallback recognizes a pattern binder.
                 ti_define_at(st, value, ti_mono(expected), eline)
@@ -20119,6 +20142,12 @@ fn ti_infer_pattern(st: TiState, pat: Expr, expected: NType)
                                     // binders typed, rather than being silently ignored.
                                     ti_infer_pattern(st, child, payload_t)
                 else
+                    // 3.7: `some(x)` / `ok(x)` name the lowercase FUNCTIONS, not the Option/Result
+                    // cases. They used to compile and then never match, so control fell to the next
+                    // arm with no error -- silent wrong output. (A general "no enum declares this
+                    // variant" check waits on imported enums being registered here; see 3.7 notes.)
+                    if (value == "some" or value == "none" or value == "ok" or value == "err") and not contains(st.ti_variant_enum, value)
+                        ti_error(st, "'" + value + "' is a function, not a pattern; match an option or result with " + str_capitalize(value) + "(...)", eline)
                     if contains(st.ti_variant_enum, value)
                         match pc_w
                             NType(pwk, pwn, pwp, pwi) =>
@@ -29991,8 +30020,9 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     ire_line(e, "declare i64 @nova_rt_task_on_exit_send(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_task_cancel_exit(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_task_cancel_exit_val(i64, i64) nounwind")
-    ire_line(e, "declare i64 @nova_rt_defer_push(i64, i64, i64, i64) nounwind")
-    ire_line(e, "declare i64 @nova_rt_defer_pop() nounwind")
+    ire_line(e, "declare i64 @nova_rt_defer_push(i64, i64) nounwind")
+    ire_line(e, "declare i64 @nova_rt_defer_mark() nounwind")
+    ire_line(e, "declare i64 @nova_rt_defer_run_to(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_to_f32(i64) nounwind readonly")
     ire_line(e, "declare i64 @nova_rt_to_f64(i64) nounwind readonly")
     ire_line(e, "declare i64 @nova_rt_to_u8(i64) nounwind readonly")

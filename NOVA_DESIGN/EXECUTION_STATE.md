@@ -110,7 +110,10 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     Negative control: a planted loop in `nova_rt_int_to_str` (dict_set_100k 1.14x) fails it. The
     step was run locally against 74998c8e (passed, 5 compared); its first CI run is the check of
     the wiring. Building it found Fix 3 under 0.3 below (ints read as text at low addresses).
-  - [~] 0.2 the 9 study benchmarks against C, Rust and Go as a CI job (waits on 0.1)
+  - [x] 0.2 the 9 study benchmarks against C, Rust and Go as a CI job (first green run 2026-12-14,
+    run 49150597652 on 358a15dc; its job summary is the number to cite: fib 1.18x, list<float> 1.62x,
+    untyped float 342x and 11.5 GB, dict 1.38x, strcat 1418x, structs 57x, generic add wrong, chan
+    5.1x, spawn 8.4x of the fastest of C, Rust and Go)
     Wired 2026-12-14: `NOVA_DESIGN/nova_vs_languages_bench/ci_bench.py` and CI job
     `cross-language-bench` (needs linux-seed's compiler). Builds C (clang -O2), Rust (rustc -O),
     Go and NOVA, runs each 3 times, records best wall time and that process's own peak RSS (pidfd
@@ -276,6 +279,28 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     all three modes (the 2 IR rows now pass, the old compiler fails all 3 new rows); negative
     controls (a restored `readonly` on list_get, a stale debt line) fail the check. Speed:
     instruction counts vs the previous compiler 0.976x to 1.003x on all six benches. Memory: none.
+  - [x] 3.7 `??`/`?.` evaluate their left side once; `defer` runs once per registration (2026-12-14).
+    `a ?? b` and `a?.f` were parser desugars that wrote `a` twice (`if is_some(a) ... unwrap(a)`),
+    so a call there ran twice; both now lower to ONE `match a { Some(t) => ..., None => ... }`
+    (`opt_match`). `defer` was a static list re-inlined at every exit, break/continue included:
+    loop defers ran at break and again at exit, a defer in an untaken `if` ran anyway, a loop
+    registered once, and a lambda lowered after a defer silently DROPPED it (lifting reset the
+    list). Now `defer EXPR` makes a zero-parameter closure (captures by value at the statement,
+    Go's rule) and pushes it on the task's defer stack; a function that registers defers takes a
+    mark on entry and every return path runs its closures LIFO down to the mark
+    (`nova_rt_defer_mark`/`run_to`). The panic drain runs the same closures, so normal and panic
+    exits agree; `nova_rt_defer_pop` and the 2-argument-only push are gone. Found on the way, also
+    silent wrong output: a match arm `some(x) =>` named the function and never matched, and
+    `none =>` bound a variable that matched everything; both are now compile errors. Not done here:
+    a general "no enum declares this variant" error needs imported enums registered in type
+    inference first (bare variants of `import m as x` are unknown there today). Proof: fixpoint
+    7888e929dc5d1d58; correctness 44 of 44 in default, NOVA_NO_FULLRC=1 and gate-on (5 rows
+    flipped or added, the old compiler fails all 6 3.7 rows); ASan clean in both modes on the defer
+    cases; `_kat_defer_panic` passes; sweep of 103 programs near the change: no change but one
+    timing line. Speed: instruction gate 0.999x to 1.000x; a defer now costs about 16 ns more per
+    run (1M defers: 36 ms vs 20 ms; closure allocation), the price of running it correctly; a
+    per-task record pool is the follow-up if a hot path needs it. Memory: the closure is freed after
+    it runs.
 - **Phase 4, correct and lean memory**: refcount fixes, `field_set` release, string append reuse,
   escape analysis, cycle collection, arena fixes. Gate: 0 LSan/ASan reports; peak memory within 1.5x of Rust.
 - **Phase 5, concurrency at Go's level**: work stealing, per-carrier locks, parking `select`,

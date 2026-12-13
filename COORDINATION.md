@@ -182,6 +182,14 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-14 00:48 IST — Account B — `??`/`?.` once, defer once per registration (roadmap 3.7)
+
+- `defer EXPR` is now a by-value closure pushed on the task's defer stack and run LIFO at every
+  function exit (not at break/continue) and on panic. Runtime ABI changed: `nova_rt_defer_push`
+  takes (fn_ptr, closure); `nova_rt_defer_mark`/`nova_rt_defer_run_to` are new; `defer_pop` is gone.
+- `some(x) =>` and `none =>` in a match are now compile errors (they never meant Some/None).
+- Roadmap 0.2 ticked after its first green CI run. Fixpoint 7888e929dc5d1d58.
+
 ### 2026-12-14 00:31 IST — Account B — runtime declaration attributes (roadmap 3.8); sub-gate fixes
 
 - Compiler: 18 runtime calls lost a wrong `readonly`, 41 went `readnone` to `readonly`. A new

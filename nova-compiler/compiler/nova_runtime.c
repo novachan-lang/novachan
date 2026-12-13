@@ -142,10 +142,8 @@ typedef struct NovaCleanup {
    function inside its own nested setjmp so a fault in one cleanup cannot cascade.
    Normal-path cost: one append + one decrement per defer (pointer bump). */
 typedef struct NovaDeferEntry {
-    int64_t fn_ptr;     /* address of the deferred function */
-    int64_t a1;         /* first argument  (0 if unused) */
-    int64_t a2;         /* second argument (0 if unused) */
-    int     nargs;      /* 0, 1, or 2 */
+    int64_t fn_ptr;     /* the closure's trampoline: int64_t (*)(int64_t record) */
+    int64_t clo;        /* the closure record (captures taken BY VALUE at the defer statement) */
 } NovaDeferEntry;
 
 typedef struct {
@@ -11040,43 +11038,57 @@ static void nova_task_arena_cleanup(void) {
     if (a) { t->active_arena = NULL; nova_rt_arena_free((int64_t)(uintptr_t)a); }
 }
 
-/* ── Crash-safe defer: push / pop / drain ────────────────────────────────────
-   The compiler emits nova_rt_defer_push at each `defer` site (capturing the
-   function pointer and arguments at defer-declaration time) and nova_rt_defer_pop
-   at each normal exit point (after running the inlined defer code).  On panic the
-   fiber trampoline calls nova_rt_defer_drain, which walks the stack in reverse and
-   calls each deferred function inside a nested setjmp so a fault in one cleanup
-   cannot cascade — the concern that blocked the earlier "make defer crash-safe"
-   proposal is now handled by fault isolation, not by prohibition. */
+/* ── Crash-safe defer: push / mark / run_to / drain ───────────────────────────
+   Roadmap 3.7. `defer EXPR` compiles to a zero-parameter closure over EXPR, made when the
+   statement runs (so its captures are the values at that moment) and pushed here. A function
+   that registers defers takes a MARK (the stack depth) on entry, and every one of its return
+   paths calls nova_rt_defer_run_to(mark), which pops and runs this frame's closures LIFO. So a
+   defer runs once per time its statement ran -- never for an untaken branch, once per loop
+   iteration, never at break/continue. On a panic the fiber trampoline calls
+   nova_rt_defer_drain, which runs the SAME entries, each inside its own fault boundary.
+   The stack owns each closure record from push until it has run, then drops it. */
 
-int64_t nova_rt_defer_push(int64_t fn_ptr, int64_t a1, int64_t a2, int64_t nargs) {
+int64_t nova_rt_defer_push(int64_t fn_ptr, int64_t clo) {
     NovaTaskState* t = nova_cur();
-    if (!t) return 0;
+    if (!t || !fn_ptr) return 0;
     if (t->defer_count >= t->defer_cap) {
+        if (t->defer_cap > INT64_MAX / 2 / (int64_t)sizeof(NovaDeferEntry)) nova_panic("defer stack overflow");
         int64_t new_cap = t->defer_cap ? t->defer_cap * 2 : 8;
         NovaDeferEntry* ns = (NovaDeferEntry*)realloc(t->defer_stack,
                               (size_t)new_cap * sizeof(NovaDeferEntry));
-        if (!ns) return 0;
+        /* A defer that cannot be recorded would silently never run (a leaked lock or file):
+           that is a fault, not a skippable step. */
+        if (!ns) nova_panic("out of memory recording a defer");
         t->defer_stack = ns;
         t->defer_cap = new_cap;
     }
     NovaDeferEntry* e = &t->defer_stack[t->defer_count++];
     e->fn_ptr = fn_ptr;
-    e->a1 = a1;
-    e->a2 = a2;
-    e->nargs = (int)nargs;
+    e->clo = clo;
     return 0;
 }
 
-int64_t nova_rt_defer_pop(void) {
+typedef int64_t (*nova_defer_tramp)(int64_t);
+
+/* Depth of the defer stack on entry to a function that registers defers. */
+int64_t nova_rt_defer_mark(void) {
     NovaTaskState* t = nova_cur();
-    if (t && t->defer_count > 0) t->defer_count--;
-    return 0;
+    return t ? t->defer_count : 0;
 }
 
-typedef int64_t (*nova_defer_fn0)(void);
-typedef int64_t (*nova_defer_fn1)(int64_t);
-typedef int64_t (*nova_defer_fn2)(int64_t, int64_t);
+/* Normal exit: run (LIFO) and drop every closure pushed above `mark`. Each entry is popped
+   BEFORE it runs, so a deferred call that itself registers and runs defers sees a consistent
+   stack; the entry is copied out first because that nested push may realloc the stack. */
+int64_t nova_rt_defer_run_to(int64_t mark) {
+    NovaTaskState* t = nova_cur();
+    if (!t || mark < 0) return 0;
+    while (t->defer_count > mark) {
+        NovaDeferEntry e = t->defer_stack[--t->defer_count];
+        ((nova_defer_tramp)(uintptr_t)e.fn_ptr)(e.clo);
+        nova_rc_dec(e.clo);
+    }
+    return 0;
+}
 
 static void nova_rt_defer_drain(void) {
     NovaTaskState* t = nova_cur();
@@ -11088,17 +11100,13 @@ static void nova_rt_defer_drain(void) {
         /* Each deferred call runs inside its own fault boundary so a crash in
            one cleanup does not prevent the rest from running.  setjmp is ~20
            cycles and only fires on the fault path — zero normal-path cost. */
-        jmp_buf guard;
         int fault_active_saved = t->fault_active;
         jmp_buf saved_buf;
         memcpy(saved_buf, t->fault_buf, sizeof(jmp_buf));
         t->fault_active = 1;
         if (setjmp(t->fault_buf) == 0) {
-            switch (e.nargs) {
-                case 0: ((nova_defer_fn0)(uintptr_t)e.fn_ptr)(); break;
-                case 1: ((nova_defer_fn1)(uintptr_t)e.fn_ptr)(e.a1); break;
-                default:((nova_defer_fn2)(uintptr_t)e.fn_ptr)(e.a1, e.a2); break;
-            }
+            ((nova_defer_tramp)(uintptr_t)e.fn_ptr)(e.clo);
+            nova_rc_dec(e.clo);
         } else {
             fprintf(stderr, "level=WARN event=defer_fault_in_cleanup detail=\"deferred call faulted during drain\"\n");
             fflush(stderr);
