@@ -182,6 +182,14 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-13 23:17 IST — Account B — roadmap 0.3 correctness suite
+
+- `nova-compiler/test_programs/correctness/`: 33 cases (study probes, generic add, one per study
+  bug), `MANIFEST.txt` marks known bugs xfail. `run_correctness.py` fails on a pass row that fails,
+  an xfail row that passes, or a missing file. CI step "Correctness suite", both memory modes.
+- When you fix one of these bugs, flip its row to `pass` in the same commit or CI goes red.
+- Folder is outside the posix suite's program list; nothing else picks these files up.
+
 ### 2026-12-13 23:09 IST — Account B — roadmap 0.1 bench gate
 
 - Every bench prints `check=<exact answer>`; `bench/expected.txt` holds the answers (computed in

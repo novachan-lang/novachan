@@ -105,7 +105,22 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     on shared CI runners varies more than 10%, so the plan is to compare deterministic
     instruction counts (valgrind, one run each) with the parent commit's build, not milliseconds.
   - [ ] 0.2 the 9 study benchmarks against C, Rust and Go as a CI job (waits on 0.1)
-  - [ ] 0.3 correctness suite: the study's probes, generic `add()`, one KAT per bug, expected-fail until fixed
+  - [~] 0.3 correctness suite (2026-12-13): `nova-compiler/test_programs/correctness/`, 33 cases
+    in `MANIFEST.txt` (name, kind, status, note), run by `run_correctness.py`. Kinds: `out` (stdout
+    equals name.out), `err` (rejected, or stops with status 1..127; a signal or timeout is a crash;
+    an optional name.errre must match the message, and a pass row must have one), `ir` (the LLVM
+    IR must not match name.irbad). An xfail row that starts passing fails the suite, so a fix flips
+    its row in the same commit. Today: 3 pass, 30 xfail, each failing for the reason in its note:
+    the 5 probes, generic add (prints a heap address), all 9 closure HOFs segfault, dict_clear,
+    flatten_all/once, format spec segfault, 3 regex group cases, the 256-byte TOML section,
+    `??` and `?.` evaluate twice, @comptime unknown name, unknown field via an untyped param,
+    defers run at break and again at exit, list_get declared readonly, math declared readnone.
+    Already fixed: unknown field on a typed value (E1007) and a parse error in an imported module
+    (E0001); pmap's small case is correct. Negative controls, each caught: a pass row that fails,
+    an xfail row that passes, a missing case file, a pass err row without .errre, a wrong .errre,
+    a wrong .out. CI: step "Correctness suite" in both memory modes. Still to do for [x]: the 5
+    study bugs that need a harness (pmap without the multithreaded flag, destructor pin bit, TLS
+    certificate checks, secure_random_bytes fallback, escape analysis counting only send/spawn).
   - [~] 0.4 two-mode regression really runs two modes (`NOVA_NO_FULLRC=1`): `nova_ci.ps1` stage 3,
     `_forge_ci.ps1`, and `cross-platform.yml`'s `windows-fullrc` and `posix-fullrc` now set
     `NOVA_NO_FULLRC=1` (2026-12-13). Before, they set `NOVA_T8_FULLRC`, which no compiler reads (the
