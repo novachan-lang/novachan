@@ -145,9 +145,8 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     Already fixed: unknown field on a typed value (E1007) and a parse error in an imported module
     (E0001); pmap's small case is correct. Negative controls, each caught: a pass row that fails,
     an xfail row that passes, a missing case file, a pass err row without .errre, a wrong .errre,
-    a wrong .out. CI: step "Correctness suite" in both memory modes. Still to do for [x]: the 5
-    study bugs that need a harness (pmap without the multithreaded flag, destructor pin bit, TLS
-    certificate checks, secure_random_bytes fallback, escape analysis counting only send/spawn).
+    a wrong .out. CI: step "Correctness suite" in both memory modes. The 5 study bugs that needed a
+    harness have rows since 2026-12-14 (Harnesses, below); tick [x] with the first green CI run.
     Fix 1 (2026-12-13): the closure builtins. 14 runtime functions cast the closure record to a
     function pointer and jumped into the heap: the study's 9 (partition, flat_map, reduce,
     zip_with, scan, min_by, max_by, sum_by, index_where) plus list_for_each, list_map_indexed,
@@ -187,6 +186,40 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     test each. Memory: the 400 KB of unused pool tables in .bss are gone; the 160 KB cache is
     allocated on first `str()` of a small int instead of sitting in .bss. Still open: an image
     literal handed back by NOVA_LIT when interning fails under OOM (documented there).
+    Harnesses (2026-12-14): `run_correctness.py` takes sidecars for bugs that only show under a
+    tool, Linux only (elsewhere SKIP, never a pass): `name.sanitize` (address or thread, plus a
+    regex a report must match, so another bug's report cannot decide the row), `name.runtime`
+    (extra C flags for that row's runtime build), `name.preload.c` (an LD_PRELOAD shim that makes
+    an OS service fail) and `name.setup` (one command run in the work dir first; tls_verify makes a
+    throwaway certificate with it, so no key is committed). A sidecar that cannot be built or run
+    is a FAIL even on an xfail row, so a missing tool never passes as the known bug. In
+    gate-on runs (NOVA_EMIT_TAGS=1) every runtime the script builds gets -DNOVA_TAGS_ACTIVE=1.
+    Rows: `pmap_race` xfail (ThreadSanitizer, 9 reports in nova_pmap_worker on 3 of 3 runs;
+    setting the multithreaded flag alone left 9, from the stats counters and find_tag, so 5.1 must
+    cover those); `drop_resurrect` xfail (stops with "not a struct" after the drop stored self;
+    4.6); `tls_verify` xfail (OpenSSL tls_connect connects to a self-signed NOVA server; the
+    Windows build verifies; Phase 6 gate); `escape_alias_swap` pass under ASan (guards 4.4: with
+    both uncounted inserts restored it prints `CCCCCC=6 D=1 D=1=0 =0`, so the row catches it);
+    `secure_random_fallback` (with /dev/urandom and getrandom failing, random_bytes and uuid4
+    filled bytes from rand() and exited 0). Fix 4, same day: `nova_secure_random_bytes` is now the
+    one OS random read, fails closed with a panic like os_random always did (os_random now calls
+    it, so the two copies are one), and checks CryptGenRandom's result on Windows; the row passes.
+    Fix 5, same day, found by sweeping the random builtins' callers: `dir_walk` kept 256 x 4 KB
+    pending paths in a stack array (1 MB), so every call overflowed a task's stack
+    (test_crypto_stdlib stopped there, in both modes, since before this branch); it also dropped
+    directories past the 256th pending one and cut paths at 4095 bytes, and stat() followed a
+    link to a parent forever. Now a heap stack that grows, lstat (Windows: reparse points) so
+    links are listed but not entered, and an allocation failure is an error, never a short list.
+    Row `dir_walk_tree` (300 wide, 40 deep, a link to the root: 644 entries) stops with "stack
+    overflow" on the old runtime and passes now; ASan clean. The wasm shim gained an `lstat` stub.
+    Fix 6, same day, from the red CI run on 149c4722 (windows-subgates `_wasm_exec_gate`: wx_heap
+    native 136, wasm 135): Fix 3 moved the small-int str cache into the object area, which wasm
+    places below 64 KB, and `nova_is_readable_str` rejects everything below 64 KB before its exact
+    cache test, so str(0..9999) was "" in every wasm program. The cache test now runs first (it
+    is exact: inside the table and the magic in front). All 6 wasm cases match native locally.
+    Native: unchanged (the cache is high there). Suite: 57 cases, 45 pass, 12 xfail, in all three
+    modes. Speed: unchanged (same reads). Memory: dir_walk no longer puts 1 MB on the stack.
+    Safety: no token, key or UUID is ever built from rand().
   - [~] 0.4 two-mode regression really runs two modes (`NOVA_NO_FULLRC=1`): `nova_ci.ps1` stage 3,
     `_forge_ci.ps1`, and `cross-platform.yml`'s `windows-fullrc` and `posix-fullrc` now set
     `NOVA_NO_FULLRC=1` (2026-12-13). Before, they set `NOVA_T8_FULLRC`, which no compiler reads (the

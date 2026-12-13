@@ -182,6 +182,23 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-14 02:21 IST — Account B — 0.3 harnesses for the 5 study bugs; 3 runtime fixes found on the way
+
+- `run_correctness.py` sidecars (Linux only, else SKIP): `.sanitize` (ASan/TSan + report regex),
+  `.runtime` (extra runtime C flags), `.preload.c` (LD_PRELOAD shim), `.setup` (a command run
+  first; makes tls_verify's throwaway certificate). An unbuildable sidecar FAILs even an xfail row. New rows: pmap_race, drop_resurrect, tls_verify
+  (xfail, for 5.1, 4.6 and the Phase 6 TLS gate), escape_alias_swap (pass, guards 4.4),
+  secure_random_fallback and dir_walk_tree (pass, fixed here). 57 rows.
+- Fix: random_bytes/secure_bytes/uuid4 filled bytes from C rand() when /dev/urandom failed; one
+  fail-closed `nova_secure_random_bytes` now (os_random shares it).
+- Fix: `dir_walk` kept 1 MB of paths on the stack and overflowed on every call
+  (test_crypto_stdlib died there), capped pending dirs at 256 and followed symlink loops. Heap
+  stack now; links are listed, not entered (as os.walk / WalkDir). wasm shim gained `lstat`.
+- Fix (CI was red: windows-subgates `_wasm_exec_gate`, wx_heap native 136 vs wasm 135): since
+  Fix 3 moved the small-int str cache to the object area, wasm puts it below 64 KB and
+  `nova_is_readable_str` rejected it, so str(0..9999) was "" in wasm. The exact cache test now
+  runs before the 64 KB floor. All 6 wasm cases match native locally.
+
 ### 2026-12-14 02:00 IST — Account B — `r?` on a stored Result now unwraps (wrong-answer fix)
 
 - `nova_rt_try_unwrap_value` decides by checking the value (`nova_result_probe`), not the per-task

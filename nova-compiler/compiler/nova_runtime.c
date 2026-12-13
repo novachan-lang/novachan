@@ -3011,21 +3011,25 @@ void nova_rt_lit_reloc_all(void** slot_addrs) {
    is identified by its magic prefix (see above). */
 static int nova_is_readable_str(const void* ptr) {
     uintptr_t a = (uintptr_t)ptr;
-    if (a < 0x10000ULL) return 0;
-    NovaMemTag t = nova_mem_find_tag((void*)a);
-    if (t == NOVA_MEM_RAW || t == NOVA_MEM_FAT_STR) return 1;  /* headered runtime string */
-    if (t != (NovaMemTag)-1) return 0;                         /* list/dict/box/etc. -> not a string */
     /* OUR OWN small-int string cache. nova_rt_int_to_str returns a pointer straight into this
        static table for 0..9999, and find_tag deliberately reports -1 for it (it has no RC
        header). It must be recognised HERE or it falls through to the module-range test below --
-       and on Linux that test accepts only NON-WRITABLE PT_LOAD segments, while this table lives
-       in .bss. The result was that `"n = " + str(42)` silently produced "n = " on Linux for
+       and on Linux that test accepts only NON-WRITABLE PT_LOAD segments, while this table then
+       lived in .bss (it is in the object area now). The result was that `"n = " + str(42)` silently produced "n = " on Linux for
        every value under 10000, while working on Windows, so the CI never saw it. The table is
-       static, always NUL-terminated by nova_int_str_cache_init, and never freed. */
+       static, always NUL-terminated by nova_int_str_cache_init, and never freed.
+       It is tested BEFORE the 64 KB floor below: under wasm the object area it is allocated from
+       sits below 0x10000, so behind the floor every str(0..9999) read as "" there (wx_heap:
+       native 136, wasm 135, from str(len(kids)) == ""). The test is exact (inside the table AND
+       the magic in front), so it accepts nothing else. */
     if (nova_int_str_cache_inited &&
         (const char*)ptr >= NOVA_INTSTR_BASE && (const char*)ptr < NOVA_INTSTR_END &&
         memcmp((const char*)ptr - NOVA_INTSTR_PREFIX, nova_strlit_magic, NOVA_INTSTR_PREFIX) == 0)
         return 1;
+    if (a < 0x10000ULL) return 0;
+    NovaMemTag t = nova_mem_find_tag((void*)a);
+    if (t == NOVA_MEM_RAW || t == NOVA_MEM_FAT_STR) return 1;  /* headered runtime string */
+    if (t != (NovaMemTag)-1) return 0;                         /* list/dict/box/etc. -> not a string */
 #if defined(_WIN32) || defined(NOVA_FREESTANDING) || defined(__linux__) || defined(__APPLE__)
     /* Exact module ranges on every supported target: PE header (Windows), __heap_base (wasm),
        dl_iterate_phdr (Linux), dyld LC_SEGMENT_64 (Darwin). No scanning anywhere. */
@@ -3041,8 +3045,8 @@ static int nova_is_readable_str(const void* ptr) {
        carrying the magic (what `type_of` returns, among many others) -- it stopped 17 tests from
        recognising their own strings, and cost a full arc. It is CORRECT now only because
        NOVA_LIT interns into the arena too, so the sole magic-prefixed bytes left in the image are
-       the dead @.str.N bodies. The int-str cache is magic-prefixed as well but lives in .bss and
-       is matched by its own range test ABOVE this point, so it is unaffected.
+       the dead @.str.N bodies. The int-str cache is magic-prefixed as well but lives in the object
+       area and is matched by its own range test ABOVE this point, so it is unaffected.
        This also ends the out-of-bounds `a - 8` read ASAN has been aborting on: we no longer touch
        memory in front of an arbitrary integer at all.
        Caveat, deliberate: if nova_lit_intern ever fails (allocation failure), NOVA_LIT hands back
@@ -19897,34 +19901,39 @@ int64_t nova_rt_tcp_recv_bytes(int64_t sock_val) {
     return r;
 }
 
+/* The one read of the OS CSPRNG: CryptGenRandom on Windows, /dev/urandom elsewhere. Used by
+   os_random, secure_bytes, random_bytes and uuid4. FAIL-CLOSED: when the OS source cannot be opened
+   or returns fewer bytes than asked, it panics. It used to fill the rest from C rand() for
+   random_bytes/secure_bytes/uuid4, silently handing out guessable tokens and keys (study bug table,
+   "Runtime, secure_random_bytes"; pinned by correctness/secure_random_fallback). A zero or rand()
+   buffer passed off as random is worse than a crash: it breaks every key and token built on it. */
+static void nova_secure_random_bytes(uint8_t* buf, size_t len) {
+    if (len == 0) return;
+#ifdef _WIN32
+    HCRYPTPROV hp;
+    if (!CryptAcquireContextA(&hp, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT))
+        nova_panic("secure random: CryptAcquireContext failed - refusing to return non-random bytes");
+    BOOL ok = CryptGenRandom(hp, (DWORD)len, (BYTE*)buf);
+    CryptReleaseContext(hp, 0);
+    if (!ok) nova_panic("secure random: CryptGenRandom failed - refusing to return non-random bytes");
+#else
+    FILE* f = fopen("/dev/urandom", "rb");
+    if (!f) nova_panic("secure random: /dev/urandom open failed - refusing to return non-random bytes");
+    size_t got = fread(buf, 1, len, f);
+    fclose(f);
+    if (got != len) nova_panic("secure random: short read from /dev/urandom - refusing to return partial random bytes");
+#endif
+}
+
 /* os_random(n): n cryptographically-secure random bytes from the OS CSPRNG, as a NovaBytes.
-   Windows: CryptGenRandom (advapi32, already linked); POSIX: /dev/urandom. The basis for secure TLS
-   ephemeral/session keys -- NOVA's random_int() uses C rand() and is NOT crypto-secure. */
+   The basis for secure TLS ephemeral/session keys -- NOVA's random_int() uses C rand() and is NOT
+   crypto-secure. Fails closed through nova_secure_random_bytes (never the zero-filled buffer). */
 int64_t nova_rt_os_random(int64_t n) {
     if (n <= 0) return nova_rt_bytes_create(0);
     int64_t r = nova_rt_bytes_create(n);
     NovaBytes* b = (NovaBytes*)(uintptr_t)r;
     if (!b || !b->data) nova_panic("os_random: buffer allocation failed");
-    /* FAIL-CLOSED: nova_rt_bytes_create zero-fills the buffer (nova_back_calloc). A CSPRNG that cannot
-       produce entropy must NEVER return that zero buffer as "random" -- it would silently hand out a fixed,
-       attacker-known key (e.g. an all-zero X25519 scalar clamps to the constant 2^254), a total break of
-       confidentiality + forward secrecy. So EVERY failure path aborts (nova_panic) instead of returning. */
-#ifdef _WIN32
-    HCRYPTPROV hp;
-    if (!CryptAcquireContextA(&hp, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT))
-        nova_panic("os_random: CryptAcquireContext failed - refusing to return non-random key material");
-    if (!CryptGenRandom(hp, (DWORD)n, (BYTE*)b->data)) {
-        CryptReleaseContext(hp, 0);
-        nova_panic("os_random: CryptGenRandom failed - refusing to return non-random key material");
-    }
-    CryptReleaseContext(hp, 0);
-#else
-    FILE* f = fopen("/dev/urandom", "rb");
-    if (!f) nova_panic("os_random: /dev/urandom open failed - refusing to return non-random key material");
-    size_t got = fread(b->data, 1, (size_t)n, f);
-    fclose(f);
-    if (got != (size_t)n) nova_panic("os_random: short read from /dev/urandom - refusing to return partial key material");
-#endif
+    nova_secure_random_bytes((uint8_t*)b->data, (size_t)n);
     return r;
 }
 
@@ -25025,33 +25034,7 @@ int64_t nova_rt_base64_decode(int64_t input) {
     return nova_str_take(out);
 }
 
-/* ── UUID v4 (cryptographic random on Windows, /dev/urandom on Linux) ────── */
-
-static void nova_secure_random_bytes(uint8_t* buf, size_t len) {
-#ifdef _WIN32
-    HCRYPTPROV hProv = 0;
-    if (CryptAcquireContextW(&hProv, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT)) {
-        CryptGenRandom(hProv, (DWORD)len, buf);
-        CryptReleaseContext(hProv, 0);
-    } else {
-        for (size_t i = 0; i < len; i++)
-            buf[i] = (uint8_t)(rand() & 0xff);
-    }
-#else
-    FILE* f = fopen("/dev/urandom", "rb");
-    if (f) {
-        size_t got = fread(buf, 1, len, f);
-        fclose(f);
-        if (got < len) {
-            for (size_t i = got; i < len; i++)
-                buf[i] = (uint8_t)(rand() & 0xff);
-        }
-    } else {
-        for (size_t i = 0; i < len; i++)
-            buf[i] = (uint8_t)(rand() & 0xff);
-    }
-#endif
-}
+/* ── UUID v4 (nova_secure_random_bytes: the OS CSPRNG, fail-closed) ────── */
 
 int64_t nova_rt_uuid4(void) {
     uint8_t bytes[16];
@@ -25852,100 +25835,103 @@ int64_t nova_rt_at_exit(int64_t closure) {
     return 0;
 }
 
-/* ── Recursive directory walk ────────────────────────────────────────────── */
+/* ── Recursive directory walk ──────────────────────────────────────────────
+   Every file and directory under `path` (not `path` itself), depth first, each joined to its parent
+   with the platform separator. Symbolic links (reparse points on Windows) are listed but never
+   descended into, as Python's os.walk, Go's WalkDir and Rust's walkdir do by default, so a link
+   cycle cannot loop. The pending directories live in a heap stack that grows as needed: the old
+   walk kept 256 x 4 KB paths (1 MB) in a stack array, which overflowed a task's stack on every
+   call, silently dropped directories past the 256th pending one and cut paths at 4095 bytes.
+   An allocation failure stops the walk with an error, never a silently short list. */
+typedef struct { char** v; size_t n, cap; } NovaDirStack;
+
+/* dir + sep + name in a fresh malloc'd string, or a copy of dir when name is NULL. */
+static char* nova_path_join(const char* dir, const char* name, char sep) {
+    size_t dl = strlen(dir), nl = name ? strlen(name) : 0;
+    if (nl > SIZE_MAX - dl - 2) return NULL;
+    char* p = (char*)malloc(dl + nl + 2);
+    if (!p) return NULL;
+    memcpy(p, dir, dl);
+    if (name) { p[dl] = sep; memcpy(p + dl + 1, name, nl + 1); }
+    else p[dl] = '\0';
+    return p;
+}
+
+/* Takes ownership of `path` (freed on failure). */
+static int nova_dirstack_push(NovaDirStack* st, char* path) {
+    if (!path) return 0;
+    if (st->n == st->cap) {
+        size_t nc = st->cap ? st->cap * 2 : 16;
+        char** nv = (nc <= SIZE_MAX / sizeof(char*)) ? (char**)realloc(st->v, nc * sizeof(char*)) : NULL;
+        if (!nv) { free(path); return 0; }
+        st->v = nv; st->cap = nc;
+    }
+    st->v[st->n++] = path;
+    return 1;
+}
+
+/* Appends dir/name to the result list, and pushes it when it is a directory to descend into
+   (is_dir < 0: decide with lstat). Returns 0 on allocation failure. */
+static int nova_dir_walk_add(int64_t result, NovaDirStack* st, const char* dir, const char* name,
+                             char sep, int is_dir) {
+    char* full = nova_path_join(dir, name, sep);
+    if (!full) return 0;
+    size_t fl = strlen(full);
+    char* dup = (char*)nova_heap_alloc(fl + 1, NOVA_MEM_RAW);
+    if (!dup) { free(full); return 0; }
+    memcpy(dup, full, fl + 1);
+    nova_rt_list_append(result, (int64_t)(uintptr_t)dup);
+#ifndef _WIN32
+    if (is_dir < 0) { struct stat sb; is_dir = lstat(full, &sb) == 0 && S_ISDIR(sb.st_mode); }
+#endif
+    if (is_dir > 0) return nova_dirstack_push(st, full);
+    free(full);
+    return 1;
+}
+
+static int nova_is_dot_entry(const char* n) {
+    return n[0] == '.' && (n[1] == '\0' || (n[1] == '.' && n[2] == '\0'));
+}
 
 int64_t nova_rt_dir_walk(int64_t path_val) {
     const char* path = (const char*)(uintptr_t)path_val;
-    if (!path || !*path) return (int64_t)(uintptr_t)nova_rt_list_create();
     int64_t result = nova_rt_list_create();
-
+    if (!path || !*path) return result;
+    NovaDirStack st = { NULL, 0, 0 };
+    int ok = nova_dirstack_push(&st, nova_path_join(path, NULL, 0));
+    while (ok && st.n > 0) {
+        char* cur = st.v[--st.n];
 #ifdef _WIN32
-    char pattern[MAX_PATH + 4];
-    size_t plen = strlen(path);
-    if (plen >= MAX_PATH) return result;
-    memcpy(pattern, path, plen);
-    if (plen > 0 && path[plen-1] != '\\' && path[plen-1] != '/') {
-        pattern[plen++] = '\\';
-    }
-    pattern[plen] = '*';
-    pattern[plen+1] = '\0';
-
-    WIN32_FIND_DATAA fd;
-    HANDLE hFind = FindFirstFileA(pattern, &fd);
-    if (hFind == INVALID_HANDLE_VALUE) return result;
-
-    char stack_paths[256][MAX_PATH];
-    int stack_top = 0;
-    strncpy(stack_paths[0], path, MAX_PATH - 1);
-    stack_paths[0][MAX_PATH - 1] = '\0';
-    stack_top = 1;
-    FindClose(hFind);
-
-    while (stack_top > 0 && stack_top < 256) {
-        stack_top--;
-        char cur[MAX_PATH];
-        strncpy(cur, stack_paths[stack_top], MAX_PATH - 1);
-        cur[MAX_PATH - 1] = '\0';
-
-        size_t clen = strlen(cur);
-        char search[MAX_PATH + 4];
-        if (clen >= MAX_PATH) continue;
-        memcpy(search, cur, clen);
-        if (clen > 0 && cur[clen-1] != '\\') { search[clen++] = '\\'; }
-        search[clen] = '*';
-        search[clen+1] = '\0';
-
-        hFind = FindFirstFileA(search, &fd);
-        if (hFind == INVALID_HANDLE_VALUE) continue;
-        do {
-            if (fd.cFileName[0] == '.' && (fd.cFileName[1] == '\0' ||
-                (fd.cFileName[1] == '.' && fd.cFileName[2] == '\0'))) continue;
-            char full[MAX_PATH * 2];
-            snprintf(full, sizeof(full), "%s\\%s", cur, fd.cFileName);
-            size_t flen = strlen(full);
-            char* dup = (char*)nova_heap_alloc(flen + 1, NOVA_MEM_RAW);
-            if (dup) { memcpy(dup, full, flen + 1); nova_rt_list_append(result, (int64_t)(uintptr_t)dup); }
-            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && stack_top < 255) {
-                strncpy(stack_paths[stack_top], full, MAX_PATH - 1);
-                stack_paths[stack_top][MAX_PATH - 1] = '\0';
-                stack_top++;
-            }
-        } while (FindNextFileA(hFind, &fd));
-        FindClose(hFind);
-    }
-#else
-    char stack_paths[256][4096];
-    int stack_top = 0;
-    strncpy(stack_paths[0], path, 4095);
-    stack_paths[0][4095] = '\0';
-    stack_top = 1;
-
-    while (stack_top > 0 && stack_top < 256) {
-        stack_top--;
-        DIR* d = opendir(stack_paths[stack_top]);
-        if (!d) continue;
-        char cur[4096];
-        strncpy(cur, stack_paths[stack_top], 4095);
-        cur[4095] = '\0';
-        struct dirent* ent;
-        while ((ent = readdir(d)) != NULL) {
-            if (ent->d_name[0] == '.' && (ent->d_name[1] == '\0' ||
-                (ent->d_name[1] == '.' && ent->d_name[2] == '\0'))) continue;
-            char full[8192];
-            snprintf(full, sizeof(full), "%s/%s", cur, ent->d_name);
-            size_t flen = strlen(full);
-            char* dup = (char*)nova_heap_alloc(flen + 1, NOVA_MEM_RAW);
-            if (dup) { memcpy(dup, full, flen + 1); nova_rt_list_append(result, (int64_t)(uintptr_t)dup); }
-            struct stat st;
-            if (stat(full, &st) == 0 && S_ISDIR(st.st_mode) && stack_top < 255) {
-                strncpy(stack_paths[stack_top], full, 4095);
-                stack_paths[stack_top][4095] = '\0';
-                stack_top++;
-            }
+        char* search = nova_path_join(cur, "*", '\\');
+        WIN32_FIND_DATAA fd;
+        HANDLE h = search ? FindFirstFileA(search, &fd) : INVALID_HANDLE_VALUE;
+        if (!search) ok = 0;
+        free(search);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (nova_is_dot_entry(fd.cFileName)) continue;
+                int is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                             !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
+                ok = nova_dir_walk_add(result, &st, cur, fd.cFileName, '\\', is_dir);
+            } while (ok && FindNextFileA(h, &fd));
+            FindClose(h);
         }
-        closedir(d);
-    }
+#else
+        DIR* d = opendir(cur);
+        if (d) {
+            struct dirent* ent;
+            while (ok && (ent = readdir(d)) != NULL) {
+                if (nova_is_dot_entry(ent->d_name)) continue;
+                ok = nova_dir_walk_add(result, &st, cur, ent->d_name, '/', -1);
+            }
+            closedir(d);
+        }
 #endif
+        free(cur);
+    }
+    while (st.n > 0) free(st.v[--st.n]);
+    free(st.v);
+    if (!ok) nova_set_error("dir_walk: out of memory");
     return result;
 }
 

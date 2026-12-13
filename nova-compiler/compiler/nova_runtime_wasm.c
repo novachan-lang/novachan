@@ -226,6 +226,7 @@ int    pclose(FILE* f) { (void)f; return -1; }
 int    waitpid(pid_t p, int* st, int o) { (void)p;(void)st;(void)o; return -1; }
 int    mkdir(const char* p, unsigned int m) { (void)p;(void)m; return -1; }
 int    stat(const char* p, struct stat* st) { (void)p;(void)st; return -1; }
+int    lstat(const char* p, struct stat* st) { (void)p;(void)st; return -1; }
 int    execl(const char* p, const char* a, ...) { (void)p;(void)a; return -1; }
 pid_t  fork(void) { return -1; }
 /* signals: don't exist in wasm -> no-op registration */

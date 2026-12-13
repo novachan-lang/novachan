@@ -194,7 +194,7 @@ The runtime functions are implemented in `nova-compiler/test_programs/output/nov
 | `path_ext(path)` | `string -> string` | Extension including leading dot. |
 | `cwd()` | `() -> string` | Current working directory. |
 | `list_dir(path)` | `string -> list<string>` | Single-level listing. |
-| `dir_walk(path)` | `string -> list<string>` | Recursive walk. |
+| `dir_walk(path)` | `string -> list<string>` | Every file and directory under `path`, depth first. Symbolic links are listed but not entered, so link cycles cannot loop; no depth or width limit. |
 
 ## Network
 
@@ -240,7 +240,7 @@ The runtime functions are implemented in `nova-compiler/test_programs/output/nov
 |---|---|---|
 | `random_int(lo, hi)` | `int, int -> int` | Uniform in [lo, hi]. |
 | `random_float()` | `() -> float` | Uniform in [0.0, 1.0). |
-| `random_bytes(n)` | `int -> string` | Cryptographically strong random bytes. |
+| `random_bytes(n)` | `int -> string` | Cryptographically strong random bytes from the OS source; stops with an error if that source fails (never falls back to a weak generator). |
 
 ## Hashing and crypto
 

@@ -2156,7 +2156,7 @@ print("Running from: {self_exe_path()}")
 Use case: runtime diagnostics, platform-specific behavior, structured logging context, multi-process coordination.
 
 ### File system traversal
-Syntax: `dir_walk(path)` -> list of all file paths recursively, `list_dir(path)` -> list of direct entries, `cwd()` -> string, `chdir(path)` — file system navigation.
+Syntax: `dir_walk(path)` -> list of every file and directory path under `path`, depth first (symbolic links are listed but never entered, as Python's os.walk and Go's WalkDir do by default, so a link cycle cannot loop; no depth or width limit since 2026-12-14), `list_dir(path)` -> list of direct entries, `cwd()` -> string, `chdir(path)` — file system navigation.
 ```nova
 let all_nova = [f for f in dir_walk(".") if f.ends_with(".nova")]
 let entries = list_dir("/tmp")

@@ -17,18 +17,36 @@ Each MANIFEST.txt row is `name kind status note...`:
 Optional name.link holds extra link flags, used on Linux only. `-no-pie` there loads the program
 image at 0x400000, so ordinary integers reach its addresses: the layout macOS and valgrind give
 every program, which a default PIE build at ~1e14 never shows.
+Optional sidecars for bugs that only show under a tool (Linux only; elsewhere the row is SKIP,
+which is reported but never counts as a pass):
+  name.sanitize   line 1 `address` or `thread`; optional line 2 a regex a report must match to
+                  count (e.g. a function name, so a report about another bug does not decide the
+                  row). The runtime and the program are built with that sanitizer, and a matching
+                  report means the row does NOT meet its kind, whatever the output was
+  name.runtime    extra C flags for this row's runtime build (e.g. -DNOVA_HAVE_OPENSSL)
+  name.preload.c  a shim built as a shared library and loaded with LD_PRELOAD, to make an OS
+                  service fail (e.g. the random source) so the program's handling of it is seen
+  name.setup      one command (split like a shell line, no shell) run in the work dir before the
+                  program, e.g. to make a throwaway certificate, so no key is ever committed
+A sidecar that cannot be built or run (runtime, sanitizer, shim, setup) is a FAIL even on an xfail row, so a
+missing tool can never pass as the known bug. Rows with a sanitizer or extra runtime flags build
+their own runtime from source: --runtime when it
+is a .c file, otherwise --runtime-src (default: the compiler dir next to this one). Each distinct
+build is made once per run.
 The suite also fails when any row's files are missing or when attempted != listed.
 Every compiler, clang and program run is killed on timeout.
 """
-import argparse, os, re, subprocess, sys
+import argparse, os, re, shlex, subprocess, sys
 
 COMPILE_S, LINK_S, RUN_S = 120, 300, 20
+LINUX = sys.platform.startswith("linux")
+SAN_REPORT = re.compile(r"ERROR: AddressSanitizer|WARNING: ThreadSanitizer|runtime error:")
 
 
-def run(cmd, timeout, cwd=None):
+def run(cmd, timeout, cwd=None, env=None):
     """Return (rc, stdout, stderr); rc is None on timeout or when the program can't start."""
     try:
-        p = subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=timeout)
+        p = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, timeout=timeout)
         return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
     except subprocess.TimeoutExpired:
         return None, "", "timeout after %d s" % timeout
@@ -65,6 +83,28 @@ def err_ok(here, name, text, how):
     return False, how + ", but the message does not match /%s/: %s" % (pat, norm(text)[-160:])
 
 
+def sidecar(here, name, ext):
+    path = os.path.join(here, name + ext)
+    return open(path).read() if os.path.isfile(path) else None
+
+
+def runtime_for(a, cflags, san):
+    """Build (once) and return the runtime object for these flags, or (None, error)."""
+    key = (tuple(cflags), san)
+    if key not in a.rt_cache:
+        obj = os.path.join(a.work, "nova_runtime_%d.o" % len(a.rt_cache))
+        cc, opt = (a.san_cc, ["-O1", "-g", "-fsanitize=" + san]) if san else (a.cc, ["-O2"])
+        rc, _, err = run([cc] + opt + ["-w", "-c", "-o", obj, a.runtime_src] + a.base_cflags + cflags, LINK_S)
+        a.rt_cache[key] = (obj, None) if rc == 0 else (None, "runtime build failed: " + norm(err)[-200:])
+    return a.rt_cache[key]
+
+
+def san_reports(text, pat):
+    """Sanitizer report blocks in `text` that match `pat` (all of them when pat is empty)."""
+    blocks = re.split(r"^={10,}$", text, flags=re.M)
+    return [b for b in blocks if SAN_REPORT.search(b) and (not pat or re.search(pat, b, re.M))]
+
+
 def check(name, kind, status, a, here, rt_obj):
     """Return (met, detail): whether the program meets its kind."""
     src = os.path.join(here, name + ".nova")
@@ -76,6 +116,8 @@ def check(name, kind, status, a, here, rt_obj):
     for need in [src] + ([os.path.join(here, side)] if side else []):
         if not os.path.isfile(need):
             return None, "missing file " + os.path.basename(need)
+    if not LINUX and any(os.path.exists(os.path.join(here, name + e)) for e in (".sanitize", ".preload.c")):
+        return "skip", "needs a Linux sanitizer or LD_PRELOAD"
     rc, out, err = run([a.compiler, src, ll], COMPILE_S, cwd=here)
     if rc != 0 or not os.path.isfile(ll):
         if kind == "err" and rc is not None and rc > 0:
@@ -87,14 +129,47 @@ def check(name, kind, status, a, here, rt_obj):
             if pat.strip() and re.search(pat, text, re.M):
                 return False, "IR matches /%s/" % pat
         return True, "IR clean"
-    extra = []
-    link_file = os.path.join(here, name + ".link")
-    if sys.platform.startswith("linux") and os.path.isfile(link_file):
-        extra = open(link_file).read().split()
-    rc, out, err = run([a.cc, "-O1", "-w"] + extra + ["-o", exe, ll, rt_obj, "-lpthread", "-ldl", "-lm"], LINK_S)
+    extra = (sidecar(here, name, ".link") or "").split() if LINUX else []
+    san_spec = (sidecar(here, name, ".sanitize") or "").splitlines()
+    san = san_spec[0].strip() if san_spec else ""
+    san_pat = san_spec[1].strip() if len(san_spec) > 1 else ""
+    rt_flags = (sidecar(here, name, ".runtime") or "").split()
+    shim = os.path.join(here, name + ".preload.c")
+    env = None
+    if san or rt_flags:
+        rt_obj, why = runtime_for(a, rt_flags, san)
+        if why:
+            return "broken", why
+    if san:
+        obj = os.path.join(a.work, name + ".o")
+        rc, out, err = run([a.cc, "-c", "-O1", "-w", "-fsanitize=" + san, "-o", obj, ll], LINK_S)
+        if rc != 0:
+            return "broken", "sanitizer compile failed: " + norm(err)[-200:]
+        link = [a.san_cc, "-fsanitize=" + san, "-o", exe, obj, rt_obj]
+    else:
+        link = [a.cc, "-O1", "-w", "-o", exe, ll, rt_obj]
+    rc, out, err = run(link + extra + ["-lpthread", "-ldl", "-lm"], LINK_S)
     if rc != 0:
         return False, "link failed: " + norm(err)[-200:]
-    rc, out, err = run([exe], RUN_S, cwd=a.work)
+    if os.path.isfile(shim):
+        so = os.path.join(a.work, name + ".preload.so")
+        rc, out, err = run([a.san_cc, "-shared", "-fPIC", "-w", "-o", so, shim, "-ldl"], LINK_S)
+        if rc != 0:
+            return "broken", "preload shim build failed: " + norm(err)[-200:]
+        env = dict(os.environ, LD_PRELOAD=so)
+    setup = sidecar(here, name, ".setup")
+    if setup:
+        rc, out, err = run(shlex.split(setup), LINK_S, cwd=a.work)
+        if rc != 0:
+            return "broken", "setup failed (rc=%s): %s" % (rc, norm(err or out)[-200:])
+    if san:
+        env = dict(env or os.environ, ASAN_OPTIONS="detect_leaks=0", TSAN_OPTIONS="halt_on_error=0")
+    rc, out, err = run([exe], RUN_S, cwd=a.work, env=env)
+    if san:
+        found = san_reports(err, san_pat)
+        if found:
+            return False, "%d %s sanitizer report(s): %s" % (len(found), san,
+                          " ".join(norm(found[0]).split())[:200])
     if kind == "err":
         if rc is not None and 1 <= rc <= 127:
             return err_ok(here, name, err + out, "stopped with status %d" % rc)
@@ -112,6 +187,10 @@ def main():
     ap.add_argument("--compiler", required=True)
     ap.add_argument("--runtime", required=True)
     ap.add_argument("--cc", default="clang")
+    ap.add_argument("--san-cc", default="gcc", help="builds sanitized runtimes and links sanitized programs")
+    ap.add_argument("--runtime-src", default=None, help="runtime .c for rows that need their own build")
+    ap.add_argument("--runtime-cflags", default="", help="C flags for every runtime this script builds; "
+                    "-DNOVA_TAGS_ACTIVE=1 is added when NOVA_EMIT_TAGS=1, as the tagged programs need it")
     ap.add_argument("--work", default="_correctness_work")
     ap.add_argument("--manifest", default=None)
     ap.add_argument("--only", default=None)
@@ -123,19 +202,29 @@ def main():
     if a.only:
         rows = [r for r in rows if r[0] == a.only]
     rt_obj = os.path.abspath(a.runtime)
+    a.runtime_src = os.path.abspath(a.runtime_src or (rt_obj if rt_obj.endswith(".c") else
+                                    os.path.join(here, "..", "..", "compiler", "nova_runtime.c")))
+    a.rt_cache = {}
+    a.base_cflags = a.runtime_cflags.split()
+    if os.environ.get("NOVA_EMIT_TAGS") == "1" and "-DNOVA_TAGS_ACTIVE=1" not in a.base_cflags:
+        a.base_cflags.append("-DNOVA_TAGS_ACTIVE=1")
     if rt_obj.endswith(".c"):
         obj = os.path.join(a.work, "nova_runtime.o")
-        rc, _, err = run([a.cc, "-O2", "-w", "-c", "-o", obj, rt_obj], LINK_S)
+        rc, _, err = run([a.cc, "-O2", "-w", "-c", "-o", obj, rt_obj] + a.base_cflags, LINK_S)
         if rc != 0:
             sys.exit("runtime build failed: " + norm(err)[-300:])
         rt_obj = obj
-    counts = {"PASS": 0, "FAIL": 0, "XFAIL": 0, "XPASS": 0, "MISSING": 0}
+    counts = {"PASS": 0, "FAIL": 0, "XFAIL": 0, "XPASS": 0, "MISSING": 0, "SKIP": 0}
     attempted = 0
     for name, kind, status in rows:
         met, detail = check(name, kind, status, a, here, rt_obj)
         attempted += 1
         if met is None:
             verdict = "MISSING"
+        elif met == "skip":
+            verdict = "SKIP"
+        elif met == "broken":
+            verdict = "FAIL"
         elif status == "pass":
             verdict = "PASS" if met else "FAIL"
         else:
