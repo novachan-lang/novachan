@@ -317,8 +317,10 @@ EDGE_LITS = ["0", "-1", "9223372036854775807", "(-9223372036854775807 - 1)", "64
 OP_SWAPS = [("+", "-"), ("*", "+"), ("<", "<="), (">", ">="), ("==", "!="), ("and", "or")]
 SAN_RE = re.compile(r"(ERROR: AddressSanitizer|runtime error:|ERROR: LeakSanitizer)")
 FRAME_RE = re.compile(r"#\d+ 0x[0-9a-f]+ in (\S+)")
-OWN_ERROR_RE = re.compile(r"AddressSanitizer: (stack-overflow|hard rss limit exhausted|out of memory"
-                          r"|requested allocation size|allocation-size-too-big)")
+# ASan's own resource failures (a mutant that spawns thousands of tasks can exhaust the shadow
+# mappings: "AddressSanitizer failed to allocate ... errno: 12") say nothing about NOVA.
+OWN_ERROR_RE = re.compile(r"AddressSanitizer(: (stack-overflow|hard rss limit exhausted|out of memory"
+                          r"|requested allocation size|allocation-size-too-big)| failed to allocate)")
 SAN_ENV = dict(os.environ, UBSAN_OPTIONS="print_stacktrace=1",
                ASAN_OPTIONS="detect_leaks=0:abort_on_error=0:hard_rss_limit_mb=2048"
                             ":max_allocation_size_mb=1024:allocator_may_return_null=1")

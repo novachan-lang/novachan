@@ -217,7 +217,7 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     places below 64 KB, and `nova_is_readable_str` rejects everything below 64 KB before its exact
     cache test, so str(0..9999) was "" in every wasm program. The cache test now runs first (it
     is exact: inside the table and the magic in front). All 6 wasm cases match native locally.
-    Native: unchanged (the cache is high there). Suite: 57 cases, 45 pass, 12 xfail (66, 53, 13 with the 0.8 fuzzer rows), in all three
+    Native: unchanged (the cache is high there). Suite: 57 cases, 45 pass, 12 xfail (66, 54, 12 with the 0.8 fuzzer rows), in all three
     modes. Speed: unchanged (same reads). Memory: dir_walk no longer puts 1 MB on the stack.
     Safety: no token, key or UUID is ever built from rand().
   - [x] 0.4 two-mode regression really runs two modes (`NOVA_NO_FULLRC=1`): `nova_ci.ps1` stage 3,
@@ -296,7 +296,7 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     on the old build, passes on the new; a scratch build that logs every dropped instruction found 0 drops
     over the compiler and all 4,543 test programs; rerun in both tag modes, it flagged only the new
     golden `dead_after_jump`, so no other program's IR changes). (b) `extern` declared twice reaches LLVM twice: `correctness/dup_extern`
-    xfail. (c) tags-on `list_reduce` ignores the closure: Phase 1 item 1.4, counted as gate-on.
+    (fixed 2026-12-14, see (i)). (c) tags-on `list_reduce` ignores the closure: Phase 1 item 1.4, counted as gate-on.
     (d) The first CI smoke run lost a shard: a mutated test ran away and the runner shut down. The
     fuzzer now gives every child a 256 MiB output cap (RLIMIT_FSIZE, output read back from files,
     1 MiB tail), a 3 GiB address cap, and under ASan hard_rss_limit_mb=2048 with
@@ -331,7 +331,12 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     checked only for enum variants the checker had registered, so `Foo(x)` on an int compiled and
     segfaulted reading a tag from the int. Rows `match_no_arms`, `receive_no_arms`,
     `match_ctor_on_int` (old crash or hang, new rejects). Fixpoint caca0032f1430c5c. Speed and
-    memory: no change (parse and type-check only).
+    memory: no change (parse and type-check only). (i) `extern` declared twice in one file is now
+    the NOVA error "duplicate extern declaration: 'x' was already declared on line N" (type checker,
+    beside the duplicate-function check); `dup_extern` flips xfail to pass and its line leaves
+    `tools/fuzz/known.txt`, so a regression shows as new. The fuzzer also counts ASan's own
+    "failed to allocate" (shadow memory exhausted by a mutant spawning thousands of tasks) as a
+    tool error, like its out-of-memory cases.
     CI for a027e93a (run 49162817034) green on all 30 jobs, so 0.3, 0.4 and 0.6 are ticked.
   - Gate: a planted wrong checksum and a planted 10% slowdown each turn CI red. 2026-12-14:
     `bench/gate_selftest.py` proves it on every push (CI step "Phase 0 gate self-test", linux-seed

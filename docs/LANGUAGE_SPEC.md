@@ -456,6 +456,8 @@ extern fn strlen(s: string) -> int
 
 Declares a function symbol resolved at link time from the named library.
 
+A file may declare a given extern once; a second declaration of the same name is the error "duplicate extern declaration" (before 2026-12-14 it reached LLVM as two definitions and clang rejected the module with no NOVA line named).
+
 ### Argument types
 
 | NOVA annotation | C type |
