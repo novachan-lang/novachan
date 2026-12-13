@@ -32,6 +32,15 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
 10 docs in the same commit.
 
 - **Phase 0, measure honestly** (scripts and CI only)
+  - [~] 0.0 Windows built from source in CI (owner, 2026-12-13): `.github/workflows/windows-source.yml`
+    runs on every push to `claude/**`. Linux builds from the seed and reconverges (gen5 == gen6), then
+    cross-emits the compiler's Windows IR; Windows builds `nova.exe` from it with the branch's runtime,
+    reconverges natively (w2 == w3), then runs the full regression with that compiler in both memory
+    modes (FULLRC and `NOVA_NO_FULLRC=1`), failing on any test FAIL, a failed link, or a test that
+    prints FAIL and exits 0. Until now every Windows CI job tested the committed `gen3_test.exe` of
+    2026-09-07, and only on master. Checked here: the seed builds this branch to the same fixpoint
+    (`fd3f22910c16e97c`) and the cross-emitted IR compiles to a valid Windows COFF object. Effect on
+    speed, memory, safety: none on the compiler (CI only); first run result pending.
   - [ ] 0.1 bench gate fails on a wrong checksum or a 0 ms result (`matmul_64` shows 0 ms and passes)
   - [ ] 0.2 the 9 study benchmarks against C, Rust and Go as a CI job (waits on 0.1)
   - [ ] 0.3 correctness suite: the study's probes, generic `add()`, one KAT per bug, expected-fail until fixed

@@ -129,7 +129,7 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 | C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **in progress: decision T; gap 3 pushed; module variables phase A and the closure capture fix pushed; gate-on index, call, compare, producer, dict key and null edges and true/false as uniform values pushed as WIP (roadmap 1.1, 1.2); next: Phase 0, then 1.3 onward; module variables phase B is 1.6 (owner chose option 1)** | 17:50 |
 | C-01 gap 2 milestone 2, design U (alternative, parked in `NOVA_DESIGN/c01_gap2_m2a_uniform/`) | Account A | `claude/c01-gap2-m2a-uniform` | **closed: T chosen (see Decisions below); do not continue U.** Its gap 3 fix is ported, credited | 2026-12-12 23:35 |
 | Roadmap phase order written into this file and the tracker (docs only) | Account B | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-13 16:42 |
-| Phase 0 items 0.1-0.7, plus the faster test loop the owner approved (quick tier, unchanged-IR skip, all cores) | Account B | `claude/c01-gap2-untag-pass` | **claimed: test loop first, then 0.1-0.7** | 2026-12-13 17:50 |
+| Phase 0 items 0.1-0.7, plus the faster test loop the owner approved (quick tier, unchanged-IR skip, all cores), plus 0.0 Windows built from source in CI (owner, 2026-12-13) | Account B | `claude/c01-gap2-untag-pass` | **in progress: 0.0 workflow pushed, first run going; test loop tooling next; then 0.1-0.7** | 2026-12-13 19:05 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 | Study: NOVA vs C, C++, Rust, Go, Java, JS, Python + 7 standards (docs only, no code) | unknown account (Duet deep-study thread) | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-12 21:51 |
 | PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | **paused** by the owner (work moved to the compiler); MD.1-MD.14 + ORM gate done, MD.15 WIP, MD.16 part 7 done | 2026-12-12 22:05 |
@@ -137,6 +137,26 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-13 19:05 IST — Account B — Windows built from source in CI (Phase 0.0)
+
+- **What:** new `.github/workflows/windows-source.yml`, triggered by every push to `claude/**` and by
+  hand. Three jobs: `linux-seed` (seed, 3-pass reconverge, cross-emit Windows IR with
+  `--target windows`), `windows-build` (build `nova.exe` from that IR and the branch's
+  `nova_runtime.c`, native 3-pass reconverge w2 == w3, and a check that Linux-emitted and
+  Windows-emitted Windows IR are byte-identical, reported as a warning if not), `windows-regression`
+  (full `_run_final_regression.ps1` with the new compiler, FULLRC and `NOVA_NO_FULLRC=1` in parallel).
+- **Why:** every Windows job in `cross-platform.yml` tests the committed `gen3_test.exe` (2026-09-07),
+  and only on master, so compiler and runtime changes on branches were never built or run on Windows.
+- **Unchanged:** `cross-platform.yml` and `release.yml` are untouched. Its `windows-fullrc` job still
+  sets `NOVA_T8_FULLRC`, which nothing reads; fixing that there is item 0.4.
+- **Wrong output:** the shared script fails on compile, link, run exit, timeout and `FAIL assert`, and
+  only warns on a test that prints FAIL and exits 0; this workflow fails on those too.
+- **Checked locally:** the Linux seed (2026-09-07) builds this branch's source to the same fixpoint
+  as the hand build (`fd3f22910c16e97c`); `compile --target windows` IR differs from the Linux IR only
+  in triple and datalayout and compiles to a valid COFF object. The Windows runtime build is first
+  tried by the CI run itself.
+- **Next:** read the run's result and fix what it finds; then commit the faster test loop tooling.
 
 ### 2026-12-13 17:50 IST — Account B — gate on: true/false and null as uniform values, plus §8.15–§8.21 (WIP)
 - **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes). Previous `e3f8f8ff`.
