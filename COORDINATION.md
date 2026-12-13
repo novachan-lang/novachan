@@ -182,7 +182,16 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
-### 2026-12-13 23:20 IST — Account B — string character read looks its type up once (WIP)
+### 2026-12-13 22:59 IST — Account B — type passes re-infer only what changed (WIP)
+
+- Compiler: `ir_collect_param_types` and `ir_analyze_return_type` cache each function's result with
+  its inputs (`ir_fn_sig`: parameter seeds + `frt` of every function it names) and replay it while
+  they are unchanged. Self-compile 20.9 s to 15.9 s, 7.09 GB to 4.88 GB; output byte-identical;
+  fixpoint 2d9fdc5e6248e77a; quick sweep (237) SAME both modes, gate on SAMEOUT.
+- Found: the pass loop oscillates (period 2) on ~36 parameter types, so it always hits the 6-pass
+  cap. Recorded in EXECUTION_STATE with the cause; the fix changes codegen and needs its own check.
+
+### 2026-12-13 22:38 IST — Account B — string character read looks its type up once (WIP)
 
 - Runtime only: a generic `s[i]` on a string called `nova_mem_find_tag` four times; now once.
   -1.9% instructions compiling `_kat_prism_ui_profile.nova`. Quick sweep with every program that

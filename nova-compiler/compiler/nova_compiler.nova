@@ -24868,10 +24868,9 @@ fn ir_infer_types(func: IrFunction, frt: dict, fpt: dict) -> IrFunction
                             new_blocks[0] = IrBlock(b0l, ent, b0t)
             IrFunction(name, new_params, ret_type, new_blocks, type_params, is_extern)
 
-fn ir_analyze_return_type(func: IrFunction, frt: dict, fpt: dict, addr_taken: dict) -> string
+fn ir_analyze_return_type(func: IrFunction, frt: dict, fpt: dict, addr_taken: dict, icache: dict) -> string
     match func
         IrFunction(name, params, ret_type, blocks, type_params, is_extern) =>
-            let rt = {}
             let st = {}
             let pidx = 0
             for p in params
@@ -24895,54 +24894,65 @@ fn ir_analyze_return_type(func: IrFunction, frt: dict, fpt: dict, addr_taken: di
                                 else
                                     st[pname] = "any"
                 pidx = pidx + 1
-            rt = ir_infer_rounds(st, frt, blocks, 3)
-            // TIER 1: JOIN all return types (mirror of the ti_-level tolerant return join) —
-            // genuinely heterogeneous CONCRETE returns (e.g. int in one branch, string in another)
-            // widen to "any" so callers dispatch print_any / box correctly, instead of narrowing to
-            // the FIRST return's type (which mis-typed a later string return as int -> garbage).
-            // CRITICAL: an "any"/"val" return is a DYNAMIC path (a container element, a generic call
-            // result) — it does NOT force widening; a concrete type wins over it. Otherwise a
-            // float-returning fn with one boxed/dynamic path would over-widen float->any and the raw
-            // double would be read as a boxed pointer (the math3d/physics2d e-156 regression).
-            // Consistent concrete returns keep their type (no perf loss); an "any" result leaves frt
-            // at its default any (the caller only pins non-any).
-            // NOTE: this returns the FIRST return's register type (single/consistent-return fns).
-            // A tolerant JOIN here (to type heterogeneous-return call results as `any` for correct
-            // print/box dispatch) was tried and REVERTED — it perturbs the S4 floatlist/param-type
-            // fixpoint (this fn runs interleaved with ir_collect_param_types), de-typing float list
-            // params -> boxed reads -> math3d/physics2d e-156. The TYPE-CHECKING correctness (the 7
-            // false-rejections that block the budget fix) is handled at the ti_ level, which does NOT
-            // touch this analysis. Heterogeneous-return print DISPATCH remains a separate follow-up
-            // that must be made S4-aware. See CORE_GAPS 1.0 / TIER1_BUDGET_ANALYSIS.md.
-            // C-01 §8.21: with tags on, a FIRST `return null` (typed int) no longer decides alone.
-            // When a later return is a pointer kind (a string, list, dict or struct) or a dynamic
-            // value, the function is uniform ("any"): typed int, the node a tree delete returned, or
-            // a list element, was tagged as an int when stored (a corrupted pointer, a doubly tagged
-            // int); typed as the pointer kind, a caller dereferenced the null (`str(f())` crashed).
-            // Uniform, the null leaves tagged at the return edge, the int 0 it is gate off. A later
-            // int, float or bool keeps the old answer, int, so gate on prints what gate off prints.
-            let null_first = false
-            for block in blocks
-                match block
-                    IrBlock(label, insts, terminator) =>
-                        match terminator
-                            IrInst(top, tdest, ttyp, targs, tval, tnum, teff, tline) =>
-                                if top == "return" and len(targs) > 0
-                                    let rv = targs[0]
-                                    if rv != "0" and contains(rt, rv)
-                                        if not null_first
-                                            if contains(rt, "@null@" + rv) and nova_emit_tags_active()
-                                                null_first = true
-                                            else
-                                                return rt[rv]
-                                        else if not contains(rt, "@null@" + rv)
-                                            let rk = rt[rv]
-                                            if rk == "str" or rk == "list" or rk == "dict" or rk == "intlist" or rk == "floatlist" or rk == "any" or rk == "val" or contains(frt, "@sfkinds@" + rk)
-                                                return "@uniform@"
-                                            return "int"
-            if null_first
-                return "int"
-            "any"
+            // Same inputs as the last time this function was analysed (ir_fn_sig): same answer.
+            let _rs_sig = ir_fn_sig(params, st, ir_fn_frt_deps(icache, name, blocks), frt)
+            if ir_cache_hit(icache["rsig"], name, _rs_sig)
+                return icache["rres"][name]
+            let res = ir_return_type_of(blocks, st, frt)
+            icache["rsig"][name] = _rs_sig
+            icache["rres"][name] = res
+            res
+
+// ir_analyze_return_type's verdict once the parameter seeds (st) are known.
+fn ir_return_type_of(blocks: list, st: dict, frt: dict) -> string
+    let rt = ir_infer_rounds(st, frt, blocks, 3)
+    // TIER 1: JOIN all return types (mirror of the ti_-level tolerant return join) —
+    // genuinely heterogeneous CONCRETE returns (e.g. int in one branch, string in another)
+    // widen to "any" so callers dispatch print_any / box correctly, instead of narrowing to
+    // the FIRST return's type (which mis-typed a later string return as int -> garbage).
+    // CRITICAL: an "any"/"val" return is a DYNAMIC path (a container element, a generic call
+    // result) — it does NOT force widening; a concrete type wins over it. Otherwise a
+    // float-returning fn with one boxed/dynamic path would over-widen float->any and the raw
+    // double would be read as a boxed pointer (the math3d/physics2d e-156 regression).
+    // Consistent concrete returns keep their type (no perf loss); an "any" result leaves frt
+    // at its default any (the caller only pins non-any).
+    // NOTE: this returns the FIRST return's register type (single/consistent-return fns).
+    // A tolerant JOIN here (to type heterogeneous-return call results as `any` for correct
+    // print/box dispatch) was tried and REVERTED — it perturbs the S4 floatlist/param-type
+    // fixpoint (this fn runs interleaved with ir_collect_param_types), de-typing float list
+    // params -> boxed reads -> math3d/physics2d e-156. The TYPE-CHECKING correctness (the 7
+    // false-rejections that block the budget fix) is handled at the ti_ level, which does NOT
+    // touch this analysis. Heterogeneous-return print DISPATCH remains a separate follow-up
+    // that must be made S4-aware. See CORE_GAPS 1.0 / TIER1_BUDGET_ANALYSIS.md.
+    // C-01 §8.21: with tags on, a FIRST `return null` (typed int) no longer decides alone.
+    // When a later return is a pointer kind (a string, list, dict or struct) or a dynamic
+    // value, the function is uniform ("any"): typed int, the node a tree delete returned, or
+    // a list element, was tagged as an int when stored (a corrupted pointer, a doubly tagged
+    // int); typed as the pointer kind, a caller dereferenced the null (`str(f())` crashed).
+    // Uniform, the null leaves tagged at the return edge, the int 0 it is gate off. A later
+    // int, float or bool keeps the old answer, int, so gate on prints what gate off prints.
+    let null_first = false
+    for block in blocks
+        match block
+            IrBlock(label, insts, terminator) =>
+                match terminator
+                    IrInst(top, tdest, ttyp, targs, tval, tnum, teff, tline) =>
+                        if top == "return" and len(targs) > 0
+                            let rv = targs[0]
+                            if rv != "0" and contains(rt, rv)
+                                if not null_first
+                                    if contains(rt, "@null@" + rv) and nova_emit_tags_active()
+                                        null_first = true
+                                    else
+                                        return rt[rv]
+                                else if not contains(rt, "@null@" + rv)
+                                    let rk = rt[rv]
+                                    if rk == "str" or rk == "list" or rk == "dict" or rk == "intlist" or rk == "floatlist" or rk == "any" or rk == "val" or contains(frt, "@sfkinds@" + rk)
+                                        return "@uniform@"
+                                    return "int"
+    if null_first
+        return "int"
+    "any"
 
 // PERF P1 (beat-C struct math): is register `rv` PROVEN to hold raw double bits?
 // Mirrors the emitter's ire_proven_float exactly: a value is raw double iff it is float-
@@ -25057,6 +25067,238 @@ fn ir_returns_raw_double(func: IrFunction, frt: dict, fpt: dict, addr_taken: dic
                 return 1
             return 0
 
+// The frt entries a function's type inference can read and that change while the driver iterates:
+// the function itself and every instruction value that names a function being analysed (only
+// frt[<analysed fn>] is written inside the loop). Computed once per function.
+fn ir_fn_frt_deps(icache: dict, fname: string, blocks: list) -> list
+    if contains(icache["deps"], fname)
+        return icache["deps"][fname]
+    let fns = icache["fns"]
+    let seen = {}
+    seen[fname] = 1
+    let deps = [fname]
+    for block in blocks
+        match block
+            IrBlock(label, insts, term) =>
+                let all = insts + [term]
+                for inst in all
+                    match inst
+                        IrInst(op, dest, ty, args, value, num, eff, line) =>
+                            if contains(fns, value) and not contains(seen, value)
+                                seen[value] = 1
+                                push(deps, value)
+    icache["deps"][fname] = deps
+    deps
+
+// Everything one function's inference result depends on that can differ between driver passes:
+// its parameter seeds in order, then the frt entry of each dependency (absent is its own value).
+// The body itself never changes. Equal signatures mean inference would repeat itself exactly.
+fn ir_fn_sig(params: list, st: dict, deps: list, frt: dict) -> list
+    let sig = []
+    for p in params
+        match p
+            IrParam(pname, ptype) =>
+                push(sig, st[pname])
+    for d in deps
+        if contains(frt, d)
+            push(sig, type_of(frt[d]) + ":" + str(frt[d]))
+        else
+            push(sig, "")
+    sig
+
+// True when sigs[key] exists and holds exactly sig (same length, same strings in order).
+fn ir_cache_hit(sigs: dict, key: string, sig: list) -> bool
+    if not contains(sigs, key)
+        return false
+    let old = sigs[key]
+    if len(old) != len(sig)
+        return false
+    let i = 0
+    while i < len(sig)
+        if old[i] != sig[i]
+            return false
+        i = i + 1
+    true
+
+// The shared cache of the parameter/return-type fixpoint. fns: the names being analysed; deps: each
+// function's frt dependencies; psig/pev: ir_collect_param_types' signature and observations per
+// function; rsig/rres: the same for ir_analyze_return_type.
+fn ir_infer_cache_new(all_fns: list) -> dict
+    let fns = {}
+    for f in all_fns
+        match f
+            IrFunction(fname, fp, fret, fblocks, ftp, fex) =>
+                fns[fname] = 1
+    {"fns": fns, "deps": {}, "psig": {}, "pev": {}, "rsig": {}, "rres": {}}
+
+// "N distinct <noun> seen so far this pass: a, b" for the NOVA_EXPLAIN_BOXING diagnostics, from
+// one (callee, param) entry of cs_hist (call site -> kind).
+fn ir_pt_kinds_seen(h: dict, noun: string) -> string
+    let distinct = {}
+    for sid in keys(h)
+        distinct[h[sid]] = 1
+    let names = ""
+    for k in keys(distinct)
+        if names == ""
+            names = k
+        else
+            names = names + ", " + k
+    str(len(keys(distinct))) + " distinct " + noun + " seen so far this pass: " + names
+
+// One function's call-site observations for ir_collect_param_types, in instruction order. Reads
+// the function's register types (rt), frt and the trampoline map and writes nothing, so the list
+// can be cached and replayed. Every element is a string:
+//   ["call", callee]                      a call: callee gets an fpt entry even with no typed argument
+//   ["arg", callee, param, kind, line]    a typed argument at that call
+//   ["lambda", lambda, slot, kind, line]  #14: an inline map/filter lambda's element kind
+fn ir_pt_harvest(rt: dict, blocks: list, frt: dict, tramp_map: dict) -> list
+    let ev = []
+    // #14 (S5 HOF mono): closure_reg -> trampoline name, so a map/filter call site can route the
+    // list's element type to the lambda body. Empty tramp_map (NOVA_S5_HOF off) => no HOF harvest.
+    let mc_def = {}
+    for block in blocks
+        match block
+            IrBlock(label, insts, terminator) =>
+                for inst in insts
+                    match inst
+                        IrInst(iop, idest, ityp, iargs, ival, inum, ieff, iline) =>
+                            if iop == "make_closure"
+                                mc_def[idest] = ival
+                            if iop == "call"
+                                let callee = ival
+                                push(ev, ["call", callee])
+                                let ai = 0
+                                while ai < len(iargs)
+                                    let atype = "any"
+                                    if contains(rt, iargs[ai])
+                                        atype = rt[iargs[ai]]
+                                    let akey = str(ai)
+                                    // A parameter the author WROTE as `any` is never
+                                    // narrowed from call sites. Doing so is unsound in
+                                    // exactly one direction and it bites hard: a raw
+                                    // double is the only NOVA value whose bits are
+                                    // indistinguishable from an i64 at runtime, so once
+                                    // a param is compiled "float", an int arriving from
+                                    // any other caller is reinterpreted and the function
+                                    // returns a silently wrong number. Measured:
+                                    // forge_statsd's `_statsd_fmt_num(value: any)` saw
+                                    // only float call sites here (the int ones passed
+                                    // registers we could not type, and those were
+                                    // skipped), specialized to float, and rendered the
+                                    // int 1 as 4.94065645841247e-324 on the wire.
+                                    //
+                                    // The guard is deliberately limited to a WRITTEN
+                                    // `any`. Applying it to unannotated params instead
+                                    // was tried and reverted: it erased the struct type
+                                    // an unannotated param forwards (`fn norm_sq(a) =
+                                    // dot(a, a)` made `dot`'s Point params dynamic,
+                                    // fmul -> nova_rt_mul), and it left the SAME param
+                                    // reached both boxed and raw from different callers,
+                                    // which is worse than either alone.
+                                    let _p_is_any = contains(frt, "@anyp@" + callee + "#" + akey)
+                                    if atype != "any" and not _p_is_any
+                                        push(ev, ["arg", callee, akey, atype, str(iline)])
+                                    ai = ai + 1
+                                // #14 (S5 HOF mono, gated): an INLINE lambda passed to
+                                // map/filter over a statically int/float-typed list gets its
+                                // single user param specialized to that element kind. Sound
+                                // because (a) nova_list_deopt boxes every float element so the
+                                // body's box-tolerant nova_rt_unbox reads it correctly, (b) the
+                                // element kind comes from the call-site list type, NOT a
+                                // generalized body resolution (so it cannot reproduce the
+                                // ti_fn_param_types/math3d mis-specialization), (c) if the same
+                                // lambda is used at two element kinds the conflict->any merge
+                                // below collapses it to dynamic.
+                                let _is_hof = callee == "nova_rt_list_map" or callee == "nova_rt_list_map_fbox" or callee == "nova_rt_list_filter"
+                                if _is_hof and len(iargs) >= 2 and contains(mc_def, iargs[1])
+                                    let _tname = mc_def[iargs[1]]
+                                    if contains(tramp_map, _tname)
+                                        let _spec = tramp_map[_tname]
+                                        let _lt = "any"
+                                        if contains(rt, iargs[0])
+                                            _lt = rt[iargs[0]]
+                                        let _ek = ""
+                                        if _lt == "intlist"
+                                            _ek = "int"
+                                        else if _lt == "floatlist"
+                                            _ek = "float"
+                                        if _ek != ""
+                                            push(ev, ["lambda", _spec[0], str(_spec[1]), _ek, str(iline)])
+    ev
+
+// Applies one ir_pt_harvest observation to fpt. Two call sites that disagree collapse the parameter
+// to "any" for every caller, unless it was declared (fpt_decl, call arguments only). cs_hist and
+// seq only feed the NOVA_EXPLAIN_BOXING diagnostics.
+fn ir_pt_merge(fpt: dict, fpt_decl: dict, cs_hist: dict, seq: dict, fname: string, e: list)
+    let callee = e[1]
+    if e[0] == "call"
+        if not contains(fpt, callee)
+            fpt[callee] = {}
+        return
+    let akey = e[2]
+    let atype = e[3]
+    let iline = e[4]
+    // C-23-M1: every observation goes into cs_hist BEFORE the collapse below, so the record keeps
+    // each instantiation the collapse erases (the input a future monomorphization pass needs). seq
+    // makes a call site's key unique when several calls share a line. Read only by the diagnostic,
+    // never by fpt, frt or codegen.
+    if not contains(cs_hist, callee)
+        cs_hist[callee] = {}
+    if not contains(cs_hist[callee], akey)
+        cs_hist[callee][akey] = {}
+    seq["n"] = seq["n"] + 1
+    cs_hist[callee][akey][fname + "!" + iline + "!" + str(seq["n"])] = atype
+    if not contains(fpt, callee)
+        fpt[callee] = {}
+    if not contains(fpt[callee], akey)
+        fpt[callee][akey] = atype
+        return
+    if fpt[callee][akey] == atype
+        return
+    if e[0] == "arg" and contains(fpt_decl, callee)
+        if contains(fpt_decl[callee], akey)
+            return
+    // C-23: NOVA_EXPLAIN_BOXING=1 opt-in diagnostic -- this IS the
+    // generics boxing tax, caught at the exact instant it is paid.
+    // A generic fn's param was concretely typed ('float'/'int'/...)
+    // from one call site, then a DIFFERENT concrete type showed up at
+    // another call site, so the param is widened to `any` for EVERY
+    // caller -- the ones that already matched included. From here on
+    // every argument into this param boxes (nova_rt_box_float) and
+    // every read unboxes (nova_rt_unbox), for the life of the param.
+    // Gated on the OLD value not already being "any" so a 6-pass
+    // fixpoint (see the driver loop below) reports each transition
+    // exactly ONCE, not once per re-confirming pass. Mirrors the
+    // NOVA_EXPLAIN_ANY idiom (ti_explain_any_at): unset/non-"1" is a
+    // complete no-op (no env() side effect beyond the lookup, no
+    // write_raw call, no change to fpt/frt/emitted IR either way) --
+    // this is purely an observation of a decision already made by
+    // the unchanged code below it, never an input to that decision.
+    // C-23-M1: additionally report the DISTINCT concrete
+    // instantiations cs_hist has recorded so far this pass for
+    // this (callee, param) -- the actual input a future
+    // monomorphization pass needs, not just "this is boxed".
+    if fpt[callee][akey] != "any" and env("NOVA_EXPLAIN_BOXING") == "1"
+        if e[0] == "arg"
+            write_raw("[boxing] " + callee + "() param " + akey + " at line " + iline + ": call-site type '" + atype + "' conflicts with '" + fpt[callee][akey] + "' from an earlier call site -- parameter forced to `any` (boxed) for ALL callers of " + callee + "() (NOVA_EXPLAIN_BOXING=1 diagnostic; does not affect compilation) -- " + ir_pt_kinds_seen(cs_hist[callee][akey], "instantiation(s)") + "\n")
+        else
+            // C-23: NOVA_EXPLAIN_BOXING=1 -- same collapse as above, for the
+            // OTHER generics tax path: an inline lambda passed to map()/
+            // filter() over a statically-typed list (S5 HOF mono, #14 above)
+            // gets its param specialized to the list's element kind IF that
+            // kind is the same everywhere the lambda is used. The moment a
+            // second call site feeds a different element kind, the lambda
+            // body is forced back to `any` for every call site -- the fast
+            // fmul/fadd path this comment block exists to explain reverts to
+            // nova_rt_mul/nova_rt_add's runtime type dispatch everywhere.
+            // Same one-shot-per-transition gating as the param-conflict site.
+            // C-23-M1: additionally report the DISTINCT element kinds
+            // cs_hist has recorded so far this pass for this lambda
+            // capture slot -- the actual input a future monomorphization
+            // pass needs (one specialized body per element kind).
+            write_raw("[boxing] map/filter lambda at line " + iline + ": element kind '" + atype + "' conflicts with '" + fpt[callee][akey] + "' from another call site -- lambda body forced to `any` (boxed elements) for ALL call sites (NOVA_EXPLAIN_BOXING=1 diagnostic; does not affect compilation) -- " + ir_pt_kinds_seen(cs_hist[callee][akey], "element kind(s)") + "\n")
+    fpt[callee][akey] = "any"
+
 // prev_fpt  IN  : the previous round's result. Seeding `st` from it is what lets an inferred param
 //                 type CHAIN through a second function -- see the st seeding below. {} = cold start.
 // chg       OUT : chg["n"] = how many entries differ from prev_fpt, so the driver's fixpoint keeps
@@ -25081,7 +25323,7 @@ fn ir_fpt_same(a: dict, b: dict) -> bool
                 return false
     return true
 
-fn ir_collect_param_types(all_fns: list, frt: dict, tramp_map: dict, prev_fpt: dict, chg: dict) -> dict
+fn ir_collect_param_types(all_fns: list, frt: dict, tramp_map: dict, prev_fpt: dict, chg: dict, icache: dict) -> dict
     let fpt = {}
     // C-23-M1 (prerequisite for monomorphization, Milestone 1: preserve the information,
     // act on nothing): a PARALLEL, purely-additive record of every call site's concrete
@@ -25099,7 +25341,7 @@ fn ir_collect_param_types(all_fns: list, frt: dict, tramp_map: dict, prev_fpt: d
     // double-counts nor grows unboundedly across the driver's fixpoint rounds (bounded by the
     // number of qualifying call sites in the program, independent of pass_count).
     let cs_hist = {}
-    let _cs_seq = 0
+    let cs_seq = {"n": 0}
     // 3.1: SEED FROM THE DECLARATION FIRST, and treat a declared `float` as AUTHORITATIVE.
     // Everything below derives param types from CALL SITES and collapses any disagreement to
     // "any". That let a single caller passing a boxed/`val` argument degrade the parameter for
@@ -25133,10 +25375,6 @@ fn ir_collect_param_types(all_fns: list, frt: dict, tramp_map: dict, prev_fpt: d
                 if fex == 0
                     let rt = {}
                     let st = {}
-                    // #14 (S5 HOF mono): closure_reg -> trampoline name, so a map/filter
-                    // call site can route the list's element type to the lambda body. Empty
-                    // tramp_map (flag NOVA_S5_HOF off) => no HOF harvest => byte-identical.
-                    let mc_def = {}
                     let _spi = 0
                     for p in fp
                         match p
@@ -25195,176 +25433,22 @@ fn ir_collect_param_types(all_fns: list, frt: dict, tramp_map: dict, prev_fpt: d
                     //
                     // Three warm-up rounds plus the harvest round = at most 4 (ir_infer_rounds
                     // stops as soon as a round leaves `st` unchanged; the result is identical).
-                    rt = ir_infer_rounds(st, frt, fblocks, 4)
-                    for block in fblocks
-                        match block
-                            IrBlock(label, insts, terminator) =>
-                                for inst in insts
-                                    match inst
-                                        IrInst(iop, idest, ityp, iargs, ival, inum, ieff, iline) =>
-                                            if iop == "make_closure"
-                                                mc_def[idest] = ival
-                                            if iop == "call"
-                                                let callee = ival
-                                                if not contains(fpt, callee)
-                                                    fpt[callee] = {}
-                                                let ai = 0
-                                                while ai < len(iargs)
-                                                    let atype = "any"
-                                                    if contains(rt, iargs[ai])
-                                                        atype = rt[iargs[ai]]
-                                                    let akey = str(ai)
-                                                    // A parameter the author WROTE as `any` is never
-                                                    // narrowed from call sites. Doing so is unsound in
-                                                    // exactly one direction and it bites hard: a raw
-                                                    // double is the only NOVA value whose bits are
-                                                    // indistinguishable from an i64 at runtime, so once
-                                                    // a param is compiled "float", an int arriving from
-                                                    // any other caller is reinterpreted and the function
-                                                    // returns a silently wrong number. Measured:
-                                                    // forge_statsd's `_statsd_fmt_num(value: any)` saw
-                                                    // only float call sites here (the int ones passed
-                                                    // registers we could not type, and those were
-                                                    // skipped), specialized to float, and rendered the
-                                                    // int 1 as 4.94065645841247e-324 on the wire.
-                                                    //
-                                                    // The guard is deliberately limited to a WRITTEN
-                                                    // `any`. Applying it to unannotated params instead
-                                                    // was tried and reverted: it erased the struct type
-                                                    // an unannotated param forwards (`fn norm_sq(a) =
-                                                    // dot(a, a)` made `dot`'s Point params dynamic,
-                                                    // fmul -> nova_rt_mul), and it left the SAME param
-                                                    // reached both boxed and raw from different callers,
-                                                    // which is worse than either alone.
-                                                    let _p_is_any = contains(frt, "@anyp@" + callee + "#" + akey)
-                                                    if atype != "any" and not _p_is_any
-                                                        // C-23-M1: record this call site's concrete argument type into
-                                                        // cs_hist BEFORE the merge/collapse decision below runs, so the
-                                                        // parallel record captures every instantiation the collapse
-                                                        // would otherwise erase. _cs_seq makes each site's key unique
-                                                        // even when several calls to the same callee/param share a
-                                                        // line. Pure bookkeeping: cs_hist is never read below by fpt,
-                                                        // frt, or any codegen decision -- only by the diagnostic.
-                                                        if not contains(cs_hist, callee)
-                                                            cs_hist[callee] = {}
-                                                        if not contains(cs_hist[callee], akey)
-                                                            cs_hist[callee][akey] = {}
-                                                        _cs_seq = _cs_seq + 1
-                                                        cs_hist[callee][akey][fname + "!" + str(iline) + "!" + str(_cs_seq)] = atype
-                                                        if contains(fpt[callee], akey)
-                                                            if fpt[callee][akey] != atype
-                                                                let _is_decl = false
-                                                                if contains(fpt_decl, callee)
-                                                                    if contains(fpt_decl[callee], akey)
-                                                                        _is_decl = true
-                                                                if not _is_decl
-                                                                    // C-23: NOVA_EXPLAIN_BOXING=1 opt-in diagnostic -- this IS the
-                                                                    // generics boxing tax, caught at the exact instant it is paid.
-                                                                    // A generic fn's param was concretely typed ('float'/'int'/...)
-                                                                    // from one call site, then a DIFFERENT concrete type showed up at
-                                                                    // another call site, so the param is widened to `any` for EVERY
-                                                                    // caller -- the ones that already matched included. From here on
-                                                                    // every argument into this param boxes (nova_rt_box_float) and
-                                                                    // every read unboxes (nova_rt_unbox), for the life of the param.
-                                                                    // Gated on the OLD value not already being "any" so a 6-pass
-                                                                    // fixpoint (see the driver loop below) reports each transition
-                                                                    // exactly ONCE, not once per re-confirming pass. Mirrors the
-                                                                    // NOVA_EXPLAIN_ANY idiom (ti_explain_any_at): unset/non-"1" is a
-                                                                    // complete no-op (no env() side effect beyond the lookup, no
-                                                                    // write_raw call, no change to fpt/frt/emitted IR either way) --
-                                                                    // this is purely an observation of a decision already made by
-                                                                    // the unchanged code below it, never an input to that decision.
-                                                                    if fpt[callee][akey] != "any" and env("NOVA_EXPLAIN_BOXING") == "1"
-                                                                        // C-23-M1: additionally report the DISTINCT concrete
-                                                                        // instantiations cs_hist has recorded so far this pass for
-                                                                        // this (callee, param) -- the actual input a future
-                                                                        // monomorphization pass needs, not just "this is boxed".
-                                                                        let _distinct = {}
-                                                                        for _sid in keys(cs_hist[callee][akey])
-                                                                            _distinct[cs_hist[callee][akey][_sid]] = 1
-                                                                        let _dlist = ""
-                                                                        for _dt in keys(_distinct)
-                                                                            if _dlist == ""
-                                                                                _dlist = _dt
-                                                                            else
-                                                                                _dlist = _dlist + ", " + _dt
-                                                                        write_raw("[boxing] " + callee + "() param " + akey + " at line " + str(iline) + ": call-site type '" + atype + "' conflicts with '" + fpt[callee][akey] + "' from an earlier call site -- parameter forced to `any` (boxed) for ALL callers of " + callee + "() (NOVA_EXPLAIN_BOXING=1 diagnostic; does not affect compilation) -- " + str(len(keys(_distinct))) + " distinct instantiation(s) seen so far this pass: " + _dlist + "\n")
-                                                                    fpt[callee][akey] = "any"
-                                                        else
-                                                            fpt[callee][akey] = atype
-                                                    ai = ai + 1
-                                                // #14 (S5 HOF mono, gated): an INLINE lambda passed to
-                                                // map/filter over a statically int/float-typed list gets its
-                                                // single user param specialized to that element kind. Sound
-                                                // because (a) nova_list_deopt boxes every float element so the
-                                                // body's box-tolerant nova_rt_unbox reads it correctly, (b) the
-                                                // element kind comes from the call-site list type, NOT a
-                                                // generalized body resolution (so it cannot reproduce the
-                                                // ti_fn_param_types/math3d mis-specialization), (c) if the same
-                                                // lambda is used at two element kinds the conflict->any merge
-                                                // below collapses it to dynamic.
-                                                let _is_hof = callee == "nova_rt_list_map" or callee == "nova_rt_list_map_fbox" or callee == "nova_rt_list_filter"
-                                                if _is_hof and len(iargs) >= 2 and contains(mc_def, iargs[1])
-                                                    let _tname = mc_def[iargs[1]]
-                                                    if contains(tramp_map, _tname)
-                                                        let _spec = tramp_map[_tname]
-                                                        let _lname = _spec[0]
-                                                        let _ncap = _spec[1]
-                                                        let _lt = "any"
-                                                        if contains(rt, iargs[0])
-                                                            _lt = rt[iargs[0]]
-                                                        let _ek = ""
-                                                        if _lt == "intlist"
-                                                            _ek = "int"
-                                                        else if _lt == "floatlist"
-                                                            _ek = "float"
-                                                        if _ek != ""
-                                                            // C-23-M1: record this call site's element kind into cs_hist
-                                                            // BEFORE the merge/collapse decision below runs -- same
-                                                            // additive bookkeeping as the normal-call path above, applied
-                                                            // to the HOF map/filter lambda specialization path. _cs_lk
-                                                            // mirrors the _lk computed just below (str(_ncap)); using a
-                                                            // separate name avoids re-declaring _lk before its own `let`.
-                                                            let _cs_lk = str(_ncap)
-                                                            if not contains(cs_hist, _lname)
-                                                                cs_hist[_lname] = {}
-                                                            if not contains(cs_hist[_lname], _cs_lk)
-                                                                cs_hist[_lname][_cs_lk] = {}
-                                                            _cs_seq = _cs_seq + 1
-                                                            cs_hist[_lname][_cs_lk][fname + "!" + str(iline) + "!" + str(_cs_seq)] = _ek
-                                                            if not contains(fpt, _lname)
-                                                                fpt[_lname] = {}
-                                                            let _lk = str(_ncap)
-                                                            if contains(fpt[_lname], _lk)
-                                                                if fpt[_lname][_lk] != _ek
-                                                                    // C-23: NOVA_EXPLAIN_BOXING=1 -- same collapse as above, for the
-                                                                    // OTHER generics tax path: an inline lambda passed to map()/
-                                                                    // filter() over a statically-typed list (S5 HOF mono, #14 above)
-                                                                    // gets its param specialized to the list's element kind IF that
-                                                                    // kind is the same everywhere the lambda is used. The moment a
-                                                                    // second call site feeds a different element kind, the lambda
-                                                                    // body is forced back to `any` for every call site -- the fast
-                                                                    // fmul/fadd path this comment block exists to explain reverts to
-                                                                    // nova_rt_mul/nova_rt_add's runtime type dispatch everywhere.
-                                                                    // Same one-shot-per-transition gating as the param-conflict site.
-                                                                    if fpt[_lname][_lk] != "any" and env("NOVA_EXPLAIN_BOXING") == "1"
-                                                                        // C-23-M1: additionally report the DISTINCT element kinds
-                                                                        // cs_hist has recorded so far this pass for this lambda
-                                                                        // capture slot -- the actual input a future monomorphization
-                                                                        // pass needs (one specialized body per element kind).
-                                                                        let _distinct = {}
-                                                                        for _sid in keys(cs_hist[_lname][_lk])
-                                                                            _distinct[cs_hist[_lname][_lk][_sid]] = 1
-                                                                        let _dlist = ""
-                                                                        for _dt in keys(_distinct)
-                                                                            if _dlist == ""
-                                                                                _dlist = _dt
-                                                                            else
-                                                                                _dlist = _dlist + ", " + _dt
-                                                                        write_raw("[boxing] map/filter lambda at line " + str(iline) + ": element kind '" + _ek + "' conflicts with '" + fpt[_lname][_lk] + "' from another call site -- lambda body forced to `any` (boxed elements) for ALL call sites (NOVA_EXPLAIN_BOXING=1 diagnostic; does not affect compilation) -- " + str(len(keys(_distinct))) + " distinct element kind(s) seen so far this pass: " + _dlist + "\n")
-                                                                    fpt[_lname][_lk] = "any"
-                                                            else
-                                                                fpt[_lname][_lk] = _ek
+                    // Each function's observations are cached with the inputs that produced them and
+                    // replayed while those inputs are unchanged (ir_fn_sig). After the first pass only
+                    // the few functions next to a type that moved are inferred again; the merge below
+                    // runs for every function either way, in the same order, so fpt is the same.
+                    let _ps_deps = ir_fn_frt_deps(icache, fname, fblocks)
+                    let _ps_sig = ir_fn_sig(fp, st, _ps_deps, frt)
+                    let ev = []
+                    if ir_cache_hit(icache["psig"], fname, _ps_sig)
+                        ev = icache["pev"][fname]
+                    else
+                        rt = ir_infer_rounds(st, frt, fblocks, 4)
+                        ev = ir_pt_harvest(rt, fblocks, frt, tramp_map)
+                        icache["psig"][fname] = _ps_sig
+                        icache["pev"][fname] = ev
+                    for e in ev
+                        ir_pt_merge(fpt, fpt_decl, cs_hist, cs_seq, fname, e)
     // Report movement so the driver keeps iterating while param types are still propagating.
     // Counting fpt-vs-prev_fpt DIFFERENCES (not "did we write") keeps this monotone: a round that
     // re-derives the same answer reports zero and the loop stops.
@@ -31111,11 +31195,14 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                                         frt["@cabi@" + _g2n] = 1
     let _pfpt_chg = {}
     let _pfpt_in = {}
+    // Each pass re-runs inference only for the functions whose inputs moved (ir_fn_sig); the rest
+    // replay their cached result. Measured on the compiler itself: each pass cost 1.35 s, all six run.
+    let _icache = ir_infer_cache_new(all_fns)
     while changed and pass_count < 6
         changed = false
         pass_count = pass_count + 1
         _pfpt_in = fpt
-        fpt = ir_collect_param_types(all_fns, frt, _s5_tramp_map, fpt, _pfpt_chg)
+        fpt = ir_collect_param_types(all_fns, frt, _s5_tramp_map, fpt, _pfpt_chg, _icache)
         if contains(_pfpt_chg, "n")
             if _pfpt_chg["n"] > 0
                 changed = true
@@ -31125,7 +31212,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                     let old_type = "any"
                     if contains(frt, fname)
                         old_type = frt[fname]
-                    let new_type = ir_analyze_return_type(ir_fn, frt, fpt, _at_esc)
+                    let new_type = ir_analyze_return_type(ir_fn, frt, fpt, _at_esc, _icache)
                     // C-01 §8.21: "@uniform@" (null first, a pointer or uniform return later) is
                     // `any`, and it may replace a narrower kind an earlier pass concluded while the
                     // later return was still untyped. Gate on only (ir_analyze_return_type).
@@ -31154,7 +31241,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     // inputs are identical, and its output with them). Measured: a third of the param-type work
     // when the loop converges. NOVA_EXPLAIN_BOXING prints per pass, so it keeps the extra pass.
     if changed or pass_count == 0 or env("NOVA_EXPLAIN_BOXING") == "1" or not ir_fpt_same(fpt, _pfpt_in)
-        fpt = ir_collect_param_types(all_fns, frt, _s5_tramp_map, fpt, _pfpt_chg)
+        fpt = ir_collect_param_types(all_fns, frt, _s5_tramp_map, fpt, _pfpt_chg, _icache)
 
     // PERF P1 (beat-C struct math): mark every float-returning user fn that PROVABLY
     // returns raw double bits as "@raw@<fn>" in frt. ir_infer_one then types calls to

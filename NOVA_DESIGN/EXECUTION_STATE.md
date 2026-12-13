@@ -178,6 +178,23 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     Exact: 1,310 programs (quick tier plus every program that indexes), gate off, both memory
     modes: identical output; gate on: no new failure. The only visible difference is the
     `g_findtag_diag_on` diagnostic counter, which counts fewer lookups.
+    Fourth step (same day): the self-compile's type loop runs all 6 passes, 1.35 s each (8 of the
+    21 s), and every pass re-inferred every function. Each function's parameter observations and
+    return type are now cached with the exact inputs they came from (its parameter seeds and the
+    `frt` entry of every function it names; `ir_fn_sig`), and replayed while those are unchanged.
+    After pass 1 only the few functions next to a type that moved are inferred again; the merge
+    still runs for every function in the same order, so the result is the same by construction.
+    Self-compile, 3 runs each: 20.9 s to 15.9 s wall (-24%), peak memory 7.09 GB to 4.88 GB (-31%).
+    Proof: byte-identical IR for the compiler (old vs new compiler), fixpoint 2d9fdc5e6248e77a,
+    quick sweep plus every map/filter and float-returning program (237): IR SAME in both memory
+    modes, gate on SAMEOUT; NOVA_EXPLAIN_BOXING and NOVA_S5_HOF output identical on six probes.
+  - Open finding from the same measurement: the loop never converges on the compiler because ~36
+    parameter types flip every pass (for example `ti_solve` param 0 alternates TiState and any).
+    Cause: a call site whose argument is `any` is skipped rather than counted, so when a caller's
+    own parameter widens to `any`, its contribution disappears and the callee narrows again next
+    pass. Which state is kept depends on the parity of the 6-pass cap, so an unrelated edit can
+    flip codegen for these functions. Fix needs a design choice (count an untyped argument as
+    `any`, or keep `any` once reached): both change codegen, so they get their own differential.
   - Found while measuring (recorded for Phase 4, not fixed here): a string built with `+` is a plain
     NUL-terminated string with no length header, so `len(s)` and every `s[i]` run `strlen` over
     the whole string. A loop `while i < len(s): ... s[i]` over an 88 KB string spent 70% of its
