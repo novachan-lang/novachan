@@ -74,6 +74,41 @@ run, which test is not wired, which known hole is open). Write the missing items
 round them up to "done". If a gate cannot run on your host (for example `nova_ci.ps1` needs
 PowerShell), say so in the commit message and the handoff entry.
 
+## Test loop on Linux (2026-12-13, owner approved): `tools/nova_sweep.py`
+
+One tool runs safety-contract checks 2-4 (gate-off IR byte-identical, gate-on differential, both
+memory modes) for a candidate compiler against a base compiler. Each build is `COMPILER,RT_OFF.o,RT_ON.o`
+(build the tags-on runtime with `-DNOVA_TAGS_ACTIVE=1`, roadmap 0.5).
+
+- **After each change: the quick tier** (48 programs: every `*golden*` plus `tools/sweep_quick.txt`;
+  add `--grep REGEX` or program names to cover what the change touches). About 8 s cold, 2 s warm.
+  `python3 tools/nova_sweep.py --base BASE --cand CAND --tier quick`
+- **Once per push: the full tier** (every program in test_programs; `tools/sweep_heavy.txt`, the
+  three 12-14 GB programs, only with `--include-heavy`). Same command with `--tier full`.
+- **Exit 0 only if** attempted == expected > 0 and nothing is DIFF, FAILDIFF, EXIT, OFF-CHANGED,
+  BROKEN, BOTHWRONG-WORSE or a candidate compile/link failure. A result that changes between fresh
+  reruns of the same binary is marked `-NOISE` and listed for a human; it does not pass silently.
+- **All cores:** `--jobs` defaults to the CPU count. A memory guard (cgroup-aware) kills any step
+  that would push the machine under its floor and reruns that program alone, so the kernel never
+  picks a victim; a program too big even alone is reported MEMLIMIT, never dropped.
+- **Unchanged-IR skip:** a compile is reused only when the compiler binary, every .nova/.toml source,
+  the NOVA_* variables and the folder are unchanged; a run is reused only when the IR, the runtime
+  object, the C compiler and flags, the NOVA_* variables, the timeout, the platform and every data file
+  in test_programs are unchanged (files the suite itself rewrites are listed in
+  `tools/sweep_volatile.txt`, and the sweep names any other data file a program changed). A timeout, a
+  signal death, MEMLIMIT or NOISE is never cached. What the cache cannot see: run-time inputs from
+  outside the repo (network, clock, /tmp); a program that depends on them shows up as NOISE.
+- **Measured (4 CPUs, 14.3 GB):** the hand-run full sweep took 32.7 min; the tool took 24.0 min
+  from an empty cache with the same result (attempted 4,478 = expected). Both of those compiled
+  without a library install, so about 1,150 programs that import forge, prism or std failed to
+  compile on BOTH builds and were never checked. With the install (now built by the tool), every
+  one of them is checked: 4,349 compile instead of 3,201, and an empty-cache full run takes 39.5 min.
+  Rerun times (nothing changed; one compiler changed) are measured next and added here.
+- **Proven not to hide a regression:** swapping base and candidate (old e21 as the candidate) gives
+  15 BROKEN and exit 1; changing the runtime object, a NOVA_* variable, a data file, a library .nova
+  file or the compiler each re-did exactly the steps that depend on it.
+- `nova_ci.ps1` (Windows, PowerShell) is still the full gate; this tool does not replace its other stages.
+
 ## End-of-session protocol (do this BEFORE the limit, not after)
 
 Your session can be cut off mid-sentence. Assume you have less time than you think.
@@ -129,7 +164,7 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 | C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **in progress: decision T; gap 3 pushed; module variables phase A and the closure capture fix pushed; gate-on index, call, compare, producer, dict key and null edges and true/false as uniform values pushed as WIP (roadmap 1.1, 1.2); next: Phase 0, then 1.3 onward; module variables phase B is 1.6 (owner chose option 1)** | 17:50 |
 | C-01 gap 2 milestone 2, design U (alternative, parked in `NOVA_DESIGN/c01_gap2_m2a_uniform/`) | Account A | `claude/c01-gap2-m2a-uniform` | **closed: T chosen (see Decisions below); do not continue U.** Its gap 3 fix is ported, credited | 2026-12-12 23:35 |
 | Roadmap phase order written into this file and the tracker (docs only) | Account B | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-13 16:42 |
-| Phase 0 items 0.1-0.7, plus the faster test loop the owner approved (quick tier, unchanged-IR skip, all cores), plus 0.0 Windows built from source in CI (owner, 2026-12-13) | Account B | `claude/c01-gap2-untag-pass` | **in progress: 0.0 workflow pushed, first run going; test loop tooling next; then 0.1-0.7** | 2026-12-13 19:05 |
+| Phase 0 items 0.1-0.7, plus the faster test loop the owner approved (quick tier, unchanged-IR skip, all cores), plus 0.0 Windows built from source in CI (owner, 2026-12-13) | Account B | `claude/c01-gap2-untag-pass` | **in progress: 0.0 pushed and run (default mode green); 0.4, 0.5 and the test loop tool pushed; next: 0.1, 0.3, 0.6, 0.7** | 2026-12-13 20:20 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 | Study: NOVA vs C, C++, Rust, Go, Java, JS, Python + 7 standards (docs only, no code) | unknown account (Duet deep-study thread) | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-12 21:51 |
 | PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | **paused** by the owner (work moved to the compiler); MD.1-MD.14 + ORM gate done, MD.15 WIP, MD.16 part 7 done | 2026-12-12 22:05 |
@@ -137,6 +172,28 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-13 20:20 IST — Account B — Windows from source: result; test loop tool; 0.4 and 0.5
+
+- **Windows from source (0.0), first run on 4c30c4af's compiler and runtime:** built from the Linux
+  seed, reconverged on Linux (`fd3f22910c16e97c`) and natively on Windows (w2 == w3), and the
+  Linux-emitted Windows IR equals the Windows-emitted one byte for byte. Full regression with that
+  compiler: default mode 3,592 PASS / 0 FAIL (same as master); `NOVA_NO_FULLRC=1` 3,586 PASS /
+  6 FAIL. The 6 are leak tests that only hold with FULLRC on: they fail the same way with the old
+  compiler (checked on Linux), so they now skip when `NOVA_NO_FULLRC=1`. Both modes also show
+  `_kat_perms` printing FAIL and exiting 0; master's Windows job shows the same line, so it is not
+  from this branch. The workflow now reruns each failing test and prints its output so the cause shows.
+- **0.4:** `nova_ci.ps1`, `_forge_ci.ps1`, `windows-fullrc` and `posix-fullrc` now set
+  `NOVA_NO_FULLRC=1` (they set `NOVA_T8_FULLRC`, read by nothing). **0.5:** `NOVA_TAGS_ACTIVE` is
+  `#ifndef`; runtime objects byte-identical. Details in EXECUTION_STATE.
+- **Test loop:** `tools/nova_sweep.py` (section "Test loop on Linux" above). Building it found a
+  hole in every Linux sweep so far, mine included: no forge/prism/std install, so about 1,150
+  programs never compiled on either build. Rerun with the install on 4c30c4af vs the pre-branch
+  build: gate off identical on all 4,478 programs in both modes; gate on 1,520 FIXED, and 4 new
+  problems in programs that were invisible before: `_forge_readiness` BROKEN, `_exf_forge`,
+  `forge_2sat_test`, `forge_omap_test` worse (gate on only, so nothing changes for users while tags
+  stay off). They are now Phase 1 items before the flip (1.8).
+- **Next:** the new Windows run; time the reruns; then the 4 gate-on items, `_kat_perms`, and 0.1.
 
 ### 2026-12-13 19:05 IST — Account B — Windows built from source in CI (Phase 0.0)
 

@@ -40,12 +40,42 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     prints FAIL and exits 0. Until now every Windows CI job tested the committed `gen3_test.exe` of
     2026-09-07, and only on master. Checked here: the seed builds this branch to the same fixpoint
     (`fd3f22910c16e97c`) and the cross-emitted IR compiles to a valid Windows COFF object. Effect on
-    speed, memory, safety: none on the compiler (CI only); first run result pending.
+    speed, memory, safety: none on the compiler (CI only). **First run (4c30c4af, run 49115905745):**
+    both reconverges pass and Linux-emitted Windows IR == Windows-emitted IR; regression default mode
+    3,592 PASS / 0 FAIL; `NOVA_NO_FULLRC=1` 3,586 / 6 FAIL, all six FULLRC-only leak tests (they fail
+    the same way on the old compiler; they now skip in that mode). Open: `_kat_perms` prints FAIL and
+    exits 0 on Windows (master too); the job now reruns failing tests and prints their output.
+  - [x] Test loop (owner, 2026-12-13): `tools/nova_sweep.py` runs safety-contract checks 2-4 with a
+    quick tier (48 programs, after each change) and a full tier (once per push), all cores, a
+    cgroup-aware memory guard, and a cache that skips only steps whose inputs are byte-identical
+    (usage and limits in COORDINATION.md, "Test loop on Linux"). Proven: swapping base and candidate
+    turns it red; each cache input change re-did exactly the dependent steps. **Finding:** every
+    earlier Linux sweep (hand-run or tool) compiled without a forge/prism/std install, so about 1,150
+    programs failed to compile on both builds and were never checked; the tool now builds the install
+    the CI harnesses use. Times: hand sweep 32.7 min, tool 24.0 min (same coverage); with full
+    coverage 39.5 min from an empty cache; rerun times next.
+  - [ ] Gate-on problems found once forge tests compiled (4c30c4af vs pre-branch, tags on only; tags
+    off is identical on all 4,478 programs): `_forge_readiness` BROKEN; `_exf_forge`,
+    `forge_2sat_test`, `forge_omap_test` BOTHWRONG-WORSE. Must be fixed before the flip (1.8).
   - [ ] 0.1 bench gate fails on a wrong checksum or a 0 ms result (`matmul_64` shows 0 ms and passes)
   - [ ] 0.2 the 9 study benchmarks against C, Rust and Go as a CI job (waits on 0.1)
   - [ ] 0.3 correctness suite: the study's probes, generic `add()`, one KAT per bug, expected-fail until fixed
-  - [ ] 0.4 two-mode regression really runs two modes (`NOVA_NO_FULLRC=1`)
-  - [ ] 0.5 `NOVA_TAGS_ACTIVE` becomes `#ifndef` so `-D` works
+  - [~] 0.4 two-mode regression really runs two modes (`NOVA_NO_FULLRC=1`): `nova_ci.ps1` stage 3,
+    `_forge_ci.ps1`, and `cross-platform.yml`'s `windows-fullrc` and `posix-fullrc` now set
+    `NOVA_NO_FULLRC=1` (2026-12-13). Before, they set `NOVA_T8_FULLRC`, which no compiler reads (the
+    committed `gen3_test.exe` does not contain the string; it and the seed both read `NOVA_NO_FULLRC`),
+    so every "both modes" run was the default mode twice. `windows-source.yml` already runs the real
+    second mode on branches. Still open: (a) the compiler's own .ll cache (`nova_compiler.nova` around
+    line 32438, C-18) is not bypassed by `NOVA_NO_FULLRC` or `NOVA_EMIT_TAGS`, so outside the
+    regression (which sets `NOVA_NO_CACHE=1`) a cached .ll from the other mode can be served; a
+    compiler change, so it goes through the full gates; (b) the one-off `_iterNN_gate.ps1` and
+    `_s*_gate.ps1` scripts still name `NOVA_T8_FULLRC`; they are historical and not part of nova_ci.
+    `master`'s CI has never run the second mode, so these jobs may turn red when this branch merges;
+    the branch run of `windows-source.yml` shows the Windows answer first.
+  - [x] 0.5 `NOVA_TAGS_ACTIVE` becomes `#ifndef` so `-D` works (2026-12-13): `-DNOVA_TAGS_ACTIVE=1`
+    now builds the gate-on runtime; the default stays 0. Proven: the runtime object is byte-identical
+    to the old one at -O1 and -O2, and the `-D` build is byte-identical to the hand-edited gate-on
+    copy used for every earlier sweep. Effect on speed, memory, safety: none (same machine code).
   - [ ] 0.6 PRISM KATs and the main nova_ci sub-gates in GitHub CI on Linux (waits on 0.4)
   - [ ] 0.7 a failed link exits non-zero; `nova run` finds the runtime on Linux
   - Gate: a planted wrong checksum and a planted 10% slowdown each turn CI red.

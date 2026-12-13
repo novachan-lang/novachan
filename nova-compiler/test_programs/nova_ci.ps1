@@ -9,7 +9,9 @@
 # Stages (fails fast, non-zero exit on any failure):
 #   1. Bootstrap reconverge  -> gen5.ll == gen6.ll (compiler self-consistency) + installs gen5
 #   2. Perf-regression gate  -> scalar/float/struct stay C-level native (no re-boxing)
-#   3. Full regression       -> NORMAL mode + NOVA_T8_FULLRC mode (all tests, both RC paths)
+#   3. Full regression       -> FULLRC (default) + NOVA_NO_FULLRC=1 (all tests, both RC paths)
+#      (roadmap 0.4, 2026-12-13: the second pass used to set NOVA_T8_FULLRC, which nothing reads,
+#      so "both modes" ran the default twice; NOVA_NO_FULLRC=1 is the variable the compiler reads)
 #
 # Usage:  powershell -ExecutionPolicy Bypass -File ./nova_ci.ps1   [-SkipReconverge]  [-Quick]  [-SkipPerfTrack]
 param([switch]$SkipReconverge, [switch]$Quick, [switch]$SkipPerfTrack)
@@ -273,20 +275,20 @@ Write-Host "`n[CI 2m6/3] 5.5 bundled toolchain (PATH-scrubbed build must still s
 & .\_toolchain_bundle_gate.ps1
 if ($LASTEXITCODE -ne 0) { Write-Host "`n=== CI FAILED at stage 2m6 (bundled toolchain) ==="; exit 1 }
 
-Write-Host "`n[CI 3/3] Full regression (NORMAL)..."
-Remove-Item Env:NOVA_T8_FULLRC -ErrorAction SilentlyContinue
+Write-Host "`n[CI 3/3] Full regression (FULLRC, the default)..."
+Remove-Item Env:NOVA_NO_FULLRC -ErrorAction SilentlyContinue
 & .\_run_final_regression.ps1
 if ($LASTEXITCODE -ne 0) { Write-Host "`n=== CI FAILED at stage 3 (regression NORMAL) ==="; exit 1 }
 
 if (-not $Quick) {
-    Write-Host "`n[CI 3/3] Full regression (NOVA_T8_FULLRC)..."
-    $env:NOVA_T8_FULLRC = "1"
+    Write-Host "`n[CI 3/3] Full regression (NOVA_NO_FULLRC=1)..."
+    $env:NOVA_NO_FULLRC = "1"
     & .\_run_final_regression.ps1
     $rc = $LASTEXITCODE
-    Remove-Item Env:NOVA_T8_FULLRC -ErrorAction SilentlyContinue
-    if ($rc -ne 0) { Write-Host "`n=== CI FAILED at stage 3 (regression FULLRC) ==="; exit 1 }
+    Remove-Item Env:NOVA_NO_FULLRC -ErrorAction SilentlyContinue
+    if ($rc -ne 0) { Write-Host "`n=== CI FAILED at stage 3 (regression NOVA_NO_FULLRC) ==="; exit 1 }
 } else {
-    Write-Host "`n[CI 3/3] FULLRC mode SKIPPED (-Quick)"
+    Write-Host "`n[CI 3/3] NOVA_NO_FULLRC mode SKIPPED (-Quick)"
 }
 
 Write-Host "`n=== NOVA CI: ALL GREEN (reconverged + perf-native + regression both modes) ==="

@@ -17,7 +17,7 @@ Before writing ANY response, run this verification:
 ## MANDATORY GATES (how quality is ACTUALLY enforced here)
 
 - **Reconverge** — any change to the compiler (`nova_compiler.nova`) or runtime (`nova_runtime.c`) must compile the compiler to a BYTE-IDENTICAL fixpoint (gen5.ll == gen6.ll) before commit. It is the only check that catches the deepest self-hosting bugs — it caught a struct-field-leak use-after-free that nothing else could.
-- **Full nova_ci, BOTH memory modes** — NORMAL + NOVA_T8_FULLRC (leak-checking) regression must be 0 FAIL, ASAN-clean, all sub-gates green. No compiler/runtime commit without it.
+- **Full nova_ci, BOTH memory modes** — FULLRC (the default) + `NOVA_NO_FULLRC=1` regression (roadmap 0.4: `NOVA_T8_FULLRC` is read by nothing, so it never selected a second mode) must be 0 FAIL, ASAN-clean, all sub-gates green. No compiler/runtime commit without it.
 - **KAT-gated** — every stdlib/library module ships with a known-answer test proving correctness against an authoritative vector.
 - **Adversarial verification** — every non-trivial implementation gets an INDEPENDENT verification pass (a separate reviewer/agent that recomputes results from scratch and hunts for bugs, defaulting to REJECT). This has repeatedly caught real defects that tests missed (a regex trail-overflow stale-capture bug, a fake-flat "trie", DoS holes, silent data corruption).
 - **Kill-on-timeout** — mandatory for EVERY binary run. A runaway/crashing binary has hung the host. Use `_proc_util.ps1` / `Invoke-Timed`; `WaitForExit` alone does NOT kill.
@@ -80,7 +80,7 @@ Before committing ANY change, trace its impact through the full pipeline:
 | IR optimize | Will optimizations still be correct? Are new instructions marked side-effectful if needed? |
 | LLVM backends (both emit/cg AND ire_line must agree) | Does the LLVM IR output change? Is it still correct LLVM? Do both backends produce identical semantics? |
 | Runtime (nova_runtime.c) | Does this change any runtime function's contract? Signature? Semantics? Thread safety? |
-| Existing tests | Will ALL regression tests still pass, in BOTH memory modes (NORMAL + NOVA_T8_FULLRC)? Will bench tests still pass? |
+| Existing tests | Will ALL regression tests still pass, in BOTH memory modes (FULLRC default + `NOVA_NO_FULLRC=1`)? Will bench tests still pass? |
 | Reconverge | Does gen5.ll == gen6.ll still hold? If not, the compiler is broken — stop and fix before proceeding. |
 | Performance | Will GATE 4/5 benchmarks still be within tolerance? |
 

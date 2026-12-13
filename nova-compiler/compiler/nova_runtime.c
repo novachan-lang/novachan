@@ -2097,7 +2097,12 @@ static inline int nova_unbox_cannot_be_box(int64_t handle) {
    references for object-like macros or non-prototyped inline functions used in
    an expression. Purely a reordering; no behaviour changes (NOVA_TAGS_ACTIVE is
    still 0). */
+/* Roadmap 0.5 (2026-12-13): overridable with -DNOVA_TAGS_ACTIVE=1 for gate-on test builds, so
+   nobody has to edit a copy of this file to test tags. The default stays 0 (see the warning above);
+   a default build is byte-identical to the plain #define it replaces. */
+#ifndef NOVA_TAGS_ACTIVE
 #define NOVA_TAGS_ACTIVE 0
+#endif
 
 /* Decode a tagged 63-bit int. `>>` on a negative int64_t is technically implementation-defined
    by the C standard, but ARITHMETIC (sign-extending) on every compiler this runtime ships with --
