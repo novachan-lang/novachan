@@ -90,7 +90,20 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
   - [ ] Gate-on problems found once forge tests compiled (4c30c4af vs pre-branch, tags on only; tags
     off is identical on all 4,478 programs): `_forge_readiness` BROKEN; `_exf_forge`,
     `forge_2sat_test`, `forge_omap_test` BOTHWRONG-WORSE. Must be fixed before the flip (1.8).
-  - [ ] 0.1 bench gate fails on a wrong checksum or a 0 ms result (`matmul_64` shows 0 ms and passes)
+  - [x] 0.1 bench gate fails on a wrong checksum or a 0 ms result (done 2026-12-13). Every bench
+    prints `check=<exact answer>` and `bench/expected.txt` holds the answers, worked out in Python.
+    `bench/bench_gate.py` (and `run_bench.ps1`, same rules) fails a compile/link/run failure, a
+    missing or wrong check, a bench without an answer or an answer without a bench, and a fastest
+    run of 0 ms; it reports attempted == total. CI: step "Bench gate" in `windows-source.yml`,
+    both memory modes. `matmul_64` now multiplies two non-uniform 64x64 matrices 200 times (one
+    product of all-ones matrices was 0 ms and could not see a wrong kernel); `fib_recursive` is
+    fib(34) (fib(30) took 1-2 ms); `float_array_sum` checks the exact sum instead of `> 1.0`.
+    Negative controls, each caught: wrong answer, 0 ms, no BENCH line, missing program, and a wrong
+    expected value in the CI step. Times on this machine, fastest of 3, both modes: 11-65 ms.
+    Older history.jsonl records of `fib_recursive` and `matmul_64` measured smaller work.
+    Still open from the Phase 0 gate: a planted 10% slowdown does not yet turn CI red. Wall time
+    on shared CI runners varies more than 10%, so the plan is to compare deterministic
+    instruction counts (valgrind, one run each) with the parent commit's build, not milliseconds.
   - [ ] 0.2 the 9 study benchmarks against C, Rust and Go as a CI job (waits on 0.1)
   - [ ] 0.3 correctness suite: the study's probes, generic `add()`, one KAT per bug, expected-fail until fixed
   - [~] 0.4 two-mode regression really runs two modes (`NOVA_NO_FULLRC=1`): `nova_ci.ps1` stage 3,

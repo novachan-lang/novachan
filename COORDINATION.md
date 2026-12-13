@@ -182,6 +182,14 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-13 23:09 IST — Account B — roadmap 0.1 bench gate
+
+- Every bench prints `check=<exact answer>`; `bench/expected.txt` holds the answers (computed in
+  Python). `bench/bench_gate.py` fails a wrong or missing answer, a 0 ms fastest run, a bench with no
+  answer, an answer with no bench, or any compile/link/run failure. `run_bench.ps1` applies the same
+  rules. CI step "Bench gate" (windows-source.yml, linux-seed) runs it in both memory modes.
+- `matmul_64` is now 200 products of non-uniform matrices; `fib_recursive` is fib(34).
+
 ### 2026-12-13 22:59 IST — Account B — type passes re-infer only what changed (WIP)
 
 - Compiler: `ir_collect_param_types` and `ir_analyze_return_type` cache each function's result with
@@ -200,7 +208,7 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 - Found: strings built with `+` have no length header, so `len(s)` and `s[i]` are O(n) and an
   index loop over one is O(n^2). Recorded in EXECUTION_STATE (Phase 4) with the sites to audit.
 
-### 2026-12-13 22:45 IST — Account B — closing param-type pass skipped when it would repeat (WIP)
+### 2026-12-13 22:21 IST — Account B — closing param-type pass skipped when it would repeat (WIP)
 
 - Exact: skipped only when the pass loop converged and the parameter map came back identical
   (`ir_fpt_same`). -4.7% instructions on `_kat_prism_ui_profile.nova` (with 6.0: -32% total);
