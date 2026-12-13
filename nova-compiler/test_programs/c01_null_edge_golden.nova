@@ -1,0 +1,198 @@
+// Golden for the gate-on NULL EDGE (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.21).
+//
+// `null` lowers to a constant 0. With NOVA_EMIT_TAGS=1 the compiler typed it as an int and tagged
+// it at every compare, while a null stored in a dict or list, or returned by the runtime, stays a
+// raw 0. So `nd == null` compared a tagged 0 against a raw 0 and never matched: tree walks never
+// stopped at a leaf (`_avltree_test` failed, or ran until killed).
+//
+// Gate off, every check already passed; this golden pins both modes. Prints PASS/FAIL per check
+// and an attempted=N expected=N line, and exits non-zero on any failure or count mismatch.
+
+import std/collections/avltree
+
+type Pair
+    a: any
+    b: int
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 55
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+fn leaf(k)
+    return {"k": k, "l": null, "r": null}
+
+// Walks left until the child is null; a wrong null compare walks off the end.
+fn leftmost_depth(nd)
+    let depth = 0
+    let cur = nd
+    while cur["l"] != null
+        cur = cur["l"]
+        depth += 1
+    return depth
+
+fn count_nodes(nd)
+    if nd == null
+        return 0
+    return 1 + count_nodes(nd["l"]) + count_nodes(nd["r"])
+
+fn find_or_null(xs, want)
+    for x in xs
+        if x == want
+            return x
+    return null
+
+fn ident(v)
+    return v
+
+fn pair_or_null(flag)
+    if flag
+        return Pair(1, 2)
+    null
+
+fn text_or_null(flag)
+    if flag
+        return "t"
+    return null
+
+// Called only with null (`ident` above also sees ints and bools, so its parameter is shared).
+fn ident_n(v)
+    return v
+
+fn only_null(x)
+    return null
+
+fn null_or_int(x)
+    if x <= 0
+        return null
+    return x
+
+fn null_or_float(x)
+    if x <= 0
+        return null
+    return 2.5
+
+fn null_or_bool(x)
+    if x <= 0
+        return null
+    return x > 5
+
+fn first_or_null(xs)
+    if len(xs) == 0
+        return null
+    return xs[0]
+
+fn is_zero(x)
+    return x == 0
+
+fn kind_of(x)
+    match x
+        0 => "zero"
+        _ => "other"
+
+fn main()
+    let a = leaf(1)
+    let b = leaf(2)
+    let c = leaf(3)
+    b["l"] = a
+    b["r"] = c
+    check("dict null child == null", str(a["l"] == null), "true")
+    check("dict node child != null", str(b["l"] != null), "true")
+    check("while child != null stops at a leaf", str(leftmost_depth(b)), "1")
+    check("recursion stops at null children", str(count_nodes(b)), "3")
+    let holes = [null, 5, null]
+    check("list null element == null", str(holes[0] == null), "true")
+    check("list int element != null", str(holes[1] != null), "true")
+    check("function returning null", str(find_or_null([1, 2], 9) == null), "true")
+    check("function returning a value", str(find_or_null([1, 2], 2) != null), "true")
+    let d = {"x": null}
+    let seen = 0
+    for k in keys(d)
+        if d[k] == null
+            seen += 1
+    check("null read back through a key", str(seen), "1")
+    let maybe = null
+    if len(holes) > 2
+        maybe = b
+    check("null replaced by a node", str(maybe != null), "true")
+    // null's gate-off meaning is the int 0: an int 0 or a float 0.0 in a shared slot equals it,
+    // and an ordering treats it as 0 (the first fix missed these; second review).
+    let dd = {"z": 0, "f": 0.0, "o": 1, "n": null}
+    check("shared int 0 == null", str(dd["z"] == null), "true")
+    check("null == shared int 0", str(null == dd["z"]), "true")
+    check("shared float 0.0 == null", str(dd["f"] == null), "true")
+    check("shared int 1 != null", str(dd["o"] != null), "true")
+    check("int 0 through a function == null", str(ident(0) == null), "true")
+    check("false through a function == null", str(ident(false) == null), "true")
+    check("shared 1 > null", str(dd["o"] > null), "true")
+    check("null < shared 1", str(null < dd["o"]), "true")
+    check("stored null == null", str(dd["n"] == null), "true")
+    let fz = 0.0 - 0.0
+    check("float -0.0 == null", str(fz == null), "true")
+    let n5 = len("abcde")
+    check("int 5 > null", str(n5 > null), "true")
+    check("int 0 == null", str(len("") == null), "true")
+    check("string != null", str("x" != null), "true")
+    let missing = dd["nope"]
+    check("missing key == null", str(missing == null), "true")
+    // A null that passed through a shared slot keeps its gate-off meaning, the int 0
+    // (the second fix missed these; third review).
+    let dn = {"k": null}
+    check("stored null == 0", str(dn["k"] == 0), "true")
+    check("stored null == false", str(dn["k"] == false), "true")
+    check("null through a param == 0", str(is_zero(null)), "true")
+    check("match 0 on null", kind_of(null), "zero")
+    let ln = [null]
+    check("list null == 0", str(ln[0] == 0), "true")
+    check("ident(null) == ident(0)", str(ident(null) == ident(0)), "true")
+    check("stored null == stored 0", str({"k": null}["k"] == {"k": 0}["k"]), "true")
+    check("contains([0, 1], null)", str(contains([0, 1], null)), "true")
+    check("index_of([5, 0], null)", str(index_of([5, 0], null)), "1")
+    let pr = Pair(null, 2)
+    check("struct field null == 0", str(pr.a == 0), "true")
+    check("struct field null == null", str(pr.a == null), "true")
+    let z = null
+    check("let null == ident(0)", str(ident(0) == z), "true")
+    // A struct or a string returned on one path and null on another (fourth fix).
+    check("struct-or-null gives null", str(pair_or_null(false) == null), "true")
+    check("struct-or-null gives a struct", str(pair_or_null(true) != null), "true")
+    check("string-or-null gives null", str(text_or_null(false) == null), "true")
+    check("string-or-null gives a string", str(text_or_null(true) != null), "true")
+    // A null held in a variable or returned by a function, against the raw 0 a missing key or a
+    // stored `false` is (third review), and functions whose first return is null.
+    let nn = null
+    let bd = {"f": false}
+    check("missing key == held null", str(dd["nope"] == nn), "true")
+    check("missing key == ident_n(null)", str(dd["nope"] == ident_n(null)), "true")
+    check("ident_n(null) == missing key", str(ident_n(null) == dd["nope"]), "true")
+    check("stored false == held null", str(bd["f"] == nn), "true")
+    check("only_null() == missing key", str(only_null(0) == dd["nope"]), "true")
+    check("null_or_int(0) == missing key", str(null_or_int(0) == dd["nope"]), "true")
+    check("null_or_int(4)", str(null_or_int(4)), "4")
+    // The next two pin what the gate-off build prints (a null-first return types the function int,
+    // so a float or bool return prints as an int); the gate must not change it.
+    check("null_or_float(3) as gate off", str(null_or_float(3)), "4612811918334230528")
+    check("null_or_bool as gate off", str(null_or_bool(9)) + str(null_or_bool(1)) + str(null_or_bool(0)), "100")
+    check("first_or_null([]) == null", str(first_or_null([]) == null), "true")
+    check("first_or_null([42])", str(first_or_null([42])), "42")
+    check("stored 7 == 7 held", str({"s": 7}["s"] == null_or_int(7)), "true")
+    // The library tree that exposed the edge: its nodes keep null children in dicts.
+    let t = av_new()
+    for k in 1..8
+        av_insert(t, k)
+    check("tree inorder", str(av_inorder(t)), "[1, 2, 3, 4, 5, 6, 7]")
+    check("tree misses an absent key", str(av_contains(t, 8)), "0")
+    av_delete(t, 4)
+    check("tree inorder after delete", str(av_inorder(t)), "[1, 2, 3, 5, 6, 7]")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] != 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)
+    print("c01_null_edge_golden PASS")

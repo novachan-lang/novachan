@@ -41,8 +41,8 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
   - [ ] 0.7 a failed link exits non-zero; `nova run` finds the runtime on Linux
   - Gate: a planted wrong checksum and a planted 10% slowdown each turn CI red.
 - **Phase 1, finish C-01: exact tags everywhere** (branch `claude/c01-gap2-untag-pass`, decision T)
-  - [~] 1.1 true/false tagged values (C01 §8.21-8.22), in progress
-  - [~] 1.2 land §8.15-8.21 with the null edge fixed (goes in the same push as 1.1)
+  - [~] 1.1 true/false tagged values (C01 §8.21-8.22): pushed as WIP 2026-12-13 (every gate here green; `nova_ci.ps1` not run)
+  - [~] 1.2 land §8.15-8.21 with the null edge fixed: pushed with 1.1 as WIP 2026-12-13
   - [ ] 1.3 container egress: int list items, struct fields, dict values read back typed
   - [ ] 1.4 runtime higher-order egress: map, filter, reduce hand closures decoded values
   - [ ] 1.5 remaining consumer edges (builtins taking a raw int position)
@@ -77,7 +77,7 @@ master 91f1c3b, 2026-12-12), each with its CI gate. Order: finish C-01 gap 2 (th
 then **standard 1** (no silent `any`: C-01 finished, then C-23 monomorphization), then **standard 2**
 (fail closed), then **standard 3** (memory), then 4-7. Every unit keeps the Definition of Done.
 
-## ▶ CURRENT FOCUS (2026-12-13 02:58 IST, branch `claude/c01-gap2-untag-pass`) — C-01 gap 2 milestone 2
+## ▶ CURRENT FOCUS (2026-12-13 05:15 IST, branch `claude/c01-gap2-untag-pass`) — C-01 gap 2 milestone 2
 
 - [x] item 1 design: container storage invariant K (`C01_GAP2_UNTAG_PASS.md` §7, `fbedb7eb`)
 - [x] §7.6 conflict resolved: **decision T, typed int writes** (§8, `f6da85da`), chosen on measured
@@ -120,16 +120,54 @@ then **standard 1** (no silent `any`: C-01 finished, then C-23 monomorphization)
   FULLRC, gate off and on; ASan/UBSan 0 errors; 0 of 4,472 other programs' IR changed. gen5 == gen6.
 - [ ] **next:** module variables phase B design (§10 questions: write rule, asked of the owner;
   representation, heap values, initialization), then phase C (imports)
-- [ ] gate-on: a top-level int variable compared against a list element is wrong (C01 §8.13)
+- [x] gate-on: a top-level int variable compared against a list element is wrong (C01 §8.13):
+  fixed by the DYNAMIC COMPARE edge (§8.17).
 - [x] gate-on consumer gap, INDEX EDGE (C01 §8.14): a proven-uniform index is decoded on reads
   and writes (`"uidx"` / `"u:"` markers, runtime `nova_rt_index_key_u`). `[xs[i] for i in 0..3]`
   now `[10, 20, 30]` with tags on. Golden `c01_index_edge_golden` 10/10 every mode (old gate on
   fails 9). Gate on: 88 programs fixed, 0 made worse; gate-off IR identical on all 4,473.
   gen5 == gen6. Lesson: a read-only fix broke 2 programs whose wrong write matched the wrong read.
-- [ ] gate-on consumer gap, CALL EDGE to builtins: a uniform value reaching a raw-int builtin
-  parameter (`slice`, `insert`, ...) is not decoded yet
-- [ ] then: runtime raw-int builders (§8.7 item 2: cumsum, find_all_indices, enumerate, int
-  split, zip, `for i, x`): the 11 adversary probes that still differ
+- [~] gate-on consumer gap, CALL EDGE to builtins (C01 §8.15, WIP): a uniform value reaching a
+  builtin's raw-int parameter is decoded; a proven-int argument at a position the runtime reads
+  uniform is tagged (§8.20); `kill` takes its handle raw (§8.18). Two more edges found on the way:
+  DYNAMIC COMPARE and INFERRED PARAM (§8.17). Goldens `c01_builtin_int_arg_golden` (20) and
+  `c01_compare_param_edge_golden` (10).
+- [~] PRODUCER RULE (C01 §8.19, WIP): every runtime builder that stores an int in a uniform slot
+  goes through `nova_int_to_uniform` (about 60 functions audited). Golden
+  `c01_runtime_producer_golden` (16; old build fails 14).
+- [~] DICT KEY EDGE (C01 §8.20, WIP): int dict keys are uniform whoever stores them (`d[k]`, the 4
+  dict builders, the JSON printer); a typed array's int element read through `any` is tagged. Golden
+  `c01_dict_key_edge_golden` (19; old build fails 19). `_kat_typedarray` gate on: 11 failures -> 3.
+  A +30% slowdown in my first version was measured and removed; 10 benchmarks equal in speed and
+  memory, both gate modes. gen5 == gen6, ASan/UBSan 52 runs clean. Gate-off machine code of every
+  existing runtime function unchanged.
+- [~] NULL EDGE (C01 §8.21, WIP): with tags on, `x == null` never matched a stored null (old build
+  too: `_avltree_test` printed a wrong tree). A `null` constant now stays raw and `== null` compares
+  raw bits. Also caught by the sweep and fixed: the §8.18 `none == 0` pairing made `true != false`
+  false (`_fgroupby_test`); it was removed. Golden `c01_null_edge_golden` (13; old build fails 2).
+- [~] TRUE/FALSE AS UNIFORM VALUES (C01 §8.22, WIP, pushed with §8.15–§8.21 as roadmap 1.1 + 1.2):
+  with tags on a bool in a shared slot is the tagged int 0/1, every function value crosses one
+  uniform boundary (its trampoline tags int/bool results and decodes declared int/bool arguments),
+  and the runtime tests callback results with `nova_cb_truth` (32 sites). Two independent reviews
+  plus a re-review found 7 more edges, all fixed. Goldens `c01_bool_callback_edge_golden` (30),
+  `c01_struct_iter_edge_golden` (18), `c01_review_edge_golden` (27; old build fails 8).
+  gen5 == gen6 `fd3f22910c16e97c`. Sweep: gate-off IR identical on all 3,200 compiling programs in both real memory modes; gate on 1,092 fixed, 0 broken. ASan 88 runs clean. Speed: gate off no change in work; gate on +3.6% instructions only on a bool-callback benchmark the old build got wrong.
+- [ ] SPEED FINDINGS (from the §8.22 speed check, for Phase 0.1 / 1.8): (a) the old timing script polled in 50 ms steps (Python `subprocess` timeout), so differences under 50 ms were invisible; use `timeout -k` plus a blocking wait. (b) code placement alone moves some benchmarks 20-30% (`zzperf_bool` gate off 164 vs 214 ms with identical machine code); 64-byte function alignment removed it in the cases tried; measure it across all benchmarks before adopting. (c) gate on: inline `bool_to_uniform` in trampolines and add a tagged fast path to `nova_rt_eq_int`.
+- [x] gate on: a bool stored in an `any` slot read back raw 0/1, so it could not be told from a
+  tagged int or `none`: closed by §8.22 (it is now the tagged int 0/1, as gate off prints it)
+- [x] gate on: a lambda's int return stayed raw, and int args / bool returns were wrong: closed by
+  §8.22 T1/T2 (lambdas go through the trampoline like named functions; `_kat_typedarray` now
+  prints the gate-off output)
+- [ ] open, gate on (old build too): a raw float with its low bit set is read as a tagged int
+  (`_orf_test`, `_f31_scalar` seed 3); blocks the gate flip (roadmap 1.8)
+- [ ] open, every build: a `-> bool` function returning a false bool BOX is truthy in `if` and
+  `filter` (`nova_rt_truthy` treats every non-float box as true); roadmap Phase 3
+- [ ] open, gate on: Option/Result payloads, float tarray / kind-2 raw bits, `tensor_flat_index`,
+  `group_by_mod`, `group_by_value_len`, `map_indexed`, builtins registered `any` that return raw ints
+  (§8.19 still-raw list)
+- [ ] open, gate on: `_bench_dispatch` panics ("no implementation of method 'kick'"), old build too;
+  `_sched_hrrn_test`, `_hof_bench` (about 14 GB each) and `_sched_rr_test` (about 12 GB) blow up in memory
+- [ ] open, both modes: integer `sum` overflow is C UB in the runtime (§8.19)
 - [ ] runtime HOFs that call a closure as a bare function pointer (`list_sum_by` segfaults; §8.9)
 - [ ] item 1 rest: E9 stragglers, the 11 functions §8.6 names
 - [ ] items 2-5: runtime HOF egress, `bool` into `any`, wasm symbols (incl. PRISM MD.4)

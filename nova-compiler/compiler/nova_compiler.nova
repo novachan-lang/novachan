@@ -12787,12 +12787,9 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                             Expr(m_et, m_ev, m_en, m_ec, m_ef, m_el) =>
                                 if m_et == "ident" and contains(b.ir_fn_returns, m_ev) and b.ir_fn_returns[m_ev] == "float"
                                     rt_name = "nova_rt_list_map_fbox"
-                                // C-01 Stage 2 producer row 14 (C01_COMPILER_PRODUCER_AUDIT.md §2):
-                                // mapping over a NAMED int-returning fn must tag each result so it
-                                // survives as a distinguishable `any` in the result list (mirrors
-                                // the float branch above exactly).
-                                else if m_et == "ident" and contains(b.ir_fn_returns, m_ev) and b.ir_fn_returns[m_ev] == "int" and nova_emit_tags_active()
-                                    rt_name = "nova_rt_list_map_itag"
+                                // A NAMED int-returning fn needs no map variant with tags on: its
+                                // trampoline tags the result (§8.22 T4; the old map_itag routing
+                                // tagged it a second time).
                     ir_emit_side(b, "call", dest, ir_type_any(), arg_regs, rt_name, 0)
                 else
                     // L8: obj(args) on a user struct with a `call` method -> Struct__call(obj, args).
@@ -17110,7 +17107,7 @@ fn ti_build_stdlib_ext(reg: dict)
     reg["list_replace_at"] = NTypeScheme([-1], nt_fn([nt_list(T), nt_int(), T], nt_list(T)))
     reg["list_swap"] = NTypeScheme([-1], nt_fn([nt_list(T), nt_int(), nt_int()], nt_list(T)))
     reg["list_remove"] = NTypeScheme([-1], nt_fn([nt_list(T), T], nt_list(T)))
-    reg["list_remove_at"] = NTypeScheme([-1], nt_fn([nt_list(T), nt_int()], T))
+    reg["list_remove_at"] = NTypeScheme([-1], nt_fn([nt_list(T), nt_int()], nt_int()))  // C01 §8.18: returns 1 removed / 0 out of range, not the element
     reg["to_float"] = NTypeScheme([], nt_fn([nt_any()], nt_float()))
     reg["result_and_then"] = NTypeScheme([-1, -2], nt_fn([nt_any(), nt_fn([T], U)], nt_any()))
     reg["result_or_else"] = NTypeScheme([-1, -2], nt_fn([nt_any(), nt_fn([T], U)], nt_any()))
@@ -22648,6 +22645,13 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                     rt[dest] = "bool"
                     rt["@nn@" + dest] = 1
                     return IrInst(op, dest, typ, args, value, num, effect, line)
+                // C-01 §8.21 NULL EDGE: `null` (and the no-value fallback) lowers to a const_int 0
+                // typed `any`. It stays typed int, so it is stored as a tagged 0, the int its
+                // gate-off meaning is (`d["k"] == 0`, `contains([0], null)`). The mark lets the
+                // compare edge send `x == null` to the runtime, which also matches the raw 0 the
+                // runtime stores for none, and keeps a `return null` from typing a function int.
+                if typ.kind == "any"
+                    rt["@null@" + dest] = 1
                 rt[dest] = "int"
                 if num >= 0
                     rt["@nn@" + dest] = 1
@@ -23063,8 +23067,10 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                         return IrInst("copy", dest, ir_type_int(), args, "", 0, "pure", line)
                 if value == "nova_rt_to_int" and len(args) == 1
                     let i_arg_type = ir_reg_type(rt, args[0])
-                    if i_arg_type == "int"
-                        // int(int) is identity (symmetric with float(float)).
+                    if i_arg_type == "int" or (i_arg_type == "bool" and nova_emit_tags_active())
+                        // int(int) is identity (symmetric with float(float)). int(bool) is too: a
+                        // bool register holds the raw 0/1 (§8.22); passed raw, a tagged-active
+                        // nova_rt_to_int would decode `true` to 0. Gated so gate-off IR is unchanged.
                         if dest != ""
                             rt[dest] = "int"
                         return IrInst("copy", dest, ir_type_int(), args, "", 0, "pure", line)
@@ -23455,6 +23461,8 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                 if nova_emit_tags_active() and len(args) > 1 and contains(rt, args[1])
                     if rt[args[1]] == "any" or rt[args[1]] == "val"
                         ig_mark = "uidx"
+                    else if ir_index_key_may_be_dict(rt, args[0], args[1]) and value == ""
+                        ig_mark = "ridx"
                 if dest != ""
                     if not ig_tainted and ir_reg_type(rt, args[0]) == "intlist"
                         rt[dest] = "int"
@@ -23507,6 +23515,8 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                     if nova_emit_tags_active() and contains(rt, args[1])
                         if rt[args[1]] == "any" or rt[args[1]] == "val"
                             is_marker = "u:" + is_marker
+                        else if ir_index_key_may_be_dict(rt, args[0], args[1])
+                            is_marker = "r:" + is_marker
                 return IrInst(op, dest, typ, args, is_marker, is_nn, effect, line)
             else if op == "field_get"
                 // Stage 3: propagate the inference-RESOLVED field type onto the returned
@@ -23819,6 +23829,18 @@ fn nova_emit_tags_active() -> bool
 // the old inline tagger had). Callers MUST have proven `a` uniform -- typed any/val explicitly --
 // because integer decode is not idempotent (a raw odd int IS a valid tag). See
 // NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md.
+// C-01 §8.22 T1: does trampoline target `fname` read its param `idx` (captures counted) as a raw
+// int? The same `ek` rule ir_infer_types types the param with: the declared kind when it has one
+// (@pdecl@), else the kind its direct callers agree on (fpt). A bool is a raw 0/1 there.
+fn ir_tramp_param_raw(frt: dict, fpt: dict, fname: string, idx: int) -> bool
+    let dk = "@pdecl@" + fname + "#" + str(idx)
+    if contains(frt, dk)
+        return frt[dk] == "int"
+    if contains(fpt, fname) and contains(fpt[fname], str(idx))
+        let pk = fpt[fname][str(idx)]
+        return pk == "int" or pk == "bool"
+    false
+
 fn ir_untag_int_reg(rt: dict, new_insts: list, a: string, line: int) -> string
     let utc = 0
     if contains(rt, "@wbox@")
@@ -23828,6 +23850,19 @@ fn ir_untag_int_reg(rt: dict, new_insts: list, a: string, line: int) -> string
     push(new_insts, IrInst("call", utr, ir_type_int(), [a], "nova_rt_untag_int", 0, "pure", line))
     rt[utr] = "int"
     utr
+
+// ── C-01 §8.22: a `bool` register as a uniform value ──────────────────────────────────────────
+// `call @nova_rt_bool_to_uniform(a)` tags a raw 0/1 like the int it is gate off and passes a bool
+// box (a `-> bool` function's dynamic read) through unchanged. Gated callers only.
+fn ir_bool_uniform_call(rt: dict, new_insts: list, a: string, line: int) -> string
+    let buc = 0
+    if contains(rt, "@wbox@")
+        buc = rt["@wbox@"]
+    let bur = "%wbu" + str(buc)
+    rt["@wbox@"] = buc + 1
+    push(new_insts, IrInst("call", bur, ir_type_any(), [a], "nova_rt_bool_to_uniform", 0, "pure", line))
+    rt[bur] = "any"
+    bur
 
 // ── C-01 PRODUCER helper: tag a statically-proven `int` register for an `any` slot ─────────────
 // `call @nova_rt_tag_int(a)` encodes (n<<1)|1 when |a| < 2^62 and boxes (NOVA_BOX_INT)
@@ -23899,7 +23934,16 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                         do_box = true
                                 else if ir_reg_type(rt, a) == "int" and contains(pm, "d" + str(ai))
                                     do_itof = true
-                                else if ir_reg_type(rt, a) == "int" and nova_emit_tags_active() and not contains(frt, "@extern@" + value)
+                                else if ir_reg_type(rt, a) == "bool" and nova_emit_tags_active() and not starts_with(value, "nova_rt_") and not contains(frt, "@extern@" + value) and not contains(frt, "@pdecl@" + value + "#" + str(ai)) and (not contains(pm, str(ai)) or pm[str(ai)] == "any" or pm[str(ai)] == "val")
+                                    // C-01 §8.21: a raw bool passed to a user fn's UNIFORM param. Gate off it
+                                    // is the int 0/1 there (it prints 1, compares equal to 1); raw, a `true`
+                                    // has the bits of a tagged 0. Tag it as that int. Builtins, externs and
+                                    // declared params keep their raw ABI.
+                                    do_tag = true
+                                else if (ir_reg_type(rt, a) == "int" or (ir_reg_type(rt, a) == "bool" and starts_with(value, "nova_rt_"))) and nova_emit_tags_active() and not contains(frt, "@extern@" + value)
+                                    // A bool takes this row for builtins (§8.22): in a uniform param it is the
+                                    // int 0/1, exactly as gate off. Raw, `true` has the bits of a tagged 0, so
+                                    // float(b) gave 0.0 and assert_true(b) failed.
                                     // C-01 Stage 2 producer row 1 (C01_COMPILER_PRODUCER_AUDIT.md §2):
                                     // mirrors the do_box float logic above, for a statically-int arg
                                     // reaching an any/val/unresolved param. For a nova_rt_ callee this now
@@ -23931,7 +23975,7 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                     //      ptr_write payload (M3: tag(42)=85 written to foreign memory).
                                     let akey3 = str(ai)
                                     if starts_with(value, "nova_rt_")
-                                        if (ir_builtin_any_param(value, ai) == 1 or ir_builtin_elem_param(value, ai) == 1) and ir_tag_addr_param_unsafe(value, ai) == 0
+                                        if (ir_builtin_any_param(value, ai) == 1 or ir_builtin_elem_param(value, ai) == 1 or ir_builtin_int_param_read_uniform(value + "#" + akey3)) and ir_tag_addr_param_unsafe(value, ai) == 0
                                             do_tag = true
                                     else if contains(frt, "@pdecl@" + value + "#" + akey3)
                                         // C-01 GAP 2: a DECLARED concrete param is the callee's ABI (its
@@ -23946,17 +23990,33 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                     else if pm[akey3] == "any" or pm[akey3] == "val"
                                         do_tag = true
                                 // C-01 GAP 2 consumer, CALL EDGE (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md):
-                                // a register PROVEN uniform (typed any/val -- never the "any" default
-                                // ir_reg_type gives an unknown register) passed to a user fn whose
-                                // DECLARED param is int must be decoded, because the callee reads it
-                                // raw. Decode is not idempotent, so the source type must be explicit.
+                                // a register typed any/val (never the "any" default ir_reg_type gives
+                                // an unknown register) passed to a user fn whose int param is read
+                                // raw must be decoded. Decode is not idempotent, so the source type
+                                // must be explicit. The label means uniform only because every runtime
+                                // producer stores ints uniform (§8.19); bools and a lambda's int
+                                // return are still raw in `any` slots (§8.16, open).
+                                // A builtin's int param is the same edge (§8.15): its registration
+                                // says nt_int(), and the call must have the registered arity.
                                 let do_untag = false
-                                if nova_emit_tags_active() and not starts_with(value, "nova_rt_") and not do_box and not do_itof and not do_tag
+                                if nova_emit_tags_active() and not do_box and not do_itof and not do_tag
                                     if contains(rt, a) and (rt[a] == "any" or rt[a] == "val")
-                                        let ukey = "@pdecl@" + value + "#" + str(ai)
-                                        if contains(frt, ukey)
-                                            if frt[ukey] == "int"
-                                                do_untag = true
+                                        if starts_with(value, "nova_rt_")
+                                            let bkey = "@bpint@" + value + "#" + str(ai)
+                                            do_untag = contains(frt, bkey) and frt[bkey] == str(len(args))
+                                        else
+                                            // The callee's param kind is what ir_infer_types gives
+                                            // it: the DECLARED kind when there is one, else the
+                                            // call-site kind in fpt. fpt skips arguments it cannot
+                                            // type, so one int caller makes the param raw "int"
+                                            // while an untyped caller still passes a uniform value
+                                            // (§8.17: `_gpxp_find(xml, needle, p)` with p uniform).
+                                            let ukey = "@pdecl@" + value + "#" + str(ai)
+                                            if contains(frt, ukey)
+                                                do_untag = frt[ukey] == "int"
+                                            else
+                                                // A param its callers type "bool" is read as a raw 0/1 (§8.22).
+                                                do_untag = contains(pm, str(ai)) and (pm[str(ai)] == "int" or pm[str(ai)] == "bool")
                                 let do_norm = false
                                 // USER FUNCTIONS ONLY. fpt carries entries for nova_rt_* builtins too,
                                 // and normalising those is actively WRONG: nova_rt_list_append expects a
@@ -24116,10 +24176,37 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                     mc_view = fpt[mc_tgt][str(mci)]
                                 if mc_view != "int" and contains(rt, ma) and rt[ma] == "int"
                                     push(mc_args, ir_tag_int_call(rt, new_insts, ma, line))
+                                else if mc_view != "int" and mc_view != "bool" and contains(rt, ma) and rt[ma] == "bool"
+                                    // a captured bool read uniform is the int 0/1 (§8.22 B1)
+                                    push(mc_args, ir_tag_int_call(rt, new_insts, ma, line))
                                 else
                                     push(mc_args, ma)
                                 mci = mci + 1
                             push(new_insts, IrInst(op, dest, typ, mc_args, value, num, effect, line))
+                            handled = true
+                        else if (op == "bitand" or op == "bitor" or op == "bitxor" or op == "shl" or op == "shr") and len(args) == 2 and nova_emit_tags_active()
+                            // C-01 §8.22 hole 3: a bitwise op is a raw i64 op, so a UNIFORM operand (a
+                            // list element, a dict value, a dyn_call result) is decoded first. `bits[i] & 1`
+                            // on a tagged element was always 1. Decode is not idempotent: only an
+                            // explicit any/val register is decoded.
+                            // The decoded result is a raw int, so it is typed "int" (as `int op int`
+                            // is in ir_infer_one), else a later store reads it as uniform.
+                            let bw_args = []
+                            let bw_int = true
+                            for bwa in args
+                                if contains(rt, bwa) and (rt[bwa] == "any" or rt[bwa] == "val")
+                                    push(bw_args, ir_untag_int_reg(rt, new_insts, bwa, line))
+                                else
+                                    push(bw_args, bwa)
+                                    // a bool operand is its raw 0/1, an int here
+                                    let bwk = ir_reg_type(rt, bwa)
+                                    if (bwk != "int" and bwk != "bool") or ir_reg_width(rt, bwa) != ""
+                                        bw_int = false
+                            let bw_typ = typ
+                            if bw_int and dest != ""
+                                rt[dest] = "int"
+                                bw_typ = ir_type_int()
+                            push(new_insts, IrInst(op, dest, bw_typ, bw_args, value, num, effect, line))
                             handled = true
                         else if op == "dyn_call" and len(args) >= 1
                             // dyn_call args (after the closure/callee at [0]) are passed to a
@@ -24139,14 +24226,14 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                     rt["@wbox@"] = dbc + 1
                                     push(new_insts, IrInst("call", dbr, ir_type_any(), [da], "nova_rt_box_float", 0, "pure", line))
                                     push(dc_args, dbr)
-                                else if dci >= 1 and ir_reg_type(rt, da) == "int" and nova_emit_tags_active()
+                                else if dci >= 1 and (ir_reg_type(rt, da) == "int" or ir_reg_type(rt, da) == "bool") and nova_emit_tags_active()
                                     // C-01 Stage 2 producer row 4 (C01_COMPILER_PRODUCER_AUDIT.md §2):
                                     // dyn_call args (after the closure/callee at [0]) are passed to a
                                     // trampoline that decodes each per the real fn's param types. A
                                     // statically-proven RAW int arg must be tagged, mirroring the
                                     // float-box arm above, else the trampoline reads a raw int where
-                                    // a tagged any is expected. Gated -- inert while NOVA_EMIT_TAGS
-                                    // is unset.
+                                    // a tagged any is expected. A bool is the int 0/1 it is gate off
+                                    // (§8.22 B1). Gated -- inert while NOVA_EMIT_TAGS is unset.
                                     let dtag = ir_tag_int_call(rt, new_insts, da, line)
                                     push(dc_args, dtag)
                                 else
@@ -24218,7 +24305,8 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 push(new_insts, IrInst("call", sbr, ir_type_any(), [args[0]], "nova_rt_box_float", 0, "pure", line))
                                 push(new_insts, IrInst(op, dest, typ, [sbr], value, num, effect, line))
                                 handled = true
-                            else if ir_reg_type(rt, args[0]) == "int" and nova_emit_tags_active()
+                            else if (ir_reg_type(rt, args[0]) == "int" or ir_reg_type(rt, args[0]) == "bool") and nova_emit_tags_active()
+                                // (A bool is the int 0/1 it is gate off, §8.22 B1.)
                                 // C-01 Stage 2 producer row 6 (C01_COMPILER_PRODUCER_AUDIT.md §2):
                                 // storing a statically-proven RAW int into a GENERIC slot must tag
                                 // it -- (n<<1)|1 -- exactly mirroring the float-box branch above,
@@ -24262,7 +24350,9 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 if mk_ck < len(mk_kinds)
                                     if mk_kinds[mk_ck] == "f" and (ir_reg_type(rt, mk_ca) == "any" or ir_reg_type(rt, mk_ca) == "val")
                                         mk_need = true
-                                    else if mk_kinds[mk_ck] == "a" and ir_reg_type(rt, mk_ca) == "int" and nova_emit_tags_active()
+                                    else if (mk_kinds[mk_ck] == "a" or mk_kinds[mk_ck] == ".") and (ir_reg_type(rt, mk_ca) == "int" or ir_reg_type(rt, mk_ca) == "bool") and nova_emit_tags_active()
+                                        mk_need = true
+                                    else if mk_kinds[mk_ck] == "i" and (ir_reg_type(rt, mk_ca) == "any" or ir_reg_type(rt, mk_ca) == "val") and nova_emit_tags_active()
                                         mk_need = true
                                 mk_ck = mk_ck + 1
                             if mk_need
@@ -24271,11 +24361,20 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 for mk_a in args
                                     let mk_do = false
                                     let mk_do_tag = false
+                                    let mk_do_untag = false
                                     if mk_i < len(mk_kinds)
                                         if mk_kinds[mk_i] == "f" and (ir_reg_type(rt, mk_a) == "any" or ir_reg_type(rt, mk_a) == "val")
                                             mk_do = true
-                                        else if mk_kinds[mk_i] == "a" and ir_reg_type(rt, mk_a) == "int" and nova_emit_tags_active()
+                                        else if (mk_kinds[mk_i] == "a" or mk_kinds[mk_i] == ".") and (ir_reg_type(rt, mk_a) == "int" or ir_reg_type(rt, mk_a) == "bool") and nova_emit_tags_active()
+                                            // §8.22: a "." field (bool, an unknown type name such as
+                                            // `Int`, a container) is read UNIFORM by field_get, so an
+                                            // int or bool goes in tagged, exactly like an `any` field.
                                             mk_do_tag = true
+                                        else if mk_kinds[mk_i] == "i" and (ir_reg_type(rt, mk_a) == "any" or ir_reg_type(rt, mk_a) == "val") and nova_emit_tags_active()
+                                            // §8.22: an int field is read raw, so a UNIFORM value (a
+                                            // dict_get in a generated from_json) is decoded first;
+                                            // a non-int value passes through nova_rt_untag_int as is.
+                                            mk_do_untag = true
                                     if mk_do
                                         let nbc = 0
                                         if contains(rt, "@wbox@")
@@ -24287,6 +24386,8 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                     else if mk_do_tag
                                         let mk_tagged = ir_tag_int_call(rt, new_insts, mk_a, line)
                                         push(mk_new, mk_tagged)
+                                    else if mk_do_untag
+                                        push(mk_new, ir_untag_int_reg(rt, new_insts, mk_a, line))
                                     else
                                         push(mk_new, mk_a)
                                     mk_i = mk_i + 1
@@ -24310,7 +24411,9 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 push(new_insts, IrInst("call", fbr, ir_type_float(), [args[1]], "nova_rt_unbox", 0, "pure", line))
                                 push(new_insts, IrInst(op, dest, typ, [args[0], fbr], value, num, effect, line))
                                 handled = true
-                            else if fs_ft == "any" and ir_reg_type(rt, args[1]) == "int" and nova_emit_tags_active()
+                            else if fs_ft != "" and fs_ft != "float" and fs_ft != "int" and fs_ft != "string" and fs_ft != "str" and (ir_reg_type(rt, args[1]) == "int" or ir_reg_type(rt, args[1]) == "bool") and nova_emit_tags_active()
+                                // §8.22: every field field_get reads UNIFORM (any, bool, an unknown
+                                // type name) takes this row, not only a declared `any`.
                                 // C-01 Stage 2 producer row 8 (C01_COMPILER_PRODUCER_AUDIT.md §2,
                                 // §5.1 resolved): `obj.x = v` where x is declared `any` and v is a
                                 // statically-proven RAW int must tag v before the store -- the
@@ -24321,6 +24424,132 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 let fs_tag = ir_tag_int_call(rt, new_insts, args[1], line)
                                 push(new_insts, IrInst(op, dest, typ, [args[0], fs_tag], value, num, effect, line))
                                 handled = true
+                            else if fs_ft == "int" and (ir_reg_type(rt, args[1]) == "any" or ir_reg_type(rt, args[1]) == "val") and nova_emit_tags_active()
+                                // §8.22: the make_struct "i" rule at `obj.x = v` -- an int field is read raw.
+                                let fs_untag = ir_untag_int_reg(rt, new_insts, args[1], line)
+                                push(new_insts, IrInst(op, dest, typ, [args[0], fs_untag], value, num, effect, line))
+                                handled = true
+                        else if (op == "eq" or op == "neq" or op == "lt" or op == "le" or op == "gt" or op == "ge") and len(args) == 2 and nova_emit_tags_active()
+                            // C-01 gap 2 §8.13, the DYNAMIC COMPARE edge: a compare whose operand
+                            // type is "any" (one side is a uniform any/val value) goes to
+                            // nova_rt_eq/lt/..., which decode a tagged int. A statically-proven RAW
+                            // int on the other side (a len() result, a loop counter) was passed
+                            // raw, so an odd raw int read as a tag: `p < len(s)` with p uniform
+                            // stopped at half the string. The emitter's row-17 arm tags only int
+                            // LITERALS; this tags any "int" register, but ONLY when the other side
+                            // is any/val -- an int against a raw bool, list or dict keeps its old
+                            // raw path. Gated, so gate-off output is unchanged.
+                            let cmp_dyn = false
+                            match typ
+                                IrType(ctk, _, _, _) =>
+                                    cmp_dyn = ctk == "any"
+                            // bool == bool has no typed variant in ir_infer_one, so it went dynamic,
+                            // and the emitter's row-17 arm then tagged a `true`/`false` LITERAL as an
+                            // int: `f(x) == false` with `f -> bool` compared raw 1 against tag(0) = 1
+                            // and answered true. Both sides are raw 0/1 here, so compare them raw.
+                            // §8.22: a bool against a raw int is the same raw compare -- the bool
+                            // is its int 0/1 -- not a dynamic one with the int alone tagged
+                            // (`sc_type_ok(v, t) == 0` compared a raw true against tag(0) and
+                            // answered true).
+                            let ck0 = ir_reg_type(rt, args[0])
+                            let ck1 = ir_reg_type(rt, args[1])
+                            let both_bool = ck0 == "bool" and ck1 == "bool"
+                            let bool_int = (ck0 == "bool" and ck1 == "int") or (ck0 == "int" and ck1 == "bool")
+                            let c_typ = typ
+                            let c_val = value
+                            if cmp_dyn and ((both_bool and (op == "eq" or op == "neq")) or bool_int)
+                                cmp_dyn = false
+                                c_typ = ir_type_int()
+                                c_val = ""
+                            // §8.21 NULL EDGE: null is a raw 0 under the gate and its gate-off meaning is
+                            // the int 0. `x == null` / `x != null`: a uniform x asks the runtime, which
+                            // matches none, a raw `false`, a tagged int 0, a float 0.0 and a bool box
+                            // `false`; so does a pointer-kind x. Against a raw int, bool or float x
+                            // (any compare, orderings too) null is the int 0, as with the gate off.
+                            // An ordering against a uniform x goes the dynamic path.
+                            let null_at = -1
+                            if contains(rt, "@null@" + args[0])
+                                null_at = 0
+                            else if contains(rt, "@null@" + args[1])
+                                null_at = 1
+                            let null_other = ""
+                            if null_at >= 0
+                                null_other = ir_reg_type(rt, args[1 - null_at])
+                            // A pointer kind (a string, a list, a dict, a struct) holds a pointer or a
+                            // raw 0 for null, never a raw int, so the runtime test is exact for it too
+                            // (`p != null` with p from a function returning a struct or null).
+                            let null_ptr_kind = null_other == "str" or null_other == "list" or null_other == "dict" or null_other == "intlist" or null_other == "floatlist" or contains(frt, "@sfkinds@" + null_other)
+                            let null_uniform = null_other == "any" or null_other == "val" or null_ptr_kind
+                            if null_at >= 0 and (op == "eq" or op == "neq") and null_uniform
+                                let null_fn = "nova_rt_eq_null"
+                                if op == "neq"
+                                    null_fn = "nova_rt_neq_null"
+                                push(new_insts, IrInst("call", dest, ir_type_bool(), [args[1 - null_at]], null_fn, 0, "pure", line))
+                                rt[dest] = "bool"
+                                handled = true
+                            else
+                                if null_at >= 0 and (null_other == "int" or null_other == "bool")
+                                    cmp_dyn = false
+                                    c_typ = ir_type_int()
+                                    c_val = ""
+                                else if null_at >= 0 and null_other == "float"
+                                    // the raw 0 is promoted to 0.0, as an int operand is (`-0.0 == null`)
+                                    cmp_dyn = false
+                                    c_typ = ir_type_float()
+                                    c_val = "L"
+                                    if null_at == 1
+                                        c_val = "R"
+                                // §8.21: `x == n` with x uniform and n a raw int (not a bool) asks the
+                                // runtime with n still raw. Tagged, an int 0 no longer matched the raw 0
+                                // a missing key, none or a raw `false` is (`d["nope"] == n` with `let n =
+                                // null`); gate off they are all 0.
+                                let ei_at = -1
+                                if cmp_dyn and (op == "eq" or op == "neq")
+                                    let ei_t0 = ir_reg_type(rt, args[0])
+                                    let ei_t1 = ir_reg_type(rt, args[1])
+                                    // §8.22: a bool is its int 0/1 here, as a bool in a uniform slot
+                                    // now is (`xs[0] == t` with t = `len(s) > 1`).
+                                    if (ei_t0 == "int" or ei_t0 == "bool") and (ei_t1 == "any" or ei_t1 == "val")
+                                        ei_at = 0
+                                    else if (ei_t1 == "int" or ei_t1 == "bool") and (ei_t0 == "any" or ei_t0 == "val")
+                                        ei_at = 1
+                                if ei_at >= 0
+                                    let ei_fn = "nova_rt_eq_int"
+                                    if op == "neq"
+                                        ei_fn = "nova_rt_neq_int"
+                                    let ei_n = args[ei_at]
+                                    if ir_reg_type(rt, ei_n) == "bool"
+                                        // a bool register can hold a bool box a `-> bool` function read
+                                        // dynamically (`field_get`): take its raw 0/1 first.
+                                        let ebc = 0
+                                        if contains(rt, "@wbox@")
+                                            ebc = rt["@wbox@"]
+                                        let ebr = "%wbraw" + str(ebc)
+                                        rt["@wbox@"] = ebc + 1
+                                        push(new_insts, IrInst("call", ebr, ir_type_int(), [ei_n], "nova_rt_bool_raw", 0, "pure", line))
+                                        rt[ebr] = "int"
+                                        ei_n = ebr
+                                    push(new_insts, IrInst("call", dest, ir_type_bool(), [args[1 - ei_at], ei_n], ei_fn, 0, "pure", line))
+                                    rt[dest] = "bool"
+                                    handled = true
+                                else
+                                    let c_args = []
+                                    let ci = 0
+                                    for ca in args
+                                        let other = ir_reg_type(rt, args[1 - ci])
+                                        if cmp_dyn and ir_reg_type(rt, ca) == "int" and (other == "any" or other == "val")
+                                            push(c_args, ir_tag_int_call(rt, new_insts, ca, line))
+                                        else if cmp_dyn and ir_reg_type(rt, ca) == "bool" and (other == "any" or other == "val") and nova_emit_tags_active()
+                                            // §8.22: a bool register is its raw 0/1 (`t = len(s) > 1`),
+                                            // or a bool box a `-> bool` function read dynamically
+                                            // (`field_get`). Made uniform the way its trampoline makes
+                                            // it (the 0/1 tagged, a box kept), then compared dynamically.
+                                            push(c_args, ir_bool_uniform_call(rt, new_insts, ca, line))
+                                        else
+                                            push(c_args, ca)
+                                        ci = ci + 1
+                                    push(new_insts, IrInst(op, dest, c_typ, c_args, c_val, num, effect, line))
+                                    handled = true
                         else if op == "not" or op == "and" or op == "or"
                             // C-01 Stage 2 producer row 9 (C01_COMPILER_PRODUCER_AUDIT.md §2):
                             // re-verified NOT a producer. This branch only READS an existing
@@ -24405,15 +24634,18 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                     //   frt any/val, register int      -> tag via nova_rt_tag_int (producer), else
                     //                                     a direct caller narrowing that "val"
                     //                                     would decode a raw int.
-                    // Skipped for: lambdas (uniform return, already tagged by the emitter's row 18)
-                    // and @export/@cdecl fns (a C host reads raw). Address-taken fns are NOT
-                    // skipped: their direct callers read frt, and their indirect (dyn_call)
-                    // callers go through a trampoline that tags an "int" return (see the
-                    // trampoline emitter), so narrowing to frt here serves both.
+                    //   frt any/val, register bool     -> tagged as the int 0/1 it is gate off (§8.22 B2).
+                    //   frt bool,    register any/val  -> a tagged 0/1 decoded via nova_rt_uniform_to_bool (§8.22 R).
+                    // Skipped for @export/@cdecl fns (a C host reads raw). Lambdas are NOT skipped
+                    // (§8.22 T2): every callback result now leaves its trampoline uniform, and the
+                    // runtime HOFs test it with nova_cb_truth, so a tagged 0 is false there. Address-
+                    // taken fns: their direct callers read frt, and their indirect (dyn_call) callers
+                    // go through a trampoline that tags an "int"/"bool" return, so narrowing to frt
+                    // here serves both.
                     if btop == "return" and len(btargs) > 0 and contains(rt, "@cur_fn@")
                         let rfn = rt["@cur_fn@"]
                         let rarg = btargs[0]
-                        if not starts_with(rfn, "__lambda_") and not contains(frt, "@cabi@" + rfn) and contains(rt, rarg)
+                        if not contains(frt, "@cabi@" + rfn) and contains(rt, rarg)
                             let rkind = ""
                             if contains(frt, rfn)
                                 rkind = frt[rfn]
@@ -24421,8 +24653,21 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                             let rnew = ""
                             if rkind == "int" and (rregk == "any" or rregk == "val")
                                 rnew = ir_untag_int_reg(rt, new_insts, rarg, btline)
-                            else if (rkind == "any" or rkind == "val") and rregk == "int"
+                            else if (rkind == "any" or rkind == "val") and (rregk == "int" or rregk == "bool")
                                 rnew = ir_tag_int_call(rt, new_insts, rarg, btline)
+                            else if rkind == "bool" and (rregk == "any" or rregk == "val")
+                                // §8.22 R: frt bool means the raw 0/1, but a dynamic read (a generic
+                                // field, a dict value) can hand back a tagged 0/1, and a tagged false
+                                // is the bit pattern 1, which a caller or the trampoline reads as a
+                                // raw true. Decode it here. A bool box passes through unchanged: it
+                                // is what gate off returns, and the trampoline keeps it a box.
+                                let rbc = 0
+                                if contains(rt, "@wbox@")
+                                    rbc = rt["@wbox@"]
+                                rnew = "%wrbool" + str(rbc)
+                                rt["@wbox@"] = rbc + 1
+                                push(new_insts, IrInst("call", rnew, ir_type_int(), [rarg], "nova_rt_uniform_to_bool", 0, "pure", btline))
+                                rt[rnew] = "bool"
                             if rnew != ""
                                 let ret_args = [rnew]
                                 let rti = 1
@@ -24567,6 +24812,31 @@ fn ir_infer_types(func: IrFunction, frt: dict, fpt: dict) -> IrFunction
                 // (a float accumulator that is actually boxed -> double-box at runtime).
                 if len(keys(st)) != len(old_keys)
                     converged = false
+            // C-01 §8.22: a param its callers pass RAW (typed int or bool) whose slot later widened
+            // to uniform (`i = gp` with gp uniform) is read uniform on every path, the entry value
+            // included, so it is tagged once on entry -- the emitter stores %pN into the slot before
+            // the first block. `_mmh_sift_up_min(items, 3)` read the raw 3 as the tag of 1. Gated.
+            if nova_emit_tags_active() and len(new_blocks) > 0
+                let ent = []
+                let wpi = 0
+                for np in new_params
+                    match np
+                        IrParam(npn, npt) =>
+                            match npt
+                                IrType(npk, _, _, _) =>
+                                    if (npk == "int" or npk == "bool") and contains(st, npn) and (st[npn] == "any" or st[npn] == "val")
+                                        let wpl = "%wpent" + str(wpi)
+                                        let wpt = "%wptag" + str(wpi)
+                                        push(ent, IrInst("slot_load", wpl, ir_type_int(), [], npn, 0, "pure", 0))
+                                        push(ent, IrInst("call", wpt, ir_type_any(), [wpl], "nova_rt_tag_int", 0, "pure", 0))
+                                        push(ent, IrInst("slot_store", "", ir_type_void(), [wpt], npn, 0, "pure", 0))
+                                        wpi = wpi + 1
+                if wpi > 0
+                    match new_blocks[0]
+                        IrBlock(b0l, b0i, b0t) =>
+                            for b0x in b0i
+                                push(ent, b0x)
+                            new_blocks[0] = IrBlock(b0l, ent, b0t)
             IrFunction(name, new_params, ret_type, new_blocks, type_params, is_extern)
 
 fn ir_analyze_return_type(func: IrFunction, frt: dict, fpt: dict, addr_taken: dict) -> string
@@ -24620,6 +24890,14 @@ fn ir_analyze_return_type(func: IrFunction, frt: dict, fpt: dict, addr_taken: di
             // false-rejections that block the budget fix) is handled at the ti_ level, which does NOT
             // touch this analysis. Heterogeneous-return print DISPATCH remains a separate follow-up
             // that must be made S4-aware. See CORE_GAPS 1.0 / TIER1_BUDGET_ANALYSIS.md.
+            // C-01 §8.21: with tags on, a FIRST `return null` (typed int) no longer decides alone.
+            // When a later return is a pointer kind (a string, list, dict or struct) or a dynamic
+            // value, the function is uniform ("any"): typed int, the node a tree delete returned, or
+            // a list element, was tagged as an int when stored (a corrupted pointer, a doubly tagged
+            // int); typed as the pointer kind, a caller dereferenced the null (`str(f())` crashed).
+            // Uniform, the null leaves tagged at the return edge, the int 0 it is gate off. A later
+            // int, float or bool keeps the old answer, int, so gate on prints what gate off prints.
+            let null_first = false
             for block in blocks
                 match block
                     IrBlock(label, insts, terminator) =>
@@ -24628,7 +24906,18 @@ fn ir_analyze_return_type(func: IrFunction, frt: dict, fpt: dict, addr_taken: di
                                 if top == "return" and len(targs) > 0
                                     let rv = targs[0]
                                     if rv != "0" and contains(rt, rv)
-                                        return rt[rv]
+                                        if not null_first
+                                            if contains(rt, "@null@" + rv) and nova_emit_tags_active()
+                                                null_first = true
+                                            else
+                                                return rt[rv]
+                                        else if not contains(rt, "@null@" + rv)
+                                            let rk = rt[rv]
+                                            if rk == "str" or rk == "list" or rk == "dict" or rk == "intlist" or rk == "floatlist" or rk == "any" or rk == "val" or contains(frt, "@sfkinds@" + rk)
+                                                return "@uniform@"
+                                            return "int"
+            if null_first
+                return "int"
             "any"
 
 // PERF P1 (beat-C struct math): is register `rv` PROVEN to hold raw double bits?
@@ -26853,6 +27142,15 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                         ire_indent(e, ig_idx + " = call i64 @nova_rt_untag_int(i64 " + args[1] + ")")
                     else
                         ire_indent(e, ig_idx + " = call i64 @nova_rt_index_key_u(i64 " + args[0] + ", i64 " + args[1] + ")")
+                // §8.20 DICT KEY EDGE: a raw int index into a container that may be a dict. A known
+                // dict gets the key tagged here; an unknown container reads through the _r form,
+                // which tags the key only when the container is a dict.
+                let ig_get = "nova_rt_index_get"
+                if value == "ridx" and not ig_typed_int and target_kind != "list"
+                    if target_kind == "dict"
+                        ig_idx = ire_emit_tag_int(e, args[1], dest + ".ri")
+                    else
+                        ig_get = "nova_rt_index_get_r"
                 if ig_typed_int
                     ire_indent(e, dest + " = call i64 @nova_rt_list_get_i(i64 " + args[0] + ", i64 " + ig_idx + ")")
                 else if target_kind == "list"
@@ -26875,9 +27173,9 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                     else
                         ire_indent(e, dest + " = call i64 @nova_rt_list_get(i64 " + args[0] + ", i64 " + ig_idx + ")")
                 else if target_kind == "dict"
-                    ire_indent(e, dest + " = call i64 @" + ir_absent_sym("nova_rt_dict_get") + "(i64 " + args[0] + ", i64 " + args[1] + ")")
+                    ire_indent(e, dest + " = call i64 @" + ir_absent_sym("nova_rt_dict_get") + "(i64 " + args[0] + ", i64 " + ig_idx + ")")
                 else
-                    ire_indent(e, dest + " = call i64 @" + ir_absent_sym("nova_rt_index_get") + "(i64 " + args[0] + ", i64 " + ig_idx + ")")
+                    ire_indent(e, dest + " = call i64 @" + ir_absent_sym(ig_get) + "(i64 " + args[0] + ", i64 " + ig_idx + ")")
             else if op == "field_get"
                 e.ire_borrow_src[dest] = 1        // total-RC S1: a field read is BORROWED (still owned by the struct). Inert metadata.
                 // 3.1 POLYFIELD. Inside an ADDRESS-TAKEN function with an UNTYPED field read, the
@@ -27023,6 +27321,14 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                             ire_indent(e, is_idx + " = call i64 @nova_rt_untag_int(i64 " + args[1] + ")")
                         else
                             ire_indent(e, is_idx + " = call i64 @nova_rt_index_key_u(i64 " + args[0] + ", i64 " + args[1] + ")")
+                let is_raw_key = false
+                if starts_with(value, "r:")
+                    // §8.20 DICT KEY EDGE, write side: the read side's "ridx".
+                    is_mark = slice(value, 2, len(value))
+                    if is_target_kind == "dict"
+                        is_idx = ire_emit_tag_int(e, args[1], ire_fresh_tmp(e, "_is.ri"))
+                    else if is_target_kind != "list" and is_mark != "iset"
+                        is_raw_key = true
                 if is_target_kind == "list"
                     // SOUNDNESS FIX (2026-06-22): the former inline store skipped the upper-bound check
                     // (xs[5000000]=999 on a 3-elem list = wild store / ACCESS_VIOLATION, confirmed under ASAN;
@@ -27101,7 +27407,10 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                     // not resolved to "list"/"dict" here). Tags through ire_emit_tag_int (gap 3).
                     if is_mark == "itag"
                         is_gv = ire_emit_tag_int(e, args[2], ire_fresh_tmp(e, "_is.gtag"))
-                    ire_indent(e, is_gtmp + " = call i64 @" + ire_index_set_callee(is_mark) + "(i64 " + args[0] + ", i64 " + is_idx + ", i64 " + is_gv + ")")
+                    let is_gcallee = ire_index_set_callee(is_mark)
+                    if is_raw_key
+                        is_gcallee = "nova_rt_index_set_r"
+                    ire_indent(e, is_gtmp + " = call i64 @" + is_gcallee + "(i64 " + args[0] + ", i64 " + is_idx + ", i64 " + is_gv + ")")
                     // W5b soundness: nova_rt_index_set dispatches to list_set
                     // or dict_set, both of which incref. Mark args[2]'s slot.
                     if contains(e.ire_load_origin, args[2])
@@ -27188,23 +27497,9 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                 while ci < len(args)
                     let cap_gep = dest + ".c" + str(ci)
                     ire_indent(e, cap_gep + " = getelementptr i64, ptr " + dest + ".ptr, i64 " + str(ci + 1))
+                    // A raw int capture is tagged before this point, in ir_infer_block (audit row 19,
+                    // the make_closure branch): this emitter's register map never holds "int".
                     let cap_val = args[ci]
-                    if contains(e.ire_reg_types, args[ci]) and e.ire_reg_types[args[ci]] == "int" and nova_emit_tags_active()
-                        // C-01 Stage 2 producer row 19 (C01_COMPILER_PRODUCER_AUDIT.md §3):
-                        // a closure capture is stored into the closure record and later loaded
-                        // back through a GENERIC (any-typed) trampoline slot with no static type
-                        // to recover a raw int from. A statically-proven RAW int capture must be
-                        // tagged -- (n<<1)|1 -- before the store, mirroring row 18's return-
-                        // tagging shape (compile-time-constant shift amount 1, no UB guard
-                        // needed). NOTE: this site has NO existing float-box precedent either
-                        // (confirmed by the audit and independently re-read here) -- that is a
-                        // PRE-EXISTING, UNGATED gap outside C-01's scope: adding unconditional
-                        // float boxing here would change emitted IR with the gate OFF, failing
-                        // this pass's own byte-identical requirement. Only the int path is
-                        // gated behind nova_emit_tags_active(); the float gap is left exactly as
-                        // documented in the audit's row-19 note.
-                        // Gap 3: the shared overflow-safe emitter (boxes |n| >= 2^62).
-                        cap_val = ire_emit_tag_int(e, args[ci], dest + ".c" + str(ci))
                     ire_indent(e, "store i64 " + cap_val + ", ptr " + cap_gep + ", align 8")
                     // W5b soundness: every capture is now referenced by the
                     // closure, which can outlive this function. Mark source
@@ -27305,18 +27600,6 @@ fn ire_emit_terminator(e: IrEmitter, term: IrInst)
                         let rbx = args[0] + ".retfbox"
                         ire_indent(e, rbx + " = call i64 @nova_rt_box_float(i64 " + args[0] + ")")
                         rv = rbx
-                    else if e.ire_cur_fn_lambda == 1 and contains(e.ire_reg_types, args[0]) and e.ire_reg_types[args[0]] == "int" and nova_emit_tags_active()
-                        // C-01 Stage 2 producer row 18 (C01_COMPILER_PRODUCER_AUDIT.md §3):
-                        // a lambda's return type is uniformly erased to `any`/i64 at the HOF
-                        // boundary (see the float branch above). A statically-proven RAW int
-                        // return value must be tagged -- (n<<1)|1 -- else the caller (which
-                        // always treats a lambda's return as `any`) reads an ambiguous raw int.
-                        // Shift amount is the compile-time constant 1 (always < 64), so no
-                        // UB-avoidance guard is needed here (contrast ire_line's general "shl"
-                        // op case, which guards a VARIABLE shift amount against the 1<<64 poison
-                        // case). Gated -- inert while NOVA_EMIT_TAGS is unset.
-                        // Gap 3: the shared overflow-safe emitter (boxes |n| >= 2^62).
-                        rv = ire_emit_tag_int(e, args[0], args[0] + ".ret")
                     if target_needs_stack_guard(e.ire_target) == 1
                         ire_indent(e, "call void @nova_rt_stack_exit()")
                     ire_indent(e, "ret i64 " + rv)
@@ -28199,27 +28482,116 @@ fn compile_ir_core(source: string, base_dir: string) -> string
 // Gated by its caller: the gate-off kinds are unchanged. Hazard: a builtin registered nt_int()
 // that returns a HANDLE (node_*, tcp_*, tls_* sockets) is now statically int, so an `any` param
 // that reads it raw must sit on ir_tag_addr_param_unsafe's list (C01_FFI_NO_TAG_LIST.md Tier B).
-fn ir_seed_builtin_int_returns(frt: dict)
+//
+// §8.15, the BUILTIN CALL EDGE: the same walk seeds @bpint@<sym>#<i> = the registered parameter
+// count, for every parameter registered as plain nt_int(), so ir_infer_block can decode a uniform
+// argument the runtime reads raw. Same agreement rule as the result: every surface name lowering to
+// <sym> must have the same parameter count and nt_int() at <i>. The call site also requires the
+// call's argument count to equal that count, so a call built with another layout is left alone.
+// `x[a:b]` lowers straight to nova_rt_slice_any (no registration) and reads both bounds raw.
+fn ir_seed_builtin_int_abi(frt: dict)
     let reg = ti_build_stdlib()
     let verdict = {}
+    let arity = {}
+    let pverdict = {}
     for bname in keys(reg)
-        let is_int = false
+        let kinds = []
+        let rbool = false
         match reg[bname]
             NTypeScheme(bq, bbody) =>
                 match bbody
                     NType(bk, bn, bps, bid) =>
-                        if bk == "fn" and len(bps) > 0
-                            match bps[len(bps) - 1]
-                                NType(rk, rn, rps, rid) =>
-                                    is_int = rk == "int" and rn == ""
+                        if bk == "fn"
+                            for bp in bps
+                                push(kinds, ir_ntype_plain_int(bp))
+                            rbool = len(bps) > 0 and ir_ntype_plain_bool(bps[len(bps) - 1])
         let sym = resolve_runtime_fn(bname)
-        if not is_int
+        let npar = len(kinds) - 1
+        // Every surface name lowering to <sym> must agree on the result kind, else it stays "x".
+        let want = "x"
+        if npar >= 0 and kinds[npar]
+            want = "int"
+        else if npar >= 0 and rbool
+            // §8.22: a bool result is typed "int" (its raw 0/1), so it enters a uniform slot as the
+            // tagged int 0/1 and prints as gate off does (`str(kill_pending())` is "0" both ways).
+            want = "int"
+        if not contains(verdict, sym)
+            verdict[sym] = want
+        else if verdict[sym] != want
             verdict[sym] = "x"
-        else if not contains(verdict, sym)
-            verdict[sym] = "int"
+        if npar < 0 or (contains(arity, sym) and arity[sym] != npar)
+            arity[sym] = -1
+        else if not contains(arity, sym)
+            arity[sym] = npar
+        let pi = 0
+        while pi < npar
+            let pkey = sym + "#" + str(pi)
+            if not kinds[pi]
+                pverdict[pkey] = "x"
+            else if not contains(pverdict, pkey)
+                pverdict[pkey] = "int"
+            pi = pi + 1
     for sym in keys(verdict)
         if verdict[sym] == "int"
             frt["@bret@" + sym] = "int"
+    for pkey in keys(pverdict)
+        let psym = split(pkey, "#")[0]
+        if pverdict[pkey] == "int" and arity[psym] >= 0 and not ir_builtin_int_param_read_uniform(pkey) and not ir_builtin_int_param_pass_raw(pkey)
+            frt["@bpint@" + pkey] = str(arity[psym])
+    frt["@bpint@nova_rt_slice_any#1"] = "3"
+    frt["@bpint@nova_rt_slice_any#2"] = "3"
+    // `a..b` lowers straight to nova_rt_range_from_to, which the stdlib registry does not name, and
+    // it reads both bounds raw: a bound read from a dict ran the loop over the tags (§8.22 hole 3).
+    frt["@bpint@nova_rt_range_from_to#0"] = "2"
+    frt["@bpint@nova_rt_range_from_to#1"] = "2"
+
+// §8.20 DICT KEY EDGE: a dict stores its keys as values, so under the gate an int key is uniform
+// (tagged), whoever stored it: list_tally, dict_from_pairs and a `d[k] = v` through the same edge.
+// An index register proven a RAW int can reach a dict only when the container is not known to be a
+// list or a string; such an index is marked so the emitter tags it for a dict (directly when the
+// container is known to be one, else through nova_rt_index_get_r / nova_rt_index_set_r, which tag
+// the key only for a dict and keep every other container's raw position, with one tag lookup).
+// Without it `list_tally(xs)[5]` read the count stored under key 2: raw 5 is the tagged form of 2.
+fn ir_index_key_may_be_dict(rt: dict, obj: string, idx: string) -> bool
+    if ir_reg_type(rt, idx) != "int"
+        return false
+    let ok = ir_reg_type(rt, obj)
+    not (ok == "list" or ok == "intlist" or ok == "floatlist" or ok == "string")
+
+// §8.15: positions REGISTERED nt_int() whose runtime reads the argument's bits as a uniform value,
+// not as a C integer: it compares them with list elements (count_where_gt, find_all_indices,
+// skip_while, split_when, ...), stores them as an element or dict value (zip_with_default's
+// defaults, ecs_set's component value, bench_run), or decodes them itself (tarray_set and the two
+// that route to it, through nova_rt_unbox, which decodes any odd value). Two consequences, both at
+// the call edge: a uniform argument is passed as it is (never decoded), and a statically-int
+// argument is TAGGED (§8.20; raw `tarray_set(a, 0, 255)` stored 127, raw `count_where_gt(xs, 4)`
+// compared 4 against tagged elements). Derived by tracing every registered int position through
+// its C body, transitively through the runtime calls it makes (C01 §8.15 audit); a position added
+// to the registry whose runtime reads it uniform must be added here.
+fn ir_builtin_int_param_read_uniform(pkey: string) -> bool
+    let uni = "|nova_rt_bench_run#2|nova_rt_ecs_set#3|nova_rt_list_chunk_by_sum#1|nova_rt_list_count_where_gt#1|nova_rt_list_count_where_lt#1|nova_rt_list_find_all_indices#1|nova_rt_list_indices_where_gt#1|nova_rt_list_skip_while#1|nova_rt_list_span_indices#1|nova_rt_list_split_when#1|nova_rt_list_zip_with_default#2|nova_rt_list_zip_with_default#3|nova_rt_tarray_set#2|nova_rt_tarray_fill#1|nova_rt_tarray_push#1|"
+    find(uni, "|" + pkey + "|") != -1
+
+// §8.18: positions that read a C integer but whose values travel in `any` registers raw, so the
+// call edge must neither decode nor tag them: kill's pid comes from spawn's result, which the
+// runtime returns raw in an `any` register.
+fn ir_builtin_int_param_pass_raw(pkey: string) -> bool
+    pkey == "nova_rt_kill#0"
+
+fn ir_ntype_plain_int(t: NType) -> bool
+    match t
+        NType(k, n, ps, id) =>
+            return k == "int" and n == ""
+    false
+
+// §8.22: a builtin registered as returning plain nt_bool() hands back a raw C 0/1, so its result is
+// typed as that raw int (gate on only, like the int verdict above) and tagged where it enters a
+// uniform slot.
+fn ir_ntype_plain_bool(t: NType) -> bool
+    match t
+        NType(k, n, ps, id) =>
+            return k == "bool" and n == ""
+    false
 
 fn compile_ir_core_named(source: string, base_dir: string, filename: string, target: string) -> string
     let tokens = tokenize_file(source, filename)
@@ -28657,6 +29029,16 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     if nova_emit_tags_active()
         ire_line(e, "declare i64 @nova_rt_untag_int(i64) nounwind readonly")
         ire_line(e, "declare i64 @nova_rt_index_key_u(i64, i64) nounwind")
+        ire_line(e, "declare i64 @nova_rt_index_get_r(i64, i64) nounwind")
+        ire_line(e, "declare i64 @nova_rt_index_get_r_abs(i64, i64) nounwind")
+        ire_line(e, "declare i64 @nova_rt_index_set_r(i64, i64, i64) nounwind")
+        ire_line(e, "declare i64 @nova_rt_eq_null(i64) nounwind")
+        ire_line(e, "declare i64 @nova_rt_neq_null(i64) nounwind")
+        ire_line(e, "declare i64 @nova_rt_eq_int(i64, i64) nounwind")
+        ire_line(e, "declare i64 @nova_rt_neq_int(i64, i64) nounwind")
+        ire_line(e, "declare i64 @nova_rt_bool_to_uniform(i64) nounwind readnone")
+        ire_line(e, "declare i64 @nova_rt_uniform_to_bool(i64) nounwind readnone")
+        ire_line(e, "declare i64 @nova_rt_bool_raw(i64) nounwind readonly")
         ire_line(e, "declare i64 @nova_rt_tag_int(i64) nounwind")
         ire_emit_tag_int_inl_def(e)
         ire_line(e, "declare i64 @nova_rt_div_i64(i64, i64) nounwind readnone")
@@ -28889,11 +29271,6 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     ire_line(e, "declare i64 @nova_rt_list_slice(i64, i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_list_map(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_list_map_fbox(i64, i64) nounwind")
-    // C-01 Stage 2 producer row 14 (C01_COMPILER_PRODUCER_AUDIT.md §2): int-tagging map
-    // variant for a NAMED int-returning callee (anon lambdas tag their own return, row 18).
-    // GATED -- see note above nova_rt_list_append_itag's declare.
-    if nova_emit_tags_active()
-        ire_line(e, "declare i64 @nova_rt_list_map_itag(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_list_filter(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_list_flatten(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_list_any(i64, i64) nounwind")
@@ -30613,6 +30990,14 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                         _sfkinds = _sfkinds + "f"
                     else if _pt == "any"
                         _sfkinds = _sfkinds + "a"
+                    else if _pt == "int"
+                        // C-01 §8.22: "i" for a field declared `int` and "s" for a string field,
+                        // the two kinds field_get reads raw besides float. Every other field
+                        // ("a", ".") reads UNIFORM. Only the gated rules below compare against
+                        // "i", "s" and ".", so gate-off codegen is unchanged.
+                        _sfkinds = _sfkinds + "i"
+                    else if _pt == "string" or _pt == "str"
+                        _sfkinds = _sfkinds + "s"
                     else
                         _sfkinds = _sfkinds + "."
         frt["@sfkinds@" + _sdn] = _sfkinds
@@ -30650,9 +31035,11 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     //   @tramptgt@<tramp> the lifted fn a closure-capturing trampoline forwards its record's
     //                    captures to, unchanged, as that fn's leading params.
     //   @bret@<nova_rt_fn> "int": the builtin's registration returns nt_int(), so its result is a
-    //                    raw int (§8.7, ir_seed_builtin_int_returns).
+    //                    raw int (§8.7, ir_seed_builtin_int_abi).
+    //   @bpint@<nova_rt_fn>#<i> the registered parameter count, when param i is registered nt_int():
+    //                    the runtime reads it raw, so a uniform argument is decoded (§8.15).
     if nova_emit_tags_active()
-        ir_seed_builtin_int_returns(frt)
+        ir_seed_builtin_int_abi(frt)
         for _g2_ts in b.ir_tramps
             if _g2_ts[2] > 0
                 frt["@tramptgt@" + _g2_ts[0]] = _g2_ts[1]
@@ -30692,6 +31079,14 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                     if contains(frt, fname)
                         old_type = frt[fname]
                     let new_type = ir_analyze_return_type(ir_fn, frt, fpt, _at_esc)
+                    // C-01 §8.21: "@uniform@" (null first, a pointer or uniform return later) is
+                    // `any`, and it may replace a narrower kind an earlier pass concluded while the
+                    // later return was still untyped. Gate on only (ir_analyze_return_type).
+                    if new_type == "@uniform@"
+                        new_type = "any"
+                        if old_type != "any" and not contains(_decl_bool, fname)
+                            frt[fname] = "any"
+                            changed = true
                     // TIER 1: a GENUINELY heterogeneous fn (ti_ widened its return to `any` on a real
                     // conflict) must STAY `any` — do not refine it to a first-return concrete type, or
                     // callers mis-dispatch print/box on the non-primary-type returns. (Incomplete-`any`
@@ -31065,11 +31460,19 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
             call_str = call_str + "i64 %cap" + str(ci2)
             first_arg = 0
             ci2 = ci2 + 1
+        // C-01 §8.22 T1: every dyn_call argument arrives UNIFORM. A target param whose body reads it
+        // raw (declared int, or typed int/bool by its direct callers, ir_infer_types' `ek` rule)
+        // is decoded here, the one edge every indirect call passes through. `map(xs, dbl)` with
+        // `fn dbl(x: int)` doubled the tag, 2*(2n+1), instead of n. Gated.
         let pi2 = 0
         while pi2 < npar
             if first_arg == 0
                 call_str = call_str + ", "
-            call_str = call_str + "i64 %p" + str(pi2)
+            let tp_arg = "%p" + str(pi2)
+            if nova_emit_tags_active() and ir_tramp_param_raw(frt, fpt, target, ncap + pi2)
+                tp_arg = "%u" + str(pi2)
+                ire_indent(e, tp_arg + " = call i64 @nova_rt_untag_int(i64 %p" + str(pi2) + ")")
+            call_str = call_str + "i64 " + tp_arg
             first_arg = 0
             pi2 = pi2 + 1
         call_str = call_str + ")"
@@ -31087,21 +31490,30 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
             if frt[target] == "float"
                 _tr_boxes = 1
         // C-01 GAP 2: TAG AT THE TRAMPOLINE, the int twin of the float box above. Every
-        // trampoline result is read by a dyn_call caller, which treats it as uniform (and the untag
-        // pass may decode it). A target whose analyzed return is "int" returns RAW (its own return
+        // trampoline result is read by a dyn_call caller or a runtime HOF, which treat it as
+        // uniform. A target whose analyzed return is "int" or "bool" returns RAW (its own return
         // edge narrows to frt), so the trampoline -- the one place every indirect call of it passes
-        // through -- tags it. Lambdas are excluded: their int returns are already tagged at their
-        // own `ret` (emitter row 18), so tagging here would encode twice. Gated.
+        // through -- tags it. Lambdas included (§8.22 T2): the runtime HOFs test a callback result
+        // with nova_cb_truth, so a tagged 0 (a false) is false there. Gated.
+        // A "bool" target can still hand back a bool BOX (`fn d(t: T) -> bool  return t.done` reads
+        // the field dynamically; its return edge decodes only a tagged 0/1, §8.22 R), so its result
+        // goes through nova_rt_bool_to_uniform, which tags a raw 0/1 and passes a box through, as
+        // the HOF would have stored it gate off.
         let _tr_tags = 0
-        if nova_emit_tags_active() and _tr_boxes == 0 and not starts_with(target, "__lambda_")
+        if nova_emit_tags_active() and _tr_boxes == 0
             if contains(frt, target)
                 if frt[target] == "int"
                     _tr_tags = 1
+                else if frt[target] == "bool"
+                    _tr_tags = 2
         if _tr_boxes == 1
             ire_indent(e, "%boxed = call i64 @nova_rt_box_float(i64 %result)")
             ire_indent(e, "ret i64 %boxed")
         else if _tr_tags == 1
             ire_indent(e, "%tagged = call i64 @" + ire_tag_int_inl_name() + "(i64 %result)")
+            ire_indent(e, "ret i64 %tagged")
+        else if _tr_tags == 2
+            ire_indent(e, "%tagged = call i64 @nova_rt_bool_to_uniform(i64 %result)")
             ire_indent(e, "ret i64 %tagged")
         else
             ire_indent(e, "ret i64 %result")

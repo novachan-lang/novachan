@@ -686,6 +686,9 @@ tagged first and compares correctly, and the same code inside a function is corr
 with the compilers before gap 3 and before §8.12, so it is not caused by either. It belongs to the
 gate-on consumer list (§8.11): a raw int in an untyped top-level slot reaching an `any` comparison.
 
+**Fixed by §8.17's compare edge (2026-12-13).** Same program, gate on: `false`, then `true` for
+`==`, matching gate off.
+
 ### 8.14 Found: a range index inside a comprehension arrives tagged (gate on, pre-existing)
 
 Found while writing `closure_local_shadow_golden` (2026-12-13). With tags on, in any scope:
@@ -728,6 +731,238 @@ both different run to run), 314 still wrong as before. Top-level shapes (`xs[k]`
 from a dict, `ys[k] = v`) now match gate off; the old compiler got 4 of 7 wrong. Still open on this edge: builtins that take a raw int position (`slice`, `insert`, ...)
 called with a uniform value; they belong to the general call-edge consumer list. Dict keys are
 string-only in NOVA (`{1: "a"}` is a loud E1000), so a uniform int dict key does not arise today.
+
+### 8.15 The BUILTIN CALL EDGE: a uniform value reaching a builtin's int parameter (gate on)
+
+**Found (2026-12-13).** With tags on, a value the compiler holds uniform (read from a dict or list,
+a comprehension variable, the sum of one) passed to a builtin parameter registered `nt_int()` reaches
+the runtime tagged, and the runtime reads it raw. Measured with `d = {"a": 1, "b": 3, "n": 2}`:
+
+| call | gate off | gate on (before) |
+|---|---|---|
+| `list_slice(xs, d["a"], d["b"])` | `[20, 30]` | `[40, 50]` |
+| `xs[d["a"]:d["b"]]` | `[20, 30]` | `[40, 50]` |
+| `insert(ys, d["n"], 99)` | `[1, 2, 99, 3]` | `[1, 2, 3, 99]` |
+| `repeat("ab", d["n"])` | `abab` | `ababababab` |
+| `list_take(xs, d["n"])` | `[10, 20]` | all five |
+| `range(d["b"])` | `[0, 1, 2]` | `[0 .. 6]` |
+| `chr(d["n"] + 64)` | `B` | a garbage byte |
+| `list_chunk(xs, d["n"])` | three chunks | one |
+
+No error in any of them: Standard 2. The user-function call edge (§8.6) already decodes into a
+DECLARED int parameter; builtins were left out because the compiler had no per-parameter fact for
+them.
+
+**Design.** The fact already exists in one place: the builtin's registration in
+`ti_build_stdlib()`, the same source §8.8 uses for builtin int RESULTS. So the one registry walk
+that seeds `@bret@<sym>` now also seeds `@bpint@<sym>#<i>` = the registered parameter count, for
+every parameter `i` registered as plain `nt_int()` (sized ints left out, as for results). The call
+site in `ir_infer_block` decodes argument `i` of a `nova_rt_` call when (a) the argument register is
+proven uniform (`rt` type `any` or `val`, never the unknown default: decode is not idempotent),
+(b) `@bpint@<callee>#<i>` exists, and (c) the call has exactly that many arguments.
+
+Why each guard:
+- A runtime symbol is marked only when EVERY surface name that lowers to it agrees: same parameter
+  count, and `nt_int()` at that position. Two names sharing a symbol with different signatures mark
+  nothing.
+- The arity check (c) is what makes the position trustworthy at the call: a call built with a
+  different argument layout than the registration (a default filled, an argument prepended) is
+  left alone, which is the old behaviour, never a new wrong one.
+- Calls the IR builder emits directly were audited (2026-12-13): `int_pow` (`a ** b`),
+  `list_create_filled`, and the `repeat` / `list_repeat` rewrites of `str * n` all pass arguments in
+  registration order. `x[a:b]` lowers to `nova_rt_slice_any(obj, start, end)`, which has no
+  registration; it is seeded by hand next to the walk (positions 1 and 2, three arguments), because
+  its runtime reads both bounds raw.
+- No position marked here is on the hand-kept `any`-parameter lists (`ir_builtin_any_param`,
+  `ir_builtin_elem_param`, `ir_tag_addr_param_unsafe`), checked position by position, so the
+  producer row that TAGS a raw int into an `any` builtin slot and this consumer never disagree about
+  one slot.
+- Some runtime functions DO read an `nt_int()` parameter as a uniform value: they decode it
+  themselves (`tarray_set` / `tarray_fill` / `tarray_push` go through `nova_rt_unbox`), or compare
+  it with list elements, or store it (`list_split_when`, `list_skip_while`, `list_count_where_gt`,
+  `list_zip_with_default` and others). Decoding at the call would decode twice: the first review
+  measured `tarray_set(a, 1, d["v"])` with v = 7 reading back 3. These positions are excluded by
+  `ir_builtin_int_param_read_uniform`, a list built by tracing every one of the 444 marked positions
+  through its C body, transitively and through argument expressions (405 read raw, 39 flagged, each
+  flagged one checked by hand: 15 really read the value as uniform and are on the list; the rest are
+  byte, offset, index or arithmetic reads, which are raw). A position missing from that list costs a
+  wrong answer, so the list is checked by the golden for every family it names. A statically-int
+  argument at those positions is TAGGED at the call since §8.20 (the list was first read as "pass
+  as is", which left a literal raw); `kill`'s pid, which travels raw in an `any` register, is on a
+  separate pass-raw list (§8.18).
+- A uniform value that is not an int (a float box, a string) passes through `nova_rt_untag_int`
+  unchanged, which is exactly what the gate-off build passes today.
+
+Gated on `NOVA_EMIT_TAGS`, like every seed in that block: with the gate off not one key is added.
+
+**Side finding, fixed in §8.18.** `list_remove_at` was registered as returning the element (`T`),
+but `nova_rt_list_remove_at` returns 1 or 0 (success) and releases the element, so
+`print(list_remove_at([5, 6, 7], 1))` prints `1`. It is now registered `nt_int()`.
+
+### 8.16 Open: a lambda's int return stays raw (gate on)
+
+A comprehension or `map` callback whose body yields a plain int (`[len(xs) for k in ks]`,
+`[find_from(t, "x", k) for k in ks]`) returns that int RAW, and the list stores it as if it were
+uniform: an odd result reads back halved (`9` prints as `4`). Tagging a lambda's int return in the
+typed pass fixed that and was reverted after review: `filter`, `count_if`, `any`, `all`, `find`,
+`take_while`, `reject` and `dict_count` test the callback's result as a raw C truth value, and a
+tagged 0 is 1, so `filter(["a", "bb", "ccc"], fn(k) len(k) - 1)` kept every item. The two kinds of
+caller need different answers from the same lambda. The fix needs the caller's kind at the
+trampoline (a value HOF tags, a predicate HOF tests truth on the decoded value), which is a design
+change of its own. Until then the emitter keeps lambda int returns raw, and the goldens route such
+values through `str()`. Open in EXECUTION_STATE; it is a Standard 2 item.
+
+### 8.17 Two more gate-on edges found through `_gpx_build_test` (2026-12-13)
+
+The §8.15 change made `_gpx_build_test` parse 0 of 3 points with tags on. It passed before only
+because two wrong encodings cancelled. Tracing it found two real edges:
+
+**The DYNAMIC COMPARE edge.** A compare with one uniform operand calls `nova_rt_eq` / `lt` / ...,
+which decode a tagged int. The emitter's row-17 arm tagged the other operand only when it was an
+int LITERAL; a plain int REGISTER (a `len()` result, a counter) went raw, and an odd raw int reads as
+a tag: `while p < len(s)` with `p` uniform stopped half way along `s`. The typed pass now tags any
+proven-int operand of a dynamic compare, but only when the other operand is `any` or `val` (an int
+against a raw bool, list or dict keeps its old path). This also fixes §8.13.
+
+**The INFERRED PARAM edge.** A parameter with no written type takes the kind its typed callers pass
+(`fpt`). Arguments the collector cannot type are skipped, so one caller passing a literal int made
+`_gpxp_find`'s `from` a raw int, while `_gpxp_next_point_tag` passed its own uniform `p`, still
+tagged. The call edge decoded only into DECLARED int params; it now uses the callee's real kind,
+the same rule `ir_infer_types` uses: declared kind first, else `fpt`.
+
+Both are gated: with the gate off not one instruction changes. Golden:
+`c01_compare_param_edge_golden` (10 checks; the old gate-on build failed 7).
+
+### 8.18 First review of §8.15–§8.17 and what it changed (2026-12-13)
+
+An independent review of the call, compare and inferred-param edges (default REJECT) returned
+REJECT with four findings. Fixed:
+
+- **D1 `ecs_set`'s component value** and **`kill`'s pid** were decoded at the call although their
+  runtime reads them as stored. `ecs_set#3` joined the read-uniform list; `kill#0` takes the pid that
+  `spawn` returns raw in an `any` register, so it is neither decoded nor tagged
+  (`ir_builtin_int_param_pass_raw`).
+- **D2 / D3a `dbg_*` and `counter_*`** built lists and dicts of raw C ints; they now store
+  `nova_int_to_uniform(n)` (the rule §8.19 makes general).
+- **A bool against a bool** (`a == b`, both proven bool) went through the new compare-edge tag; it is
+  now kept a raw compare, which is what it was before.
+- **`nova_rt_eq`'s tagged fast path** answered "unequal" in two pairings the gate-off build answers
+  "equal": a tagged int against a bool box (`flags[0] == ecs_has(...)`), and a tagged 0 against a raw
+  0, which is `none` in a uniform slot (`[none, 1][0] == len("")`). Both now give the gate-off answer;
+  every other pairing is still unequal. (The `none == 0` pairing was withdrawn in §8.21: it made
+  `true != false` false.)
+- **`list_remove_at`** is registered `nt_int()` (see the side finding in §8.15).
+
+Not fixed here (D3b, D4), open: a bool stored in a list or dict comes back from `list_get` as a raw
+0/1, so `bl[0] == one` cannot tell `true` from a tagged 0; and §8.16 (lambda int returns). Both
+belong to the next milestone, "bools and lambda results in `any`".
+
+### 8.19 The PRODUCER RULE: every runtime builder stores ints uniform (2026-12-13)
+
+**Why.** The decode edges of §8.15 and §8.17 trust the register label `any`/`val` to mean "uniform".
+A second review (REJECT) showed that label was false for ints a RUNTIME BUILDER made itself:
+`enumerate`'s index, the `i` of `for i, x in xs`, `bytes_to_list`'s bytes, `str_to_char_codes`,
+`list_range_inclusive`, `list_cumsum`, `semver_parse`, `list_tally`'s counts and about fifty more
+stored the raw C int into a kind-0 list or a dict value. Under the gate a raw odd int is
+bit-identical to a tag, so the new decode edges read it halved (`repeat("v", i)` printed one `v` for
+i = 3). The old build got some of these right only because it passed them on raw and never decoded.
+
+**Rule** (comment block next to `nova_uniform_to_int` in `nova_runtime.c`): a builtin that stores an
+int it made into a uniform slot stores `nova_int_to_uniform(n)`; a value that is already uniform is
+copied as is; a copy out of a list it did not deopt goes through `nova_list_uniform_at` (a kind-1
+element is raw); a typed-array element goes through `nova_ta_uniform_at`. A consumer that reads such
+a slot as a C int uses `nova_uniform_to_int` / `nova_list_int_at`.
+
+**Audit.** About 140 lines in 60 functions were changed (indices, counts, bytes, char codes, ranges,
+running sums, parsed numbers, channel and select flags, ECS queries, tensor shapes, `bench_run`,
+`semver_parse`, the dict-from-pairs family), and the four C consumers that read such slots raw were
+switched to the decode helpers. With the gate off every helper is the identity: the object code of
+every pre-existing runtime function is byte-identical to the previous build (checked with
+`objdump`, addresses normalised).
+
+**Still raw, recorded as open** (found by the audit, not fixed here): Option/Result payloads
+(`iter_range_next`, `parse_int_safe`, `iter_array_next`, read by `iter_collect`/`iter_zip`/
+`iter_sum`); float typed arrays and kind-2 copies store raw double bits in kind-0 lists (true with
+the gate off too); `tensor_flat_index`, `group_by_mod` and `group_by_value_len` read uniform elements
+raw; `map_indexed` passes a raw index; signed overflow in several sum loops; builtins registered
+`any`/`T` that return raw ints (`remote_*`, `sched_spawn*`, `ptr_*`, `alloc_raw`, `call_by_name`,
+`hot_call*`, and `sum`/`list_min`/`list_max` through `T`).
+
+Golden: `c01_runtime_producer_golden` (16 checks, each produced int used as a count, in a compare
+and as text; the old build fails 14, the build before the audit fails 15).
+
+### 8.20 Third review: int dict keys and raw int arguments (2026-12-13)
+
+A third independent review of §8.18–§8.19 found three defects. None is a regression (the old build
+has all three), but each is a silent wrong answer, so they were fixed in the same change:
+
+- **Dict keys copied raw.** `dict_from_pairs`, `dict_from_list`, `list_to_dict` and
+  `list_pairs_to_dict` copied the value through `nova_list_uniform_at` but the key as `p->data[0]`;
+  an all-int pair is kind 1, so the key went in raw and a lookup with the tagged key missed
+  (`keys(dict_from_pairs([[3, 30], [5, 50]]))` printed `[1, 2]`). The key now goes through the same
+  helper.
+- **Raw int arguments at read-uniform positions.** §8.15's list kept a uniform argument as it is,
+  which also left a statically-int argument raw while the runtime reads a tagged one:
+  `tarray_set(a, 0, 255)` stored 127, `list_count_where_gt(xs, 4)` compared against tagged elements.
+  The call edge now TAGS a proven-int argument at those positions (the same producer row that tags
+  into an `any` builtin parameter).
+- **Int dict keys through `d[k]`.** A dict stores keys as values, so an int key is uniform whoever
+  stored it. `d[k]` with `k` a proven raw int passed it raw: `list_tally([5, 5, 5, 2])[5]` read the
+  count stored under key 2, because raw 5 is the tagged form of 2. This is the DICT KEY EDGE: an index
+  proven a raw int into a container not known to be a list or a string is marked (`ridx`, and `r:`
+  on a write); the emitter tags it when the container is known to be a dict, and otherwise calls
+  `nova_rt_index_get_r` / `nova_rt_index_set_r`, which tag the key only for a dict. The dict printer
+  decodes int keys (`{"5":3}`, not `{"11":3}`).
+
+Also found while checking these: **`nova_rt_index_get` returned a typed array's integer element raw**
+into an `any` result (`g[3] = 99; g[3]` printed 49). It now goes through `nova_ta_uniform_at`.
+
+**A slowdown caught and removed.** The first version of the dict key edge converted the key in a
+separate runtime call, which looked the container's tag up a second time: callgrind showed +30%
+instructions on a generic list-index loop (`fn get_at(c, i) c[i]`, 3M reads, 63 ms to 114 ms). The
+read and write now share one body that takes the tag (`nova_index_get_at`, `nova_index_set_at`,
+always inlined), so the `_r` entry points do one lookup: 63 ms, the same as the old build. With the
+gate off, `nova_rt_index_get` / `nova_rt_index_set` compile to the same machine code as before; the
+three new entry points are never called.
+
+Goldens: `c01_dict_key_edge_golden` (19 checks; the old build fails all 19, the build before this
+section fails 15). `_kat_typedarray` with tags on: 11 failures in the old build, 3 now; the three
+left (`ta_filter`/`ta_all`/`ta_any`/`ta_eq` with a lambda predicate) are the §8.16 lambda class,
+reproduced in the old build too: `(x => x % 2 == 0)(4)` is false with tags on.
+
+### 8.21 Full sweep of §8.15–§8.20: a regression it caught, and the NULL EDGE under it (2026-12-13)
+
+Every test program (4,473) was run against the pushed build (`8fcc13e3`): gate-off IR compared,
+and gate-on output of the old build compared with the new one, each changed program then checked
+against the gate-off answer.
+
+**Caught: `true != false` read as equal.** §8.18 made `nova_rt_eq` answer "equal" for a tagged 0
+against a raw 0, so that `none == 0` kept its gate-off answer. Under the gate a raw 0 is also a raw
+bool `false`, and a tagged 0 has the same bits as a raw bool `true` (§8.18's open item D3b), so
+`pred(a) != pred(b)` with a bool-returning function value came out "equal": `_fgroupby_test`'s
+`fg_partition_by` grouped `[2, 4, 1, 3, 6]` into one run. The old build answered "unequal" here,
+so this was a regression, and the pairing was removed: `none == 0` with tags on is back to the old
+build's answer (unequal) until bools have their own encoding under the gate, the next milestone.
+The bool-box pairing stays (a bool box is distinct, so it cannot be confused). Gate-off machine
+code: unchanged. `c01_compare_param_edge_golden` gained 2 checks for it (12): the build before
+this fix fails 1, the fixed build passes 12 in every mode.
+
+**Underneath it: the NULL EDGE.** The `none == 0` pairing had been hiding a compiler bug that the
+old build has too. `null` lowers to a constant 0 typed `any`; the typed pass typed every constant
+`int`, so with tags on `null` was tagged at each compare (`nd == null` became
+`nova_rt_eq(nd, tag(0))`), while a null stored in a dict or list, or produced by the runtime, is a
+raw 0. A tree walk never found its leaves: `_avltree_test` printed a wrong inorder in the old
+build and, once the pairing above was removed, recursed until killed. Fixed in the compiler, gated:
+a `null` constant stays `any` and raw (never tagged, never marked an int literal), and `x == null` /
+`x != null` compares the bits raw, so a raw int keeps its gate-off answer (`null == 0`) and a
+tagged int is never null. Gate off: every IR byte unchanged. Golden `c01_null_edge_golden` (13
+checks, including the library AVL tree): the old build fails 2 with tags on, the build with only the
+runtime fix runs until killed, the fixed build passes 13 in every mode. `_avltree_test` now passes
+with tags on (the old build fails it).
+
+This section was not pushed on its own: the null fix, the pairing removal and the bool work of
+§8.22 share edges, so they were swept, reviewed and pushed together. The numbers are in §8.22.
+
 
 ### 8.21–8.22 DESIGN (committed before code): one uniform boundary for callbacks, bools and null (2026-12-13)
 
@@ -800,3 +1035,143 @@ tagged 0, raw true read as tagged 0, tagged args read raw); the gate stays off b
 gate-off runtime machine code unchanged except new functions; gate on, no program and no check
 inside a program worse than the old gate-on build (rc_e21 + rt10); ASan clean; perf31b-style
 timing not slower; an independent adversarial review defaulting to REJECT.
+
+### 8.22 RESULTS: bools tagged in uniform slots, one uniform boundary for function values (2026-12-13)
+
+Built to the design above, in the same working tree as the §8.21 null edge, and pushed together
+with it. Everything below is behind `NOVA_EMIT_TAGS=1` / `NOVA_TAGS_ACTIVE`; with the gate off the
+compiler emits the same IR bytes and the runtime the same machine code (new functions aside).
+
+**Done as designed.** B1 (user call edge tags a `bool`), B2 (return edge tags a `bool`, the lambda
+exclusion removed), B3 (`nova_rt_unbox_elem` hands a bool box back as `nova_int_to_uniform`),
+T1/T2 (the trampoline decodes declared `int`/`bool` arguments and tags every `int`/`bool` result,
+lambdas included), T3 (`nova_cb_truth` at all 32 callback truth sites), T4 (`map` no longer routes
+to `nova_rt_list_map_itag`, which is deleted), hole 3 (bitwise operands decoded; `a..b` bounds go
+through the builtin call edge).
+
+**One deviation: B4.** Declared `bool` parameters were not added to `@pdecl@` (that table feeds the
+C ABI and pointer paths, and widening it changed gate-off IR). The call edge and the trampoline
+read the function's declared parameter types (`fpt`) instead, which says "bool" for exactly the
+same parameters, so no edge tags into them and T1 decodes them.
+
+**Found on the way and fixed (each a silent wrong answer with tags on; most also in the old build):**
+- A parameter read raw on entry was never tagged where it entered a uniform slot: params are now
+  tagged at entry when the function stores them uniform (end of `ir_infer_types`).
+- Float arithmetic on a uniform operand decoded a tagged int as raw bits:
+  `nova_to_double_dec` in the float paths of add/sub/mul/div/mod/neg.
+- `b == 1` with `b` a bool and `1` an int compared tagged against raw: a bool/int compare is now
+  made raw on both sides.
+- Struct fields: an `int` field (`"i"` in the field-kind table, new) read a tagged json or dict
+  int raw (`from_json` gave 15 for 7): stores into it are untagged. A field of a bool or unknown
+  type (`Int`, a container) is uniform (`"."`/`"a"`): int and bool stores into it are tagged.
+- Bools passed to a builtin's uniform parameter (`assert_true(b)`, `str(b)` inside lists) are
+  tagged like ints; `int(b)` and `float(b)` are a copy of the 0/1.
+- `iter_range` yielded raw ints into `Some(...)`: they are tagged, and `iter_sum` decodes.
+- `parse_int_safe` put a raw int in `Ok(...)`: it is tagged (`dbl("5")` gave 4, a `from_dict`
+  int field gave 2 for 5).
+- `assert_true` / `assert_false` test with `nova_cb_truth`, so a tagged `false` is false.
+- A builtin registered as returning plain `nt_bool()` now has its result typed as its raw int 0/1
+  (derived from the registry like the §8.7 int results, gate on only), so it enters a uniform slot
+  as the tagged int 0/1 and `assert_eq(is_null(p), true)` compares like with like. About 75 such
+  builtins (`is_null`, `str_is_digit`, `list_is_empty`, ...) were missing from the hand table. A
+  first version typed them `bool`; the sweep showed `_kat_kill` then printing `false` where gate off
+  prints `0`, so they print `0`/`1` exactly as gate off does.
+
+**Independent review (adversarial, REJECT) found four more edges; all fixed at the root:**
+- A raw `bool` register compared with a uniform value (`xs[0] == t`, `t = len(s) > 1`) compared raw
+  against tagged: the compare edge now treats a raw bool as the int 0/1 it is in a uniform slot.
+- The runtime's own bool-field readers (`str()` of a struct, `to_json`, `json_pretty`,
+  `field_get_or`) tested a tagged `false` (bit pattern 1) as true: they use `nova_cb_truth`
+  (`field_get_or` keeps its gate-off machine code: `NOVA_TAGS_ACTIVE ? nova_cb_truth(v) : v`).
+- `iter(list)` handed a raw element of an int list to `Some(...)`: `nova_iter_array_next` encodes it
+  with `nova_list_uniform_at`, so `iter_sum`, `iter_map`, `iter_reduce`, `iter_collect` see uniform.
+- `pfor` and `list_each_index` passed a raw index to a trampoline that decodes a declared-int
+  parameter: both pass `nova_int_to_uniform(i)`.
+- And a `-> bool` function that returns a bool box (`fn d(t: T) -> bool  return t.done` reads the
+  field dynamically) was tagged as if the box were an int: the trampoline now calls
+  `nova_rt_bool_to_uniform`, which tags a raw 0/1 and passes a box through.
+
+**My own re-review of those fixes found one more (§8.22 R):** a `-> bool` function that reads its
+bool from a generic field or a dict value gets a TAGGED 0/1 back, and a tagged `false` is the bit
+pattern 1, which the caller and the trampoline read as a raw `true` (`filter([a, b], cv)` kept
+both cells; `map` printed `[1, 1]` for `[false, true]`). The return edge of a function typed `bool`
+now decodes a tagged 0/1 from a dynamic register (`nova_rt_uniform_to_bool`); a bool box passes
+through unchanged, as gate off returns it. A first version also turned the box into 0/1, which
+fixes `if d(t)` on a false box but changed `str(map(xs, d))` from `[false, true]` to `[0, 1]`; that
+trade was refused, and the box case stays an open item for all builds (below).
+
+**A second, focused independent review of those fixes (REJECT, one finding), fixed at the root:** a
+`bool` register can hold that bool box (`fn fb(t) -> bool  return field_get(t, "done")`), and the
+compare edge tagged it as an int, so `bs[1] == fb(a)` was false for a false box (old build: true).
+A `bool` operand of `==`/`!=` against a uniform value now goes to `nova_rt_eq_int` /
+`nova_rt_neq_int` through `nova_rt_bool_raw`, which gives a box's payload and leaves 0/1 alone; any
+other dynamic compare makes it uniform with `nova_rt_bool_to_uniform` (the 0/1 tagged, a box kept).
+A first attempt sent every bool through `nova_rt_bool_to_uniform`; that lost the §8.21 rule that a
+raw `false` equals `none` (`json_parse("[null]")[0] == f` became false), and it was replaced. The
+golden `c01_review_edge_golden` (now 27 checks) has a check that each of these attempts fails.
+
+**Measured.**
+- Fixpoint: gen5 == gen6, `fd3f22910c16e97c`.
+- Gate-off runtime: per-function disassembly identical to the pushed build's; only added
+  (`eq_int`, `neq_int`, `eq_null`, `neq_null`, `index_get_r`, `index_get_r_abs`, `index_set_r`,
+  `bool_to_uniform`, `uniform_to_bool`, `bool_raw`) and removed (`list_map_itag`) functions differ.
+- Full sweep of the 4,477 test programs. Gate off: compiled IR byte-identical to the pushed build on all
+  3,200 that compile here, in BOTH real memory modes (default FULLRC and `NOVA_NO_FULLRC=1`); the other
+  1,277 fail identically in both builds (mostly imports that do not resolve from `test_programs`).
+  Gate on: 1,238 outputs changed against the old gate-on build; 1,092 now match gate off (fixed), 143
+  were wrong in both and are no worse, and 3 flagged ones are noise: two differ only in `elapsed_ms`
+  lines and `_green_sl2` prints a different output on each run of the same gate-off binary (3 runs, 3
+  outputs; green-thread sleep order). 0 broken.
+- ASan + UBSan: 22 programs (the 11 goldens plus the heaviest edge programs) x gate off/on x both
+  real memory modes = 88 runs, 0 reports, output identical across the two memory modes; all 11 goldens
+  pass in all four configurations.
+- Speed and memory (8 benchmarks plus two producer/bool callback programs, best of 7, precise timer,
+  runtime built both at -O1 and at the toolchain's own -O2): peak memory within 0.3% everywhere.
+  Gate off: no change in work (same IR, same machine code; callgrind instruction counts equal to
+  within 0.001%). Three gate-off/layout-only timing moves were traced: `zzperf_bool` 164 -> 214 ms at
+  -O1 and `_bench_dispatch` +3% at -O1 vanish at -O2 and with 64-byte function alignment, and
+  `_fa_bench` on 74 -> 85 ms has identical instruction counts; all three are code placement, not
+  work. Gate on: every benchmark equal except the bool callback one (`map(xs, is_even)` plus a
+  lambda `filter`, 4M callbacks each): +3.6% instructions, +7% time (136 -> 146 ms), the cost of
+  the bool tag, the callback-truth decode and the int compare edge. The old build printed the WRONG
+  total there (1333340, should be 3333340), so this is a fix, not a trade; the extra calls are
+  listed for the gate flip (1.8): inline `bool_to_uniform` in the trampoline and a tagged fast
+  path in `nova_rt_eq_int`.
+- Reviews: one full adversarial review (REJECT, 4 edges plus the box return, all fixed), my own
+  re-review (1 edge, fixed), and a second focused review of the fixes (REJECT, 1 edge, fixed). Every
+  probe of all three, about 50 programs, now prints the gate-off output or is no worse than the old
+  gate-on build; the only lines still different were already wrong in the old build, except one
+  program where gate OFF prints a pointer number and gate on now prints the right string.
+
+**Goldens (11, all pass in both gate modes and both memory modes):** new
+`c01_bool_callback_edge_golden` (30 checks), `c01_struct_iter_edge_golden` (18 checks; the old
+build fails 10 of them with tags on) and `c01_review_edge_golden` (27 checks; the old build fails 8,
+and each rejected attempt above fails the check written for it), with the §8.15–§8.21 goldens.
+
+**Effect on speed, memory and safety.** Speed: gate off none (same IR, same machine code). Gate
+on, one inlined bit test per callback result and per declared-int trampoline argument, and one
+tag per bool entering a uniform slot; measured +3.6% instructions on a bool-callback benchmark that the old build got wrong, no change elsewhere. Memory: none (tags allocate nothing; bool
+boxes are the existing shared singletons). Safety: removes the classes of silent wrong answers
+listed above; the gate stays off by default.
+
+**Still open with tags on (all in the old build too, none made worse):**
+- `str()` of a value returned by a function whose first return is a bool and a later one an int
+  prints `true` for the int (the return is typed by its first arm).
+- A raw `float` read through an `any` register or a `nova_rt_unbox` is decoded as a tagged int
+  when its low bit is 1 (`orf_gc` in `_orf_test`: `gc2 - 0.6666` read `gc2` as 0). The same class
+  makes `_f31_scalar` print 0.5 when its clock seed is 3: `a = 1.0000004` has its low bit set and
+  the float parameter's unbox reads it as a tagged int. Deterministic repro: the same loop over
+  seeds 1, 2, 3 prints 0.5 for 3 with tags on, old build too. This blocks the gate flip (item 1.8).
+- `ptr_read` and friends are registered `any` but return a raw int (`phase75_ffi_test`).
+- `ok(true)` / `some(true)` store the raw 0/1; `reduce` with `and` over bools.
+- Nested or indexed field stores whose value comes from a dict.
+- A declared-`int` struct field printed by a runtime reader (`str()`, `to_json`) shows a raw int
+  read as tagged (id 7 prints 3), old build too.
+- A `-> bool` function that returns a bool BOX (a dynamic field read) is truthy when the box holds
+  `false`, on a direct call (`if d(t)`) and inside `filter`: `nova_rt_truthy` and `nova_cb_truth`
+  treat every non-float, non-null box as true. Every build, gate off too; fixing it changes gate-off
+  behaviour, so it is its own unit (roadmap Phase 3).
+- With the gate OFF, a function that returns `null` on one path and a string on another prints a
+  pointer number for the string (`EE1 ... 70368744183224`); with tags on it now prints the string.
+  Recorded as a gate-off bug to fix, not a gate-on regression.
+- `counter_add` / `list_tally` sum ints with signed overflow, which is C UB (old build too).

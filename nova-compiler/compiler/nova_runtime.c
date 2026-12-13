@@ -2050,11 +2050,16 @@ static int nova_is_box(int64_t handle) {
    The slow path stays behind a real call so the inlined body stays tiny. */
 #if defined(__GNUC__) || defined(__clang__)
 #define NOVA_NOINLINE __attribute__((noinline))
+#define NOVA_ALWAYS_INLINE inline __attribute__((always_inline))
 #elif defined(_MSC_VER)
 #define NOVA_NOINLINE __declspec(noinline)
+#define NOVA_ALWAYS_INLINE __forceinline
 #else
 #define NOVA_NOINLINE
+#define NOVA_ALWAYS_INLINE inline
 #endif
+/* NOVA_ALWAYS_INLINE: a body shared by two entry points that must each compile to what one
+   hand-written function would (nova_index_get_at / nova_index_set_at). */
 
 static inline int nova_unbox_cannot_be_box(int64_t handle) {
     uintptr_t base = g_oa_region_base;
@@ -2168,7 +2173,7 @@ static inline int64_t nova_tag_or_box(int64_t n) {
 
    ⚠ RESIDUAL HAZARD, stated rather than hidden: the mixed configuration NOVA_EMIT_TAGS=1 (compiler
    emits tags) with NOVA_TAGS_ACTIVE=0 (runtime ignores them) leaves these consumers folded away
-   while nova_rt_list_append_itag / nova_rt_dict_set_itag / nova_rt_list_map_itag -- which are
+   while nova_rt_list_append_itag / nova_rt_dict_set_itag -- which are
    deliberately UNGATED -- can still mint a NOVA_BOX_INT. That configuration is already incoherent
    by design (the staging's whole premise is that both gates flip the same day; a tagged int would
    be mis-decoded by every S1 branch long before an overflow box mattered), so this is not a new
@@ -2361,6 +2366,21 @@ static inline int64_t nova_int_to_uniform(int64_t n) {
 static inline int64_t nova_uniform_to_int(int64_t v) {
     return NOVA_TAGS_ACTIVE ? nova_rt_untag_int(v) : v;
 }
+/* C-01 §8.22 T3: the truth of a CALLBACK result. Every closure result leaves its trampoline uniform
+   (an int or bool return is tagged there), so a predicate's false is a tagged 0, the odd pattern 1:
+   tested raw, filter kept everything and all/any answered true. Gate off this is `x != 0`, as before. */
+static inline int nova_cb_truth(int64_t x) {
+    return (NOVA_TAGS_ACTIVE && (x & 1)) ? nova_tag_decode(x) != 0 : x != 0;
+}
+/* C-01 gap 2 §8.19, the PRODUCER RULE. A builtin that stores an int it made itself (an index, a
+   count, a byte, a char code, a parsed number, a sum, a socket, ...) into a UNIFORM slot -- an
+   element of a kind-0 list, or a dict value -- stores nova_int_to_uniform(n), never n: under the
+   gate a kind-0 list may hold no raw int, because a raw odd int is bit-identical to a tag and every
+   decode edge reads it halved. A value that is already uniform (a kind-0 element, a dict value, an
+   `any` argument) is copied as is; an element of a kind-1 list is raw, so a copy out of a list the
+   function did not deopt goes through nova_list_uniform_at. Runtime code that reads such a slot
+   back as a C int decodes it (nova_list_int_at, nova_uniform_to_int). -1 needs no wrap: it is its
+   own encoding. Every helper here is the identity with the gate off, so that build is unchanged. */
 /* C-01 gap 2 M2 §8.7: a boxed FLOAT (or bool/null) element, i.e. a box that is not an int box. */
 static inline int nova_is_nonint_box(int64_t v) {
     return nova_is_box(v) && !nova_is_int_box(v);
@@ -2498,7 +2518,11 @@ NOVA_NOINLINE static int64_t nova_rt_unbox_elem_slow(int64_t handle) {
            returning the payload (to_f64/to_f32/format_one's x|o|b/list_get_f all want the
            number). Same split, same reason, as float. */
         if (NOVA_TAGS_ACTIVE && bx->kind == NOVA_BOX_INT) return handle;  /* keep overflow int boxed */
-        return bx->payload;                              /* bool -> raw 0/1 */
+        /* C-01 §8.22 B3: a bool leaves a container as the int 0/1 it is gate off, so under the
+           gate it leaves TAGGED: raw, `true` had the bits of a tagged 0 (`[true][0] == 1` was
+           false, `str(xs[0])` printed 0). */
+        if (bx->kind == NOVA_BOX_BOOL) return nova_int_to_uniform(bx->payload);
+        return bx->payload;                              /* null -> raw 0 */
     }
     return handle;
 }
@@ -2535,6 +2559,7 @@ NOVA_NOINLINE static int64_t nova_rt_unbox_elem_slow(int64_t handle) {
        nova_rt_counter_add (~26020) stores `cur + n` RAW via nova_rt_dict_set and reads it
        back via nova_rt_dict_get -> nova_dict_get_or -> here. Three increments store 1,2,3;
        counter_get would return 3>>1 == 1 and the counter silently stops advancing.
+       (Closed by C01 §8.18: counter_add now decodes, adds raw and stores uniform.)
 
    (1) and (2) together are the decisive argument: unbox_elem sees ONLY the value, and a
    tagged int and a raw odd int are the SAME BITS. It cannot distinguish them, so any rule
@@ -3417,6 +3442,11 @@ typedef struct {
 static inline int64_t nova_list_int_at(const NovaList* l, int64_t i) {
     return l->elem_kind == 1 ? l->data[i] : nova_uniform_to_int(l->data[i]);
 }
+/* C-01 gap 2 §8.19: the reverse, element i of a non-float list as a uniform value (a kind-1 raw int
+   is encoded). Kind 2 is left to the caller's deopt, as before. The caller bounds-checks i. */
+static inline int64_t nova_list_uniform_at(const NovaList* l, int64_t i) {
+    return l->elem_kind == 1 ? nova_int_to_uniform(l->data[i]) : l->data[i];
+}
 
 /* ── Checked container accessors (soundness) ──────────────────────────────
    A NOVA `any` value (a JSON field, a network payload, a list element) reaches
@@ -3594,6 +3624,16 @@ int64_t nova_rt_tarray_get(int64_t h, int64_t i) {
                             int64_t o; memcpy(&o, &d, 8); return o; }
     }
     return 0;
+}
+
+/* C-01 gap 2 §8.19: element i for a uniform slot. An integer kind is encoded; a float kind keeps its
+   raw double bits exactly as nova_rt_tarray_get returns them (boxing those is a separate fix that
+   would change the gate-off build). */
+static inline int64_t nova_ta_uniform_at(int64_t h, int64_t i) {
+    int64_t v = nova_rt_tarray_get(h, i);
+    if (!NOVA_TAGS_ACTIVE) return v;
+    NovaTypedArray* a = nova_ta_of(h);
+    return (a && nova_ta_is_float(a->kind)) ? v : nova_int_to_uniform(v);
 }
 
 /* Write element `i`. Integer kinds TRUNCATE to the element width with defined wrapping -- the
@@ -3950,7 +3990,8 @@ int64_t nova_rt_list_append_bbox(int64_t handle, int64_t v) {
 
 /* ── C-01-P2: int-tagging container variants ──────────────────────────────────────────────────
    NOVA_DESIGN/C01_COMPILER_PRODUCER_AUDIT.md rows 11/12/14. Read the FULL rationale once, here;
-   the two siblings below (nova_rt_dict_set_itag, nova_rt_list_map_itag) just point back at it.
+   the sibling below (nova_rt_dict_set_itag) just points back at it. (A third, a map variant that
+   tagged each callback result, was removed in §8.22: the trampoline now tags it.)
 
    ⚠ THE PLAIN PATH IS ALREADY SAFE FOR AN ALREADY-TAGGED ELEMENT. These wrappers exist for a
    COMPILER-MECHANISM reason, not a runtime-correctness one, and that distinction decides how
@@ -3983,8 +4024,8 @@ int64_t nova_rt_list_append_bbox(int64_t handle, int64_t v) {
    directly. Only index_set's DICT branch rewrites the callee, and it can reuse
    nova_rt_dict_set_itag below.
 
-   nova_rt_list_map_itag is the one case with NO caller-side alternative at all -- see its own
-   comment.
+   The map case (audit row 14) needs no variant any more: every callback result is tagged at its
+   trampoline (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.22 T2/T4).
 
    Not gated on NOVA_TAGS_ACTIVE, for the reason given at nova_rt_tag_int: inertness comes from
    nothing calling them (the compiler emits these names only behind NOVA_EMIT_TAGS), and a
@@ -4693,7 +4734,7 @@ int64_t nova_rt_list_enumerate(int64_t handle) {
     int64_t out = nova_rt_list_create();
     for (int64_t i = 0; i < l->size; i++) {
         int64_t pair = nova_rt_list_create();
-        nova_rt_list_append(pair, i);
+        nova_rt_list_append(pair, nova_int_to_uniform(i));
         nova_rt_list_append(pair, l->data[i]);
         nova_rt_list_append(out, pair);
     }
@@ -4714,7 +4755,7 @@ int64_t nova_rt_dict_from_list(int64_t handle) {
         if (nova_mem_find_tag((void*)(uintptr_t)pair) == NOVA_MEM_LIST) {
             NovaList* p = (NovaList*)(uintptr_t)pair;
             if (p->size >= 2) {
-                nova_rt_dict_set(out, p->data[0], p->data[1]);
+                nova_rt_dict_set(out, nova_list_uniform_at(p, 0), nova_list_uniform_at(p, 1));
             }
         }
     }
@@ -4945,7 +4986,7 @@ int64_t nova_rt_list_flat_map(int64_t handle, int64_t closure) {
         int64_t sub = fn(l->data[i]);
         if (nova_mem_find_tag((void*)(uintptr_t)sub) == NOVA_MEM_LIST) {
             NovaList* sl = (NovaList*)(uintptr_t)sub;
-            for (int64_t j = 0; j < sl->size; j++) nova_rt_list_append(out, sl->data[j]);
+            for (int64_t j = 0; j < sl->size; j++) nova_rt_list_append(out, nova_list_uniform_at(sl, j));
         } else {
             nova_rt_list_append(out, sub);
         }
@@ -5129,8 +5170,8 @@ int64_t nova_rt_list_frequency(int64_t handle) {
            index -- the rescan was pure duplicated work). nova_rt_dict_get_or (fixed above to
            use that same hash index) gets the identical value: absent key -> 0, else the exact
            d->vals[] entry the scan would have found. */
-        int64_t cur = nova_rt_dict_get_or(dict, key, 0);
-        nova_rt_dict_set(dict, key, cur + 1);
+        int64_t cur = nova_uniform_to_int(nova_rt_dict_get_or(dict, key, 0));
+        nova_rt_dict_set(dict, key, nova_int_to_uniform(cur + 1));
     }
     return dict;
 }
@@ -5157,7 +5198,7 @@ int64_t nova_rt_list_reject(int64_t handle, int64_t closure) {
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
     int64_t result = nova_rt_list_create();
     for (int64_t i = 0; i < l->size; i++) {
-        if (!fn(closure, l->data[i])) nova_rt_list_append(result, l->data[i]);
+        if (!nova_cb_truth(fn(closure, l->data[i]))) nova_rt_list_append(result, l->data[i]);
     }
     return result;
 }
@@ -5301,7 +5342,7 @@ int64_t nova_rt_list_transpose(int64_t handle) {
                 nova_rt_list_append(col_list, 0);
             } else {
                 NovaList* row = (NovaList*)(uintptr_t)outer->data[r];
-                nova_rt_list_append(col_list, c < row->size ? row->data[c] : 0);
+                nova_rt_list_append(col_list, c < row->size ? nova_list_uniform_at(row, c) : 0);
             }
         }
         nova_rt_list_append(result, col_list);
@@ -5385,7 +5426,7 @@ int64_t nova_rt_list_to_dict(int64_t handle) {
         int64_t pair = l->data[i];
         if (nova_mem_find_tag((void*)(uintptr_t)pair) == NOVA_MEM_LIST) {
             NovaList* p = (NovaList*)(uintptr_t)pair;
-            if (p->size >= 2) nova_rt_dict_set(dict, p->data[0], p->data[1]);
+            if (p->size >= 2) nova_rt_dict_set(dict, nova_list_uniform_at(p, 0), nova_list_uniform_at(p, 1));
         }
     }
     return dict;
@@ -5532,7 +5573,7 @@ int64_t nova_rt_dict_count(int64_t handle, int64_t closure) {
     nova_fn2 fn = (nova_fn2)(uintptr_t)rec[0];
     int64_t count = 0;
     for (int64_t j = 0; j < d->size; j++) {
-        if (fn(closure, d->keys[j], d->vals[j])) count++;
+        if (nova_cb_truth(fn(closure, d->keys[j], d->vals[j]))) count++;
     }
     return count;
 }
@@ -5584,7 +5625,7 @@ int64_t nova_rt_list_take_while(int64_t handle, int64_t closure) {
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
     int64_t result = nova_rt_list_create();
     for (int64_t i = 0; i < l->size; i++) {
-        if (!fn(closure, l->data[i])) break;
+        if (!nova_cb_truth(fn(closure, l->data[i]))) break;
         nova_rt_list_append(result, l->data[i]);
     }
     return result;
@@ -5600,7 +5641,7 @@ int64_t nova_rt_list_drop_while(int64_t handle, int64_t closure) {
     int64_t result = nova_rt_list_create();
     int dropping = 1;
     for (int64_t i = 0; i < l->size; i++) {
-        if (dropping && fn(closure, l->data[i])) continue;
+        if (dropping && nova_cb_truth(fn(closure, l->data[i]))) continue;
         dropping = 0;
         nova_rt_list_append(result, l->data[i]);
     }
@@ -6425,37 +6466,6 @@ int64_t nova_rt_list_map_fbox(int64_t handle, int64_t closure) {
     return new_list;
 }
 
-/* ── C-01-P2: map variant that TAGS each int result (audit row 14) ────────────────────────────
-   ⛔ THIS IS THE ONE CONTAINER VARIANT WITH NO CALLER-SIDE ALTERNATIVE, and therefore the one
-   that genuinely BLOCKED the container sub-stage on runtime work. Every other row in the
-   container group (append, dict_set, index_set, make_list) tags a value the compiler HOLDS at
-   the call site, so it could equally emit `call @nova_rt_tag_int` and pass the result to the
-   plain callee. Here the values to tag are the PER-ELEMENT RESULTS of fn(), produced inside this
-   loop; the compiler never sees them and has nowhere to insert anything. Exactly the reason
-   nova_rt_list_map_fbox above exists for floats -- the compiler routes map() to the specialized
-   variant when the mapped function is a NAMED fn (an anonymous lambda boxes/tags its own return
-   at the lambda-return site, audit row 18), so a named int-returning fn's results would
-   otherwise land in the result list RAW while the rest of the `any` world is tagged.
-
-   ⚠ ASYMMETRY, deliberately not papered over: this tags fn's OUTPUT but hands fn its INPUT
-   exactly as stored -- so if `handle` is an `any` list already holding TAGGED ints, a mapped
-   function with a concrete `int` parameter computes on 2n+1. That is a CONSUMER-side question
-   (the element-egress problem recorded in NOVA_DESIGN/C01_FFI_NO_TAG_LIST.md §4), identical in
-   shape to what nova_rt_list_map already does today, and it must be settled before the gate
-   flips -- not silently absorbed here, where it would only look fixed for map().
-
-   Declare as: declare i64 @nova_rt_list_map_itag(i64, i64) nounwind */
-int64_t nova_rt_list_map_itag(int64_t handle, int64_t closure) {
-    nova_list_deopt(handle);  /* same precondition as _fbox: the closure must not see raw double bits */
-    NovaList* l = (NovaList*)(uintptr_t)handle;
-    int64_t* rec = (int64_t*)(uintptr_t)closure;
-    nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
-    int64_t new_list = nova_rt_list_create();
-    for (int64_t i = 0; i < l->size; i++)
-        nova_rt_list_append(new_list, nova_rt_tag_int(fn(closure, l->data[i])));
-    return new_list;
-}
-
 int64_t nova_rt_list_filter(int64_t handle, int64_t closure) {
     nova_list_deopt(handle);  /* S4.2 */
     NovaList* l = (NovaList*)(uintptr_t)handle;
@@ -6463,7 +6473,7 @@ int64_t nova_rt_list_filter(int64_t handle, int64_t closure) {
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
     int64_t new_list = nova_rt_list_create();
     for (int64_t i = 0; i < l->size; i++) {
-        if (fn(closure, l->data[i])) nova_rt_list_append(new_list, l->data[i]);
+        if (nova_cb_truth(fn(closure, l->data[i]))) nova_rt_list_append(new_list, l->data[i]);
     }
     return new_list;
 }
@@ -6495,7 +6505,7 @@ int64_t nova_rt_list_any(int64_t handle, int64_t closure) {
     int64_t* rec = (int64_t*)(uintptr_t)closure;
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
     for (int64_t i = 0; i < l->size; i++) {
-        if (fn(closure, l->data[i])) return 1;
+        if (nova_cb_truth(fn(closure, l->data[i]))) return 1;
     }
     return 0;
 }
@@ -6507,7 +6517,7 @@ int64_t nova_rt_list_all(int64_t handle, int64_t closure) {
     int64_t* rec = (int64_t*)(uintptr_t)closure;
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
     for (int64_t i = 0; i < l->size; i++) {
-        if (!fn(closure, l->data[i])) return 0;
+        if (!nova_cb_truth(fn(closure, l->data[i]))) return 0;
     }
     return 1;
 }
@@ -6519,7 +6529,7 @@ int64_t nova_rt_list_find(int64_t handle, int64_t closure) {
     int64_t* rec = (int64_t*)(uintptr_t)closure;
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
     for (int64_t i = 0; i < l->size; i++) {
-        if (fn(closure, l->data[i])) return l->data[i];
+        if (nova_cb_truth(fn(closure, l->data[i]))) return l->data[i];
     }
     return 0;
 }
@@ -6532,7 +6542,7 @@ int64_t nova_rt_list_count(int64_t handle, int64_t closure) {
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
     int64_t count = 0;
     for (int64_t i = 0; i < l->size; i++) {
-        if (fn(closure, l->data[i])) count++;
+        if (nova_cb_truth(fn(closure, l->data[i]))) count++;
     }
     return count;
 }
@@ -7221,7 +7231,7 @@ int64_t nova_rt_dict_from_pairs(int64_t pairs_handle) {
         if (nova_mem_find_tag(pp) == NOVA_MEM_LIST) {
             NovaList* pair = (NovaList*)pp;
             if (pair->size >= 2)
-                nova_rt_dict_set(d, pair->data[0], pair->data[1]);
+                nova_rt_dict_set(d, nova_list_uniform_at(pair, 0), nova_list_uniform_at(pair, 1));
         }
     }
     return d;
@@ -7255,7 +7265,7 @@ int64_t nova_rt_for_iter_init(int64_t obj) {
         NovaTypedArray* ta = (NovaTypedArray*)ptr;
         int64_t result = nova_rt_list_create();
         for (int64_t i = 0; i < ta->size; i++)
-            nova_rt_list_append(result, nova_rt_tarray_get((int64_t)(uintptr_t)ptr, i));
+            nova_rt_list_append(result, nova_ta_uniform_at((int64_t)(uintptr_t)ptr, i));
         return result;
     }
     if (tag == NOVA_MEM_BYTES) {
@@ -7264,7 +7274,7 @@ int64_t nova_rt_for_iter_init(int64_t obj) {
         NovaBytes* b = (NovaBytes*)ptr;
         int64_t result = nova_rt_list_create();
         for (int64_t i = 0; i < b->size; i++)
-            nova_rt_list_append(result, (int64_t)b->data[i]);
+            nova_rt_list_append(result, nova_int_to_uniform((int64_t)b->data[i]));
         return result;
     }
     if (tag == NOVA_MEM_STRUCT) {
@@ -7280,7 +7290,7 @@ int64_t nova_rt_for_iter_init(int64_t obj) {
         int64_t result = nova_rt_list_create();
         for (;;) {
             int64_t pair = nova_rt_chan_for_recv(obj);
-            int64_t got = nova_rt_index_get(pair, 0);
+            int64_t got = nova_uniform_to_int(nova_rt_index_get(pair, 0));  /* §8.19: the flag is uniform */
             if (got == 0) break;
             int64_t val = nova_rt_index_get(pair, 1);
             nova_rt_list_append(result, val);
@@ -7315,8 +7325,8 @@ int64_t nova_rt_for_kv_init(int64_t obj) {
         int64_t tresult = nova_rt_list_create();
         for (int64_t i = 0; i < ta->size; i++) {
             int64_t pair = nova_rt_list_create();
-            nova_rt_list_append(pair, i);
-            nova_rt_list_append(pair, nova_rt_tarray_get((int64_t)(uintptr_t)ptr, i));
+            nova_rt_list_append(pair, nova_int_to_uniform(i));
+            nova_rt_list_append(pair, nova_ta_uniform_at((int64_t)(uintptr_t)ptr, i));
             nova_rt_list_append(tresult, pair);
         }
         return tresult;
@@ -7327,8 +7337,8 @@ int64_t nova_rt_for_kv_init(int64_t obj) {
         int64_t bresult = nova_rt_list_create();
         for (int64_t i = 0; i < b->size; i++) {
             int64_t pair = nova_rt_list_create();
-            nova_rt_list_append(pair, i);
-            nova_rt_list_append(pair, (int64_t)b->data[i]);
+            nova_rt_list_append(pair, nova_int_to_uniform(i));
+            nova_rt_list_append(pair, nova_int_to_uniform((int64_t)b->data[i]));
             nova_rt_list_append(bresult, pair);
         }
         return bresult;
@@ -7343,7 +7353,7 @@ int64_t nova_rt_for_kv_init(int64_t obj) {
     int64_t result = nova_rt_list_create();
     for (int64_t i = 0; i < l->size; i++) {
         int64_t pair = nova_rt_list_create();
-        nova_rt_list_append(pair, i);
+        nova_rt_list_append(pair, nova_int_to_uniform(i));
         nova_rt_list_append(pair, l->data[i]);
         nova_rt_list_append(result, pair);
     }
@@ -8089,7 +8099,7 @@ static int64_t json_parse_number(JsonParser* p) {
             i++;
         }
         int64_t val = neg ? -(int64_t)uval : (int64_t)uval;
-        return val;
+        return nova_int_to_uniform(val);   /* §8.19: lands in a list, a dict or an `any` result */
     }
 }
 
@@ -8320,7 +8330,7 @@ static void json_stringify_value(JsonBuf* b, int64_t val, int depth) {
                 /* non-string key (e.g. an int-keyed dict): render as a quoted
                    number rather than strlen'ing an arbitrary handle -- SOUNDNESS. */
                 char _kbuf[32];
-                snprintf(_kbuf, sizeof(_kbuf), "\"%lld\"", (long long)_k);
+                snprintf(_kbuf, sizeof(_kbuf), "\"%lld\"", (long long)nova_uniform_to_int(_k));  /* C01 §8.20: int keys are uniform */
                 jbuf_append(b, _kbuf, (int64_t)strlen(_kbuf));
             }
             jbuf_char(b, ':');
@@ -8400,11 +8410,13 @@ static void json_stringify_value(JsonBuf* b, int64_t val, int depth) {
                     continue;
                 }
                 /* Struct fields are stored RAW per their declared type, so bool/float must
-                   be rendered type-aware (a raw bool is 0/1, a raw float is double bits) --
+                   be rendered type-aware (a raw bool is 0/1, a raw float is double bits;
+                   C01 §8.22: under the gate a bool field holds the tagged 0/1, read by
+                   nova_cb_truth, which is the plain != 0 test with the gate off) --
                    matching the compile-time <T>__to_json. int/string/struct/list/dict and
                    boxed values recurse through json_stringify_value as before. */
                 if (_ft && strcmp(_ft, "bool") == 0) {
-                    if (_fv) jbuf_append(b, "true", 4); else jbuf_append(b, "false", 5);
+                    if (nova_cb_truth(_fv)) jbuf_append(b, "true", 4); else jbuf_append(b, "false", 5);
                 } else if (_ft && strcmp(_ft, "float") == 0 &&
                            nova_mem_find_tag((void*)(uintptr_t)_fv) != NOVA_MEM_BOX) {
                     double _dv; memcpy(&_dv, &_fv, sizeof(_dv));
@@ -8498,7 +8510,7 @@ static void json_pretty_value(JsonBuf* b, int64_t val, int depth, int indent) {
                     json_stringify_str(b, (const char*)(uintptr_t)_k);
                 } else {
                     char _kbuf[32];
-                    snprintf(_kbuf, sizeof(_kbuf), "\"%lld\"", (long long)_k);
+                    snprintf(_kbuf, sizeof(_kbuf), "\"%lld\"", (long long)nova_uniform_to_int(_k));  /* C01 §8.20: int keys are uniform */
                     jbuf_append(b, _kbuf, (int64_t)strlen(_kbuf));
                 }
             }
@@ -8553,7 +8565,7 @@ static void json_pretty_value(JsonBuf* b, int64_t val, int depth, int indent) {
                     continue;
                 }
                 if (_ft && strcmp(_ft, "bool") == 0) {
-                    if (_fv) jbuf_append(b, "true", 4); else jbuf_append(b, "false", 5);
+                    if (nova_cb_truth(_fv)) jbuf_append(b, "true", 4); else jbuf_append(b, "false", 5);
                 } else if (_ft && strcmp(_ft, "float") == 0 &&
                            nova_mem_find_tag((void*)(uintptr_t)_fv) != NOVA_MEM_BOX) {
                     double _dv; memcpy(&_dv, &_fv, sizeof(_dv));
@@ -8701,7 +8713,7 @@ static void term_encode_value(NovaTermBuf* b, int64_t val, int depth) {
         int64_t h = (int64_t)(uintptr_t)ptr;
         int64_t lst = nova_rt_list_create();
         for (int64_t i = 0; i < ta->size; i++)
-            nova_rt_list_append(lst, nova_rt_tarray_get(h, i));
+            nova_rt_list_append(lst, nova_ta_uniform_at(h, i));
         term_encode_value(b, lst, depth + 1);
         return;
     }
@@ -8980,7 +8992,7 @@ static int64_t nova_struct_to_str(int64_t val) {
         /* Raw bool/float fields rendered type-aware (matches the compile-time __show);
            everything else (int/string/struct/list/boxed) goes through elem_to_str. */
         if (ft && strcmp(ft, "bool") == 0) {
-            if (fv) jbuf_append(&b, "true", 4); else jbuf_append(&b, "false", 5);
+            if (nova_cb_truth(fv)) jbuf_append(&b, "true", 4); else jbuf_append(&b, "false", 5);
         } else {
             int64_t fs;
             if (ft && strcmp(ft, "float") == 0 &&
@@ -9061,7 +9073,7 @@ static int64_t nova_field_get_or(int64_t val, int64_t name, int64_t missing) {
             if (ft && strcmp(ft, "float") == 0 && nova_mem_find_tag((void*)(uintptr_t)fv) != NOVA_MEM_BOX)
                 return nova_rt_box_float(fv);
             if (ft && strcmp(ft, "bool") == 0 && nova_mem_find_tag((void*)(uintptr_t)fv) != NOVA_MEM_BOX)
-                return nova_rt_box_bool(fv);
+                return nova_rt_box_bool(NOVA_TAGS_ACTIVE ? nova_cb_truth(fv) : fv);   /* §8.22: tagged under the gate */
             return fv;                                    /* int/string/struct/list/dict/boxed pass through */
         }
     }
@@ -9108,13 +9120,10 @@ static inline int nova_is_likely_float(int64_t v) {
     return 0;
 }
 
-static inline double nova_to_double(int64_t v) {
-    /* C-01-S1: a confirmed tagged int decodes to its real value BEFORE anything below inspects
-       its bits (gated -- see NOVA_TAGS_ACTIVE). This one line is what makes a MIXED tagged-int
-       vs boxed-float operation (e.g. add/sub/cmp/eq between an any-int and an any-float) correct
-       once Stage 2 lands: every caller below (nova_rt_add/sub/mul/div/mod/neg, nova_rt_eq) routes
-       its float-path coercion through this function. */
-    if (NOVA_TAGS_ACTIVE && (v & 1)) return (double)nova_tag_decode(v);
+/* C-01 §8.22: nova_to_double for an operand the caller has ALREADY decoded (nova_rt_add/sub/mul/
+   div/mod decode a tagged operand first). Going back through nova_to_double decoded it a second
+   time: an odd int is a tag pattern there, so `xs[2] * 1.0` with xs[2] == 1 gave 0.0. */
+static inline double nova_to_double_dec(int64_t v) {
     if (nova_is_box(v)) {
         NovaBox* bx = (NovaBox*)(uintptr_t)v;
         if (bx->kind == NOVA_BOX_FLOAT) { double d; memcpy(&d, &bx->payload, 8); return d; }
@@ -9124,6 +9133,16 @@ static inline double nova_to_double(int64_t v) {
         double d; memcpy(&d, &v, 8); return d;
     }
     return (double)v;
+}
+
+static inline double nova_to_double(int64_t v) {
+    /* C-01-S1: a confirmed tagged int decodes to its real value BEFORE anything below inspects
+       its bits (gated -- see NOVA_TAGS_ACTIVE). This one line is what makes a MIXED tagged-int
+       vs boxed-float operation (e.g. add/sub/cmp/eq between an any-int and an any-float) correct
+       once Stage 2 lands. nova_rt_add/sub/mul/div/mod/neg decode their operands first and so call
+       nova_to_double_dec instead (§8.22). */
+    if (NOVA_TAGS_ACTIVE && (v & 1)) return (double)nova_tag_decode(v);
+    return nova_to_double_dec(v);
 }
 
 static inline int64_t nova_from_double(double d) {
@@ -9197,7 +9216,7 @@ int64_t nova_rt_add(int64_t a, int64_t b) {
        so overflow ints are closed under arithmetic rather than escaping raw on the way out. */
     a = nova_int_box_val(a); b = nova_int_box_val(b);
     if (nova_is_likely_float(a) || nova_is_likely_float(b))
-        return nova_rt_box_float(nova_from_double(nova_to_double(a) + nova_to_double(b)));
+        return nova_rt_box_float(nova_from_double(nova_to_double_dec(a) + nova_to_double_dec(b)));
     {
         int64_t sum = (int64_t)((uint64_t)a + (uint64_t)b);   /* wraps; see the note above nova_rt_add */
         /* C-01-S2-RT: root cause #3 (audit finding #2). Stage 1 decoded tagged operands
@@ -9219,7 +9238,7 @@ int64_t nova_rt_sub(int64_t a, int64_t b) {
     if (NOVA_TAGS_ACTIVE && (b & 1)) b = nova_tag_decode(b);
     a = nova_int_box_val(a); b = nova_int_box_val(b);   /* C-01-OVERFLOW: see nova_rt_add */
     if (nova_is_likely_float(a) || nova_is_likely_float(b))
-        return nova_rt_box_float(nova_from_double(nova_to_double(a) - nova_to_double(b)));
+        return nova_rt_box_float(nova_from_double(nova_to_double_dec(a) - nova_to_double_dec(b)));
     {
         int64_t diff = (int64_t)((uint64_t)a - (uint64_t)b);   /* wraps; see the note above nova_rt_add */
         /* C-01-S2-RT: same shape as nova_rt_add's tail above -- re-tag/box the pure-int
@@ -9266,7 +9285,7 @@ int64_t nova_rt_mul(int64_t a, int64_t b) {
     if (tb == NOVA_MEM_LIST)
         return nova_rt_list_repeat(b, a);
     if (nova_is_likely_float(a) || nova_is_likely_float(b))
-        return nova_rt_box_float(nova_from_double(nova_to_double(a) * nova_to_double(b)));
+        return nova_rt_box_float(nova_from_double(nova_to_double_dec(a) * nova_to_double_dec(b)));
     {
         int64_t prod = (int64_t)((uint64_t)a * (uint64_t)b);   /* wraps; see the note above nova_rt_add */
         /* C-01-S2-RT: same shape as nova_rt_add's tail above -- re-tag/box the pure-int
@@ -9285,7 +9304,7 @@ int64_t nova_rt_div(int64_t a, int64_t b) {
     if (NOVA_TAGS_ACTIVE && (b & 1)) b = nova_tag_decode(b);
     a = nova_int_box_val(a); b = nova_int_box_val(b);   /* C-01-OVERFLOW: see nova_rt_add */
     if (nova_is_likely_float(a) || nova_is_likely_float(b))
-        return nova_rt_box_float(nova_from_double(nova_to_double(a) / nova_to_double(b)));
+        return nova_rt_box_float(nova_from_double(nova_to_double_dec(a) / nova_to_double_dec(b)));
     if (b == 0) return 0;                                 /* CORE_GAP 0.2: x/0 is defined 0, never UB */
     if (b == -1) return (int64_t)(0ULL - (uint64_t)a);    /* CORE_GAP 0.2: INT64_MIN/-1 wraps (no sdiv overflow UB) */
     {
@@ -9309,7 +9328,7 @@ int64_t nova_rt_mod(int64_t a, int64_t b) {
     if (NOVA_TAGS_ACTIVE && (b & 1)) b = nova_tag_decode(b);
     a = nova_int_box_val(a); b = nova_int_box_val(b);   /* C-01-OVERFLOW: see nova_rt_add */
     if (nova_is_likely_float(a) || nova_is_likely_float(b))
-        return nova_rt_box_float(nova_from_double(fmod(nova_to_double(a), nova_to_double(b))));
+        return nova_rt_box_float(nova_from_double(fmod(nova_to_double_dec(a), nova_to_double_dec(b))));
     if (b == 0) return 0;
     if (b == -1) return 0;                                /* a % -1 == 0 for all a (avoids INT64_MIN%-1 UB) */
     {
@@ -9330,7 +9349,7 @@ int64_t nova_rt_neg(int64_t a) {
     if (NOVA_TAGS_ACTIVE && (a & 1)) a = nova_tag_decode(a);
     a = nova_int_box_val(a);   /* C-01-OVERFLOW: see nova_rt_add -- else this negates a BOX POINTER */
     if (nova_is_likely_float(a))
-        return nova_rt_box_float(nova_from_double(-nova_to_double(a)));
+        return nova_rt_box_float(nova_from_double(-nova_to_double_dec(a)));
     {
         int64_t r = (int64_t)(0ULL - (uint64_t)a);
         /* C-01-S2-RT: root cause #3 (audit finding #7) -- same shape as nova_rt_add's tail
@@ -9368,6 +9387,28 @@ int64_t nova_rt_truthy(int64_t v) {
         return 1;
     }
     return v != 0 ? 1 : 0;
+}
+
+/* C01 §8.22 R: what a "-> bool" function returns after reading a bool dynamically (a generic
+   field, a dict value). A tagged 0/1 decodes to its raw 0/1 (a tagged false is the bit pattern 1,
+   which a caller would read as a raw true); anything else, a bool box included, passes through
+   unchanged, as gate off returns it. Emitted at the return edge only with NOVA_EMIT_TAGS=1. */
+int64_t nova_rt_uniform_to_bool(int64_t v) {
+    return (NOVA_TAGS_ACTIVE && (v & 1)) ? (nova_tag_decode(v) != 0 ? 1 : 0) : v;
+}
+
+/* C01 §8.22 T2: a trampoline's "bool" result as a uniform value. A raw 0/1 is the tagged int 0/1
+   (a bool in a uniform slot is its int gate off); anything else is a bool box a dynamic field read
+   handed back, already uniform, and passes through unchanged. Emitted only with NOVA_EMIT_TAGS=1. */
+int64_t nova_rt_bool_to_uniform(int64_t v) { return (v == 0 || v == 1) ? nova_int_to_uniform(v) : v; }
+
+/* C01 §8.22: a `bool` register's raw 0/1 for `== / !=` against a uniform value (nova_rt_eq_int).
+   The register holds 0/1, or a bool box a `-> bool` function read dynamically (`field_get`), which
+   gives its payload. Emitted only with NOVA_EMIT_TAGS=1. */
+int64_t nova_rt_bool_raw(int64_t v) {
+    if (v != 0 && v != 1 && nova_is_box(v) && ((NovaBox*)(uintptr_t)v)->kind == NOVA_BOX_BOOL)
+        return ((NovaBox*)(uintptr_t)v)->payload ? 1 : 0;
+    return v;
 }
 
 int64_t nova_rt_print_float(int64_t bits) {
@@ -9430,9 +9471,27 @@ static int nova_rt_cmp(int64_t a, int64_t b) {
     }
     int64_t va = a_tag ? nova_tag_decode(a) : a;
     int64_t vb = b_tag ? nova_tag_decode(b) : b;
-    int64_t ua = nova_rt_unbox(va), ub = nova_rt_unbox(vb);  /* bool->0/1, int passthrough */
+    /* A decoded tag is already the int: unboxing it again would decode it a second time
+       (tag(1) read as 0; C01 §8.21). */
+    int64_t ua = a_tag ? va : nova_rt_unbox(va), ub = b_tag ? vb : nova_rt_unbox(vb);  /* bool->0/1, int passthrough */
     return (ua < ub) ? -1 : ((ua > ub) ? 1 : 0);
 }
+/* C01 §8.21 NULL EDGE: `x == null` for a uniform x under the gate. null is a raw 0, and the
+   gate-off meaning is `x == 0`: true for none, raw `false`, an int 0 (tagged), a float 0.0 and a
+   bool box `false`. nova_rt_eq covers every tagged-0 pairing; a raw 0 is checked first. Emitted
+   only with NOVA_EMIT_TAGS=1. */
+int64_t nova_rt_eq_null(int64_t a) { return (a == 0 || nova_rt_eq(a, nova_int_to_uniform(0))) ? 1 : 0; }
+int64_t nova_rt_neq_null(int64_t a) { return nova_rt_eq_null(a) ? 0 : 1; }
+/* C01 §8.21: `u == n` for a uniform u and a RAW int n (a typed-int register, never a bool) under
+   the gate. A tagged u decodes and compares exactly; a raw 0 u (none, a missing key, a raw `false`)
+   is the int 0 gate off; anything else (a float or bool box, a pointer) goes through nova_rt_eq
+   with n tagged. n is tagged only after the overflow-safe check in nova_int_to_uniform. Emitted
+   only with NOVA_EMIT_TAGS=1. */
+int64_t nova_rt_eq_int(int64_t u, int64_t n) {
+    if (u == 0) return n == 0 ? 1 : 0;
+    return nova_rt_eq(u, nova_int_to_uniform(n));
+}
+int64_t nova_rt_neq_int(int64_t u, int64_t n) { return nova_rt_eq_int(u, n) ? 0 : 1; }
 int64_t nova_rt_lt(int64_t a, int64_t b) { return nova_rt_cmp(a, b) <  0 ? 1 : 0; }
 int64_t nova_rt_le(int64_t a, int64_t b) { return nova_rt_cmp(a, b) <= 0 ? 1 : 0; }
 int64_t nova_rt_gt(int64_t a, int64_t b) { return nova_rt_cmp(a, b) >  0 ? 1 : 0; }
@@ -9471,12 +9530,20 @@ int64_t nova_rt_eq(int64_t a, int64_t b) {
        real heap pointer, unconditionally EVEN -- so the ONLY two things it can be structurally
        equal to are another tagged int (compare decoded values) or a float box holding the same
        numeric value (numeric compare via nova_to_double, which now decodes a tagged operand
-       itself). Every other pairing is definitively unequal. */
+       itself). A bool box keeps the gate-off answer (C01 §8.18), every other pairing is unequal. */
     if (NOVA_TAGS_ACTIVE && ((a & 1) || (b & 1))) {
         if ((a & 1) && (b & 1)) return nova_tag_decode(a) == nova_tag_decode(b) ? 1 : 0;
         int64_t other = (a & 1) ? b : a;
         if (nova_is_box(other) && ((NovaBox*)(uintptr_t)other)->kind == NOVA_BOX_FLOAT)
             return nova_to_double(a) == nova_to_double(b) ? 1 : 0;
+        int64_t n = nova_tag_decode((a & 1) ? a : b);
+        /* A bool box compares its 0/1 payload, as the untagged path below does after unboxing
+           (`true == 1` holds with the gate off; `flags[0] == ecs_has(...)` flipped without this). */
+        if (nova_is_box(other) && ((NovaBox*)(uintptr_t)other)->kind == NOVA_BOX_BOOL)
+            return ((NovaBox*)(uintptr_t)other)->payload == n ? 1 : 0;
+        /* A raw 0 here may be `none` or a raw bool `false`, and a tagged 0 may be a raw bool
+           `true` (C01 §8.21): answering `none == 0` as equal made `true != false` false, so the
+           pairing stays unequal until bools are encoded under the gate. */
         return 0;
     }
     /* 1.6 FIRST-CLASS NULL -- this test MUST come before the unbox below. The null
@@ -10194,13 +10261,13 @@ int64_t nova_rt_chan_for_recv(int64_t handle) {
                 WakeConditionVariable(&ch->not_full);
                 nova_sched_wake_send_one(ch);
                 LeaveCriticalSection(&ch->lock);
-                nova_rt_list_append(result, 1);
+                nova_rt_list_append(result, nova_int_to_uniform(1));
                 nova_rt_list_append(result, v);
                 return result;
             }
             if (ch->closed) {
                 LeaveCriticalSection(&ch->lock);
-                nova_rt_list_append(result, 0);
+                nova_rt_list_append(result, nova_int_to_uniform(0));
                 nova_rt_list_append(result, 0);
                 return result;
             }
@@ -10213,13 +10280,13 @@ int64_t nova_rt_chan_for_recv(int64_t handle) {
                 pthread_cond_signal(&ch->not_full);
                 nova_sched_wake_send_one(ch);
                 pthread_mutex_unlock(&ch->lock);
-                nova_rt_list_append(result, 1);
+                nova_rt_list_append(result, nova_int_to_uniform(1));
                 nova_rt_list_append(result, v);
                 return result;
             }
             if (ch->closed) {
                 pthread_mutex_unlock(&ch->lock);
-                nova_rt_list_append(result, 0);
+                nova_rt_list_append(result, nova_int_to_uniform(0));
                 nova_rt_list_append(result, 0);
                 return result;
             }
@@ -10234,7 +10301,7 @@ int64_t nova_rt_chan_for_recv(int64_t handle) {
     while (ch->count == 0) {
         if (ch->closed) {
             LeaveCriticalSection(&ch->lock);
-            nova_rt_list_append(result, 0);
+            nova_rt_list_append(result, nova_int_to_uniform(0));
             nova_rt_list_append(result, 0);
             return result;
         }
@@ -10247,7 +10314,7 @@ int64_t nova_rt_chan_for_recv(int64_t handle) {
         WakeConditionVariable(&ch->not_full);
         nova_sched_wake_send_one(ch);
         LeaveCriticalSection(&ch->lock);
-        nova_rt_list_append(result, 1);
+        nova_rt_list_append(result, nova_int_to_uniform(1));
         nova_rt_list_append(result, value);
     }
 #else
@@ -10255,7 +10322,7 @@ int64_t nova_rt_chan_for_recv(int64_t handle) {
     while (ch->count == 0) {
         if (ch->closed) {
             pthread_mutex_unlock(&ch->lock);
-            nova_rt_list_append(result, 0);
+            nova_rt_list_append(result, nova_int_to_uniform(0));
             nova_rt_list_append(result, 0);
             return result;
         }
@@ -10268,7 +10335,7 @@ int64_t nova_rt_chan_for_recv(int64_t handle) {
         pthread_cond_signal(&ch->not_full);
         nova_sched_wake_send_one(ch);
         pthread_mutex_unlock(&ch->lock);
-        nova_rt_list_append(result, 1);
+        nova_rt_list_append(result, nova_int_to_uniform(1));
         nova_rt_list_append(result, value);
     }
 #endif
@@ -10380,7 +10447,7 @@ int64_t nova_rt_select(int64_t list_handle) {
             NovaChannel* ch = (NovaChannel*)(uintptr_t)channels->data[i];
             if (channel_try_recv(ch, &value)) {
                 int64_t result = nova_rt_list_create();
-                nova_rt_list_append(result, i);
+                nova_rt_list_append(result, nova_int_to_uniform(i));
                 nova_rt_list_append(result, value);
                 return result;
             }
@@ -10438,7 +10505,7 @@ int64_t nova_rt_select_timeout(int64_t list_handle, int64_t timeout_ms) {
             NovaChannel* ch = (NovaChannel*)(uintptr_t)channels->data[i];
             if (channel_try_recv(ch, &value)) {
                 int64_t result = nova_rt_list_create();
-                nova_rt_list_append(result, i);
+                nova_rt_list_append(result, nova_int_to_uniform(i));
                 nova_rt_list_append(result, value);
                 return result;
             }
@@ -10489,7 +10556,7 @@ int64_t nova_rt_try_recv(int64_t handle) {
     int64_t value = 0;
     int got = channel_try_recv(ch, &value);
     int64_t result = nova_rt_list_create();
-    nova_rt_list_append(result, got ? 1 : 0);
+    nova_rt_list_append(result, nova_int_to_uniform(got ? 1 : 0));
     nova_rt_list_append(result, value);   /* raw dequeued value (mirrors nova_rt_select's [idx,value]); 0 if empty */
     return result;
 }
@@ -13514,7 +13581,7 @@ int64_t nova_rt_mailbox_len(int64_t pid) {
 int64_t nova_rt_try_receive(void) {
     /* Non-blocking receive from own mailbox -> [got, msg] (mirrors nova_rt_try_recv; [0,0] if empty). */
     NovaSchedTask* t = nova_sched_current;
-    if (!t || !t->mailbox) { int64_t r = nova_rt_list_create(); nova_rt_list_append(r, 0); nova_rt_list_append(r, 0); return r; }
+    if (!t || !t->mailbox) { int64_t r = nova_rt_list_create(); nova_rt_list_append(r, nova_int_to_uniform(0)); nova_rt_list_append(r, 0); return r; }
     return nova_rt_try_recv(t->mailbox);
 }
 /* ── Stage-1 selective receive ─────────────────────────────────────────────────
@@ -15412,7 +15479,7 @@ static void* nova_pfilter_worker(void* arg) {
     int64_t* rec = (int64_t*)(uintptr_t)t->closure;
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
     for (int64_t i = t->start; i < t->end; i++)
-        t->keep[i] = fn(t->closure, t->input->data[i]) ? 1 : 0;
+        t->keep[i] = nova_cb_truth(fn(t->closure, t->input->data[i])) ? 1 : 0;
 #ifdef _WIN32
     return 0;
 #else
@@ -15618,7 +15685,7 @@ static void* nova_pfor_worker(void* arg) {
     int64_t* rec = (int64_t*)(uintptr_t)t->closure;
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
     for (int64_t i = t->start; i < t->end; i++)
-        fn(t->closure, i);
+        fn(t->closure, nova_int_to_uniform(i));   /* C01 §8.22: a callback argument is uniform */
 #ifdef _WIN32
     return 0;
 #else
@@ -15633,7 +15700,7 @@ int64_t nova_rt_pfor(int64_t start, int64_t end, int64_t closure) {
     if (nt == 1) {
         int64_t* rec = (int64_t*)(uintptr_t)closure;
         nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
-        for (int64_t i = start; i < end; i++) fn(closure, i);
+        for (int64_t i = start; i < end; i++) fn(closure, nova_int_to_uniform(i));
         return 0;
     }
 
@@ -15919,7 +15986,7 @@ int64_t nova_rt_code_points(int64_t s_val) {
     while (i < len) {
         size_t j = i; int64_t cp = nova_utf8_decode(s, len, &j);
         if (cp < 0) { cp = (int64_t)s[i]; i++; } else i = j;
-        nova_rt_list_append(list, cp);
+        nova_rt_list_append(list, nova_int_to_uniform(cp));
     }
     return list;
 }
@@ -20417,7 +20484,7 @@ int64_t nova_rt_http_accept(int64_t server_val) {
     /* Return a dict-like struct: {client, method, path, body} packed as a list */
     int64_t list = nova_rt_list_create();
     /* [0] = client socket, [1] = method, [2] = path, [3] = body */
-    nova_rt_list_append(list, (int64_t)client);
+    nova_rt_list_append(list, nova_int_to_uniform((int64_t)client));
     char* m = (char*)nova_heap_alloc(strlen(method)+1, NOVA_MEM_RAW);
     if (m) { strcpy(m, method); } else m = (char*)"";
     nova_rt_list_append(list, (int64_t)(uintptr_t)m);
@@ -20589,7 +20656,7 @@ int64_t nova_rt_http_accept_raw(int64_t server_val) {
     if (!buf) { NOVA_CLOSE_SOCKET(client); return nova_rt_list_create(); }
 
     int64_t list = nova_rt_list_create();
-    nova_rt_list_append(list, (int64_t)client);
+    nova_rt_list_append(list, nova_int_to_uniform((int64_t)client));
     char* tracked = (char*)nova_heap_alloc(total + 1, NOVA_MEM_RAW);
     if (tracked) { memcpy(tracked, buf, total); tracked[total] = 0; }
     else { tracked = (char*)""; }
@@ -20650,7 +20717,7 @@ int64_t nova_rt_enumerate(int64_t handle) {
     int64_t result = nova_rt_list_create();
     for (int64_t i = 0; i < l->size; i++) {
         int64_t pair = nova_rt_list_create();
-        nova_rt_list_append(pair, i);
+        nova_rt_list_append(pair, nova_int_to_uniform(i));
         nova_rt_list_append(pair, l->data[i]);
         nova_rt_list_append(result, pair);
     }
@@ -20693,7 +20760,7 @@ int64_t nova_rt_any_match(int64_t handle, int64_t closure) {
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
     if (!l) return 0;
     for (int64_t i = 0; i < l->size; i++) {
-        if (fn(closure, l->data[i])) return 1;
+        if (nova_cb_truth(fn(closure, l->data[i]))) return 1;
     }
     return 0;
 }
@@ -20705,7 +20772,7 @@ int64_t nova_rt_all_match(int64_t handle, int64_t closure) {
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
     if (!l) return 1;
     for (int64_t i = 0; i < l->size; i++) {
-        if (!fn(closure, l->data[i])) return 0;
+        if (!nova_cb_truth(fn(closure, l->data[i]))) return 0;
     }
     return 1;
 }
@@ -21462,7 +21529,7 @@ int64_t nova_rt_flatten(int64_t handle) {
         if (tag == NOVA_MEM_LIST) {
             NovaList* sub = (NovaList*)ptr;
             for (int64_t j = 0; j < sub->size; j++) {
-                nova_rt_list_append(result, sub->data[j]);
+                nova_rt_list_append(result, nova_list_uniform_at(sub, j));
             }
         } else {
             nova_rt_list_append(result, l->data[i]);
@@ -21483,7 +21550,7 @@ typedef struct {
 static int64_t nova_tensor_size_from_shape(NovaList* shape) {
     if (!shape || shape->size == 0) return 0;
     int64_t s = 1;
-    for (int64_t i = 0; i < shape->size; i++) s *= shape->data[i];
+    for (int64_t i = 0; i < shape->size; i++) s *= nova_list_int_at(shape, i);   /* §8.19: a shape list is uniform */
     return s;
 }
 
@@ -21498,7 +21565,7 @@ int64_t nova_rt_tensor_zeros(int64_t shape_handle) {
     t->shape = (int64_t*)malloc((size_t)t->rank * sizeof(int64_t));
     t->data = (double*)calloc((size_t)t->size, sizeof(double));
     if (!t->shape || !t->data) { free(t->shape); free(t->data); return 0; }
-    for (int64_t i = 0; i < t->rank; i++) t->shape[i] = shape->data[i];
+    for (int64_t i = 0; i < t->rank; i++) t->shape[i] = nova_list_int_at(shape, i);
     return (int64_t)(uintptr_t)t;
 }
 
@@ -21522,7 +21589,7 @@ int64_t nova_rt_tensor_shape(int64_t t_handle) {
     NovaTensor* t = (NovaTensor*)(uintptr_t)t_handle;
     if (!t) return nova_rt_list_create();
     int64_t list = nova_rt_list_create();
-    for (int64_t i = 0; i < t->rank; i++) nova_rt_list_append(list, t->shape[i]);
+    for (int64_t i = 0; i < t->rank; i++) nova_rt_list_append(list, nova_int_to_uniform(t->shape[i]));
     return list;
 }
 
@@ -21578,7 +21645,7 @@ static int nova_tensor_shapes_equal(NovaTensor* a, NovaTensor* b) {
 
 static int64_t nova_tensor_alloc_like(NovaTensor* like) {
     int64_t shape_list = nova_rt_list_create();
-    for (int64_t i = 0; i < like->rank; i++) nova_rt_list_append(shape_list, like->shape[i]);
+    for (int64_t i = 0; i < like->rank; i++) nova_rt_list_append(shape_list, nova_int_to_uniform(like->shape[i]));
     return nova_rt_tensor_zeros(shape_list);
 }
 
@@ -21692,8 +21759,8 @@ int64_t nova_rt_tensor_matmul(int64_t a_h, int64_t b_h) {
     if (k != k2) return 0;
 
     int64_t shape_list = nova_rt_list_create();
-    nova_rt_list_append(shape_list, m);
-    nova_rt_list_append(shape_list, n);
+    nova_rt_list_append(shape_list, nova_int_to_uniform(m));
+    nova_rt_list_append(shape_list, nova_int_to_uniform(n));
     int64_t r = nova_rt_tensor_zeros(shape_list);
     NovaTensor* result = (NovaTensor*)(uintptr_t)r;
     if (!result) return 0;
@@ -21820,8 +21887,8 @@ int64_t nova_rt_tensor_transpose(int64_t t_handle) {
     int64_t m = t->shape[0];
     int64_t n = t->shape[1];
     int64_t shape_list = nova_rt_list_create();
-    nova_rt_list_append(shape_list, n);
-    nova_rt_list_append(shape_list, m);
+    nova_rt_list_append(shape_list, nova_int_to_uniform(n));
+    nova_rt_list_append(shape_list, nova_int_to_uniform(m));
     int64_t r = nova_rt_tensor_zeros(shape_list);
     NovaTensor* result = (NovaTensor*)(uintptr_t)r;
     if (!result) return 0;
@@ -22727,9 +22794,10 @@ int64_t nova_rt_str_char_at(int64_t str_val, int64_t index) {
     return (int64_t)(uintptr_t)result;
 }
 
-int64_t nova_rt_index_get(int64_t obj, int64_t index) {
+/* The dynamic read, given the container's tag: nova_rt_index_get and its raw-key form below share
+   it, so each looks the tag up once. */
+static NOVA_ALWAYS_INLINE int64_t nova_index_get_at(int64_t obj, NovaMemTag tag, int64_t index) {
     void* ptr = (void*)(uintptr_t)obj;
-    NovaMemTag tag = nova_mem_find_tag(ptr);
     if (tag == NOVA_MEM_LIST) {
         return nova_rt_list_get(obj, index);
     }
@@ -22742,8 +22810,9 @@ int64_t nova_rt_index_get(int64_t obj, int64_t index) {
     if (tag == NOVA_MEM_TARRAY) {
         /* Element-width aware. Without this case a packed array reaching the dynamic index path
            would be read as a NovaList -- 8 bytes per element against a possibly 1-byte-per-element
-           buffer, i.e. a heap over-read. */
-        return nova_rt_tarray_get(obj, index);
+           buffer, i.e. a heap over-read. The result is a uniform value (C01 §8.19 producer rule):
+           an integer element is encoded under the gate, as every other container's read is. */
+        return nova_ta_uniform_at(obj, index);
     }
     if (tag == NOVA_MEM_STRUCT) {
         /* L8: a struct reached the dynamic index path -> the compiler could not statically resolve its
@@ -22764,6 +22833,10 @@ int64_t nova_rt_index_get(int64_t obj, int64_t index) {
     return 0;
 }
 
+int64_t nova_rt_index_get(int64_t obj, int64_t index) {
+    return nova_index_get_at(obj, nova_mem_find_tag((void*)(uintptr_t)obj), index);
+}
+
 /* C-01 gap 2 consumer, INDEX EDGE (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.14). The compiler calls
    this only under NOVA_EMIT_TAGS, and only when the index register is PROVEN uniform (typed any/val),
    e.g. a lambda parameter fed by map over a range: `[xs[i] for i in 0..3]`. It returns the index in
@@ -22778,6 +22851,7 @@ int64_t nova_rt_index_key_u(int64_t obj, int64_t index) {
     if (obj != 0 && nova_mem_find_tag((void*)(uintptr_t)obj) == NOVA_MEM_DICT) return index;
     return nova_rt_untag_int(index);
 }
+
 
 /* 1.6 ABSENT-AS-NULL for the DYNAMIC index path. Emitted for `x[k]` instead of
    nova_rt_index_get when compiled with NOVA_FIRSTCLASS_NULL=1.
@@ -22795,6 +22869,25 @@ int64_t nova_rt_index_get_abs(int64_t obj, int64_t index) {
     if (nova_mem_find_tag((void*)(uintptr_t)obj) == NOVA_MEM_DICT)
         return nova_rt_dict_get_abs(obj, index);
     return nova_rt_index_get(obj, index);
+}
+
+/* C-01 gap 2, DICT KEY EDGE (C01_GAP2_UNTAG_PASS.md §8.20): the dynamic read and write for an
+   index PROVEN a raw int whose container may be a dict. The compiler emits these only under
+   NOVA_EMIT_TAGS. A dict keeps its keys as values, so an int key is uniform (tagged) whoever stored
+   it (list_tally, dict_from_pairs, `d[k] = v`); every other container takes the raw position. One
+   tag lookup, as in nova_rt_index_get: a separate key-conversion call cost a second
+   nova_mem_find_tag on every generic read (+30% instructions on a list-index loop, measured). */
+int64_t nova_rt_index_get_r(int64_t obj, int64_t index) {
+    NovaMemTag tag = nova_mem_find_tag((void*)(uintptr_t)obj);
+    if (tag == NOVA_MEM_DICT) return nova_rt_dict_get(obj, nova_int_to_uniform(index));
+    return nova_index_get_at(obj, tag, index);
+}
+
+/* The same under NOVA_FIRSTCLASS_NULL, as nova_rt_index_get_abs is to nova_rt_index_get. */
+int64_t nova_rt_index_get_r_abs(int64_t obj, int64_t index) {
+    NovaMemTag tag = nova_mem_find_tag((void*)(uintptr_t)obj);
+    if (tag == NOVA_MEM_DICT) return nova_rt_dict_get_abs(obj, nova_int_to_uniform(index));
+    return nova_index_get_at(obj, tag, index);
 }
 
 int64_t nova_rt_slice_any(int64_t obj, int64_t start, int64_t end) {
@@ -22868,9 +22961,8 @@ int64_t nova_rt_f32_from_bits(int64_t bits) {
     return nova_from_double((double)f);
 }
 
-int64_t nova_rt_index_set(int64_t obj, int64_t index, int64_t value) {
-    void* ptr = (void*)(uintptr_t)obj;
-    NovaMemTag tag = nova_mem_find_tag(ptr);
+/* The dynamic write, given the container's tag (see nova_index_get_at). */
+static NOVA_ALWAYS_INLINE int64_t nova_index_set_at(int64_t obj, NovaMemTag tag, int64_t index, int64_t value) {
     if (tag == NOVA_MEM_LIST) {
         return nova_rt_list_set(obj, index, value);
     }
@@ -22892,6 +22984,17 @@ int64_t nova_rt_index_set(int64_t obj, int64_t index, int64_t value) {
         nova_panic("index assignment obj[i]=v on a struct whose type is not statically known, or which has no `index_set` method: define `index_set` and make the receiver's type resolvable (annotate the parameter if needed)");
     }
     return 0;
+}
+
+int64_t nova_rt_index_set(int64_t obj, int64_t index, int64_t value) {
+    return nova_index_set_at(obj, nova_mem_find_tag((void*)(uintptr_t)obj), index, value);
+}
+
+/* C01 §8.20, write side of nova_rt_index_get_r. */
+int64_t nova_rt_index_set_r(int64_t obj, int64_t index, int64_t value) {
+    NovaMemTag tag = nova_mem_find_tag((void*)(uintptr_t)obj);
+    if (tag == NOVA_MEM_DICT) index = nova_int_to_uniform(index);
+    return nova_index_set_at(obj, tag, index, value);
 }
 
 /* ── Result<T,E> and Option<T> ──────────────────────────────────────────── */
@@ -22949,7 +23052,9 @@ int64_t nova_rt_parse_int_safe(int64_t s_ptr) {
     while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r') end++;
     if (*end != '\0') return nova_rt_err((int64_t)(uintptr_t)nova_fat_str_create("trailing characters", 19));
     if (errno == ERANGE) return nova_rt_err((int64_t)(uintptr_t)nova_fat_str_create("integer out of range", 20));
-    return nova_rt_ok((int64_t)v);
+    /* C-01 §8.22: the Ok payload is a uniform slot, so the int goes in tagged under the gate (the
+       same as a json int or an iterator's range value); identical with the gate off. */
+    return nova_rt_ok(nova_int_to_uniform((int64_t)v));
 }
 
 /* parse_float_safe(s) -> Result<float,string>. A NOVA float is its IEEE-754 i64
@@ -23584,7 +23689,7 @@ static int64_t nova_iter_array_next(int64_t self, int64_t dummy) {
     if (idx >= len) return nova_rt_none();
     rec[2] = idx + 1;
     NovaList* l = (NovaList*)(uintptr_t)rec[1];
-    return nova_rt_some(l->data[idx]);
+    return nova_rt_some(nova_list_uniform_at(l, idx));   /* C01 §8.22: a kind-1 element is encoded */
 }
 
 int64_t nova_rt_iter(int64_t list_handle) {
@@ -23610,7 +23715,9 @@ static int64_t nova_iter_range_next(int64_t self, int64_t dummy) {
     if (step < 0 && cur <= end) return nova_rt_none();
     if (step == 0) return nova_rt_none();
     rec[1] = cur + step;
-    return nova_rt_some(cur);
+    /* C-01 §8.22: an iterator yields into uniform slots (a list, a callback arg, an Option), so the
+       int goes out tagged, like enumerate's index. Gate off nova_int_to_uniform is the identity. */
+    return nova_rt_some(nova_int_to_uniform(cur));
 }
 
 int64_t nova_rt_iter_range(int64_t start, int64_t end) {
@@ -23669,7 +23776,7 @@ static int64_t nova_iter_filter_next(int64_t self, int64_t dummy) {
         int64_t opt = src_next(src, 0);
         if (nova_rt_is_none(opt)) return opt;
         int64_t val = nova_rt_unwrap(opt);
-        if (pred_fn(rec[2], val)) return nova_rt_some(val);
+        if (nova_cb_truth(pred_fn(rec[2], val))) return nova_rt_some(val);
     }
 }
 
@@ -23791,7 +23898,7 @@ static int64_t nova_iter_enumerate_next(int64_t self, int64_t dummy) {
     int64_t idx = rec[2];
     rec[2] = idx + 1;
     int64_t pair = nova_rt_list_create();
-    nova_rt_list_append(pair, idx);
+    nova_rt_list_append(pair, nova_int_to_uniform(idx));
     nova_rt_list_append(pair, nova_rt_unwrap(opt));
     return nova_rt_some(pair);
 }
@@ -23920,7 +24027,8 @@ int64_t nova_rt_iter_sum(int64_t iter) {
     for (;;) {
         int64_t opt = next_fn(iter, 0);
         if (nova_rt_is_none(opt)) break;
-        acc += nova_rt_unwrap(opt);
+        /* the elements are uniform (§8.22); the sum is returned as a raw int (registered nt_int) */
+        acc += nova_uniform_to_int(nova_rt_unwrap(opt));
     }
     return acc;
 }
@@ -23936,7 +24044,7 @@ int64_t nova_rt_iter_any(int64_t iter, int64_t closure) {
     for (;;) {
         int64_t opt = next_fn(iter, 0);
         if (nova_rt_is_none(opt)) return 0;
-        if (fn(closure, nova_rt_unwrap(opt))) return 1;
+        if (nova_cb_truth(fn(closure, nova_rt_unwrap(opt)))) return 1;
     }
 }
 
@@ -23951,7 +24059,7 @@ int64_t nova_rt_iter_all(int64_t iter, int64_t closure) {
     for (;;) {
         int64_t opt = next_fn(iter, 0);
         if (nova_rt_is_none(opt)) return 1;
-        if (!fn(closure, nova_rt_unwrap(opt))) return 0;
+        if (!nova_cb_truth(fn(closure, nova_rt_unwrap(opt)))) return 0;
     }
 }
 
@@ -23967,7 +24075,7 @@ int64_t nova_rt_iter_find(int64_t iter, int64_t closure) {
         int64_t opt = next_fn(iter, 0);
         if (nova_rt_is_none(opt)) return opt;
         int64_t val = nova_rt_unwrap(opt);
-        if (fn(closure, val)) return nova_rt_some(val);
+        if (nova_cb_truth(fn(closure, val))) return nova_rt_some(val);
     }
 }
 
@@ -24236,7 +24344,7 @@ int64_t nova_rt_await_any(int64_t list_handle) {
             nova_future_release_waiter(f, done);   /* reclaims iff this was the last waiter AND it's done */
             if (done) {
                 int64_t pair = nova_rt_list_create();
-                nova_rt_list_append(pair, i);
+                nova_rt_list_append(pair, nova_int_to_uniform(i));
                 nova_rt_list_append(pair, val);
                 return pair;
             }
@@ -24317,7 +24425,8 @@ int64_t nova_rt_assert_ne(int64_t actual, int64_t expected) {
 }
 
 int64_t nova_rt_assert_true(int64_t val) {
-    if (val) {
+    /* C-01 §8.22: a bool arrives uniform (tagged) under the gate; nova_cb_truth reads it. */
+    if (nova_cb_truth(val)) {
         nova_test_pass++;
         return 1;
     }
@@ -24327,7 +24436,7 @@ int64_t nova_rt_assert_true(int64_t val) {
 }
 
 int64_t nova_rt_assert_false(int64_t val) {
-    if (!val) {
+    if (!nova_cb_truth(val)) {
         nova_test_pass++;
         return 1;
     }
@@ -26110,9 +26219,9 @@ int64_t nova_rt_semver_parse(int64_t str_val) {
     NovaSemver sv;
     if (!nova_semver_parse(s, &sv)) return 0;
     int64_t result = nova_rt_list_create();
-    nova_rt_list_append(result, sv.major);
-    nova_rt_list_append(result, sv.minor);
-    nova_rt_list_append(result, sv.patch);
+    nova_rt_list_append(result, nova_int_to_uniform(sv.major));
+    nova_rt_list_append(result, nova_int_to_uniform(sv.minor));
+    nova_rt_list_append(result, nova_int_to_uniform(sv.patch));
     if (sv.pre[0]) {
         size_t plen = strlen(sv.pre);
         char* ps = (char*)nova_heap_alloc(plen + 1, NOVA_MEM_RAW);
@@ -26705,12 +26814,15 @@ int64_t nova_rt_lru_cap(int64_t handle)   { NovaLRU* l = (NovaLRU*)(uintptr_t)ha
 /* ── Counter (dict<key, int> with convenient increment) ──────────────────── */
 
 int64_t nova_rt_counter_create(void)          { return nova_rt_dict_create(); }
+/* C-01 gap 2 §8.18: a counter is a dict of uniform values with a raw-int ABI (`n` in, the count
+   out, both registered nt_int()). Decode the stored count, add raw, store it uniform again; the
+   getters decode. Gate off both helpers are the identity, so nothing changes there. */
 void    nova_rt_counter_add(int64_t h, int64_t key, int64_t n) {
-    int64_t cur = nova_rt_dict_get(h, key);
-    nova_rt_dict_set(h, key, cur + n);
+    int64_t cur = nova_uniform_to_int(nova_rt_dict_get(h, key));
+    nova_rt_dict_set(h, key, nova_int_to_uniform(cur + n));
 }
 void    nova_rt_counter_inc(int64_t h, int64_t key)           { nova_rt_counter_add(h, key, 1); }
-int64_t nova_rt_counter_get(int64_t h, int64_t key)           { return nova_rt_dict_get(h, key); }
+int64_t nova_rt_counter_get(int64_t h, int64_t key)           { return nova_uniform_to_int(nova_rt_dict_get(h, key)); }
 int64_t nova_rt_counter_total(int64_t h) {
     nova_list_deopt(h);  /* C-01 gap 2 M2 §8.6: uniform storage on entry (kind 1 and kind 2) */
     int64_t keys = nova_rt_dict_keys(h);
@@ -26718,7 +26830,7 @@ int64_t nova_rt_counter_total(int64_t h) {
     if (!kl) return 0;
     int64_t total = 0;
     for (int64_t i = 0; i < kl->size; i++)
-        total += nova_rt_dict_get(h, kl->data[i]);
+        total += nova_uniform_to_int(nova_rt_dict_get(h, kl->data[i]));
     return total;
 }
 int64_t nova_rt_counter_most_common(int64_t h, int64_t n) {
@@ -26734,7 +26846,7 @@ int64_t nova_rt_counter_most_common(int64_t h, int64_t n) {
     if (!arr) return result;
     for (int64_t i = 0; i < kl->size; i++) {
         arr[i].key   = kl->data[i];
-        arr[i].count = nova_rt_dict_get(h, kl->data[i]);
+        arr[i].count = nova_uniform_to_int(nova_rt_dict_get(h, kl->data[i]));  /* §8.18: compare raw */
     }
     /* Simple selection sort for most common N */
     int64_t take = n < kl->size ? n : kl->size;
@@ -26745,7 +26857,7 @@ int64_t nova_rt_counter_most_common(int64_t h, int64_t n) {
         KV tmp = arr[i]; arr[i] = arr[best]; arr[best] = tmp;
         int64_t pair = nova_rt_list_create();
         nova_rt_list_append(pair, arr[i].key);
-        nova_rt_list_append(pair, arr[i].count);
+        nova_rt_list_append(pair, nova_int_to_uniform(arr[i].count));
         nova_rt_list_append(result, pair);
     }
     free(arr);
@@ -28111,10 +28223,10 @@ int64_t nova_rt_bench_run(int64_t name_val, int64_t closure, int64_t iters) {
     int64_t result = nova_rt_dict_create();
     nova_rt_dict_set(result, nova_rt_create_string((void*)"name"), name_val);
     int64_t ns_per = (iters > 0) ? (int64_t)(total_ns / (double)iters) : 0;
-    nova_rt_dict_set(result, nova_rt_create_string((void*)"ns_per_iter"), (int64_t)ns_per);
-    nova_rt_dict_set(result, nova_rt_create_string((void*)"min_ns"), (int64_t)min_ns);
-    nova_rt_dict_set(result, nova_rt_create_string((void*)"max_ns"), (int64_t)max_ns);
-    nova_rt_dict_set(result, nova_rt_create_string((void*)"total_ns"), (int64_t)total_ns);
+    nova_rt_dict_set(result, nova_rt_create_string((void*)"ns_per_iter"), nova_int_to_uniform(ns_per));
+    nova_rt_dict_set(result, nova_rt_create_string((void*)"min_ns"), nova_int_to_uniform((int64_t)min_ns));
+    nova_rt_dict_set(result, nova_rt_create_string((void*)"max_ns"), nova_int_to_uniform((int64_t)max_ns));
+    nova_rt_dict_set(result, nova_rt_create_string((void*)"total_ns"), nova_int_to_uniform((int64_t)total_ns));
     nova_rt_dict_set(result, nova_rt_create_string((void*)"iters"), iters);
     return result;
 }
@@ -28187,8 +28299,8 @@ int64_t nova_rt_cov_report(void) {
     for (int i = 0; i < g_cov_count; i++) {
         int64_t row = nova_rt_list_create();
         nova_rt_list_append(row, nova_rt_create_string((void*)g_cov[i].file));
-        nova_rt_list_append(row, (int64_t)g_cov[i].line);
-        nova_rt_list_append(row, g_cov[i].count);
+        nova_rt_list_append(row, nova_int_to_uniform((int64_t)g_cov[i].line));
+        nova_rt_list_append(row, nova_int_to_uniform(g_cov[i].count));
         nova_rt_list_append(result, row);
     }
     return result;
@@ -28328,9 +28440,10 @@ int64_t nova_rt_dbg_list_bps(void) {
     for (int i = 0; i < g_dbg_bp_count; i++) {
         if (!g_dbg_bps[i].enabled) continue;
         int64_t row = nova_rt_list_create();
-        nova_rt_list_append(row, (int64_t)i);
+        /* C-01 gap 2 §8.18: ints into a uniform list are stored uniform. */
+        nova_rt_list_append(row, nova_int_to_uniform((int64_t)i));
         nova_rt_list_append(row, nova_rt_create_string((void*)g_dbg_bps[i].file));
-        nova_rt_list_append(row, (int64_t)g_dbg_bps[i].line);
+        nova_rt_list_append(row, nova_int_to_uniform((int64_t)g_dbg_bps[i].line));
         nova_rt_list_append(result, row);
     }
     return result;
@@ -28361,7 +28474,7 @@ int64_t nova_rt_dbg_backtrace(void) {
         int64_t row = nova_rt_list_create();
         nova_rt_list_append(row, nova_rt_create_string((void*)g_dbg_stack[i].fn_name));
         nova_rt_list_append(row, nova_rt_create_string((void*)g_dbg_stack[i].file));
-        nova_rt_list_append(row, (int64_t)g_dbg_stack[i].line);
+        nova_rt_list_append(row, nova_int_to_uniform((int64_t)g_dbg_stack[i].line));
         nova_rt_list_append(result, row);
     }
     return result;
@@ -29949,7 +30062,7 @@ int64_t nova_rt_hot_reload_check(void) {
         int64_t mtime = file_mtime_ms(g_hot_watch_paths[i]);
         if (mtime != g_hot_watch_mtimes[i]) {
             g_hot_watch_mtimes[i] = mtime;
-            nova_rt_list_append(changed, (int64_t)i);
+            nova_rt_list_append(changed, nova_int_to_uniform((int64_t)i));
         }
     }
     return changed;
@@ -30030,8 +30143,8 @@ static int64_t nova_poll_blocking(int idx, int64_t timeout_ms) {
         if (FD_ISSET(s, &efds)) flags |= NOVA_POLL_ERROR;
         if (flags) {
             int64_t ev = nova_rt_list_create();
-            nova_rt_list_append(ev, (int64_t)s);
-            nova_rt_list_append(ev, flags);
+            nova_rt_list_append(ev, nova_int_to_uniform((int64_t)s));
+            nova_rt_list_append(ev, nova_int_to_uniform(flags));
             nova_rt_list_append(result, ev);
         }
     }
@@ -30174,8 +30287,8 @@ static int64_t nova_poll_blocking(int idx, int64_t timeout_ms) {
     int64_t result = nova_rt_list_create();
     for (int j = 0; j < cn; j++) {
         int64_t ev = nova_rt_list_create();
-        nova_rt_list_append(ev, (int64_t)cfd[j]);
-        nova_rt_list_append(ev, cfl[j]);
+        nova_rt_list_append(ev, nova_int_to_uniform((int64_t)cfd[j]));
+        nova_rt_list_append(ev, nova_int_to_uniform(cfl[j]));
         nova_rt_list_append(result, ev);
     }
     return result;
@@ -30185,13 +30298,13 @@ static int64_t nova_poll_blocking(int idx, int64_t timeout_ms) {
     int64_t result = nova_rt_list_create();
     for (int i = 0; i < n; i++) {
         int64_t ev = nova_rt_list_create();
-        nova_rt_list_append(ev, (int64_t)events[i].data.fd);
+        nova_rt_list_append(ev, nova_int_to_uniform((int64_t)events[i].data.fd));
         int64_t flags = 0;
         if (events[i].events & EPOLLIN)  flags |= NOVA_POLL_READ;
         if (events[i].events & EPOLLOUT) flags |= NOVA_POLL_WRITE;
         if (events[i].events & EPOLLERR) flags |= NOVA_POLL_ERROR;
         if (events[i].events & EPOLLHUP) flags |= NOVA_POLL_HUP;
-        nova_rt_list_append(ev, flags);
+        nova_rt_list_append(ev, nova_int_to_uniform(flags));
         nova_rt_list_append(result, ev);
     }
     return result;
@@ -31071,7 +31184,7 @@ int64_t nova_rt_ecs_query(int64_t world_handle, int64_t comp_name_val) {
     NovaEcsWorld *world = &g_ecs_worlds[w];
     for (int i = 0; i < world->comp_count; i++) {
         if (world->comps[i].valid && strncmp(world->comps[i].comp_name, name, 63) == 0)
-            nova_rt_list_append(result, world->comps[i].entity_id);
+            nova_rt_list_append(result, nova_int_to_uniform(world->comps[i].entity_id));
     }
     return result;
 }
@@ -32156,7 +32269,7 @@ int64_t nova_rt_list_flatten_one(int64_t handle) {
         NovaList* sub = nova_as_list(l->data[i]);
         if (sub && sub->size >= 0 && sub->cap >= sub->size && sub->data) {
             for (int64_t j = 0; j < sub->size; j++) {
-                nova_rt_list_append(result, sub->data[j]);
+                nova_rt_list_append(result, nova_list_uniform_at(sub, j));
             }
         } else {
             nova_rt_list_append(result, l->data[i]);
@@ -32174,7 +32287,7 @@ int64_t nova_rt_dict_reject(int64_t handle, int64_t closure) {
     typedef int64_t (*nova_fn2)(int64_t, int64_t, int64_t);
     nova_fn2 fn = (nova_fn2)(uintptr_t)rec[0];
     for (int64_t i = 0; i < d->size; i++) {
-        if (!fn(closure, d->keys[i], d->vals[i])) {
+        if (!nova_cb_truth(fn(closure, d->keys[i], d->vals[i]))) {
             nova_rt_dict_set(result, d->keys[i], d->vals[i]);
         }
     }
@@ -32190,7 +32303,7 @@ int64_t nova_rt_list_each_index(int64_t handle, int64_t closure) {
     typedef int64_t (*nova_fn2)(int64_t, int64_t, int64_t);
     nova_fn2 fn = (nova_fn2)(uintptr_t)rec[0];
     for (int64_t i = 0; i < l->size; i++) {
-        fn(closure, i, l->data[i]);
+        fn(closure, nova_int_to_uniform(i), l->data[i]);   /* C01 §8.22: the index is uniform */
     }
     return handle;
 }
@@ -32371,7 +32484,7 @@ int64_t nova_rt_dict_any(int64_t handle, int64_t closure) {
     typedef int64_t (*nova_fn2)(int64_t, int64_t, int64_t);
     nova_fn2 fn = (nova_fn2)(uintptr_t)rec[0];
     for (int64_t i = 0; i < d->size; i++) {
-        if (fn(closure, d->keys[i], d->vals[i])) return 1;
+        if (nova_cb_truth(fn(closure, d->keys[i], d->vals[i]))) return 1;
     }
     return 0;
 }
@@ -32384,7 +32497,7 @@ int64_t nova_rt_dict_all(int64_t handle, int64_t closure) {
     typedef int64_t (*nova_fn2)(int64_t, int64_t, int64_t);
     nova_fn2 fn = (nova_fn2)(uintptr_t)rec[0];
     for (int64_t i = 0; i < d->size; i++) {
-        if (!fn(closure, d->keys[i], d->vals[i])) return 0;
+        if (!nova_cb_truth(fn(closure, d->keys[i], d->vals[i]))) return 0;
     }
     return 1;
 }
@@ -32445,7 +32558,7 @@ int64_t nova_rt_list_sum_where(int64_t handle, int64_t closure) {
     typedef int64_t (*nova_fn1)(int64_t, int64_t);
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
     for (int64_t i = 0; i < l->size; i++) {
-        if (fn(closure, l->data[i])) sum += (uint64_t)nova_list_int_at(l, i);   /* §8.9: decoded */
+        if (nova_cb_truth(fn(closure, l->data[i]))) sum += (uint64_t)nova_list_int_at(l, i);   /* §8.9: decoded */
     }
     return (int64_t)sum;
 }
@@ -32836,8 +32949,8 @@ int64_t nova_rt_list_tally(int64_t handle) {
     int64_t result = nova_rt_dict_create();
     if (!l) return result;
     for (int64_t i = 0; i < l->size; i++) {
-        int64_t cur = nova_rt_dict_get(result, l->data[i]);
-        nova_rt_dict_set(result, l->data[i], cur + 1);
+        int64_t cur = nova_uniform_to_int(nova_rt_dict_get(result, l->data[i]));
+        nova_rt_dict_set(result, l->data[i], nova_int_to_uniform(cur + 1));
     }
     return result;
 }
@@ -32874,7 +32987,7 @@ int64_t nova_rt_list_span(int64_t handle, int64_t closure) {
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
     int64_t split = 0;
     for (int64_t i = 0; i < l->size; i++) {
-        if (!split && fn(closure, l->data[i])) {
+        if (!split && nova_cb_truth(fn(closure, l->data[i]))) {
             nova_rt_list_append(left, l->data[i]);
         } else {
             split = 1;
@@ -32917,8 +33030,8 @@ int64_t nova_rt_list_frequencies(int64_t handle) {
     NovaDict* td = nova_as_dict(tally);
     if (!td) return result;
     for (int64_t i = 0; i < td->size; i++) {
-        int64_t pct = (td->vals[i] * 100) / l->size;
-        nova_rt_dict_set(result, td->keys[i], pct);
+        int64_t pct = (nova_uniform_to_int(td->vals[i]) * 100) / l->size;
+        nova_rt_dict_set(result, td->keys[i], nova_int_to_uniform(pct));
     }
     return result;
 }
@@ -33029,7 +33142,7 @@ int64_t nova_rt_dict_filter_keys(int64_t handle, int64_t closure) {
     typedef int64_t (*nova_fn1)(int64_t, int64_t);
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
     for (int64_t i = 0; i < d->size; i++) {
-        if (fn(closure, d->keys[i])) {
+        if (nova_cb_truth(fn(closure, d->keys[i]))) {
             nova_rt_dict_set(result, d->keys[i], d->vals[i]);
         }
     }
@@ -33118,7 +33231,7 @@ int64_t nova_rt_str_to_char_codes(int64_t val) {
     int64_t result = nova_rt_list_create();
     if (!s) return result;
     for (size_t i = 0; s[i]; i++) {
-        nova_rt_list_append(result, (int64_t)(unsigned char)s[i]);
+        nova_rt_list_append(result, nova_int_to_uniform((int64_t)(unsigned char)s[i]));
     }
     return result;
 }
@@ -33200,7 +33313,7 @@ int64_t nova_rt_list_zip_index(int64_t handle) {
     if (!l) return result;
     for (int64_t i = 0; i < l->size; i++) {
         int64_t pair = nova_rt_list_create();
-        nova_rt_list_append(pair, i);
+        nova_rt_list_append(pair, nova_int_to_uniform(i));
         nova_rt_list_append(pair, l->data[i]);
         nova_rt_list_append(result, pair);
     }
@@ -33248,7 +33361,7 @@ int64_t nova_rt_list_find_last(int64_t handle, int64_t closure) {
     typedef int64_t (*nova_fn1)(int64_t, int64_t);
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
     for (int64_t i = l->size - 1; i >= 0; i--) {
-        if (fn(closure, l->data[i])) return l->data[i];
+        if (nova_cb_truth(fn(closure, l->data[i]))) return l->data[i];
     }
     return 0;
 }
@@ -33297,8 +33410,8 @@ int64_t nova_rt_list_unzip(int64_t handle) {
         for (int64_t i = 0; i < l->size; i++) {
             NovaList* pair = nova_as_list(l->data[i]);
             if (pair && pair->size >= 2) {
-                nova_rt_list_append(list_a, pair->data[0]);
-                nova_rt_list_append(list_b, pair->data[1]);
+                nova_rt_list_append(list_a, nova_list_uniform_at(pair, 0));
+                nova_rt_list_append(list_b, nova_list_uniform_at(pair, 1));
             }
         }
     }
@@ -33378,7 +33491,7 @@ int64_t nova_rt_list_none(int64_t handle, int64_t closure) {
     typedef int64_t (*nova_fn1)(int64_t, int64_t);
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
     for (int64_t i = 0; i < l->size; i++) {
-        if (fn(closure, l->data[i])) return 0;
+        if (nova_cb_truth(fn(closure, l->data[i]))) return 0;
     }
     return 1;
 }
@@ -33393,7 +33506,7 @@ int64_t nova_rt_list_count_if(int64_t handle, int64_t closure) {
     typedef int64_t (*nova_fn1)(int64_t, int64_t);
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
     for (int64_t i = 0; i < l->size; i++) {
-        if (fn(closure, l->data[i])) count++;
+        if (nova_cb_truth(fn(closure, l->data[i]))) count++;
     }
     return count;
 }
@@ -33644,7 +33757,7 @@ int64_t nova_rt_bytes_from_list(int64_t handle) {
     int64_t bh = nova_rt_bytes_create(l->size);
     NovaBytes* b = (NovaBytes*)(uintptr_t)bh;
     for (int64_t i = 0; i < l->size; i++) {
-        int64_t v = l->data[i] & 0xFF;
+        int64_t v = nova_list_int_at(l, i) & 0xFF;   /* §8.19: the inverse of bytes_to_list */
         b->data[i] = (uint8_t)v;
     }
     b->size = l->size;
@@ -33656,7 +33769,7 @@ int64_t nova_rt_bytes_to_list(int64_t handle) {
     if (!b || b->size == 0) return nova_rt_list_create();
     int64_t out = nova_rt_list_create();
     for (int64_t i = 0; i < (int64_t)b->size; i++) {
-        nova_rt_list_append(out, (int64_t)b->data[i]);
+        nova_rt_list_append(out, nova_int_to_uniform((int64_t)b->data[i]));
     }
     return out;
 }
@@ -33774,7 +33887,7 @@ int64_t nova_rt_list_enumerate_from(int64_t handle, int64_t start) {
     int64_t out = nova_rt_list_create();
     for (int64_t i = 0; i < l->size; i++) {
         int64_t pair = nova_rt_list_create();
-        nova_rt_list_append(pair, start + i);
+        nova_rt_list_append(pair, nova_int_to_uniform(start + i));
         nova_rt_list_append(pair, l->data[i]);
         nova_rt_list_append(out, pair);
     }
@@ -33840,7 +33953,7 @@ int64_t nova_rt_list_range(int64_t start, int64_t end, int64_t step) {
     int64_t v = start;
     int64_t i = 0;
     while (i < count) {
-        nova_rt_list_append(out, v);
+        nova_rt_list_append(out, nova_int_to_uniform(v));
         v += step;
         i++;
     }
@@ -33871,7 +33984,7 @@ int64_t nova_rt_dict_keys_where(int64_t handle, int64_t closure) {
     nova_fn2 fn = (nova_fn2)(uintptr_t)rec[0];
     int64_t out = nova_rt_list_create();
     for (int64_t i = 0; i < d->size; i++) {
-        if (fn(closure, d->keys[i], d->vals[i])) {
+        if (nova_cb_truth(fn(closure, d->keys[i], d->vals[i]))) {
             nova_rt_list_append(out, d->keys[i]);
         }
     }
@@ -33886,7 +33999,7 @@ int64_t nova_rt_dict_values_where(int64_t handle, int64_t closure) {
     nova_fn2 fn = (nova_fn2)(uintptr_t)rec[0];
     int64_t out = nova_rt_list_create();
     for (int64_t i = 0; i < d->size; i++) {
-        if (fn(closure, d->keys[i], d->vals[i])) {
+        if (nova_cb_truth(fn(closure, d->keys[i], d->vals[i]))) {
             nova_rt_list_append(out, d->vals[i]);
         }
     }
@@ -33901,7 +34014,7 @@ int64_t nova_rt_list_first_where(int64_t handle, int64_t closure) {
     typedef int64_t (*nova_fn1)(int64_t, int64_t);
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
     for (int64_t i = 0; i < l->size; i++) {
-        if (fn(closure, l->data[i])) return l->data[i];
+        if (nova_cb_truth(fn(closure, l->data[i]))) return l->data[i];
     }
     return 0;
 }
@@ -33915,7 +34028,7 @@ int64_t nova_rt_list_last_where(int64_t handle, int64_t closure) {
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
     int64_t result = 0;
     for (int64_t i = 0; i < l->size; i++) {
-        if (fn(closure, l->data[i])) result = l->data[i];
+        if (nova_cb_truth(fn(closure, l->data[i]))) result = l->data[i];
     }
     return result;
 }
@@ -34158,8 +34271,8 @@ int64_t nova_rt_list_running_sum(int64_t handle) {
     int64_t out = nova_rt_list_create();
     int64_t sum = 0;
     for (int64_t i = 0; i < l->size; i++) {
-        sum += l->data[i];
-        nova_rt_list_append(out, sum);
+        sum += nova_list_int_at(l, i);
+        nova_rt_list_append(out, nova_int_to_uniform(sum));
     }
     return out;
 }
@@ -34183,11 +34296,11 @@ int64_t nova_rt_str_char_frequency(int64_t val) {
     while (*s) {
         char buf[2] = { *s, '\0' };
         int64_t key = nova_rt_create_string(buf);
-        int64_t existing = nova_rt_dict_get(out, key);
+        int64_t existing = nova_uniform_to_int(nova_rt_dict_get(out, key));
         if (existing == 0) {
-            nova_rt_dict_set(out, key, 1);
+            nova_rt_dict_set(out, key, nova_int_to_uniform(1));
         } else {
-            nova_rt_dict_set(out, key, existing + 1);
+            nova_rt_dict_set(out, key, nova_int_to_uniform(existing + 1));
         }
         s++;
     }
@@ -34450,7 +34563,7 @@ int64_t nova_rt_list_count_by(int64_t handle, int64_t closure) {
     typedef int64_t (*nova_fn1)(int64_t, int64_t);
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
     int64_t count = 0;
-    for (int64_t i = 0; i < l->size; i++) { if (fn(closure, l->data[i])) count++; }
+    for (int64_t i = 0; i < l->size; i++) { if (nova_cb_truth(fn(closure, l->data[i]))) count++; }
     return count;
 }
 
@@ -34476,7 +34589,7 @@ int64_t nova_rt_list_interleave_all(int64_t handle) {
     for (int64_t j = 0; j < max_len; j++) {
         for (int64_t i = 0; i < lists->size; i++) {
             NovaList* sub = nova_as_list(lists->data[i]);
-            if (sub && j < sub->size) nova_rt_list_append(out, sub->data[j]);
+            if (sub && j < sub->size) nova_rt_list_append(out, nova_list_uniform_at(sub, j));
         }
     }
     return out;
@@ -34547,7 +34660,7 @@ int64_t nova_rt_list_span_while(int64_t handle, int64_t closure) {
     int64_t right = nova_rt_list_create();
     int split = 0;
     for (int64_t i = 0; i < l->size; i++) {
-        if (!split && fn(closure, l->data[i])) {
+        if (!split && nova_cb_truth(fn(closure, l->data[i]))) {
             nova_rt_list_append(left, l->data[i]);
         } else {
             split = 1;
@@ -34602,7 +34715,7 @@ int64_t nova_rt_dict_count_if(int64_t handle, int64_t closure) {
     nova_fn2 fn = (nova_fn2)(uintptr_t)rec[0];
     int64_t count = 0;
     for (int64_t i = 0; i < d->size; i++) {
-        if (fn(closure, d->keys[i], d->vals[i])) count++;
+        if (nova_cb_truth(fn(closure, d->keys[i], d->vals[i]))) count++;
     }
     return count;
 }
@@ -34694,8 +34807,8 @@ int64_t nova_rt_list_cumsum(int64_t handle) {
     if (!l || l->size == 0) return out;
     int64_t sum = 0;
     for (int64_t i = 0; i < l->size; i++) {
-        sum += l->data[i];
-        nova_rt_list_append(out, sum);
+        sum += nova_list_int_at(l, i);
+        nova_rt_list_append(out, nova_int_to_uniform(sum));
     }
     return out;
 }
@@ -34730,7 +34843,7 @@ int64_t nova_rt_list_of_range(int64_t start, int64_t end) {
     int64_t count = end - start;
     if (count > 10000000) count = 10000000;
     for (int64_t i = 0; i < count; i++) {
-        nova_rt_list_append(out, start + i);
+        nova_rt_list_append(out, nova_int_to_uniform(start + i));
     }
     return out;
 }
@@ -35218,7 +35331,7 @@ int64_t nova_rt_list_pairs_to_dict(int64_t handle) {
         if (nova_rt_type_pred(l->data[i], 3) == 1) {
             NovaList* pair = nova_as_list(l->data[i]);
             if (pair && pair->size >= 2) {
-                nova_rt_dict_set(out, pair->data[0], pair->data[1]);
+                nova_rt_dict_set(out, nova_list_uniform_at(pair, 0), nova_list_uniform_at(pair, 1));
             }
         }
     }
@@ -35502,7 +35615,7 @@ int64_t nova_rt_list_zip_with_index(int64_t handle) {
     if (!l) return out;
     for (int64_t i = 0; i < l->size; i++) {
         int64_t pair = (int64_t)(uintptr_t)nova_rt_list_create();
-        nova_rt_list_append(pair, i);
+        nova_rt_list_append(pair, nova_int_to_uniform(i));
         nova_rt_list_append(pair, l->data[i]);
         nova_rt_list_append(out, pair);
     }
@@ -36110,7 +36223,7 @@ int64_t nova_rt_list_flatten_once(int64_t handle) {
             NovaList* sub = nova_as_list(val);
             if (sub) {
                 for (int64_t j = 0; j < sub->size; j++) {
-                    nova_rt_list_append(out, sub->data[j]);
+                    nova_rt_list_append(out, nova_list_uniform_at(sub, j));
                 }
             }
         } else {
@@ -36126,10 +36239,10 @@ int64_t nova_rt_list_range_step(int64_t start, int64_t end, int64_t step) {
     if (step == 0) return out;
     if (step > 0) {
         for (int64_t i = start; i < end; i += step)
-            nova_rt_list_append(out, i);
+            nova_rt_list_append(out, nova_int_to_uniform(i));
     } else {
         for (int64_t i = start; i > end; i += step)
-            nova_rt_list_append(out, i);
+            nova_rt_list_append(out, nova_int_to_uniform(i));
     }
     return out;
 }
@@ -36500,8 +36613,8 @@ int64_t nova_rt_list_accumulate(int64_t handle) {
     if (!l || l->size == 0) return out;
     int64_t acc = 0;
     for (int64_t i = 0; i < l->size; i++) {
-        acc += l->data[i];
-        nova_rt_list_append(out, acc);
+        acc += nova_list_int_at(l, i);
+        nova_rt_list_append(out, nova_int_to_uniform(acc));
     }
     return out;
 }
@@ -36536,7 +36649,7 @@ int64_t nova_rt_list_span_indices(int64_t handle, int64_t target) {
     int64_t out = (int64_t)(uintptr_t)nova_rt_list_create();
     if (!l) return out;
     for (int64_t i = 0; i < l->size; i++) {
-        if (l->data[i] == target) nova_rt_list_append(out, i);
+        if (l->data[i] == target) nova_rt_list_append(out, nova_int_to_uniform(i));
     }
     return out;
 }
@@ -36597,8 +36710,8 @@ int64_t nova_rt_list_scan_product(int64_t handle) {
     if (!l || l->size == 0) return out;
     int64_t acc = 1;
     for (int64_t i = 0; i < l->size; i++) {
-        acc *= l->data[i];
-        nova_rt_list_append(out, acc);
+        acc *= nova_list_int_at(l, i);
+        nova_rt_list_append(out, nova_int_to_uniform(acc));
     }
     return out;
 }
@@ -36857,8 +36970,10 @@ int64_t nova_rt_list_pairwise_diff(int64_t handle) {
     NovaList* l = nova_as_list(handle);
     int64_t out = (int64_t)(uintptr_t)nova_rt_list_create();
     if (!l || l->size < 2) return out;
-    for (int64_t i = 0; i < l->size - 1; i++)
-        nova_rt_list_append(out, l->data[i + 1] - l->data[i]);
+    for (int64_t i = 0; i < l->size - 1; i++) {
+        int64_t prev = nova_list_int_at(l, i);
+        nova_rt_list_append(out, nova_int_to_uniform(nova_list_int_at(l, i + 1) - prev));
+    }
     return out;
 }
 
@@ -36958,7 +37073,7 @@ int64_t nova_rt_list_sample_indices(int64_t handle, int64_t n) {
     int64_t out = (int64_t)(uintptr_t)nova_rt_list_create();
     if (!l) return out;
     int64_t lim = n < l->size ? n : l->size;
-    for (int64_t i = 0; i < lim; i++) nova_rt_list_append(out, i);
+    for (int64_t i = 0; i < lim; i++) nova_rt_list_append(out, nova_int_to_uniform(i));
     return out;
 }
 
@@ -37048,7 +37163,7 @@ int64_t nova_rt_list_indices_where_gt(int64_t handle, int64_t threshold) {
     int64_t out = (int64_t)(uintptr_t)nova_rt_list_create();
     if (!l) return out;
     for (int64_t i = 0; i < l->size; i++)
-        if (l->data[i] > threshold) nova_rt_list_append(out, i);
+        if (l->data[i] > threshold) nova_rt_list_append(out, nova_int_to_uniform(i));
     return out;
 }
 
@@ -37338,11 +37453,11 @@ int64_t nova_rt_list_windows_sum(int64_t handle, int64_t k) {
     int64_t out = (int64_t)(uintptr_t)nova_rt_list_create();
     if (!l || k <= 0 || k > l->size) return out;
     int64_t sum = 0;
-    for (int64_t i = 0; i < k; i++) sum += l->data[i];
-    nova_rt_list_append(out, sum);
+    for (int64_t i = 0; i < k; i++) sum += nova_list_int_at(l, i);
+    nova_rt_list_append(out, nova_int_to_uniform(sum));
     for (int64_t i = k; i < l->size; i++) {
-        sum += l->data[i] - l->data[i - k];
-        nova_rt_list_append(out, sum);
+        sum += nova_list_int_at(l, i) - nova_list_int_at(l, i - k);
+        nova_rt_list_append(out, nova_int_to_uniform(sum));
     }
     return out;
 }
@@ -37457,7 +37572,7 @@ int64_t nova_rt_list_sum_pairs(int64_t handle) {
     int64_t out = (int64_t)(uintptr_t)nova_rt_list_create();
     if (!l) return out;
     for (int64_t i = 0; i + 1 < l->size; i += 2)
-        nova_rt_list_append(out, l->data[i] + l->data[i + 1]);
+        nova_rt_list_append(out, nova_int_to_uniform(nova_list_int_at(l, i) + nova_list_int_at(l, i + 1)));
     if (l->size % 2 == 1)
         nova_rt_list_append(out, l->data[l->size - 1]);
     return out;
@@ -37472,9 +37587,9 @@ int64_t nova_rt_dict_flip_kv(int64_t handle) {
 int64_t nova_rt_list_range_inclusive(int64_t start, int64_t end) {
     int64_t out = (int64_t)(uintptr_t)nova_rt_list_create();
     if (start <= end) {
-        for (int64_t i = start; i <= end; i++) nova_rt_list_append(out, i);
+        for (int64_t i = start; i <= end; i++) nova_rt_list_append(out, nova_int_to_uniform(i));
     } else {
-        for (int64_t i = start; i >= end; i--) nova_rt_list_append(out, i);
+        for (int64_t i = start; i >= end; i--) nova_rt_list_append(out, nova_int_to_uniform(i));
     }
     return out;
 }
@@ -37503,12 +37618,12 @@ int64_t nova_rt_list_sum_by_sign(int64_t handle) {
     int64_t pos = 0, neg = 0;
     if (l) {
         for (int64_t i = 0; i < l->size; i++) {
-            if (l->data[i] >= 0) pos += l->data[i];
-            else neg += l->data[i];
+            if (nova_list_int_at(l, i) >= 0) pos += nova_list_int_at(l, i);
+            else neg += nova_list_int_at(l, i);
         }
     }
-    nova_rt_list_append(out, pos);
-    nova_rt_list_append(out, neg);
+    nova_rt_list_append(out, nova_int_to_uniform(pos));
+    nova_rt_list_append(out, nova_int_to_uniform(neg));
     return out;
 }
 
@@ -37544,7 +37659,7 @@ int64_t nova_rt_list_find_all_indices(int64_t handle, int64_t target) {
     int64_t out = (int64_t)(uintptr_t)nova_rt_list_create();
     if (!l) return out;
     for (int64_t i = 0; i < l->size; i++)
-        if (l->data[i] == target) nova_rt_list_append(out, i);
+        if (l->data[i] == target) nova_rt_list_append(out, nova_int_to_uniform(i));
     return out;
 }
 
@@ -37853,7 +37968,7 @@ int64_t nova_rt_list_flatten_map(int64_t handle) {
         NovaList* sub = nova_as_list(l->data[i]);
         if (sub && sub->size >= 0 && sub->cap > 0) {
             for (int64_t j = 0; j < sub->size; j++)
-                nova_rt_list_append(out, sub->data[j]);
+                nova_rt_list_append(out, nova_list_uniform_at(sub, j));
         } else {
             nova_rt_list_append(out, l->data[i]);
         }
@@ -37972,8 +38087,8 @@ int64_t nova_rt_list_running_avg(int64_t handle) {
     if (!l || l->size == 0) return out;
     int64_t sum = 0;
     for (int64_t i = 0; i < l->size; i++) {
-        sum += l->data[i];
-        nova_rt_list_append(out, sum / (i + 1));
+        sum += nova_list_int_at(l, i);
+        nova_rt_list_append(out, nova_int_to_uniform(sum / (i + 1)));
     }
     return out;
 }

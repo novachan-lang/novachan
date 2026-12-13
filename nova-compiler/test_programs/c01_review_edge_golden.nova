@@ -1,0 +1,124 @@
+// Golden for NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.22, review round: the four gate-on cases an
+// independent review of the bool work found worse than the old gate-on build.
+//
+// With NOVA_EMIT_TAGS=1 a bool in a shared (`any`) slot is now the tagged int 0/1. That broke:
+// a raw bool register compared against a shared bool (`xs[0] == t`), runtime code that reads a
+// bool struct field from the struct's metadata (str, json, dynamic field reads), iter_sum over a
+// list iterator (the source handed raw ints of an int list to a decoding sum), and two runtime
+// callers that passed a raw index to a callback (pfor, list_each_index). Expected values are what
+// the gate-off build prints.
+//
+// Second round (5 checks at the end): a `-> bool` function that reads its bool dynamically. From a
+// generic field or a dict it gets a tagged 0/1 back (a tagged false is the bit pattern 1, read raw
+// as true); from `field_get` it gets a bool box, which a compare must not tag as an int.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or count mismatch.
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 27
+let g_acc = [0, 0, 0, 0, 0, 0]
+let g_seen = []
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+type R
+    id: int
+    ok: bool
+
+type T2
+    done: bool
+    n: int
+
+fn d1(t: T2) -> bool
+    return t.done
+
+type Cell<T>
+    v: T
+    n: int
+
+fn cv(c: Cell<bool>) -> bool
+    return c.v
+
+fn getk(d) -> bool
+    return d["k"]
+
+fn fb(t) -> bool
+    return field_get(t, "done")
+
+fn work(i: int)
+    g_acc[i] = i * 10
+
+fn show(i: int, v)
+    push(g_seen, i)
+
+fn main()
+    // 1. a raw bool register against a shared bool
+    let xs = [true, false]
+    let t = len("ab") > 1
+    let done = len("") > 0
+    check("list bool == raw true", str(xs[0] == t), "true")
+    check("list bool == raw false", str(xs[1] == done), "true")
+    check("list bool != raw true", str(xs[1] != t), "true")
+    let d = {"k": false}
+    check("dict bool == raw bool", str(d["k"] == done), "true")
+    check("dict bool == builtin bool", str(d["k"] == str_is_digit("x")), "true")
+
+    // 2. bool struct fields read by the runtime
+    let a = R { id: 2, ok: false }
+    let b = R { id: 4, ok: true }
+    check("struct in list str", str([a, 5]), "[R \{ id: 2, ok: false }, 5]")
+    check("struct in dict str", str({"r": b}), "\{\"r\":\{\"id\":4,\"ok\":true}}")
+    let g = fn(z) z.ok
+    check("dynamic field read false", str(g(a)), "false")
+    check("dynamic field read true", str(g(b)), "true")
+    check("map over field lambda", str(map([a, b], fn(z) z.ok)), "[false, true]")
+    let ta = T2 { done: false, n: 3 }
+    let tb = T2 { done: true, n: 4 }
+    check("map over -> bool field fn", str(map([ta, tb], d1)), "[false, true]")
+
+    // 3. iterator over an int list
+    let ys = [1, 2, 3]
+    check("iter_sum list", str(iter_sum(iter(ys))), "6")
+    check("iter_sum mapped", str(iter_sum(iter_map(iter(ys), fn(v) v * 10))), "60")
+    check("iter_reduce list", str(iter_reduce(iter(ys), 0, fn(p, q) p + q)), "6")
+    check("iter_collect list", str(iter_collect(iter(ys))), "[1, 2, 3]")
+
+    // 4. runtime callers that pass an index
+    list_each_index([10, 20, 30, 40], show)
+    check("list_each_index indexes", str(g_seen), "[0, 1, 2, 3]")
+    pfor(0, 4, work)
+    check("pfor indexes", str(g_acc), "[0, 10, 20, 30, 0, 0]")
+
+    // bool builtin results print as gate off does
+    check("bool builtin in list", str([str_is_digit("1"), str_is_digit("a")]), "[1, 0]")
+    check("bool builtin + 1", str(str_is_digit("9") + 1), "2")
+    check("is_null == true", str(is_null(null_ptr()) == true), "true")
+
+    // 5. a `-> bool` function reading its bool dynamically
+    let ca = Cell { v: false, n: 1 }
+    let cb = Cell { v: true, n: 2 }
+    check("map over generic bool field fn", str(map([ca, cb], cv)), "[0, 1]")
+    check("filter over generic bool field fn", str(len(filter([ca, cb], cv))), "1")
+    check("map over dict bool fn", str(map([{"k": false}, {"k": true}], getk)), "[0, 1]")
+    let fa = T2 { done: false, n: 1 }
+    let bs = [true, false]
+    check("field_get bool == shared false", str(bs[1] == fb(fa)), "true")
+    check("field_get bool != shared false", str(bs[1] != fb(fa)), "false")
+    let nf = len(bs) > 9
+    let jn = json_parse("[null]")
+    check("null == raw false", str(jn[0] == nf), "true")
+    check("missing key == raw false", str({"a": 1}["zz"] == nf), "true")
+
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] != 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)
+    print("c01_review_edge_golden PASS")

@@ -126,10 +126,10 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 | Task | Account | Branch | Status | Updated (IST) |
 |---|---|---|---|---|
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
-| C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **in progress: decision T; gap 3 pushed; Standard 2 detour: module variables phase A (fail closed) pushed as WIP, closure capture fix done; gate-on index edge done; phase B design next (write rule asked of the owner)** | 2026-12-13 02:58 |
+| C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **in progress: decision T; gap 3 pushed; module variables phase A and the closure capture fix pushed; gate-on index, call, compare, producer, dict key and null edges and true/false as uniform values pushed as WIP (roadmap 1.1, 1.2); next: Phase 0, then 1.3 onward; module variables phase B is 1.6 (owner chose option 1)** | 17:50 |
 | C-01 gap 2 milestone 2, design U (alternative, parked in `NOVA_DESIGN/c01_gap2_m2a_uniform/`) | Account A | `claude/c01-gap2-m2a-uniform` | **closed: T chosen (see Decisions below); do not continue U.** Its gap 3 fix is ported, credited | 2026-12-12 23:35 |
 | Roadmap phase order written into this file and the tracker (docs only) | Account B | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-13 16:42 |
-| Phase 0 items 0.1-0.7 | **open: unclaimed** (Account B takes it after the 1.1/1.2 push unless Account A claims first) | `claude/c01-gap2-untag-pass` | open | 2026-12-13 16:42 |
+| Phase 0 items 0.1-0.7, plus the faster test loop the owner approved (quick tier, unchanged-IR skip, all cores) | Account B | `claude/c01-gap2-untag-pass` | **claimed: test loop first, then 0.1-0.7** | 2026-12-13 17:50 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 | Study: NOVA vs C, C++, Rust, Go, Java, JS, Python + 7 standards (docs only, no code) | unknown account (Duet deep-study thread) | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-12 21:51 |
 | PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | **paused** by the owner (work moved to the compiler); MD.1-MD.14 + ORM gate done, MD.15 WIP, MD.16 part 7 done | 2026-12-12 22:05 |
@@ -137,6 +137,23 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-13 17:50 IST — Account B — gate on: true/false and null as uniform values, plus §8.15–§8.21 (WIP)
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes). Previous `e3f8f8ff`.
+- **Did:** roadmap items 1.1 and 1.2 together. §8.15–§8.21 (builtin call edge, producer rule, dict
+  keys, null edge) and §8.22: with tags on a bool in a shared slot is the tagged int 0/1, every
+  function value crosses one uniform boundary (its trampoline), and the runtime tests callback
+  results with `nova_cb_truth`. Two independent reviews and my own re-review found 7 more edges;
+  all fixed at the root. 8 new goldens, the last `c01_review_edge_golden` (27 checks).
+- **Verified:** gen5 == gen6 (`fd3f22910c16e97c`); gate-off runtime machine code identical
+  function by function; full sweep: gate-off IR identical on all 3,200 compiling programs in both real memory modes, gate on 1,092 fixed and 0 broken; ASan 88 runs, 0 reports; speed: gate off no change in work, gate on +3.6% instructions only on a bool-callback benchmark the old build got wrong (details in §8.22; two timing-method findings in EXECUTION_STATE). **Not run:** `nova_ci.ps1`.
+- **Learned:** `NOVA_T8_FULLRC` is read by nothing, so "both memory modes" must use
+  `NOVA_NO_FULLRC=1` (roadmap 0.4). A `bool` register can hold a bool box from a dynamic read:
+  never tag it as an int.
+- **Next step:** roadmap Phase 0 (claim it in the table first), then Phase 1 items 1.3 onward.
+- **Open risks:** raw floats with the low bit set are read as tagged ints under the gate (`_orf_test`,
+  `_f31_scalar` with seed 3, old build too); this blocks the gate flip. `_sched_hrrn_test`,
+  `_hof_bench` and `_sched_rr_test` use 12 to 14 GB with tags on; keep them out of parallel sweeps.
 
 ### 2026-12-13 16:42 IST — Account B — roadmap phase order recorded (docs only)
 - **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes). Previous `b3719f7c`.

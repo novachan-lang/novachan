@@ -1,3 +1,8 @@
+> **Status pointer (2026-12-13):** the Stage 2 work on the gate-on edges (calls, returns, builtins,
+> compares, struct fields, callbacks, bools and `null`) is recorded in
+> `C01_GAP2_UNTAG_PASS.md` §8.7–§8.22, with the full-corpus sweep numbers there. Read that before
+> this plan's older sections, which describe the state of 2026-09.
+
 ## ⛔⛔ FULL-CORPUS TAGGED-GATE TRIAL (2026-09-18) — "19 rows wired" was the WRONG SHAPE of done
 
 Both gates (`NOVA_TAGS_ACTIVE=1`, `NOVA_EMIT_TAGS=1`) were flipped simultaneously for the
