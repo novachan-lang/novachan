@@ -102,6 +102,25 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 
 ---
 
+## Roadmap order (2026-12-13): both accounts follow it
+
+Work follows the eight-phase roadmap (Claude Doc "NOVA roadmap", 2026-12-13); the phase list, items,
+decisions and the ten-check safety contract are in `NOVA_DESIGN/EXECUTION_STATE.md` under
+"ROADMAP (2026-12-13)". In short:
+
+1. **Phase 0, measure honestly** (scripts and CI only; runs beside Phase 1): bench gate fails on a
+   wrong checksum or 0 ms, correctness suite with expected-fails, real two-mode runs
+   (`NOVA_NO_FULLRC=1`), `NOVA_TAGS_ACTIVE` as `#ifndef`, PRISM KATs in Linux CI, failed link exits non-zero.
+2. **Phase 1, finish C-01** (exact tags, then flip both gates together).
+3. **Phase 2**, one type system and monomorphization (C-23). 4. **Phase 3**, fail closed.
+5. **Phase 4**, memory. 6. **Phase 5**, concurrency. 7. **Phase 6**, fast compiles. 8. **Phase 7**, platforms and honest numbers.
+
+Decisions (owner's go-ahead, 2026-12-13): Phase 0 first; GPU through LLVM's own backends first, MLIR
+later; CPython 3.12+; module-variable write rule option 1. Take the next unblocked item, claim its row
+below first, and never claim a Phase 1 item the other account holds (one branch, one owner per edge).
+
+---
+
 ## Claims
 
 | Task | Account | Branch | Status | Updated (IST) |
@@ -109,6 +128,8 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
 | C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **in progress: decision T; gap 3 pushed; Standard 2 detour: module variables phase A (fail closed) pushed as WIP, closure capture fix done; gate-on index edge done; phase B design next (write rule asked of the owner)** | 2026-12-13 02:58 |
 | C-01 gap 2 milestone 2, design U (alternative, parked in `NOVA_DESIGN/c01_gap2_m2a_uniform/`) | Account A | `claude/c01-gap2-m2a-uniform` | **closed: T chosen (see Decisions below); do not continue U.** Its gap 3 fix is ported, credited | 2026-12-12 23:35 |
+| Roadmap phase order written into this file and the tracker (docs only) | Account B | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-13 16:42 |
+| Phase 0 items 0.1-0.7 | **open: unclaimed** (Account B takes it after the 1.1/1.2 push unless Account A claims first) | `claude/c01-gap2-untag-pass` | open | 2026-12-13 16:42 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 | Study: NOVA vs C, C++, Rust, Go, Java, JS, Python + 7 standards (docs only, no code) | unknown account (Duet deep-study thread) | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-12 21:51 |
 | PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | **paused** by the owner (work moved to the compiler); MD.1-MD.14 + ORM gate done, MD.15 WIP, MD.16 part 7 done | 2026-12-12 22:05 |
@@ -116,6 +137,16 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-13 16:42 IST — Account B — roadmap phase order recorded (docs only)
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes). Previous `b3719f7c`.
+- **Did:** wrote the roadmap's eight phases, the decisions taken and the ten-check safety contract
+  into `EXECUTION_STATE.md` and the section above, so both accounts work in the same order.
+- **Found:** the regression scripts' `NOVA_T8_FULLRC` is read by nothing (FULLRC is the default; the
+  switch is `NOVA_NO_FULLRC=1`), so earlier "both memory modes" runs, mine included, ran one mode
+  twice. From now on the second mode is `NOVA_NO_FULLRC=1` (roadmap item 0.4).
+- **Next:** finish 1.1 + 1.2 (true/false + null, C01 §8.21-8.22: third sweep, ASan both real modes,
+  speed, review, docs), push only if every gate passes, then Phase 0.
 
 ### 2026-12-13 02:58 IST — Account B — gate on: list, string and bytes positions from shared values decoded
 - **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes). Previous `5acc2d3f`.

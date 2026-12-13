@@ -7,7 +7,69 @@
 > **The gate (every change):** edit → precheck → build → **reconverge gen5==gen6 (compiler changes)** →
 > regression BOTH modes → ASAN on risk surface → commit. Kill-on-timeout always. No cracked foundations.
 
-## ▶ ROADMAP (owner, 2026-12-12): the compiler is the focus, and "compiler complete" means the 7 standards
+## ▶ ROADMAP (2026-12-13): eight phases, in this order, each ending at a measured CI gate
+
+The order of work is the roadmap Claude Doc "NOVA roadmap" (written 2026-12-13 from the study
+[`NOVA_VS_LANGUAGES_STUDY_2026_12_12.md`](NOVA_VS_LANGUAGES_STUDY_2026_12_12.md); the owner told us on
+2026-12-13 to work through it in order). It replaces the 2026-12-12 order below; the 7 standards are
+still what "compiler complete" means, and each phase gate measures part of them. **Both accounts take
+the next unblocked item from this list; claim it in COORDINATION.md first.** Target: within 1.2x of C
+on every measured benchmark without losing anything NOVA has today.
+
+Decisions taken (owner's go-ahead on the roadmap, 2026-12-13): **Phase 0 runs first**, beside the C-01
+work already in progress (scripts and CI only, no compiler code); **GPU kernels go through LLVM's own
+NVPTX/AMDGPU backends first, MLIR later** (C.2); **CPython 3.12 and newer** for in-process Python (B.3);
+**module-variable write rule = option 1** (owner, 2026-12-13: inside a function `x = 5` writes the
+top-level `x`, a local needs `let`; unblocks item 1.6). Still open: overflow model if checks cost over 3%
+(item 3.4).
+
+**Safety contract, every commit, every phase** (miss one and the push is `WIP:` naming it): 1 fixpoint
+gen5 == gen6; 2 gate-off IR byte-identical on every test program; 3 gate-on differential, 0 broken;
+4 both memory modes, **FULLRC (default) and `NOVA_NO_FULLRC=1`** (the scripts' `NOVA_T8_FULLRC` is read
+by nothing, so earlier "both modes" runs were one mode twice; item 0.4); 5 ASan/UBSan 0 reports;
+6 no benchmark over 3% slower or 10% more peak memory (rerun once for noise); 7 stdlib, Forge and
+PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 independent review;
+10 docs in the same commit.
+
+- **Phase 0, measure honestly** (scripts and CI only)
+  - [ ] 0.1 bench gate fails on a wrong checksum or a 0 ms result (`matmul_64` shows 0 ms and passes)
+  - [ ] 0.2 the 9 study benchmarks against C, Rust and Go as a CI job (waits on 0.1)
+  - [ ] 0.3 correctness suite: the study's probes, generic `add()`, one KAT per bug, expected-fail until fixed
+  - [ ] 0.4 two-mode regression really runs two modes (`NOVA_NO_FULLRC=1`)
+  - [ ] 0.5 `NOVA_TAGS_ACTIVE` becomes `#ifndef` so `-D` works
+  - [ ] 0.6 PRISM KATs and the main nova_ci sub-gates in GitHub CI on Linux (waits on 0.4)
+  - [ ] 0.7 a failed link exits non-zero; `nova run` finds the runtime on Linux
+  - Gate: a planted wrong checksum and a planted 10% slowdown each turn CI red.
+- **Phase 1, finish C-01: exact tags everywhere** (branch `claude/c01-gap2-untag-pass`, decision T)
+  - [~] 1.1 true/false tagged values (C01 §8.21-8.22), in progress
+  - [~] 1.2 land §8.15-8.21 with the null edge fixed (goes in the same push as 1.1)
+  - [ ] 1.3 container egress: int list items, struct fields, dict values read back typed
+  - [ ] 1.4 runtime higher-order egress: map, filter, reduce hand closures decoded values
+  - [ ] 1.5 remaining consumer edges (builtins taking a raw int position)
+  - [ ] 1.6 module variables phase B and C, real storage (write rule = option 1)
+  - [ ] 1.7 new runtime symbols added to the wasm runtime
+  - [ ] 1.8 flip `NOVA_EMIT_TAGS` and `NOVA_TAGS_ACTIVE` together (waits on 1.1-1.7)
+  - [ ] 1.9 address sniffers (`nova_mem_find_tag`, `nova_is_readable_str`) off every typed path
+  - Gate: gate-on output correct on all programs; every C-01 golden passes in both modes; 0 sniffer calls from typed code; no benchmark slower.
+- **Phase 2, one type system and monomorphization (C-23)**: structured HM types in the IR,
+  return type from every return, clone per call-site type set, specialised generic structs, inline
+  typed `/` and `%`, warning W-ANY. Gate: all 9 benchmarks within 1.2x of C with and without
+  annotations; generic `add()` prints 199999990000000.
+- **Phase 3, fail closed**: bounds, unmatched match, division by zero, overflow, unknown
+  `@comptime` name, unknown field, `??`/`?.` once, LLVM attributes, the crashing HOF builtins.
+- **Phase 4, correct and lean memory**: refcount fixes, `field_set` release, string append reuse,
+  escape analysis, cycle collection, arena fixes. Gate: 0 LSan/ASan reports; peak memory within 1.5x of Rust.
+- **Phase 5, concurrency at Go's level**: work stealing, per-carrier locks, parking `select`,
+  ownership-moving channels. Gate: 0 TSan reports; spawn 100k within 2x of Go.
+- **Phase 6, fast compiles**: builtin hash lookup, dead backend removed, lexer quadratic fix,
+  only used declarations, LTO with the runtime, per-module compilation. Gate: self-compile under 10 s and 1 GB.
+- **Phase 7, every platform and honest numbers**: portable launch, bootstraps, release pipeline,
+  ARM layout, docs audit. Gate: CI green on Linux, macOS and Windows; no uncited performance claim.
+- Workstreams beside the phases: A memory safety without lifetimes, B ecosystem (C headers,
+  CPython 3.12+, Rust crates), C AI and performance (SIMD, GPU via LLVM backends, tensors, autodiff;
+  waits on Phase 2), D developer experience, E supply-chain safety.
+
+## ▶ ROADMAP (owner, 2026-12-12, replaced by the block above): the compiler is the focus, and "compiler complete" means the 7 standards
 
 The definition of done for the compiler is the **7 standards** in
 [`NOVA_VS_LANGUAGES_STUDY_2026_12_12.md`](NOVA_VS_LANGUAGES_STUDY_2026_12_12.md) (Account A's study of
