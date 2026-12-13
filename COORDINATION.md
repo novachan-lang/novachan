@@ -190,7 +190,9 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
   folder (`novachan/RESUME.md`).
 - **Findings for the owner:** `fn main() -> int` ignores its return value (always exits 0);
   recommendation in EXECUTION_STATE. Stale `nova-compiler/lib/prism_ui_*` copies.
-- **Next:** this run's timings; then 6.1 builtin lookup (one-line `@memo` on `resolve_runtime_fn`,
+- **Result (run 49127225408 on bc185e08): all 35 jobs green**, both platforms, both modes, shard
+  totals exact (Windows 3,592, Linux 3,571); push to result 15.4 min vs 46 min before (Windows only).
+- **Next:** 6.1 builtin lookup (one-line `@memo` on `resolve_runtime_fn`,
   measured), 6.3 lexer, then Phase 0 items 0.1, 0.3, 0.6, 0.7.
 
 ### 2026-12-13 20:20 IST — Account B — Windows from source: result; test loop tool; 0.4 and 0.5

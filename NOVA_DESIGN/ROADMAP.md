@@ -6,7 +6,7 @@
      commits, numbers and open findings, is NOVA_DESIGN/EXECUTION_STATE.md; if the two ever
      disagree, EXECUTION_STATE.md wins and this file is corrected.
      Not in the Doc but added by the owner on 2026-12-13: item 0.0, Windows built from source in
-     CI ([~], see EXECUTION_STATE.md), and the faster test loop (tools/nova_sweep.py, [x]). -->
+     CI ([x], see EXECUTION_STATE.md), and the faster test loop (tools/nova_sweep.py, [x]). -->
 
 # NOVA roadmap: competing with C, Rust, Go, Java, JS and Python
 

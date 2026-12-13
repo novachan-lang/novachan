@@ -32,7 +32,7 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
 10 docs in the same commit.
 
 - **Phase 0, measure honestly** (scripts and CI only)
-  - [~] 0.0 Windows built from source in CI (owner, 2026-12-13): `.github/workflows/windows-source.yml`
+  - [x] 0.0 Windows built from source in CI (owner, 2026-12-13): `.github/workflows/windows-source.yml`
     runs on every push to `claude/**`. Linux builds from the seed and reconverges (gen5 == gen6), then
     cross-emits the compiler's Windows IR; Windows builds `nova.exe` from it with the branch's runtime,
     reconverges natively (w2 == w3), then runs the full regression with that compiler in both memory
@@ -56,6 +56,10 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     the posix suite with the branch's own Linux compiler, 8 shards x 2 modes, failing on wrong
     output too (`NOVA_STRICT_OUTFAIL=1`). A `shard-totals` job fails the run if any shard is
     missing or the shard counts do not add up to the full list (tested with 4 negative controls).
+    **Sharded run (bc185e08, run 49127225408): all 35 jobs green.** Windows 3,592 of 3,592 and Linux
+    3,571 of 3,571 in both memory modes, shard counts verified; `_kat_perms` passes on Windows
+    (readlink fix confirmed). Wall time push to result 15.4 min, and it now covers Linux too; the
+    previous unsharded run took 46 min for Windows alone. Slowest shard 6.6 min (Linux).
   - [ ] **Finding (2026-12-13), needs an owner decision:** `fn main() -> int` discards its return
     value; the process always exits 0 (`return 3` exits 0). C, Rust (`ExitCode`) and Zig use it as
     the exit code; Python and Go do not have an int main. Tests rely on `exit(1)` instead. A test
