@@ -199,6 +199,7 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
   program that calls `system(`, both memory modes, gate off and on: SWEEP PASS, all IR SAME
   (FAILSAME are the old compiler copies, BOTHWRONG are the known gate-on cases). Full suite: CI.
 - **Speed, memory, safety:** compiled programs unchanged; the compiler is faster and smaller.
+- **CI fix:** the CI run on 8950d956 went red without running a test: `apt-get update` failed because a third-party apt source on the runner image (packages.microsoft.com) answered 403. Every workflow now installs clang through `.github/scripts/install_clang.sh`, which reports and tolerates an update error and still fails loudly if clang itself cannot be installed.
 - **Next:** CI result, 6.3 lexer, `nova_mem_find_tag` cost (1.9), Phase 0 items.
 
 ### 2026-12-13 21:40 IST — Account B — an int main's return value is the exit code (WIP)
