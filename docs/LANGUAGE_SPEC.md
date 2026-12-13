@@ -277,6 +277,10 @@ Returns from the enclosing function. May appear in any block. The last expressio
 
 Loop control. `break` exits the nearest enclosing loop. `continue` jumps to the next iteration.
 
+Statements after `return`, `break` or `continue` in the same block are unreachable and never run;
+the compiler drops them. (Before 2026-12-14 they ran on the path that did not jump, a wrong-answer bug
+the 0.8 fuzzer found; `correctness/dead_after_jump` guards it.)
+
 ### `import`
 
 Top-level only. Resolves to a `.nova` file in the same directory or `nova_packages/<name>/`.

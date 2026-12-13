@@ -174,7 +174,7 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 | C-01 gap 2 milestone 2, design U (alternative, parked in `NOVA_DESIGN/c01_gap2_m2a_uniform/`) | Account A | `claude/c01-gap2-m2a-uniform` | **closed: T chosen (see Decisions below); do not continue U.** Its gap 3 fix is ported, credited | 2026-12-12 23:35 |
 | Roadmap phase order written into this file and the tracker (docs only) | Account B | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-13 16:42 |
 | Phase 0 items 0.1-0.7, plus the faster test loop the owner approved (quick tier, unchanged-IR skip, all cores), plus 0.0 Windows built from source in CI (owner, 2026-12-13) | Account B | `claude/c01-gap2-untag-pass` | **in progress: 0.0 pushed and run (default mode green); 0.4, 0.5 and the test loop tool pushed; next: 0.1, 0.3, 0.6, 0.7** | 2026-12-13 20:20 |
-| Phase 0 item 0.8, compiler fuzzing (tools/fuzz/, nightly workflow; no compiler or runtime edits) | Account B | `claude/c01-gap2-untag-pass` | **in progress: design committed (NOVA_DESIGN/FUZZ_0_8_DESIGN.md); generator next** | 2026-12-14 02:45 |
+| Phase 0 item 0.8, compiler fuzzing (tools/fuzz/, nightly workflow; no compiler or runtime edits) | Account B | `claude/c01-gap2-untag-pass` | **in progress: design, tools/fuzz/ and the nightly workflow pushed; runs for a week before ticking** | 2026-12-14 04:10 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 | Study: NOVA vs C, C++, Rust, Go, Java, JS, Python + 7 standards (docs only, no code) | unknown account (Duet deep-study thread) | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-12 21:51 |
 | PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | **paused** by the owner (work moved to the compiler); MD.1-MD.14 + ORM gate done, MD.15 WIP, MD.16 part 7 done | 2026-12-12 22:05 |
@@ -182,6 +182,23 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-14 04:10 IST — Account B — 0.8 fuzz tools + a wrong-answer fix they found
+
+`tools/fuzz/nova_gen.py` writes NOVA programs and computes their answers itself (oracle);
+`tools/fuzz/nova_fuzz.py gen` builds each with six builds and shrinks any difference on the AST;
+`mutate` edits real tests and runs them under ASan (`tools/fuzz/known.txt` lists what is filed).
+Nightly: `.github/workflows/fuzz-nightly.yml` (cron needs master; a push to the fuzz files runs a
+smoke pass). **Wrong-answer fix (compiler, RED):** statements after `break`/`continue`/`return`
+were prepended to the next block and ran on the other path (`ir_finish_block`, `ir_start_block`).
+Fixpoint holds (rc_e62, c9664d576091a456). Proof that nothing else changes: a scratch build that logs
+every dropped instruction found 0 drops compiling the compiler and all 4,543 test programs (tags
+off); the same scan with tags on is running and its result goes in the next entry. Golden `dead_after_jump` fails old, passes
+new, in default, `NOVA_NO_FULLRC=1` and gate-on. Filed: `dup_extern` (xfail). Gate-on `list_reduce`
+ignores the closure: Phase 1 item 1.4. CI run 49162817034 for a027e93a was green on all 30 jobs:
+0.3, 0.4, 0.6 ticked. Phase 0 gate: `bench/gate_selftest.py` (new CI step after the slowdown
+gate) plants a wrong checksum and a +15% slower runtime and requires both gates to fail and their
+controls to pass; locally PASSED (ratio 1.150). Side note: the old `emit`/`codegen_*` backend has no callers (dead code).
 
 ### 2026-12-14 02:45 IST — Account B — 0.8 fuzzing design committed
 

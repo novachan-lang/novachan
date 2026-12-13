@@ -132,7 +132,7 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     1.77 GB; structs 46x and 919 MB; generic wrong answer; channel 4.5x; spawn 14x. Negative
     controls: a 500 MB cap kills the untyped row; unmarking generic fails the run. Tick after the
     first green CI run. Effect on the compiler, speed, memory: none (CI only).
-  - [~] 0.3 correctness suite (2026-12-13): `nova-compiler/test_programs/correctness/`, 33 cases
+  - [x] 0.3 correctness suite (2026-12-13): `nova-compiler/test_programs/correctness/`, 33 cases
     in `MANIFEST.txt` (name, kind, status, note), run by `run_correctness.py`. Kinds: `out` (stdout
     equals name.out), `err` (rejected, or stops with status 1..127; a signal or timeout is a crash;
     an optional name.errre must match the message, and a pass row must have one), `ir` (the LLVM
@@ -217,10 +217,10 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     places below 64 KB, and `nova_is_readable_str` rejects everything below 64 KB before its exact
     cache test, so str(0..9999) was "" in every wasm program. The cache test now runs first (it
     is exact: inside the table and the magic in front). All 6 wasm cases match native locally.
-    Native: unchanged (the cache is high there). Suite: 57 cases, 45 pass, 12 xfail, in all three
+    Native: unchanged (the cache is high there). Suite: 57 cases, 45 pass, 12 xfail (59, 46, 13 with the 0.8 fuzzer rows), in all three
     modes. Speed: unchanged (same reads). Memory: dir_walk no longer puts 1 MB on the stack.
     Safety: no token, key or UUID is ever built from rand().
-  - [~] 0.4 two-mode regression really runs two modes (`NOVA_NO_FULLRC=1`): `nova_ci.ps1` stage 3,
+  - [x] 0.4 two-mode regression really runs two modes (`NOVA_NO_FULLRC=1`): `nova_ci.ps1` stage 3,
     `_forge_ci.ps1`, and `cross-platform.yml`'s `windows-fullrc` and `posix-fullrc` now set
     `NOVA_NO_FULLRC=1` (2026-12-13). Before, they set `NOVA_T8_FULLRC`, which no compiler reads (the
     committed `gen3_test.exe` does not contain the string; it and the seed both read `NOVA_NO_FULLRC`),
@@ -248,7 +248,7 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     now builds the gate-on runtime; the default stays 0. Proven: the runtime object is byte-identical
     to the old one at -O1 and -O2, and the `-D` build is byte-identical to the hand-edited gate-on
     copy used for every earlier sweep. Effect on speed, memory, safety: none (same machine code).
-  - [~] 0.6 PRISM KATs and the main nova_ci sub-gates in GitHub CI on Linux (waits on 0.4)
+  - [x] 0.6 PRISM KATs and the main nova_ci sub-gates in GitHub CI on Linux (waits on 0.4)
     Prism half done 2026-12-14: `tools/run_kat_dir.py` discovers every `prism/kat/_kat_*.nova`
     (134), builds each against a scratch NOVA_HOME with forge/ and prism/ flattened into lib/ and
     std/ copied (as posix_full_suite.sh arranges), runs it with a 60 s timeout, and fails on a
@@ -286,8 +286,24 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     [`FUZZ_0_8_DESIGN.md`](FUZZ_0_8_DESIGN.md). Csmith-style generated programs, but the generator is
     also the oracle (it evaluates its own AST with NOVA's int rules), so a bug all builds share is
     still caught; six builds (new/previous x tags off/on x -O0/-O2); AST-level shrinking; mutation of
-    real tests under ASan; nightly job that never blocks. Next: `tools/fuzz/`, then the workflow.
-  - Gate: a planted wrong checksum and a planted 10% slowdown each turn CI red.
+    real tests under ASan; nightly job that never blocks. Landed: `tools/fuzz/nova_gen.py`,
+    `nova_fuzz.py`, `known.txt`, `.github/workflows/fuzz-nightly.yml` (cron fires once on master;
+    on this branch a push to the fuzz files runs an 8-minute smoke pass). Local: 15 programs/s on 4
+    cores (two 150-minute shards a night is about 1.1M a week). Findings so far:
+    (a) WRONG ANSWER, fixed: statements after `break`/`continue`/`return` in a block were kept in
+    `ir_insts` and prepended to the next block (endif, loop exit), so they ran on the path that did
+    NOT jump (`ir_finish_block`/`ir_start_block` now drop them; `correctness/dead_after_jump`, fails
+    on the old build, passes on the new; a scratch build that logs every dropped instruction found 0 drops
+    over the compiler and all 4,543 test programs with tags off; tags-on scan to follow). (b) `extern` declared twice reaches LLVM twice: `correctness/dup_extern`
+    xfail. (c) tags-on `list_reduce` ignores the closure: Phase 1 item 1.4, counted as gate-on.
+    CI for a027e93a (run 49162817034) green on all 30 jobs, so 0.3, 0.4 and 0.6 are ticked.
+  - Gate: a planted wrong checksum and a planted 10% slowdown each turn CI red. 2026-12-14:
+    `bench/gate_selftest.py` proves it on every push (CI step "Phase 0 gate self-test", linux-seed
+    job): it plants a checksum one off (bench gate must FAIL, the right value must PASS) and a
+    runtime whose constructor burns +15% of the bench's instructions (slowdown gate must FAIL at
+    ratio 1.10-1.25, base vs base must PASS). Local run PASSED (ratio 1.150). The non-FULLRC mode
+    is in every gate's log and the correctness suite runs on every push. Tick on its first green CI
+    run; 0.8 then ticks after its first week of nightly runs.
 - **Phase 1, finish C-01: exact tags everywhere** (branch `claude/c01-gap2-untag-pass`, decision T)
   - [~] 1.1 true/false tagged values (C01 §8.21-8.22): pushed as WIP 2026-12-13 (every gate here green; `nova_ci.ps1` not run)
   - [~] 1.2 land §8.15-8.21 with the null edge fixed: pushed with 1.1 as WIP 2026-12-13

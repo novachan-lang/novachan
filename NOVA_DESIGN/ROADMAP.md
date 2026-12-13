@@ -192,19 +192,24 @@ Phase 0 makes CI able to fail on a wrong answer or a slowdown, which every later
 | --- | --- | --- |
 | [x] 0.1 Bench gate fails on a wrong checksum or a 0 ms result (matmul\_64 shows 0 ms in all 144 runs and passes) (done 2026-12-13: `bench/bench_gate.py`, `bench/expected.txt`, CI step in `windows-source.yml`; slowdown half: `bench/instr_gate.py` fails above 1.10x the previous commit's valgrind instruction count, CI step "Slowdown gate") | `bench/` harness, `history.jsonl` | Nothing |
 | [x] 0.2 The 9 study benchmarks, run against C, Rust and Go on the same CI machine (2026-12-14: `ci_bench.py` + job `cross-language-bench`; first green run 49150597652, its job summary is the citable table) | `NOVA_DESIGN/nova_vs_languages_bench/` as a CI job | 0.1 |
-| [~] 0.3 Correctness suite: the 5 probes, the generic `add()` program, and one KAT per bug in the study's bug table, each marked expected-fail until fixed (2026-12-14: 57 cases in `test_programs/correctness/`, CI step in both modes; the 5 study bugs that need a tool now have rows, with ThreadSanitizer, ASan, a failing-OS-random shim and a local TLS server; tick on the first green CI run) | `test_programs/`, KAT manifest | Nothing |
-| [~] 0.4 Two-mode regression really runs two modes: scripts set `NOVA_T8_FULLRC`, which nothing reads; switch them to `NOVA_NO_FULLRC=1` (2026-12-14: the compiler's .ll cache is now keyed on every flag that changes the .ll, checked by `tools/check_cache_key.py` in CI; the last 12 old gate scripts that still set the dead variable now use `NOVA_NO_FULLRC=1`, and `NOVA_COMMANDS.md` no longer lists it as an open defect; tick with 0.6 on the first green run) | `_run_final_regression.ps1`, `nova_ci.ps1`, CI workflow | Nothing |
+| [x] 0.3 Correctness suite: the 5 probes, the generic `add()` program, and one KAT per bug in the study's bug table, each marked expected-fail until fixed (2026-12-14: 59 cases (2 added by the 0.8 fuzzer) in `test_programs/correctness/`, CI step in both modes; the 5 study bugs that need a tool now have rows, with ThreadSanitizer, ASan, a failing-OS-random shim and a local TLS server; first green CI run 49162817034, 2026-12-14) | `test_programs/`, KAT manifest | Nothing |
+| [x] 0.4 Two-mode regression really runs two modes: scripts set `NOVA_T8_FULLRC`, which nothing reads; switch them to `NOVA_NO_FULLRC=1` (2026-12-14: the compiler's .ll cache is now keyed on every flag that changes the .ll, checked by `tools/check_cache_key.py` in CI; the last 12 old gate scripts that still set the dead variable now use `NOVA_NO_FULLRC=1`, and `NOVA_COMMANDS.md` no longer lists it as an open defect; tick with 0.6 on the first green run) | `_run_final_regression.ps1`, `nova_ci.ps1`, CI workflow | Nothing |
 | [x] 0.5 `NOVA_TAGS_ACTIVE` becomes `#ifndef` so `-D` works | runtime line 2,095 | Nothing |
-| [~] 0.6 PRISM KATs and the main `nova_ci` sub-gates run in GitHub CI on Linux (2026-12-14: all 134 Prism KATs run on Linux in both modes, `tools/run_kat_dir.py`; the 40 sub-gates are wired into a Windows job `windows-subgates`, read from nova_ci.ps1 by `_ci_subgates.ps1`; tick after its first green run) | `.github/workflows/cross-platform.yml` | 0.4 |
+| [x] 0.6 PRISM KATs and the main `nova_ci` sub-gates run in GitHub CI on Linux (2026-12-14: all 134 Prism KATs run on Linux in both modes, `tools/run_kat_dir.py`; the 40 sub-gates are wired into a Windows job `windows-subgates`, read from nova_ci.ps1 by `_ci_subgates.ps1`; tick after its first green run) | `.github/workflows/cross-platform.yml` | 0.4 |
 | [x] 0.7 Failed link exits non-zero; `nova run` finds the runtime on Linux (done 2026-12-13; CI step in `windows-source.yml`) | `nova_link` (31,862), `compiler_main` (36,326) | Nothing |
 
-**Gate:** a planted wrong checksum and a planted 10% slowdown each turn CI red; the non-FULLRC mode shows up in the regression log; the correctness suite runs on every push with its expected-fail list.
+**Gate:** a planted wrong checksum and a planted 10% slowdown each turn CI red; the non-FULLRC mode shows up in the regression log; the correctness suite runs on every push with its expected-fail list. (2026-12-14: checked on every push by `bench/gate_selftest.py`, CI step "Phase 0 gate self-test"; local run passed.)
 
 **Risks:** the real non-FULLRC run may expose failures hidden today. Contain them by recording each as expected-fail with an issue, not by blocking Phase 1. CI time grows; shard the bench job and run the full cross-language comparison nightly, the NOVA-only bench on every push.
 
 #### Item 0.8: compiler fuzzing, every night
 
-Status (2026-12-14): [~] design committed, [`FUZZ_0_8_DESIGN.md`](FUZZ_0_8_DESIGN.md); tools next.
+Status (2026-12-14): [~] design committed ([`FUZZ_0_8_DESIGN.md`](FUZZ_0_8_DESIGN.md)); `tools/fuzz/`
+(generator that is also the oracle, six-build runner, AST shrinker, ASan mutation mode) and
+`.github/workflows/fuzz-nightly.yml` landed. First local runs: 2,575 generated programs with every
+tags-off build right (tags-on differs, as Phase 1 expects; shrunk to `list_reduce`, item 1.4); mutation
+found a wrong-answer bug (code after `break`/`continue`/`return` ran on the other path), fixed the same
+day, and a duplicate-extern crash, filed. Tick after a week of nightly runs meets the gate.
 
 Fuzzing finds the miscompiles that hand-written tests miss, which is why it goes first: it protects every later phase. It runs as a nightly CI job and never blocks a commit by itself; what it finds becomes a permanent test that does.
 
