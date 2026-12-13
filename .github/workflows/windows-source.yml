@@ -19,8 +19,19 @@ name: NOVA Windows from source
 #                    be byte-identical, and a difference means codegen depends on the HOST.
 #   3. windows-regression runs the full _run_final_regression.ps1 suite with the newly built
 #                    compiler, in BOTH real memory modes (FULLRC default, and NOVA_NO_FULLRC=1),
-#                    in parallel. It fails on any test FAIL (compile, LINK, run exit, timeout,
-#                    assert) AND on any test that prints a FAIL report but exits 0 (wrong output).
+#                    each split across 8 runners. It fails on any test FAIL (compile, LINK, run
+#                    exit, timeout, assert) AND on any test that prints a FAIL report but exits 0
+#                    (wrong output).
+#   4. linux-regression runs the full posix suite (.github/scripts/posix_full_suite.sh) with the
+#                    Linux compiler built from the branch's source in step 1, both memory modes,
+#                    8 runners each, with NOVA_STRICT_OUTFAIL=1 so wrong output fails there too.
+#   5. shard-totals  checks that nothing was dropped by the split: for each platform and mode, all
+#                    8 shards reported, they agree on the full test count, their counts add up to
+#                    it, and each shard's result line accounts for every test it was given. It is
+#                    red if any shard job was red. This is the one check to read.
+#
+# WHY 8 SHARDS (2026-12-13): one Windows runner gets 2 test workers (the script reserves half the
+# cores), so the suite took 33-38 minutes per mode. Split 8 ways each shard is ~3,592/8 tests.
 #
 # Existing jobs in cross-platform.yml are deliberately left unchanged; this file adds coverage only.
 # NOTE on memory modes: cross-platform.yml's windows-fullrc job sets NOVA_T8_FULLRC, which nothing
@@ -70,6 +81,11 @@ jobs:
         with:
           name: win-seed-ll
           path: nova-compiler/compiler/win_seed.ll
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nova-linux
+          path: nova-compiler/compiler/nova_gen5
           retention-days: 3
 
   windows-build:
@@ -138,13 +154,17 @@ jobs:
       fail-fast: false
       matrix:
         mode: [fullrc, nofullrc]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    env:
+      NOVA_SHARD_INDEX: ${{ matrix.shard }}
+      NOVA_SHARD_TOTAL: 8
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: nova-src-exe
           path: nova-compiler/test_programs
-      - name: Full regression with the from-source compiler (${{ matrix.mode }})
+      - name: Full regression with the from-source compiler (${{ matrix.mode }}, shard ${{ matrix.shard }} of 8)
         shell: pwsh
         run: |
           Set-Location nova-compiler/test_programs
@@ -157,6 +177,7 @@ jobs:
           pwsh -NoProfile -File .\_run_final_regression.ps1 2>&1 | Tee-Object -FilePath regression.log
           $code = $LASTEXITCODE
           $all = @(Get-Content regression.log -ErrorAction SilentlyContinue)
+          @($all | Where-Object { $_ -match '^SHARDLIST |=== RESULTS:' }) | Set-Content summary.txt
           $summary = @($all | Where-Object { $_ -match 'RESULTS:' }) -join ' '
           if (-not $summary) { Write-Host "::error::suite produced no RESULTS line (died early, exit=$code)"; exit 1 }
           Write-Host "::notice title=${{ matrix.mode }} summary::$summary"
@@ -195,4 +216,97 @@ jobs:
             exit 1
           }
           exit $code
-        timeout-minutes: 150
+        timeout-minutes: 60
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sum-windows-${{ matrix.mode }}-${{ matrix.shard }}
+          path: nova-compiler/test_programs/summary.txt
+          retention-days: 3
+
+  linux-regression:
+    needs: linux-seed
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [fullrc, nofullrc]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    env:
+      NOVA_SHARD_INDEX: ${{ matrix.shard }}
+      NOVA_SHARD_TOTAL: 8
+      NOVA_STRICT_OUTFAIL: 1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang
+        run: sudo apt-get update -qq && sudo apt-get install -y clang lld
+      - uses: actions/download-artifact@v4
+        with:
+          name: nova-linux
+          path: nova-compiler/compiler
+      - name: Full posix suite with the from-source compiler (${{ matrix.mode }}, shard ${{ matrix.shard }} of 8)
+        run: |
+          cd nova-compiler/compiler
+          [ -f nova_gen5 ] || { echo "::error::from-source compiler missing"; exit 1; }
+          mv nova_gen5 nova && chmod +x nova   # the suite runs nova-compiler/compiler/nova
+          cd ../..
+          if [ "${{ matrix.mode }}" = "nofullrc" ]; then export NOVA_NO_FULLRC=1; fi
+          bash .github/scripts/posix_full_suite.sh 2>&1 | tee posix.log
+          code=${PIPESTATUS[0]}
+          grep -E '^SHARDLIST |=== POSIX FULL SUITE:' posix.log > summary.txt || true
+          exit $code
+        timeout-minutes: 60
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sum-linux-${{ matrix.mode }}-${{ matrix.shard }}
+          path: summary.txt
+          retention-days: 3
+
+  shard-totals:
+    needs: [windows-regression, linux-regression]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sum-*
+          path: sums
+      - name: Check every shard reported and the shards add up to the whole suite
+        env:
+          WIN_RESULT: ${{ needs.windows-regression.result }}
+          LINUX_RESULT: ${{ needs.linux-regression.result }}
+        run: |
+          python3 - <<'PY'
+          import glob, os, re, sys
+          bad = []
+          for plat in ("windows", "linux"):
+              for mode in ("fullrc", "nofullrc"):
+                  shards, fulls, mine_sum = set(), set(), 0
+                  for d in glob.glob("sums/sum-%s-%s-*" % (plat, mode)):
+                      i = int(d.rsplit("-", 1)[1])
+                      txt = open(os.path.join(d, "summary.txt")).read() if os.path.exists(os.path.join(d, "summary.txt")) else ""
+                      m = re.search(r"SHARDLIST shard=(\d+)/(\d+) full=(\d+) mine=(\d+)", txt)
+                      if not m or int(m.group(1)) != i or int(m.group(2)) != 8:
+                          bad.append("%s %s shard %d: no valid SHARDLIST line" % (plat, mode, i)); continue
+                      full, mine = int(m.group(3)), int(m.group(4))
+                      if plat == "windows":
+                          r = re.search(r"RESULTS: (\d+) PASS, (\d+) FAIL, (\d+) SKIP", txt)
+                          got = sum(map(int, r.groups())) if r else None
+                      else:
+                          r = re.search(r"POSIX FULL SUITE: (\d+) PASS, (\d+) FAIL \(of (\d+)\)", txt)
+                          got = int(r.group(1)) + int(r.group(2)) if r and int(r.group(3)) == mine else None
+                      if got != mine:
+                          bad.append("%s %s shard %d: results cover %s of its %d tests" % (plat, mode, i, got, mine))
+                      shards.add(i); fulls.add(full); mine_sum += mine
+                  ok = shards == set(range(8)) and len(fulls) == 1 and mine_sum == next(iter(fulls), -1)
+                  print("%-8s %-9s shards=%d full=%s sum=%d %s" % (plat, mode, len(shards), sorted(fulls), mine_sum, "OK" if ok else "MISMATCH"))
+                  if not ok:
+                      bad.append("%s %s: shards %s, full counts %s, shard counts add to %d" % (plat, mode, sorted(shards), sorted(fulls), mine_sum))
+          for name, res in (("windows-regression", os.environ["WIN_RESULT"]), ("linux-regression", os.environ["LINUX_RESULT"])):
+              if res != "success":
+                  bad.append("%s jobs: %s" % (name, res))
+          for b in bad:
+              print("::error title=shard totals::" + b)
+          sys.exit(1 if bad else 0)
+          PY

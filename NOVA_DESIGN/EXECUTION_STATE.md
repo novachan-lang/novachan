@@ -45,6 +45,26 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     3,592 PASS / 0 FAIL; `NOVA_NO_FULLRC=1` 3,586 / 6 FAIL, all six FULLRC-only leak tests (they fail
     the same way on the old compiler; they now skip in that mode). Open: `_kat_perms` prints FAIL and
     exits 0 on Windows (master too); the job now reruns failing tests and prints their output.
+    **Second run (61492ac7, run 49123493592):** both modes 3,592 PASS / 0 FAIL (the six leak tests
+    now skip in the second mode); the rerun showed `_kat_perms` printing `FAIL readlink tgt=`:
+    GitHub's Windows runners allow symlinks, and readlink was unsupported on Windows.
+    **Fixed 2026-12-13:** readlink on Windows reads the symlink's reparse point (bounds-checked,
+    heap buffer, UTF-16 to UTF-8); the Linux runtime object is byte-identical (checked at -O1), so
+    Linux is unaffected. `_kat_perms` now calls `exit(1)` when it fails; negative control (a planted
+    mismatch) exits 1. **Sharding (2026-12-13):** the Windows regression ran 33-38 min per mode on
+    one runner (2 test workers); it now runs 8 shards per mode, and a new `linux-regression` runs
+    the posix suite with the branch's own Linux compiler, 8 shards x 2 modes, failing on wrong
+    output too (`NOVA_STRICT_OUTFAIL=1`). A `shard-totals` job fails the run if any shard is
+    missing or the shard counts do not add up to the full list (tested with 4 negative controls).
+  - [ ] **Finding (2026-12-13), needs an owner decision:** `fn main() -> int` discards its return
+    value; the process always exits 0 (`return 3` exits 0). C, Rust (`ExitCode`) and Zig use it as
+    the exit code; Python and Go do not have an int main. Tests rely on `exit(1)` instead. A test
+    that writes `return 1` to report failure passes silently. Recommendation: make main's int
+    return the exit code (3 tests return non-zero from main today: `_kat_azure` and `_kat_testing`
+    return 0/1 correctly, `wasm_stackguard_test` returns `deep(100000)` and would need `return 0`).
+  - [ ] **Finding (2026-12-13):** the tracked `nova-compiler/lib/prism_ui_*.nova` copies (46 files)
+    differ from `prism/` sources; any posix suite run overwrites them (it flattens prism into lib).
+    The CI result is right (it always copies the newest), but the repo copies are stale.
   - [x] Test loop (owner, 2026-12-13): `tools/nova_sweep.py` runs safety-contract checks 2-4 with a
     quick tier (48 programs, after each change) and a full tier (once per push), all cores, a
     cgroup-aware memory guard, and a cache that skips only steps whose inputs are byte-identical

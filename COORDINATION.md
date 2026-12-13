@@ -173,6 +173,26 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-13 21:00 IST — Account B — Windows result, readlink fix, CI sharded 8 ways, roadmap in repo
+
+- **Windows from source, second run (61492ac7):** both memory modes 3,592 PASS / 0 FAIL; the only
+  red was `_kat_perms` wrong output, now diagnosed and fixed: symlink works on GitHub's Windows
+  runners but readlink was unsupported there. readlink now reads the reparse point on Windows; the
+  test exits 1 on failure. Linux runtime object byte-identical.
+- **CI sharded (owner):** `windows-source.yml` now runs the Windows regression in 8 shards per
+  mode, adds a Linux posix-suite regression with the branch's own compiler (8 shards x 2 modes,
+  wrong output fatal), and a `shard-totals` job that is the single green/red answer: it fails if a
+  shard is red, missing, or the shard counts do not add up to the whole list.
+  `_run_final_regression.ps1` and `posix_full_suite.sh` take `NOVA_SHARD_TOTAL`/`NOVA_SHARD_INDEX`
+  and print a `SHARDLIST` line; unset, they behave as before (master jobs unchanged).
+- **Roadmap in repo:** `NOVA_DESIGN/ROADMAP.md` is the owner's roadmap Doc with status marks;
+  EXECUTION_STATE.md stays the live tracker. A resume note and unpushed WIP are kept in the project
+  folder (`novachan/RESUME.md`).
+- **Findings for the owner:** `fn main() -> int` ignores its return value (always exits 0);
+  recommendation in EXECUTION_STATE. Stale `nova-compiler/lib/prism_ui_*` copies.
+- **Next:** this run's timings; then 6.1 builtin lookup (one-line `@memo` on `resolve_runtime_fn`,
+  measured), 6.3 lexer, then Phase 0 items 0.1, 0.3, 0.6, 0.7.
+
 ### 2026-12-13 20:20 IST — Account B — Windows from source: result; test loop tool; 0.4 and 0.5
 
 - **Windows from source (0.0), first run on 4c30c4af's compiler and runtime:** built from the Linux

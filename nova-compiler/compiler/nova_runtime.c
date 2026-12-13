@@ -22333,7 +22333,7 @@ int64_t nova_rt_rename_path(int64_t src_val, int64_t dst_val) {
 }
 
 /* #18 file perms / symlinks. POSIX-primary. Windows: chmod maps to the read-only bit only, umask via
-   _umask, symlink needs Developer Mode/admin, readlink is unsupported (POSIX reparse is nontrivial). */
+   _umask, symlink needs Developer Mode/admin, readlink reads the symlink reparse point. */
 int64_t nova_rt_chmod(int64_t path_val, int64_t mode) {
     const char* p = (const char*)(uintptr_t)path_val;
     if (!p) { nova_set_error("chmod: null path"); return 0; }
@@ -22376,8 +22376,46 @@ int64_t nova_rt_readlink(int64_t path_val) {   /* returns the link target as an 
     const char* p = (const char*)(uintptr_t)path_val;
     if (!p) { nova_set_error("readlink: null path"); return NOVA_LIT(""); }
 #ifdef _WIN32
-    nova_set_error("readlink: not supported on Windows");
-    return NOVA_LIT("");
+    /* Windows (2026-12-13): read the link's reparse point. symlink() works on Windows wherever
+       Developer Mode or admin rights allow it (GitHub's Windows runners do), so a readlink that
+       always failed broke the symlink/readlink round-trip there. The reparse buffer layout is the
+       documented REPARSE_DATA_BUFFER symbolic-link variant, declared here because user-mode headers
+       do not expose it. Offsets and lengths come from the file system, so each is bounds-checked
+       against the bytes actually returned before use. The buffer is heap-allocated: 16 KiB on a
+       green thread's small stack is not safe. */
+    typedef struct { DWORD tag; WORD data_len; WORD reserved; WORD sub_off, sub_len, print_off, print_len;
+                     DWORD flags; WCHAR path[1]; } nova_symlink_rdb;
+    enum { NOVA_RDB_MAX = 16 * 1024 };               /* MAXIMUM_REPARSE_DATA_BUFFER_SIZE */
+    HANDLE h = CreateFileA(p, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                           FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) { nova_set_error("readlink: cannot open path"); return NOVA_LIT(""); }
+    nova_symlink_rdb* rdb = (nova_symlink_rdb*)malloc(NOVA_RDB_MAX);
+    if (!rdb) { CloseHandle(h); nova_set_error("readlink: out of memory"); return NOVA_LIT(""); }
+    DWORD got = 0;
+    BOOL ok = DeviceIoControl(h, 0x000900A8 /* FSCTL_GET_REPARSE_POINT */, NULL, 0, rdb, NOVA_RDB_MAX, &got, NULL);
+    CloseHandle(h);
+    const size_t hdr = offsetof(nova_symlink_rdb, path);
+    if (!ok || got < hdr || rdb->tag != 0xA000000CUL /* IO_REPARSE_TAG_SYMLINK */) {
+        free(rdb); nova_set_error("readlink: not a symbolic link"); return NOVA_LIT("");
+    }
+    size_t avail = (size_t)got - hdr;
+    size_t off = rdb->print_len ? rdb->print_off : rdb->sub_off;
+    size_t len = rdb->print_len ? rdb->print_len : rdb->sub_len;
+    if ((off & 1) || (len & 1) || off > avail || len > avail - off) {
+        free(rdb); nova_set_error("readlink: malformed reparse data"); return NOVA_LIT("");
+    }
+    const WCHAR* w = (const WCHAR*)((const char*)rdb->path + off);
+    int wn = (int)(len / 2);
+    /* A substitute name is an NT path ("\??\C:\x"); strip that prefix to give the Win32 path. */
+    if (!rdb->print_len && wn >= 4 && w[0] == L'\\' && w[1] == L'?' && w[2] == L'?' && w[3] == L'\\') { w += 4; wn -= 4; }
+    int n8 = wn ? WideCharToMultiByte(CP_UTF8, 0, w, wn, NULL, 0, NULL, NULL) : 0;
+    if (wn && n8 <= 0) { free(rdb); nova_set_error("readlink: target is not valid UTF-16"); return NOVA_LIT(""); }
+    char* result = (char*)nova_heap_alloc((size_t)n8 + 1, NOVA_MEM_RAW);
+    if (!result) { free(rdb); return NOVA_LIT(""); }
+    if (n8) WideCharToMultiByte(CP_UTF8, 0, w, wn, result, n8, NULL, NULL);
+    result[n8] = '\0';
+    free(rdb);
+    return (int64_t)(uintptr_t)result;
 #else
     char buf[4096];
     ssize_t n = readlink(p, buf, sizeof(buf) - 1);
