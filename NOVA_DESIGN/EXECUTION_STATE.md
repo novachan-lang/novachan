@@ -121,6 +121,16 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     a wrong .out. CI: step "Correctness suite" in both memory modes. Still to do for [x]: the 5
     study bugs that need a harness (pmap without the multithreaded flag, destructor pin bit, TLS
     certificate checks, secure_random_bytes fallback, escape analysis counting only send/spawn).
+    Fix 1 (2026-12-13): the closure builtins. 14 runtime functions cast the closure record to a
+    function pointer and jumped into the heap: the study's 9 (partition, flat_map, reduce,
+    zip_with, scan, min_by, max_by, sum_by, index_where) plus list_for_each, list_map_indexed,
+    list_group_by, dict_filter and dict_map_values, found by searching for the same cast. All now
+    call through `nova_clo1`/`nova_clo2` (slot 0 is the code, the record is the first argument),
+    test predicates with `nova_cb_truth`, read int keys with `nova_uniform_to_int` and pass a made
+    index as `nova_int_to_uniform`, so they are right with tags off and on. 15 rows pass (6 new,
+    one passes a named fn). Suite now 39 cases: 18 pass, 21 xfail. Checks: ASan+UBSan clean on all
+    15, tags-on run passes them too, nearest-programs sweep (145) SWEEP PASS, compiler rebuild
+    byte-identical (2d9fdc5e6248e77a). Speed and memory: one extra load per callback, as map does.
   - [~] 0.4 two-mode regression really runs two modes (`NOVA_NO_FULLRC=1`): `nova_ci.ps1` stage 3,
     `_forge_ci.ps1`, and `cross-platform.yml`'s `windows-fullrc` and `posix-fullrc` now set
     `NOVA_NO_FULLRC=1` (2026-12-13). Before, they set `NOVA_T8_FULLRC`, which no compiler reads (the

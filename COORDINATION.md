@@ -182,6 +182,13 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-13 23:25 IST — Account B — closure builtins fixed (runtime)
+
+- 14 runtime HOFs (list_partition/flat_map/reduce/zip_with/scan/min_by/max_by/sum_by/index_where,
+  list_for_each/map_indexed/group_by, dict_filter/map_values) crashed on every call: they treated
+  the closure record as a function pointer. They now call `nova_clo1`/`nova_clo2`. New runtime code
+  that takes a closure must use those helpers. Correctness rows flipped to pass.
+
 ### 2026-12-13 23:17 IST — Account B — roadmap 0.3 correctness suite
 
 - `nova-compiler/test_programs/correctness/`: 33 cases (study probes, generic add, one per study
