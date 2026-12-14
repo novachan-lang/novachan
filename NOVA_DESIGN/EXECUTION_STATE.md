@@ -366,7 +366,7 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
 - **Phase 1, finish C-01: exact tags everywhere** (branch `claude/c01-gap2-untag-pass`, decision T)
   - [x] 1.1 true/false tagged values (C01 §8.21-8.22): pushed 2026-12-13; two independent reviews and a re-review; the missing `nova_ci.ps1` run is now CI's full regression in both memory modes plus the nova_ci sub-gates, green on a3529a4e (run 49177664329), 2026-12-14
   - [x] 1.2 land §8.15-8.21 with the null edge fixed: same evidence as 1.1
-  - [ ] 1.3 container egress: int list items, struct fields, dict values read back typed
+  - [x] 1.3 container egress: int list items, struct fields, dict values read back typed (2026-12-14: CI green on b25a89e1, both workflows; merged to master as 83118496)
     2026-12-14 (C01 §8.40-8.43, batch 3 of parallel helpers): list_remove's result typed int and a
     bool in ok/err/some tagged (§8.40); a first int return beside a later dynamic return, is_null
     of a shared 0, dynamic / and % edge answers (§8.41); ptr_read typed int and try_send's value
@@ -433,9 +433,23 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     Fixpoint c1cde51774e4b5d0; gate-off IR identical; sweeps: 125 programs (compiler part) and 53
     (runtime part), 0 worse, 6 fixed with tags on; ASan/UBSan clean.
   - [ ] 1.4 runtime higher-order egress: map, filter, reduce hand closures decoded values
+    2026-12-14 (C01 §8.44): done locally, waits on CI. Bool-declared callback params decoded at the
+    trampoline; callback results tested with `if` truth; keys compared by kind (strings by content,
+    floats by value); one stable key sort and one min/max-by body replace the copies. Golden
+    c01_hof_egress_golden 18 checks (old build fails 10 in every mode).
   - [ ] 1.5 remaining consumer edges (builtins taking a raw int position)
   - [ ] 1.6 module variables phase B and C, real storage (write rule = option 1)
+    2026-12-14 (C01 §8.45, MODULE_STORAGE §11): phase B (main file) done locally, waits on CI: one
+    runtime cell per computed top-level variable a function names; read-before-let stops with a
+    message; probe_module_global passes. Phase C (imported modules' variables) waits on an owner
+    decision: lazy per-variable initialisation (recommended) vs constant-only top-level lets in
+    imports. Also open: heap module variables shared across processes (recommend a per-cell lock,
+    decided with Tier 4). Cells hold the uniform form for now (typed getters are a follow-up).
   - [ ] 1.7 new runtime symbols added to the wasm runtime
+    2026-12-14 (C01 §8.46): done locally, waits on CI. The wasm runtime #includes the native one, so
+    no Phase 1 symbol was missing; tools/check_wasm_symbols.py (in CI now) found 51 other problems
+    per tag mode (a static weak_invalidate, tls_connect_insecure, void vs i64 sleep/write_raw, libm
+    host imports, silent 0.0 lgamma/erf) and all are fixed or trap loudly.
   - [ ] 1.8 flip `NOVA_EMIT_TAGS` and `NOVA_TAGS_ACTIVE` together (waits on 1.1-1.7)
   - [ ] 1.9 address sniffers (`nova_mem_find_tag`, `nova_is_readable_str`) off every typed path
   - Gate: gate-on output correct on all programs; every C-01 golden passes in both modes; 0 sniffer calls from typed code; no benchmark slower.

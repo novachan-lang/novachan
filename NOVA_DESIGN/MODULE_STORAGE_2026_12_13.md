@@ -294,3 +294,42 @@ Each finding was checked against the code with probes (`/tmp/work/advprobe/`, no
   module's top-level `let` must be a constant. Must not run std modules' top-level test sections.
 - **Verification.** A golden that exercises every class in the compiler's own reconverge is not
   possible (it has no top-level lets), so the golden and the IR diff carry that weight.
+
+## 11. Phases B and C (landed 2026-12-14, C01 §8.45)
+
+Write rule: option 1 (owner's decision, EXECUTION_STATE line 27). How §10's questions were answered:
+
+- **Write rule.** Option 1, bound progressively: in a function, `x = e` / `x += e` writes the module
+  variable unless a parameter, `let`, `for`/match binding or capture bound `x` earlier in that
+  function. Corpus count (all 9724 `.nova` files, 137 pre-filtered candidates compiled old and new):
+  8 programs gain module variables; 1 changes output (`_modglobal_test`, `counter=0` to the correct
+  `counter=3`); 3 benchmarks used bare `x = e` for locals named like top-level script variables and
+  now declare them with `let`, as option 1 requires (`bench_g5_matmul`, `floatsum`, `floatsum2`).
+- **Capture rule.** Unchanged from §10, plus: a module variable is never captured; closures and
+  spawned processes use the cell and see later writes.
+- **Representation.** NOT as §10 asked, stated plainly: the cell holds the uniform form (as a dict
+  value: tagged int with tags on, float box, bool box) and a read is typed `any`. Correct for every
+  kind, slower than a typed slot, and a typed callee that receives a module variable loses its
+  call-site specialisation. Typed getters from the inferred type are the follow-up.
+- **Storage.** A runtime table (`nova_rt_mvar_declare/get/set`), not LLVM globals: one cell per
+  name, declared in `nova_const_init` with its name and line, so both entry paths have every cell
+  before code runs and the error can name the variable.
+- **Heap values.** Mutable (option 1 lets a function write a string). Single-process borrowed reads
+  are safe (ASan probe). Cross-process replace and mutation races remain, as for baked lists: open,
+  see question 2 below.
+- **Initialization.** A read before the variable's `let` ran stops with "module variable 'X' was
+  read before its 'let' ran (declared on line N)" (fatal on the main thread, contained in a
+  process). The check is a load and a branch on every read; no reachability analysis elides it yet,
+  so §10's "real call-graph reachability before eliding any check" holds trivially (nothing is
+  elided). `let`s inside top-level blocks are not module variables.
+- **Imports.** Still fail-closed: E1015 for any function of an imported module that names one of the
+  module's computed top-level variables, now for writes and bare top-level declarations too. The
+  initialization rule for imports is an open language decision (question 1 below).
+- **Verification.** `c01_modvar_storage_golden` (23 checks, old build rejects it with 10 E1015),
+  correctness rows `probe_module_global` (xfail to pass), `modvar_before_let`, `modvar_import_write`.
+
+Open for the owner (recommendations in C01 §8.45):
+1. Imported modules: lazy per-variable initialization with a once-lock and a cycle error
+   (recommended), or constants only.
+2. Heap module variables across processes: shared with reference-taking reads (recommended now),
+   write-once, or a per-process copy at `spawn`.

@@ -2347,3 +2347,347 @@ with the value it prints.
 (`tools/run_kat_dir.py`) for any change to field reads, boxes or the runtime, since `test_programs`
 does not cover it. Phase 2's typed field reads (monomorphisation) remove most disagreeing-owner
 reads, and with them most of these boxes.
+
+### 8.44 Higher-order builtins hand the closure its value and read back its result (Phase 1, 2026-12-14)
+
+**Found by** roadmap item 1.4 (runtime higher-order egress). A new golden,
+`c01_hof_egress_golden.nova`, sends int, bool, float, string and struct elements from typed and
+generic lists, plus dicts, iterators, results, the parallel forms and big ints at +-2^62, through
+map, filter, reduce, any/all, find, count, sort by key, min/max by, group_by, partition,
+take/drop_while, flat_map, zip_with, each and the dict variants. On the base build (rc_e85 + rt60)
+tags off and tags on gave the same answers almost everywhere, so the tagged-int boundary (§8.22 T1/T2)
+already held. Many answers were wrong in BOTH modes, though, and one was wrong with tags on only.
+
+**Cause.** Three things went wrong at the closure boundary.
+1. *Bool boxes going in.* An element of a bool literal list is a bool BOX. A typed callback
+   `fn not_b(b: bool)` read its parameter as a raw 0/1, and the IR lowers a declared `bool` param
+   to an int (source_type_to_ir), so the trampoline could not tell it apart from an int.
+   `filter(bs, not_b)` negated the box's address and kept nothing.
+2. *Bool boxes coming out.* nova_cb_truth tested a callback result as `x != 0`. A callback that
+   returns a bool field read dynamically (`p.ok`) or an element as it is (`fn(b) b`) hands back a
+   box, so a boxed false was always true. That affected filter, any/all, count, partition and
+   iter_any. Used as a key, a box grouped (group_by, dict_map_keys) under its address instead of
+   under 0/1.
+3. *Keys compared as raw words.* The builtins compared callback scores without decoding them.
+   - list_sorted_by had its own qsort on raw keys.
+   - list_sort_by was an O(n^2) bubble sort on raw keys, and it returned [] for a one-element list.
+   - list_min_by/max_by decoded the score as an int.
+   - list_min_by_key/max_by_key and dict_min_by/max_by compared raw words.
+   As a result, string and float keys were ordered by address in both modes. With tags on, the
+   NOVA_BOX_INT of an int at or past 2^62 sorted among the small ints by its address
+   (`sorted_by([2^62, -2^62-1, 3], fn(v) v)` put 3 first).
+
+**Fix.** One decode on the way in, and one truth and one key form on the way out, shared by every
+builtin.
+- *Compiler:* the AST lowering records the params the source declared `bool`
+  (`IrBuilder.ir_bool_params`, keyed `<emit_name>#<index>`). The trampoline passes such a param
+  through `nova_rt_truthy`: a tagged 0/1 decodes and a box gives its payload. This applies in both
+  modes, because the box arrives in both.
+- *Runtime:*
+  - nova_cb_truth is the truth of the same value in an `if` (nova_rt_truthy). Its two fast paths are
+    inline: a tagged int, and a word that cannot be a box.
+  - The new nova_cb_key (nova_rt_unbox_elem) turns a bool box into 0/1 and leaves every other value
+    unchanged. group_by, dict_group_by, dict_map_keys and every sort or min/max score use it.
+  - The new nova_cb_key_cmp compares two strings by content, a float on either side by value, and
+    anything else as decoded ints. nova_sortby_key_cmp kind 0 now decodes too, with a raw fast path
+    when both keys are tagged.
+  - nova_rt_sort_by is now the one stable key sort, and list_sorted_by and list_sort_by call it.
+    For a one-element list it returns a fresh copy, where it used to return the argument itself.
+  - The new nova_list_extreme_by and nova_dict_extreme_by are the one body each for the six
+    min/max-by builtins.
+- *Net change:* +103/-155 lines.
+
+**Evidence.**
+- *Golden:* c01_hof_egress_golden, 18 checks. The old build fails 10 of 18 in all four modes (tags
+  off, tags on, NOVA_NO_FULLRC tags on, NOVA_NO_FULLRC tags off): bool typed list, float typed and
+  generic, string typed and generic, struct typed and generic, dict builtins, iter bool list, shared
+  and edge ints. The new build passes 18/18 (`attempted=18 expected=18`) at -O0, -O1 and -O2 in all
+  four modes.
+- *Other goldens:* all 41 c01_ goldens pass tags off and on (82 runs). c01_eq_repr's two indented
+  "FAIL assert" lines are part of its expected output and are the same on the old build.
+- *Sweep:* narrow regex over the HOF builtins and over programs with bool-param callbacks, final
+  compiler and runtime, 112 attempted = 112 expected.
+  - Gate off with FULLRC: OFF-SAMEOUT 109, FAILSAME 1, OFF-CHANGED 2.
+  - Gate off with NO_FULLRC: OFF-SAMEOUT 108, FAILSAME 1, OFF-CHANGED 3.
+  - The changes are all explained. parallel_test differs only in its "Serial/Parallel time (ms)"
+    numbers; I checked this by hand, and the output is identical with digits masked.
+    _f31_scalar_det differs only in elapsed_ms, in one mode only, on this run. The rest is the new
+    golden.
+  - Tags on: SAMEOUT 109, FIXED 1 (the golden), BOTHWRONG 1 (parallel_test, timing), SKIP 1. No new
+    wrong output.
+  - The tool prints "SWEEP FAIL" only because of these explained OFF-CHANGED lines.
+- *KATs:* Prism KATs 134/134 in both memory modes.
+- *check_ir_attrs:* 0 problems.
+- *Fixpoint:* RECONVERGED 3eec8c7b25ba51bb.
+- ASan could not run here (the clang_rt asan libraries are missing).
+
+**Effect on speed, memory and safety.**
+- *Speed:* callgrind on a 200k-element HOF microbenchmark (filter, count, sort_by, map) measured
+  +2.0% instructions with the gate off and +5.5% with it on.
+  - Gate off, the cost is the box test in nova_cb_truth on every predicate result (filter and count).
+  - Gate on, it is also the nova_rt_truthy call per declared-bool parameter in the trampoline and
+    the decode of mixed or boxed sort keys.
+  - Sorting by a string key no longer compares addresses, so its order is now right.
+  - list_sort_by went from O(n^2) to O(n log n).
+- *Memory:* no new allocation. Removing the NovaSortByEntry qsort drops one n-sized buffer from
+  list_sorted_by.
+- *Safety:* no new UB. Every sort keeps its checked allocations and its OOM qsort fallback.
+  sort_by checks the list tag before deopt.
+
+**Feeds and limits later phases.**
+- *Open, found but not fixed:*
+  - list_sum_by with a float-returning callback sums the box words in both modes. It needs a
+    numeric accumulator, which is a separate fix.
+  - list_chunk_by compares keys with nova_rt_eq without nova_cb_key.
+  - A closure that declares `int` and receives a bool box is not covered.
+  - call_by_name passes bool params raw.
+  - Comprehensions and `map` keep bool boxes while element reads and for-loops yield 0/1. I left
+    this as it is: converting args at runtime would change what `map(bs, fn(b) b)` prints, the
+    trade §8.22 refused.
+- *Remaining per-call cost:* with the gate on, the per-bool-param truthy call goes away once typed
+  bool lists store raw 0/1 instead of boxes.
+
+### 8.45 Module variables get real storage: a function reads and writes the top-level variable (Phase 1, 2026-12-14)
+
+**Found by** roadmap item 1.6 and the study probe `probe_module_global` (CI XFAIL: `G = seed()`
+read in a function printed `0`, not `42`). Design: `MODULE_STORAGE_2026_12_13.md` phases B and C,
+write rule option 1 as the owner decided (EXECUTION_STATE line 27: inside a function `x = 5` writes
+the top-level `x`; a local needs `let`).
+
+**Cause.** A top-level variable whose value is computed at run time (`let n = len(s)`, `G = seed()`)
+was a local of the top-level frame (`@nova_main`). No function can see that frame, so a function
+that named it read 0, "" or a null closure. Phase A (§9 of the design) turned the read into a
+compile error, E1015, but there was still no storage, and a bare `x = e` in a function still made
+a hidden function-local copy, so the write was lost.
+
+**Fix.** Every computed top-level variable of the main file that some function names (reads, writes
+or calls) is a *module variable* with one runtime cell, shared by top-level code, every function,
+every closure and every spawned process.
+- Which names. `module_var_table`: a top-level `let`, or the first top-level bare `x = e` of a name
+  that no `let` declared, that is neither a propagated constant nor a baked literal list, dict or
+  channel, and that a top-level function or trait default method names. A name bound only inside a
+  top-level block is block-scoped and is not one. A computed top-level variable that no function
+  names stays a top-level local, so script loops keep their speed.
+- Write rule option 1, bound progressively. In a function, `x = e` and `x += e` write the cell
+  unless a parameter, `let`, `for` or match binding, or capture has bound `x` *before* that point
+  (the same order the IR builder's `ir_locals` and inference use). So `x = 1` followed by
+  `let x = 2` writes the module variable and then makes a local. The table builder
+  (`_fn_module_names`) binds `let`s in the same order, so whether a write reaches the cell never
+  depends on what other functions do.
+- Storage. Runtime table in `nova_runtime.c`: `nova_rt_mvar_declare(id, name, line)` (called from
+  `nova_const_init`, so both entry paths name every cell before any code runs), `nova_rt_mvar_get(id)`
+  and `nova_rt_mvar_set(id, v)` with `_fbox`/`_bbox`/`_itag` forms. The cell holds the value in
+  uniform form, exactly as a dict value (a tagged int with tags on, a boxed float, a boxed bool);
+  `ir_infer_one` picks the setter form from the value's type as it does for `dict_set`, and a read
+  is typed `any`. The cell owns one reference: a write takes its own reference, swaps with an
+  acquire-release exchange, then drops the old value, so `x = x` keeps the count. Every bound is
+  checked; a table growth failure exits with a message.
+- Read before the `let` ran. A function called by top-level code before the variable's `let` gets
+  "module variable 'X' was read before its 'let' ran (declared on line N)" through `nova_panic`:
+  fatal on the main thread, contained in a spawned process. Never a silent 0.
+- Closures and `spawn` do not capture a module variable (`filter_captures`); they use the cell, so
+  they see later writes. A local of the same name still wins (it is in `ir_locals`).
+- Inference. `ti_infer_program_named` defines every module variable as a monomorphic name before
+  the functions are inferred, so a function may name a variable declared later in the file.
+- Imports (phase C, the safe half). An imported module's top-level code never runs, so its
+  functions still have no storage: E1015 now covers writes as well as reads, and top-level bare
+  declarations as well as `let`s (`parse_module_program` runs the check; the main file's
+  `parse_program` does not). Imported functions never resolve a name to the main file's cells
+  (the table is set after imports are lowered). The open design question is below.
+- Declarations of the runtime functions are emitted only when the program has a module variable,
+  so every other program's IR is unchanged.
+
+**Evidence.** Commit `92efa577`.
+- Golden `c01_modvar_storage_golden.nova`, 23 checks: the study probe, int/float/bool/string/list/
+  struct/closure values read and written in both directions, `+=`, a closure that must see a later
+  write, a spawned process reading the cell, a write before a later `let`, and four negative
+  controls (a parameter, `let`, `for` variable and lambda parameter of the same name must leave the
+  module variable alone). Old build (rc_e85 + rt60): rejected at compile time with 10 E1015 errors,
+  tags off and on, so 0 of 23 run. New: 23/23 tags off and on, at link -O0, -O1 and -O2, default
+  memory mode and `NOVA_NO_FULLRC=1` (tags off and on). ASan + UBSan (runtime and program) clean
+  in all three modes on the golden without its spawn check (any spawn hangs under this ASan
+  build, the old compiler's too, so that one check was left out of the ASan run only); a
+  borrowed-read probe (replace the module string/list while a parameter or local still holds the
+  old one) is clean too.
+- Correctness suite: `probe_module_global` flips from xfail to pass (prints 42). New rows:
+  `modvar_before_let` (err, the message must name the variable and its line) and
+  `modvar_import_write` (err, E1015 for a write in an imported module; the old build accepted it
+  and lost the write).
+- `_neg_type_tests.ps1`: the five main-file E1015 negatives (`_modvar_read/main/reassign/compound/
+  closure_neg`) now compile and give the right values (4, ab, 13, HI!; the compound one prints nothing and exits 0), so they were removed;
+  each case is a positive check in the golden. `_modvar_import_neg` stays (E1015 for an import).
+- Census of what option 1 changes, over the whole repository (9724 `.nova` files, pre-filtered to
+  the 137 where an indented line assigns a top-level name, each compiled with old and new): 8
+  programs now have module variables that the old build compiled. `_modglobal_test` changes
+  output, `counter=0` to `counter=3` (the bug the design exists to fix). `_kat_fleet6`,
+  `_kat_fleet7` and `bootstrap_16_booleans` keep their output. The other three are benchmarks
+  whose functions used bare `x = e` for locals that share names with top-level script variables
+  (`xs`, `i`, `c`): under option 1 those functions now write the module variables, so the
+  benchmarks measured something else (`bench_g5_matmul` 0.35 s to 1.34 s; `floatsum2` boxed every
+  element and ran out of memory at full size). Per option 1 a local needs `let`, so their
+  function locals now use `let`: `nova-compiler/bench/bench_g5_matmul.nova` and
+  `NOVA_DESIGN/nova_vs_languages_bench/nova/floatsum.nova`, `floatsum2.nova` (same output, same
+  speed as before: 0.40 s, 12.1 s, 0.09 s). No std module (3613 files) is newly rejected by the
+  import check: none bare-assigns or bare-declares a computed top-level name that its functions use.
+- Every `c01_*` golden and `module_var_scope_golden`: 42 programs x tags off/on = 84/84 pass with
+  the final compiler.
+- Sweep (quick tier plus `--grep '(?m)^[A-Za-z_]\w* = '`, the scripts with top-level bare
+  assignments, `--gate-off-run`): 165 attempted of 165. Tags off, both memory modes: 163 OFF-SAMEOUT (the runtime changed, so the sweep links and runs both builds whatever the IR; every output is the same), 1 FAILSAME, and 1 EXIT, which is the new golden itself (the old build rejects it with E1015, by design). Tags on: 162 SAMEOUT, 1 FIXED (`_f31_scalar_det`, a timing line, noise), 2 SKIP (the new golden and the program both builds refuse). The tool prints SWEEP FAIL only because of that one expected EXIT. The correctness suite passes in both memory modes: 68 of 68, 57 pass, 11 xfail, 0 xpass.
+- Prism KAT directory, tags off: 134 of 134 passed in the default memory mode and 134 of 134 with `NOVA_NO_FULLRC=1`.
+- `check_ir_attrs.py`: 0 problems. Fixpoint: `RECONVERGED 92827d4fc15e3c6a`.
+
+**Effect on speed, memory and safety.** Programs without module variables: IR unchanged. With
+them, every read and write of a module variable is a runtime call on a uniform value: 10M read-plus-write iterations of an int module variable take 143 ms with tags on and 289 ms with tags off at -O2 (14 to 29 ns each; the tags-off setter also does a reference-count check on the int). The same loop on a `let` local is folded away by LLVM. This is far from the design's 1.2x-of-C goal, and is the main cost of the uniform representation.
+A typed function that receives a module variable as an argument loses its call-site
+specialisation (the argument is `any`), which is what slowed the unmodified benchmarks above.
+Memory: one 32-byte cell per module variable. Safety: a silent 0 or lost write becomes the real
+value, and a read before initialisation stops with the variable's name.
+
+**Feeds and limits later phases.**
+- Representation (deviation from design §10, flagged). The design asks the cell to hold the
+  register's own representation with its IR type recorded. This unit stores the uniform form and
+  reads `any`: always correct for every kind, but dynamic. Follow-up: record each module
+  variable's inferred type (`ti_to_ir_stype`, list element kinds included) and add typed getters
+  (`_get_int` untags, `_get_float` unboxes to bits, `_get_bool`), so reads type like a local and
+  callers keep their specialisation.
+- Cross-process heap values (design §10 "Heap values", open). Scalars are safe across processes
+  (atomic cells). A heap value read in one process while another replaces it is a borrowed read:
+  the replace can drop the last reference while the reader still uses it, and two processes may
+  mutate one list. This is the same as baked top-level lists today (`nova_rt_const_get/set`), and
+  single-process borrowed reads were probed clean under ASan. Whether module variables should be
+  shared between processes at all (process isolation is NOVA's memory-safety story) is a language
+  decision, reported below, not guessed.
+- Imports (phase C, open): see the question below. Until it is settled, E1015 keeps imported
+  modules fail-closed.
+- wasm: the top-level code of a wasm build does not run its `let`s before exports are called, so a
+  module variable read there stops with the read-before-let message instead of 0.
+- A top-level lambda's free names are not in the function table (only `fn`s and trait methods
+  are), so a computed name used only by a top-level lambda stays a captured top-level local; a
+  `match` or `spawn` binding still shadows function-wide (as before), not from its position.
+
+**Open language-design questions (not implemented; for the owner).**
+1. *Imported modules' top-level variables* (phase C). The design gives two options and calls the
+   first only "leading": (a) lazy initialization on first use, with a cycle check, or (b) an
+   imported module's top-level `let` must be a constant. Recommendation: (a), per variable, the
+   Java class-init / Rust `LazyLock` model: the first read of an imported module variable runs
+   that variable's initializer only (never the module's other top-level statements, so std test
+   sections never run), under a once-lock so two processes initialize it once; a cycle (the
+   initializer reads itself, directly or through other module variables) is a run-time error
+   naming the chain, and a compile-time error where the call graph proves it. (b) is simpler but
+   rejects ordinary library state (a computed table, a counter), which the "simpler than Python"
+   bar does not allow.
+2. *Heap module variables across processes.* Options: (a) keep them shared and make reads take
+   their own reference under a per-cell lock or epoch scheme (closes the replace race, not the
+   concurrent-mutation race); (b) heap module variables are write-once after initialization (Go
+   and Rust practice; but it would reject `msg = m + "!"` in a function, which option 1's wording
+   seems to allow); (c) a spawned process gets its own copy of every heap module variable it
+   names, as `spawn` already deep-copies captures (process isolation holds; a write in one process
+   is not seen by another, scalars included, if made uniform). Recommendation: (a) now for
+   soundness of the cell itself, and decide (c) versus shared semantics with the N>1 concurrency
+   work (roadmap Tier 4), since it is the same question as for baked lists.
+
+---
+
+<!-- For NOVA_DESIGN/MODULE_STORAGE_2026_12_13.md: a new section after §10. -->
+
+### 8.46 Runtime symbols that the wasm runtime lacked or defined with another signature (Phase 1, 2026-12-14)
+
+**Found by** roadmap 1.7 ("new runtime symbols added to the wasm runtime; wasm links with
+`--allow-undefined`, so a missing one silently returns 0"), with a new mechanical check,
+`tools/check_wasm_symbols.py`. The expected gap (Phase 1 entry points such as `nova_rt_abs_i`,
+`nova_rt_tag_int`, `nova_rt_field_read_uniform`, `nova_rt_register_fn` with 4 args) did not exist:
+`nova_runtime_wasm.c` is a libc shim that `#include`s `nova_runtime.c`, so every new runtime
+function reaches wasm automatically. The check found five other things instead.
+
+**Cause.**
+1. `nova_rt_weak_invalidate` (the `weak_invalidate` builtin): the runtime's forward declaration
+   said `static`, so the later definition had internal linkage too (C11 6.2.2p4-5). The compiler's
+   `declare void @nova_rt_weak_invalidate(i64)` named nothing: a native program calling
+   `weak_invalidate` failed to link ("undefined reference"); on wasm it became a host import.
+2. `nova_rt_tls_connect_insecure` was missing from the "no OpenSSL" list of TLS stand-ins, so a
+   build without `-DNOVA_HAVE_OPENSSL`, and every wasm build, had no definition for it.
+3. `nova_rt_sleep_ms` (`sleep`) and `nova_rt_write_raw` (`write_raw`) were defined `void` while the
+   compiler declares and calls them as returning `i64`. Natively the caller read a stale register
+   as the unit result; wasm-ld replaced every call with a signature-mismatch trap, so any wasm
+   program that called `sleep` or `write_raw` trapped.
+4. The wasm runtime itself imported 27 libm functions. It is built with `-fno-builtin`, so a plain
+   `sqrt(x)` in the runtime is a call, not the `f64.sqrt` instruction (the old comment above `fmod`
+   said otherwise), and the shim only declared them. `sqrt`, `fabs`, `floor`, `ceil`, `round`,
+   `fmin`, `fmax`, `copysign`, `nextafter` and 18 others (17 transcendental functions and `fma`) were
+   host imports, the
+   same silent-0 class as the `fmod` fix of 2026-09-07.
+5. `lgamma` and `erf` were stubs in the shim that returned 0.0: a silent wrong answer on wasm.
+
+**Fix.**
+- `nova_runtime.c`: the forward declaration of `nova_rt_weak_invalidate` loses `static`;
+  `nova_rt_tls_connect_insecure` joins the no-OpenSSL stand-ins (sets the error, returns 0, like its
+  neighbours); `nova_rt_sleep_ms` and `nova_rt_write_raw` return `int64_t 0`. No tags-off output
+  changes: the two results were unit and unused.
+- `nova_runtime_wasm.c`: exact bodies for the nine functions that have one. `sqrt`, `fabs`, `floor`,
+  `ceil` and `copysign` are single IEEE-exact wasm instructions (`__builtin_*` still lowers under
+  `-fno-builtin`). `round` rounds halves away from zero by `trunc` plus an exact fraction test
+  (`f64.nearest` rounds to even, and `floor(x + 0.5)` gets 0.49999999999999994 wrong). `fmin` and
+  `fmax` follow C's NaN rule and, for equal operands, return the first one, which is what the native
+  build returns (measured: `fmin(-0.0, 0.0)` is -0.0, `fmin(0.0, -0.0)` is 0.0). `nextafter` steps the
+  bit pattern. The other 18 plus `lgamma` and `erf` now trap (`__builtin_trap`)
+  through one macro, so a wasm program that calls one stops loudly instead of using a 0 a stub host
+  made up; exact versions need a libm port (below).
+- `tools/check_wasm_symbols.py`: reads every `declare` the live emitter writes
+  (`ire_line(e, "declare ...")`, 1,450 functions; the `emit(cg, ...)` copy sits in
+  `emit_runtime_declarations`, which nothing calls), builds `nova_runtime_wasm.c` for
+  `wasm32-unknown-wasip1` in both tag modes, links it with a probe module that calls every declared
+  function with its declared signature, WITHOUT `--allow-undefined`, and fails on a missing
+  definition, a signature mismatch, any import the runtime itself makes, or a trapping entry whose
+  body is not a bare trap or that no longer exists (the list may only shrink). Each non-void result
+  goes to a volatile store, because a `readnone`/`readonly` call with an unused result is deleted even
+  at -O0 and would then be checked against nothing (the first version of the probe missed exactly
+  that). Negative controls: a symbol defined nowhere and `memset` called with a wrong signature must
+  both be reported, the link must fail, and the probe must call as many functions as were declared.
+  About 25 s. Wired into `windows-source.yml` (Linux job, after the roadmap 3.8 step).
+
+**Evidence.**
+- Check on the old runtime: 51 problems per tag mode (2 missing, 2 signature mismatches, 27 runtime
+  imports, 2 silent stubs, 18 trapping bodies absent); new: 0 in both modes. Planted defects (a
+  runtime function made `static`, `nextafter` renamed, `erf` back to `return 0.0`, `sleep_ms` given a
+  second parameter) are each reported.
+- New `c01_wasm_symbols_golden` (17 checks: `weak_invalidate`, `sleep`/`write_raw`, and the nine
+  libm functions reached through untyped values so the runtime entries run; every value compared as
+  an int or bool so it means the same on wasm). Old native runtime (rt60): fails to link (undefined
+  `nova_rt_weak_invalidate`), tags off and on. New: 17/17 tags off and on, -O0 and -O2, and in
+  NOVA_NO_FULLRC=1. On wasm (strict runner `_wasm_exec_run.js`, both tag modes): old runtime
+  refuses to instantiate (10 unresolved imports, and wasm-ld warns of the two signature mismatches);
+  new 17/17.
+- New wasm execution case `_wasm_exec_cases/wx_libm.nova` (one power of ten per check):
+  native 1111111111, wasm 1111111111 both tag modes; old wasm runtime: 9 unresolved imports. The six
+  existing cases still give native == wasm in both tag modes.
+- All 41 `c01_*golden` pass natively with the new compiler and runtime, tags off and on (82/82). On
+  wasm none regressed against the old runtime; two that could not instantiate before
+  (`c01_abs_golden`, missing `fabs`; `c01_float_slot_golden`, missing `exp`/`log`) now instantiate.
+- Fixpoint `RECONVERGED 89b0218a03b04212`. check_ir_attrs: 0 problems. Prism KATs (tags off): 134/134
+  in both memory modes. Sweep (quick tier, `--grep 'weak_|write_raw\(|tls_connect_insecure'`, 90 attempted
+  = 90 expected): gate off 83 SAMEOUT, 5 FAILSAME, 2 OFF-CHANGED, both explained (this golden, which
+  the old runtime cannot link, and `_f31_scalar_det`, which prints its elapsed ms); tags on 83 SAMEOUT,
+  6 SKIP, 1 BOTHWRONG (`_f31_scalar_det`, the same timing line).
+
+**Effect on speed, memory and safety.** Native: none (two functions return 0 instead of nothing).
+Wasm: `sqrt`/`fabs`/`floor`/`ceil`/`copysign` become one instruction instead of a host call; a
+missing or mismatched runtime symbol now fails CI instead of becoming a 0 or a trap at run time.
+
+**Feeds and limits later phases.**
+- The wasm build still has no exact `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`,
+  `cosh`, `tanh`, `exp`, `log`, `log2`, `log10`, `pow`, `cbrt`, `hypot`, `fma`, `lgamma`, `erf`: they
+  trap. A libm port (exact to the native results, e.g. from a permissively licensed libm) removes the
+  `TRAPPING` list in the check.
+- Running the c01 goldens on wasm shows the wasm value model is far from native beyond missing
+  symbols: 17 of 41 goldens pass there with tags off and 18 with tags on (this one included). The shim's `vsnprintf` has no precision, so `%.15g` prints
+  `.15g` and every float `str()` is wrong; a boxed float compares unequal to an equal literal (`<` and
+  `>` work); big ints, bools compared with ints and some string slices give wrong answers. That is a
+  separate wasm-correctness item.
+- The OS stand-ins in the shim still answer plausibly instead of failing (`time()` is 0, `getenv` is
+  unset, `sscanf` reads nothing); the check does not cover bodies that return a value.
+- Found while writing the wasm case, not fixed (compiler, outside 1.7): `floor` and `ceil` of a
+  proven float (`floor(sqrt(16.0))`, `floor(copysign(3.0, -1.0))`) return the double's bit pattern
+  (4616189618054758400) instead of the int, tags off too. The math-intrinsic inline in the IR
+  emitter (`_mintr`, "BEAT C") maps `nova_rt_floor`/`nova_rt_ceil` to `llvm.floor.f64`/`llvm.ceil.f64`
+  and marks the result float, but those two builtins return `int`. And a float literal with a negative
+  exponent, `2.220446049250313e-16`, lexes as `2.220446049250313 - 16` (= -13.78); `1.0e18` is fine.
