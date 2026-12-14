@@ -1573,7 +1573,11 @@ of the same list (min, max, sort, is_sorted, argmax) are left alone: tagging kee
 
 **Evidence.** New `c01_list_int_builtin_golden` (8 checks, one per builtin). Old runtime, tags on:
 5 fail. New: 8/8 both modes, -O0 and -O2, second memory mode, ASan+UBSan baseline only.
-`_kat_batch25_26` and `_kat_batch27_28` pass both modes.
+`_kat_batch25_26` and `_kat_batch27_28` pass both modes. Sweeps against §8.29 (quick tier plus
+programs that use these builtins, `abs`, `min`, `max` or `call_by_name`; 548 + 58 programs): tags on
+35 fixed, none worse; tags off identical except timings, crash addresses, and `c01_byname_golden`'s
+now-right bool and float. The four bootstrap seeds are regenerated for the four-argument
+`nova_rt_register_fn`; the Linux seed rebuilds to the same fixpoint.
 
 **Effect on speed, memory and safety.** One branch per element read (the kind check in
 `nova_list_int_at`), cheaper than the box read it replaces for a deopted list. Memory: none.
