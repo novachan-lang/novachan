@@ -160,6 +160,13 @@ Test-ShouldReject "_negty_qmark_lambda.nova"        "silently swallows"
 # def time, C++ at declaration; NOVA now rejects it at fn registration.
 Test-ShouldReject "_negty_default_order.nova"       "must come last"
 
+# C-01 §8.55: a method name nothing defines, and one extern declared two ways by two modules, both
+# used to compile and fail only at LINK time ("use of undefined value", "invalid redefinition"),
+# naming no NOVA line. The rows live in correctness/ (run_correctness.py runs them on every OS).
+Test-ShouldReject "correctness\method_unknown.nova"          "has no method 'nrom'; did you mean 'norm'"
+Test-ShouldReject "correctness\method_unknown_literal.nova"  "has no method 'nrom'; did you mean 'norm'"
+Test-ShouldReject "correctness\extern_conflict.nova"         "declared with two different signatures"
+
 # 2.9: NESTED-pattern exhaustiveness. 2.1 made nested ctor patterns work at runtime, but the
 # exhaustiveness check remained OUTER-level only -- Wrap(IntVal(n)) + Empty() names both Outer
 # variants so it passed, while a Wrap(StrVal(...)) value matched no arm and fell through to "".

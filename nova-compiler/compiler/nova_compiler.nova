@@ -12064,9 +12064,17 @@ type IrBuilder
     // initializer is being lowered: the initializer's own store is nova_rt_mvar_init, not a write.
     ir_mvar_inits: dict
     ir_mvar_init: string
+    // C-01 §8.55: extern name -> [signature, "file:line"] of its first declaration, so the same C
+    // function declared by two modules is emitted once (and a disagreeing declaration is an error),
+    // and every extern declaration seen, duplicates included, for its @link markers.
+    ir_extern_sigs: dict
+    ir_extern_decls: list
+    // C-01 §8.55: the type checker's builtin table (name -> scheme), so the method-call lowering can
+    // tell a call to a real runtime builtin from one to a name nothing defines.
+    ir_builtin_names: dict
 
 fn new_ir_builder() -> IrBuilder
-    IrBuilder([], 0, [], "entry", {}, [], {}, 0, [], {}, {}, {}, {}, "", "", [], 0, {}, {}, [], {}, {}, {}, {}, [], {}, {}, 0, {}, {}, {}, {}, {}, {}, [], {}, {}, "", "", {}, {}, {}, [], {}, {}, {}, {}, {}, {}, {}, {}, {}, 0, {}, {}, [], 0, {}, "")
+    IrBuilder([], 0, [], "entry", {}, [], {}, 0, [], {}, {}, {}, {}, "", "", [], 0, {}, {}, [], {}, {}, {}, {}, [], {}, {}, 0, {}, {}, {}, {}, {}, {}, [], {}, {}, "", "", {}, {}, {}, [], {}, {}, {}, {}, {}, {}, {}, {}, {}, 0, {}, {}, [], 0, {}, "", {}, [], {})
 
 // §8.45: is `name`, read or written here, the module variable's cell? Yes when it is
 // one and nothing in the current function has bound it yet: a parameter, a `let`, a `for` or match
@@ -13263,6 +13271,15 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                     ir_emit_side(b, "dyn_call", dest, ir_type_any(), dc_args, "", len(arg_regs) - 1)
                 else
                     let rt_name = resolve_method_fn(value)
+                    // C-01 §8.55: every resolution above failed, so the call goes to a runtime
+                    // builtin, nova_rt_<name>. When no builtin has that name the symbol does not
+                    // exist and the program used to fail at link time naming no NOVA line. The type
+                    // checker catches this when it knows the receiver (ti_check_method_resolves);
+                    // this catches the receivers it types `any` (a struct literal, a value from a
+                    // transitively imported module), after dynamic dispatch, field-held closures
+                    // and every function in the program have had their turn.
+                    if rt_name == "nova_rt_" + value and not contains(b.ir_builtin_names, value) and not starts_with(value, "__")
+                        ir_stop_unknown_method(b, value, ir_expr_struct_type(b, children[0]))
                     ir_emit_side(b, "call", dest, ir_type_any(), arg_regs, rt_name, 0)
                 return dest
             else if tag == "list" or tag == "tuple"
@@ -18500,7 +18517,10 @@ fn edit_distance(a: string, b: string) -> int
         i = i + 1
     prev[lb]
 
-fn ti_suggest_name(st: TiState, vname: string) -> string
+// The candidate closest to vname by edit distance, within a bound that grows with its length (1
+// for up to 3 characters, 2 up to 6, else 3); "" when none is that close. On a tie the earlier
+// candidate wins, so callers list the likelier names first.
+fn ti_closest_name(cands: list, vname: string) -> string
     let best = ""
     let best_dist = 999
     let max_dist = 3
@@ -18508,22 +18528,63 @@ fn ti_suggest_name(st: TiState, vname: string) -> string
         max_dist = 1
     else if len(vname) <= 6
         max_dist = 2
-    let scope = st.ti_scope
-    let si = len(scope) - 1
-    while si >= 0
-        let frame = scope[si]
-        for k in keys(frame)
-            let d = edit_distance(vname, k)
-            if d < best_dist and d <= max_dist and d > 0
-                best_dist = d
-                best = k
-        si = si - 1
-    for k in keys(st.ti_stdlib)
+    for k in cands
         let d = edit_distance(vname, k)
         if d < best_dist and d <= max_dist and d > 0
             best_dist = d
             best = k
     best
+
+fn ti_suggest_name(st: TiState, vname: string) -> string
+    let cands = []
+    let scope = st.ti_scope
+    let si = len(scope) - 1
+    while si >= 0
+        for k in keys(scope[si])
+            push(cands, k)
+        si = si - 1
+    for k in keys(st.ti_stdlib)
+        push(cands, k)
+    ti_closest_name(cands, vname)
+
+// C-01 §8.55: `recv.name(...)` that nothing in the program resolves. The IR's last resort for such a
+// call is a runtime builtin named nova_rt_<name> (resolve_method_fn), which does not exist, so the
+// mistake surfaced only at link time as clang's "use of undefined value '@nova_rt_<name>'", naming
+// no NOVA line. Reached after every other resolution failed: not a module function, not a method
+// of any type, not a builtin, not a function. Raised only when the receiver's type is known -- a
+// builtin kind, or a struct this checker has the declaration of -- and the name is not a field of
+// that struct (a closure held in a field is called this way), a trait method (dispatched at run
+// time), a name in scope (a local closure), or a builtin the IR maps under another symbol. An
+// `any` or still-unknown receiver is left to dynamic dispatch, as before.
+fn ti_check_method_resolves(st: TiState, name: string, arg_types: list, line: int)
+    if len(arg_types) == 0 or ti_has_name(st, name) or resolve_method_fn(name) != "nova_rt_" + name
+        return
+    let recv = ti_walk(st, arg_types[0])
+    let tn = ""
+    match recv
+        NType(rk, rn, rp, ri) =>
+            if rk == "struct" and contains(st.ti_structs, rn)
+                if contains(st.ti_structs[rn], name)
+                    return
+                tn = rn
+            else if rk == "int" or rk == "float" or rk == "bool" or rk == "string" or rk == "list" or rk == "dict"
+                tn = rk
+    if tn == ""
+        return
+    for tr in keys(st.ti_traits)
+        if list_contains(st.ti_traits[tr], name)
+            return
+    let sugg = ""
+    if contains(st.ti_type_methods, tn)
+        sugg = ti_closest_name(st.ti_type_methods[tn], name)
+    if sugg == ""
+        sugg = ti_suggest_name(st, name)
+    let msg = "type " + ti_type_str(recv) + " has no method '" + name + "'"
+    let help = "no method, field, function or builtin is named '" + name + "'; define it as `fn " + tn + "." + name + "(self)`, or call one that exists"
+    if sugg != ""
+        msg = msg + "; did you mean '" + sugg + "'?"
+        help = "check the spelling of the method name"
+    ti_error_full(st, "E1016", msg, line, help)
 
 // ── Scope lookup ─────────────────────────────────────────────────────────────
 
@@ -19322,6 +19383,7 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                     let ufcs_ret = ti_fresh(st)
                     ti_constrain(st, ufcs_fn_t, nt_fn(ufcs_arg_types, ufcs_ret), eline)
                     return ufcs_ret
+                ti_check_method_resolves(st, value, ufcs_arg_types, eline)
                 return nt_any()
             if tag == "dyn_call"
                 let ai = 0
@@ -29780,13 +29842,78 @@ fn ir_ntype_plain_bool(t: NType) -> bool
             return k == "bool" and n == ""
     false
 
+// C-01 §8.55: stop the compile at a method call nothing resolves (see the catch-all in the
+// method-call lowering). The suggestion prefers the receiver struct's own methods, then any function
+// or builtin of a close name.
+fn ir_stop_unknown_method(b: IrBuilder, name: string, recv_type: string)
+    let own = []
+    let other = []
+    for f in b.ir_fnames
+        if recv_type != "" and starts_with(f, recv_type + "__")
+            push(own, slice(f, len(recv_type) + 2, len(f)))
+        else if find(f, "__") < 0
+            push(other, f)
+    for k in keys(b.ir_builtin_names)
+        push(other, k)
+    let sugg = ti_closest_name(own, name)
+    if sugg == ""
+        sugg = ti_closest_name(other, name)
+    let what = "this value"
+    if recv_type != ""
+        what = "type " + recv_type
+    let msg = "error[E1016]: " + what + " has no method '" + name + "'"
+    if sugg != ""
+        msg = msg + "; did you mean '" + sugg + "'?"
+    // The line and function name the call, as E1007's IR-side check does: the builder does not
+    // track which imported file a function came from.
+    print(msg + " [line " + str(b.ir_cur_line) + ", in function '" + b.ir_fn_name + "']")
+    print("  = help: no type, field, function or builtin in the program is named '" + name + "', so this call has nothing to run")
+    print("compilation failed: 1 error(s)")
+    exit(1)
+
+// The signature an extern declares, as text, `(T1, T2) -> R` from the source annotations (an
+// unannotated parameter or result reads as `any`), for ir_register_extern to compare two of them.
+fn ir_extern_signature(params: list, expr: Expr) -> string
+    let pts = []
+    for p in params
+        match p
+            Param(pn, pt, pd) =>
+                if pt == ""
+                    push(pts, "any")
+                else
+                    push(pts, pt)
+    let rt = "any"
+    match expr
+        Expr(et, ev, en, ec, ef, el) =>
+            if et == "rettype" and ev != ""
+                rt = ev
+    "(" + join(pts, ", ") + ") -> " + rt
+
 // Registers one `extern fn` declaration in the builder: the name and arity, the declared return
 // type, which params are `out:T`, and whether the call needs a marshaling wrapper. Shared by the
 // main module and every imported module. C-01 §8.35b: the imported copy of this code had lost the
 // return-type record, so a module's `extern fn f(..) -> int` came back untyped at its call and with
 // tags on its raw result was read as a uniform value: forge's `path_within` (`nova_rt_path_within(
 // root, path) == 1`) compared the raw 1 as tagged 0 and returned false, so every static file 404'd.
-fn ir_register_extern(b: IrBuilder, s: Stmt, name: string, params: list, expr: Expr)
+// C-01 §8.55: `src` names the declaring file. The same extern declared by two modules (or by a
+// module and the main file) was registered twice and emitted as two definitions of its wrapper,
+// which clang rejected ("invalid redefinition of function"); the type checker's duplicate check
+// sees one file only. A repeat with the same signature is now dropped here (its @link markers still
+// count), and one with a different signature, which cannot be one C function, stops the compile
+// naming both declarations.
+fn ir_register_extern(b: IrBuilder, s: Stmt, name: string, params: list, expr: Expr, src: string, sline: int)
+    push(b.ir_extern_decls, s)
+    let sig = ir_extern_signature(params, expr)
+    let where = src + ":" + str(sline)
+    if contains(b.ir_extern_sigs, name)
+        let first = b.ir_extern_sigs[name]
+        if first[0] != sig
+            print("error[E1017]: extern '" + name + "' is declared with two different signatures: " + first[0] + " at " + first[1] + ", and " + sig + " at " + where)
+            print("  = help: both declarations name the same C function, so they must agree; make them identical, or declare it in one module and import it")
+            print("compilation failed: 1 error(s)")
+            exit(1)
+        return
+    b.ir_extern_sigs[name] = [sig, where]
     push(b.ir_externs, s)
     push(b.ir_fnames, name)
     b.ir_fn_arity[name] = len(params)
@@ -29907,6 +30034,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
 
     let b = new_ir_builder()
     b.ir_filename = filename
+    b.ir_builtin_names = ti_state.ti_stdlib
     b.ir_fn_param_stypes = ti_state.ti_fn_param_types
     // PRISM M3.4 §18: fold every @face function's read-set into a runtime-registrable
     // multi-word bitmask now (build_face_readsets is a self-contained pass over `stmts`, same
@@ -29995,7 +30123,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                         if not contains(b.ir_methods_ambig, method_suffix)
                             b.ir_methods[method_suffix] = fn_name
                 else if tag == "extern_fn"
-                    ir_register_extern(b, s, name, params, expr)
+                    ir_register_extern(b, s, name, params, expr, b.ir_filename, sline)
                 else if tag == "type"
                     // @opaque marks a type as an FFI handle (held as int in
                     // NOVA, passed as ptr to C). @repr(C) marks a NOVA struct
@@ -31726,7 +31854,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
         let seen_libs = {}
         let seen_src = {}
         let seen_obj = {}
-        for ext_stmt in b.ir_externs
+        for ext_stmt in b.ir_extern_decls
             match ext_stmt
                 Stmt(elt, eln, elexpr, elbody, elparams, eleselse, elann, elsline) =>
                     for ea in elann
@@ -33544,7 +33672,7 @@ fn compile_module_ir(b: IrBuilder, mod_source: string, mod_name: string, visited
                     // the main module's, so a wrapper body here resolves its extern call to `call @name` (not a
                     // stray %slot) with the declare and the right marshaling. @opaque types are registered in the
                     // type case below; source order (types before externs, the convention) makes them visible.
-                    ir_register_extern(b, s, name, params, expr)
+                    ir_register_extern(b, s, name, params, expr, mod_path, sline)
                 else if tag == "type"
                     // Register @opaque / @repr(C) annotations (mirrors 15899-15916) so imported
                     // FFI handle types lower as ptr at the C boundary.

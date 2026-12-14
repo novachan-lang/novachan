@@ -3507,6 +3507,15 @@ typedef struct {
    call nova_back_grow on BORROWED memory and realloc/free the parent's buffer. */
 #define NOVA_BYTES_IS_VIEW(b) ((b) && (b)->owner != 0)
 
+/* C-01 §8.55: the bytes value behind h, or NULL when h is not a live NovaBytes -- R-08's check
+   (bytes_get/bytes_set), shared like nova_as_list. The bytes builtins that cast an arbitrary int
+   straight to the struct (bytes_equal, bytes_len, ...) read and wrote through it; they now get the
+   NULL-handle answer they already had for 0. */
+static inline NovaBytes* nova_as_bytes(int64_t h) {
+    return nova_mem_find_tag((void*)(uintptr_t)h) == NOVA_MEM_BYTES
+         ? (NovaBytes*)(uintptr_t)h : NULL;
+}
+
 /* ── LOCK-4 inc3d: PACKED TYPED ARRAYS ────────────────────────────────────────
    A u8[]/i32[]/f32[] stored PACKED at its element width -- 1 MB for a million u8, not 8 MB.
 
@@ -22276,7 +22285,7 @@ int64_t nova_rt_bytes_set(int64_t handle, int64_t index, int64_t value) {
 }
 
 int64_t nova_rt_bytes_len(int64_t handle) {
-    NovaBytes* b = (NovaBytes*)(uintptr_t)handle;
+    NovaBytes* b = nova_as_bytes(handle);
     if (!b) return 0;
     return b->size;
 }
@@ -22295,7 +22304,7 @@ int64_t nova_rt_bytes_len(int64_t handle) {
    inner view, whose own reference keeps the root alive -- so nesting is safe without flattening,
    and rc_dec unwinds the chain one hop at a time. */
 int64_t nova_rt_bytes_view(int64_t handle, int64_t start, int64_t end) {
-    NovaBytes* b = (NovaBytes*)(uintptr_t)handle;
+    NovaBytes* b = nova_as_bytes(handle);
     if (!b || !b->data) return nova_rt_bytes_create(0);
     if (start < 0) start = 0;
     if (end > b->size) end = b->size;
@@ -22317,7 +22326,7 @@ int64_t nova_rt_bytes_view(int64_t handle, int64_t start, int64_t end) {
 }
 
 int64_t nova_rt_bytes_slice(int64_t handle, int64_t start, int64_t end) {
-    NovaBytes* b = (NovaBytes*)(uintptr_t)handle;
+    NovaBytes* b = nova_as_bytes(handle);
     if (!b) return nova_rt_bytes_create(0);
     if (start < 0) start = 0;
     if (end > b->size) end = b->size;
@@ -22331,8 +22340,8 @@ int64_t nova_rt_bytes_slice(int64_t handle, int64_t start, int64_t end) {
 
 /* Concatenate two byte buffers into a fresh NovaBytes (a+b, binary-safe). Overflow-guarded. */
 int64_t nova_rt_bytes_concat(int64_t ah, int64_t bh) {
-    NovaBytes* a = (NovaBytes*)(uintptr_t)ah;
-    NovaBytes* b = (NovaBytes*)(uintptr_t)bh;
+    NovaBytes* a = nova_as_bytes(ah);
+    NovaBytes* b = nova_as_bytes(bh);
     int64_t asz = (a && a->data) ? a->size : 0;
     int64_t bsz = (b && b->data) ? b->size : 0;
     if (asz < 0) asz = 0;
@@ -22352,7 +22361,7 @@ int64_t nova_rt_bytes_concat(int64_t ah, int64_t bh) {
    same handle (the struct is stable; only b->data may be reallocated). Lets a buffer be built incrementally
    -- the foundation for streaming/compression output and request-body accumulation. */
 int64_t nova_rt_bytes_append(int64_t handle, int64_t byte_val) {
-    NovaBytes* b = (NovaBytes*)(uintptr_t)handle;
+    NovaBytes* b = nova_as_bytes(handle);
     /* MUST come before the grow check: on a view size >= cap always holds, so falling through
        would nova_back_grow BORROWED storage and free the parent's buffer. */
     if (NOVA_BYTES_IS_VIEW(b)) nova_panic("bytes_append: cannot append to a read-only bytes_view");
@@ -22375,7 +22384,7 @@ int64_t nova_rt_bytes_append(int64_t handle, int64_t byte_val) {
        let b = bytes(0); ... bytes_append_str(b, part) ...; let s = bytes_to_str(b)
    Returns the same handle (only b->data may be reallocated). Text semantics (strlen length, like str concat). */
 int64_t nova_rt_bytes_append_str(int64_t handle, int64_t str_ptr) {
-    NovaBytes* b = (NovaBytes*)(uintptr_t)handle;
+    NovaBytes* b = nova_as_bytes(handle);
     if (NOVA_BYTES_IS_VIEW(b)) nova_panic("bytes_append_str: cannot append to a read-only bytes_view");
     if (!b) return handle;
     const char* s = nova_str_safe(str_ptr);
@@ -22397,7 +22406,7 @@ int64_t nova_rt_bytes_append_str(int64_t handle, int64_t str_ptr) {
 }
 
 int64_t nova_rt_bytes_to_str(int64_t handle) {
-    NovaBytes* b = (NovaBytes*)(uintptr_t)handle;
+    NovaBytes* b = nova_as_bytes(handle);
     if (!b || b->size == 0) return NOVA_LIT("");
     char* s = (char*)nova_heap_alloc((size_t)b->size + 1, NOVA_MEM_RAW);
     if (!s) return NOVA_LIT("");
@@ -26970,9 +26979,31 @@ int64_t nova_rt_pkg_resolve(int64_t deps_dict, int64_t available_dict) {
    Track 7 — Stdlib Breadth: Collections, Logging, Test Enhancements
    ═══════════════════════════════════════════════════════════════════════════ */
 
+/* C-01 §8.55: a collection handle (pq, deque, smap, lru, ringbuf) is a RAW heap object whose FIRST
+   word names its kind. Every accessor takes its handle through nova_handle_of, which returns NULL
+   unless the int is a live NOVA raw object (nova_mem_find_tag: arena-owned, aligned, RC magic,
+   rc >= 1) carrying that kind word. The accessors used to cast any int to the struct, so
+   deque_is_empty(5), or an lru handed to smap_has, read (and the mutators wrote) an arbitrary
+   address; such an int now gets the answer the accessor already gave the NULL handle. Reading the
+   kind word is in bounds for every raw object: the smallest body nova_heap_alloc hands out is 8
+   bytes. The words are 64-bit so a stray raw object (a C string, say) cannot pass by accident. */
+#define NOVA_HK_PQ      0x4E564B5150000001ULL
+#define NOVA_HK_DEQUE   0x4E564B4451000002ULL
+#define NOVA_HK_SMAP    0x4E564B534D000003ULL
+#define NOVA_HK_LRU     0x4E564B4C52000004ULL
+#define NOVA_HK_RINGBUF 0x4E564B5242000005ULL
+static void* nova_handle_of(int64_t h, uint64_t kind) {
+    void* p = (void*)(uintptr_t)h;
+    if (nova_mem_find_tag(p) != NOVA_MEM_RAW) return NULL;
+    uint64_t k;
+    memcpy(&k, p, sizeof k);
+    return k == kind ? p : NULL;
+}
+
 /* ── Priority Queue (binary min-heap, O(log n) push/pop) ─────────────────── */
 
 typedef struct {
+    uint64_t hk;  /* kind word, FIRST: see nova_handle_of (C-01 §8.55) */
     int64_t* data;
     int64_t  size;
     int64_t  cap;
@@ -26991,6 +27022,7 @@ static int nova_pq_cmp(int64_t a_prio, int64_t b_prio) {
 int64_t nova_rt_pq_create(void) {
     NovaPQ* pq = (NovaPQ*)nova_heap_alloc(sizeof(NovaPQ), NOVA_MEM_RAW);
     if (!pq) return 0;
+    pq->hk = NOVA_HK_PQ;
     pq->cap  = 16;
     pq->size = 0;
     pq->data = (int64_t*)malloc((size_t)pq->cap * 2 * sizeof(int64_t));
@@ -26999,7 +27031,7 @@ int64_t nova_rt_pq_create(void) {
 }
 
 int64_t nova_rt_pq_push(int64_t handle, int64_t priority, int64_t value) {
-    NovaPQ* pq = (NovaPQ*)(uintptr_t)handle;
+    NovaPQ* pq = (NovaPQ*)nova_handle_of(handle, NOVA_HK_PQ);
     if (!pq) return 0;
     if (pq->size >= pq->cap) {
         int64_t new_cap = pq->cap * 2;
@@ -27024,7 +27056,7 @@ int64_t nova_rt_pq_push(int64_t handle, int64_t priority, int64_t value) {
 }
 
 int64_t nova_rt_pq_pop(int64_t handle) {
-    NovaPQ* pq = (NovaPQ*)(uintptr_t)handle;
+    NovaPQ* pq = (NovaPQ*)nova_handle_of(handle, NOVA_HK_PQ);
     if (!pq || pq->size == 0) return 0;
     int64_t val = pq->data[1]; /* root value */
     pq->size--;
@@ -27047,30 +27079,31 @@ int64_t nova_rt_pq_pop(int64_t handle) {
 }
 
 int64_t nova_rt_pq_peek(int64_t handle) {
-    NovaPQ* pq = (NovaPQ*)(uintptr_t)handle;
+    NovaPQ* pq = (NovaPQ*)nova_handle_of(handle, NOVA_HK_PQ);
     if (!pq || pq->size == 0) return 0;
     return pq->data[1];
 }
 
 int64_t nova_rt_pq_peek_priority(int64_t handle) {
-    NovaPQ* pq = (NovaPQ*)(uintptr_t)handle;
+    NovaPQ* pq = (NovaPQ*)nova_handle_of(handle, NOVA_HK_PQ);
     if (!pq || pq->size == 0) return 0;
     return pq->data[0];
 }
 
 int64_t nova_rt_pq_len(int64_t handle) {
-    NovaPQ* pq = (NovaPQ*)(uintptr_t)handle;
+    NovaPQ* pq = (NovaPQ*)nova_handle_of(handle, NOVA_HK_PQ);
     return pq ? pq->size : 0;
 }
 
 int64_t nova_rt_pq_is_empty(int64_t handle) {
-    NovaPQ* pq = (NovaPQ*)(uintptr_t)handle;
+    NovaPQ* pq = (NovaPQ*)nova_handle_of(handle, NOVA_HK_PQ);
     return (!pq || pq->size == 0) ? 1 : 0;
 }
 
 /* ── Deque (double-ended queue, circular buffer, O(1) push/pop both ends) ── */
 
 typedef struct {
+    uint64_t hk;  /* kind word, FIRST: see nova_handle_of (C-01 §8.55) */
     int64_t* data;
     int64_t  head;  /* index of first element */
     int64_t  size;
@@ -27080,6 +27113,7 @@ typedef struct {
 int64_t nova_rt_deque_create(void) {
     NovaDeque* dq = (NovaDeque*)nova_heap_alloc(sizeof(NovaDeque), NOVA_MEM_RAW);
     if (!dq) return 0;
+    dq->hk = NOVA_HK_DEQUE;
     dq->cap  = 16;
     dq->size = 0;
     dq->head = 0;
@@ -27101,7 +27135,7 @@ static void nova_deque_grow(NovaDeque* dq) {
 }
 
 int64_t nova_rt_deque_push_back(int64_t handle, int64_t value) {
-    NovaDeque* dq = (NovaDeque*)(uintptr_t)handle;
+    NovaDeque* dq = (NovaDeque*)nova_handle_of(handle, NOVA_HK_DEQUE);
     if (!dq) return 0;
     if (dq->size == dq->cap) nova_deque_grow(dq);
     dq->data[(dq->head + dq->size) % dq->cap] = value;
@@ -27110,7 +27144,7 @@ int64_t nova_rt_deque_push_back(int64_t handle, int64_t value) {
 }
 
 int64_t nova_rt_deque_push_front(int64_t handle, int64_t value) {
-    NovaDeque* dq = (NovaDeque*)(uintptr_t)handle;
+    NovaDeque* dq = (NovaDeque*)nova_handle_of(handle, NOVA_HK_DEQUE);
     if (!dq) return 0;
     if (dq->size == dq->cap) nova_deque_grow(dq);
     dq->head = (dq->head - 1 + dq->cap) % dq->cap;
@@ -27120,7 +27154,7 @@ int64_t nova_rt_deque_push_front(int64_t handle, int64_t value) {
 }
 
 int64_t nova_rt_deque_pop_front(int64_t handle) {
-    NovaDeque* dq = (NovaDeque*)(uintptr_t)handle;
+    NovaDeque* dq = (NovaDeque*)nova_handle_of(handle, NOVA_HK_DEQUE);
     if (!dq || dq->size == 0) return 0;
     int64_t val = dq->data[dq->head];
     dq->head = (dq->head + 1) % dq->cap;
@@ -27129,7 +27163,7 @@ int64_t nova_rt_deque_pop_front(int64_t handle) {
 }
 
 int64_t nova_rt_deque_pop_back(int64_t handle) {
-    NovaDeque* dq = (NovaDeque*)(uintptr_t)handle;
+    NovaDeque* dq = (NovaDeque*)nova_handle_of(handle, NOVA_HK_DEQUE);
     if (!dq || dq->size == 0) return 0;
     int64_t tail = (dq->head + dq->size - 1) % dq->cap;
     int64_t val  = dq->data[tail];
@@ -27138,35 +27172,35 @@ int64_t nova_rt_deque_pop_back(int64_t handle) {
 }
 
 int64_t nova_rt_deque_front(int64_t handle) {
-    NovaDeque* dq = (NovaDeque*)(uintptr_t)handle;
+    NovaDeque* dq = (NovaDeque*)nova_handle_of(handle, NOVA_HK_DEQUE);
     if (!dq || dq->size == 0) return 0;
     return dq->data[dq->head];
 }
 
 int64_t nova_rt_deque_back(int64_t handle) {
-    NovaDeque* dq = (NovaDeque*)(uintptr_t)handle;
+    NovaDeque* dq = (NovaDeque*)nova_handle_of(handle, NOVA_HK_DEQUE);
     if (!dq || dq->size == 0) return 0;
     return dq->data[(dq->head + dq->size - 1) % dq->cap];
 }
 
 int64_t nova_rt_deque_get(int64_t handle, int64_t index) {
-    NovaDeque* dq = (NovaDeque*)(uintptr_t)handle;
+    NovaDeque* dq = (NovaDeque*)nova_handle_of(handle, NOVA_HK_DEQUE);
     if (!dq || index < 0 || index >= dq->size) return 0;
     return dq->data[(dq->head + index) % dq->cap];
 }
 
 int64_t nova_rt_deque_len(int64_t handle) {
-    NovaDeque* dq = (NovaDeque*)(uintptr_t)handle;
+    NovaDeque* dq = (NovaDeque*)nova_handle_of(handle, NOVA_HK_DEQUE);
     return dq ? dq->size : 0;
 }
 
 int64_t nova_rt_deque_is_empty(int64_t handle) {
-    NovaDeque* dq = (NovaDeque*)(uintptr_t)handle;
+    NovaDeque* dq = (NovaDeque*)nova_handle_of(handle, NOVA_HK_DEQUE);
     return (!dq || dq->size == 0) ? 1 : 0;
 }
 
 int64_t nova_rt_deque_to_list(int64_t handle) {
-    NovaDeque* dq = (NovaDeque*)(uintptr_t)handle;
+    NovaDeque* dq = (NovaDeque*)nova_handle_of(handle, NOVA_HK_DEQUE);
     int64_t list = nova_rt_list_create();
     if (!dq) return list;
     for (int64_t i = 0; i < dq->size; i++)
@@ -27177,6 +27211,7 @@ int64_t nova_rt_deque_to_list(int64_t handle) {
 /* ── Sorted Map (sorted list of (key_str, value) pairs, O(log n) lookup) ─── */
 
 typedef struct {
+    uint64_t hk;  /* kind word, FIRST: see nova_handle_of (C-01 §8.55) */
     const char** keys;
     int64_t*     vals;
     int64_t      size;
@@ -27186,6 +27221,7 @@ typedef struct {
 int64_t nova_rt_smap_create(void) {
     NovaSortedMap* m = (NovaSortedMap*)nova_heap_alloc(sizeof(NovaSortedMap), NOVA_MEM_RAW);
     if (!m) return 0;
+    m->hk = NOVA_HK_SMAP;
     m->cap  = 16;
     m->size = 0;
     m->keys = (const char**)malloc((size_t)m->cap * sizeof(const char*));
@@ -27208,7 +27244,7 @@ static int64_t nova_smap_find(NovaSortedMap* m, const char* key) {
 }
 
 int64_t nova_rt_smap_set(int64_t handle, int64_t key_val, int64_t value) {
-    NovaSortedMap* m = (NovaSortedMap*)(uintptr_t)handle;
+    NovaSortedMap* m = (NovaSortedMap*)nova_handle_of(handle, NOVA_HK_SMAP);
     if (!m || !m->keys) return 0;
     const char* key = (const char*)(uintptr_t)key_val;
     if (!key) return 0;
@@ -27231,7 +27267,7 @@ int64_t nova_rt_smap_set(int64_t handle, int64_t key_val, int64_t value) {
 }
 
 int64_t nova_rt_smap_get(int64_t handle, int64_t key_val) {
-    NovaSortedMap* m = (NovaSortedMap*)(uintptr_t)handle;
+    NovaSortedMap* m = (NovaSortedMap*)nova_handle_of(handle, NOVA_HK_SMAP);
     if (!m || !m->keys) return 0;
     const char* key = (const char*)(uintptr_t)key_val;
     if (!key) return 0;
@@ -27240,7 +27276,7 @@ int64_t nova_rt_smap_get(int64_t handle, int64_t key_val) {
 }
 
 int64_t nova_rt_smap_has(int64_t handle, int64_t key_val) {
-    NovaSortedMap* m = (NovaSortedMap*)(uintptr_t)handle;
+    NovaSortedMap* m = (NovaSortedMap*)nova_handle_of(handle, NOVA_HK_SMAP);
     if (!m || !m->keys) return 0;
     const char* key = (const char*)(uintptr_t)key_val;
     if (!key) return 0;
@@ -27248,7 +27284,7 @@ int64_t nova_rt_smap_has(int64_t handle, int64_t key_val) {
 }
 
 int64_t nova_rt_smap_del(int64_t handle, int64_t key_val) {
-    NovaSortedMap* m = (NovaSortedMap*)(uintptr_t)handle;
+    NovaSortedMap* m = (NovaSortedMap*)nova_handle_of(handle, NOVA_HK_SMAP);
     if (!m || !m->keys) return 0;
     const char* key = (const char*)(uintptr_t)key_val;
     if (!key) return 0;
@@ -27261,12 +27297,12 @@ int64_t nova_rt_smap_del(int64_t handle, int64_t key_val) {
 }
 
 int64_t nova_rt_smap_len(int64_t handle) {
-    NovaSortedMap* m = (NovaSortedMap*)(uintptr_t)handle;
+    NovaSortedMap* m = (NovaSortedMap*)nova_handle_of(handle, NOVA_HK_SMAP);
     return m ? m->size : 0;
 }
 
 int64_t nova_rt_smap_keys(int64_t handle) {
-    NovaSortedMap* m = (NovaSortedMap*)(uintptr_t)handle;
+    NovaSortedMap* m = (NovaSortedMap*)nova_handle_of(handle, NOVA_HK_SMAP);
     int64_t list = nova_rt_list_create();
     if (!m) return list;
     for (int64_t i = 0; i < m->size; i++)
@@ -27275,7 +27311,7 @@ int64_t nova_rt_smap_keys(int64_t handle) {
 }
 
 int64_t nova_rt_smap_values(int64_t handle) {
-    NovaSortedMap* m = (NovaSortedMap*)(uintptr_t)handle;
+    NovaSortedMap* m = (NovaSortedMap*)nova_handle_of(handle, NOVA_HK_SMAP);
     int64_t list = nova_rt_list_create();
     if (!m) return list;
     for (int64_t i = 0; i < m->size; i++)
@@ -27285,7 +27321,7 @@ int64_t nova_rt_smap_values(int64_t handle) {
 
 /* Range query: return all values whose keys are in [low_key, high_key] */
 int64_t nova_rt_smap_range(int64_t handle, int64_t low_val, int64_t high_val) {
-    NovaSortedMap* m = (NovaSortedMap*)(uintptr_t)handle;
+    NovaSortedMap* m = (NovaSortedMap*)nova_handle_of(handle, NOVA_HK_SMAP);
     int64_t result = nova_rt_list_create();
     if (!m) return result;
     const char* low  = (const char*)(uintptr_t)low_val;
@@ -27308,6 +27344,7 @@ typedef struct NovaLRUNode {
 } NovaLRUNode;
 
 typedef struct {
+    uint64_t hk;  /* kind word, FIRST: see nova_handle_of (C-01 §8.55) */
     int64_t      cap;
     int64_t      size;
     int64_t      hits;
@@ -27321,6 +27358,7 @@ int64_t nova_rt_lru_create(int64_t cap) {
     if (cap <= 0) cap = 16;
     NovaLRU* lru = (NovaLRU*)nova_heap_alloc(sizeof(NovaLRU), NOVA_MEM_RAW);
     if (!lru) return 0;
+    lru->hk = NOVA_HK_LRU;
     lru->cap    = cap;
     lru->size   = 0;
     lru->hits   = 0;
@@ -27346,7 +27384,7 @@ static void nova_lru_prepend(NovaLRU* lru, NovaLRUNode* n) {
 }
 
 int64_t nova_rt_lru_get(int64_t handle, int64_t key) {
-    NovaLRU* lru = (NovaLRU*)(uintptr_t)handle;
+    NovaLRU* lru = (NovaLRU*)nova_handle_of(handle, NOVA_HK_LRU);
     if (!lru) return 0;
     int64_t node_ptr = nova_rt_dict_get(lru->dict, key);
     if (!node_ptr) { lru->misses++; return 0; }
@@ -27358,13 +27396,13 @@ int64_t nova_rt_lru_get(int64_t handle, int64_t key) {
 }
 
 int64_t nova_rt_lru_has(int64_t handle, int64_t key) {
-    NovaLRU* lru = (NovaLRU*)(uintptr_t)handle;
+    NovaLRU* lru = (NovaLRU*)nova_handle_of(handle, NOVA_HK_LRU);
     if (!lru) return 0;
     return nova_rt_dict_has(lru->dict, key) ? 1 : 0;
 }
 
 int64_t nova_rt_lru_put(int64_t handle, int64_t key, int64_t value) {
-    NovaLRU* lru = (NovaLRU*)(uintptr_t)handle;
+    NovaLRU* lru = (NovaLRU*)nova_handle_of(handle, NOVA_HK_LRU);
     if (!lru) return 0;
     int64_t existing = nova_rt_dict_get(lru->dict, key);
     if (existing) {
@@ -27399,10 +27437,10 @@ int64_t nova_rt_lru_put(int64_t handle, int64_t key, int64_t value) {
     return 0;
 }
 
-int64_t nova_rt_lru_len(int64_t handle)   { NovaLRU* l = (NovaLRU*)(uintptr_t)handle; return l ? l->size : 0; }
-int64_t nova_rt_lru_hits(int64_t handle)  { NovaLRU* l = (NovaLRU*)(uintptr_t)handle; return l ? l->hits : 0; }
-int64_t nova_rt_lru_misses(int64_t handle){ NovaLRU* l = (NovaLRU*)(uintptr_t)handle; return l ? l->misses : 0; }
-int64_t nova_rt_lru_cap(int64_t handle)   { NovaLRU* l = (NovaLRU*)(uintptr_t)handle; return l ? l->cap : 0; }
+int64_t nova_rt_lru_len(int64_t handle)   { NovaLRU* l = (NovaLRU*)nova_handle_of(handle, NOVA_HK_LRU); return l ? l->size : 0; }
+int64_t nova_rt_lru_hits(int64_t handle)  { NovaLRU* l = (NovaLRU*)nova_handle_of(handle, NOVA_HK_LRU); return l ? l->hits : 0; }
+int64_t nova_rt_lru_misses(int64_t handle){ NovaLRU* l = (NovaLRU*)nova_handle_of(handle, NOVA_HK_LRU); return l ? l->misses : 0; }
+int64_t nova_rt_lru_cap(int64_t handle)   { NovaLRU* l = (NovaLRU*)nova_handle_of(handle, NOVA_HK_LRU); return l ? l->cap : 0; }
 
 /* ── Counter (dict<key, int> with convenient increment) ──────────────────── */
 
@@ -27632,6 +27670,7 @@ int64_t nova_rt_test_run_tap(int64_t name, int64_t closure, int64_t test_number)
 
 /* Ring buffer (fixed-size circular queue for game loops, log rotation) */
 typedef struct {
+    uint64_t hk;  /* kind word, FIRST: see nova_handle_of (C-01 §8.55) */
     int64_t* data;
     int64_t  head;
     int64_t  size;
@@ -27643,6 +27682,7 @@ int64_t nova_rt_ringbuf_create(int64_t cap) {
     if (cap <= 0) cap = 64;
     NovaRingBuf* rb = (NovaRingBuf*)nova_heap_alloc(sizeof(NovaRingBuf), NOVA_MEM_RAW);
     if (!rb) return 0;
+    rb->hk = NOVA_HK_RINGBUF;
     rb->cap       = cap;
     rb->size      = 0;
     rb->head      = 0;
@@ -27653,7 +27693,7 @@ int64_t nova_rt_ringbuf_create(int64_t cap) {
 }
 
 int64_t nova_rt_ringbuf_push(int64_t handle, int64_t value) {
-    NovaRingBuf* rb = (NovaRingBuf*)(uintptr_t)handle;
+    NovaRingBuf* rb = (NovaRingBuf*)nova_handle_of(handle, NOVA_HK_RINGBUF);
     if (!rb || !rb->data) return 0;
     if (rb->size < rb->cap) {
         rb->data[(rb->head + rb->size) % rb->cap] = value;
@@ -27666,7 +27706,7 @@ int64_t nova_rt_ringbuf_push(int64_t handle, int64_t value) {
 }
 
 int64_t nova_rt_ringbuf_pop(int64_t handle) {
-    NovaRingBuf* rb = (NovaRingBuf*)(uintptr_t)handle;
+    NovaRingBuf* rb = (NovaRingBuf*)nova_handle_of(handle, NOVA_HK_RINGBUF);
     if (!rb || rb->size == 0) return 0;
     int64_t val = rb->data[rb->head];
     rb->head = (rb->head + 1) % rb->cap;
@@ -27675,15 +27715,15 @@ int64_t nova_rt_ringbuf_pop(int64_t handle) {
 }
 
 int64_t nova_rt_ringbuf_len(int64_t handle) {
-    NovaRingBuf* rb = (NovaRingBuf*)(uintptr_t)handle;
+    NovaRingBuf* rb = (NovaRingBuf*)nova_handle_of(handle, NOVA_HK_RINGBUF);
     return rb ? rb->size : 0;
 }
 int64_t nova_rt_ringbuf_cap(int64_t handle) {
-    NovaRingBuf* rb = (NovaRingBuf*)(uintptr_t)handle;
+    NovaRingBuf* rb = (NovaRingBuf*)nova_handle_of(handle, NOVA_HK_RINGBUF);
     return rb ? rb->cap : 0;
 }
 int64_t nova_rt_ringbuf_is_full(int64_t handle) {
-    NovaRingBuf* rb = (NovaRingBuf*)(uintptr_t)handle;
+    NovaRingBuf* rb = (NovaRingBuf*)nova_handle_of(handle, NOVA_HK_RINGBUF);
     return (rb && rb->size == rb->cap) ? 1 : 0;
 }
 
@@ -27955,6 +27995,22 @@ static void ensure_weak_init(void) {
     }
 }
 
+/* The registry lock, shared by weak_create and nova_weak_find (C-01 §8.55). */
+static void nova_weak_lock(void) {
+#ifdef _WIN32
+    EnterCriticalSection(&g_weak_mtx);
+#else
+    pthread_mutex_lock(&g_weak_mtx);
+#endif
+}
+static void nova_weak_unlock(void) {
+#ifdef _WIN32
+    LeaveCriticalSection(&g_weak_mtx);
+#else
+    pthread_mutex_unlock(&g_weak_mtx);
+#endif
+}
+
 int64_t nova_rt_weak_create(int64_t obj_handle) {
     ensure_weak_init();
     NovaWeakRef* wr = (NovaWeakRef*)malloc(sizeof(NovaWeakRef));
@@ -27963,31 +28019,36 @@ int64_t nova_rt_weak_create(int64_t obj_handle) {
     wr->alive      = obj_handle != 0 ? 1 : 0;
     NovaWeakNode* node = (NovaWeakNode*)malloc(sizeof(NovaWeakNode));
     if (node) {
-#ifdef _WIN32
-        EnterCriticalSection(&g_weak_mtx);
-#else
-        pthread_mutex_lock(&g_weak_mtx);
-#endif
+        nova_weak_lock();
         node->ref = wr; node->next = g_weak_list; g_weak_list = node;
-#ifdef _WIN32
-        LeaveCriticalSection(&g_weak_mtx);
-#else
-        pthread_mutex_unlock(&g_weak_mtx);
-#endif
+        nova_weak_unlock();
     }
     return (int64_t)(uintptr_t)wr;
 }
 
+/* C-01 §8.55: the weak ref behind h, or NULL when h is not one weak_create made. Weak refs are
+   malloc'd (outside the NOVA heap, so nova_mem_find_tag cannot vouch for them), and g_weak_list
+   already holds every one, so h is looked up there instead of dereferenced: weak_alive(5) read
+   address 5. Linear in the number of weak refs, which nova_rc_free already walks on every free. */
+static NovaWeakRef* nova_weak_find(int64_t h) {
+    if (!h) return NULL;
+    ensure_weak_init();
+    NovaWeakRef* found = NULL;
+    nova_weak_lock();
+    for (NovaWeakNode* n = g_weak_list; n; n = n->next)
+        if ((int64_t)(uintptr_t)n->ref == h) { found = n->ref; break; }
+    nova_weak_unlock();
+    return found;
+}
+
 int64_t nova_rt_weak_upgrade(int64_t weak_handle) {
-    if (!weak_handle) return 0;
-    NovaWeakRef* wr = (NovaWeakRef*)(uintptr_t)weak_handle;
-    return wr->alive ? wr->obj_handle : 0;
+    NovaWeakRef* wr = nova_weak_find(weak_handle);
+    return (wr && wr->alive) ? wr->obj_handle : 0;
 }
 
 int64_t nova_rt_weak_alive(int64_t weak_handle) {
-    if (!weak_handle) return 0;
-    NovaWeakRef* wr = (NovaWeakRef*)(uintptr_t)weak_handle;
-    return wr->alive ? 1 : 0;
+    NovaWeakRef* wr = nova_weak_find(weak_handle);
+    return (wr && wr->alive) ? 1 : 0;
 }
 
 int64_t nova_rt_weak_invalidate(int64_t obj_handle) {
@@ -34123,7 +34184,7 @@ int64_t nova_rt_list_count_if(int64_t handle, int64_t closure) {
 
 /* nova_rt_bytes_to_hex: bytes -> hex string */
 int64_t nova_rt_bytes_to_hex(int64_t handle) {
-    NovaBytes* b = (NovaBytes*)(uintptr_t)handle;
+    NovaBytes* b = nova_as_bytes(handle);
     if (!b || b->size == 0) return nova_rt_create_string((void*)"");
     char* buf = (char*)malloc(b->size * 2 + 1);
     if (!buf) return nova_rt_create_string((void*)"");
@@ -34352,9 +34413,10 @@ int64_t nova_rt_str_byte_length(int64_t val) {
 }
 
 int64_t nova_rt_bytes_equal(int64_t a, int64_t b) {
-    NovaBytes* ba = (NovaBytes*)(uintptr_t)a;
-    NovaBytes* bb = (NovaBytes*)(uintptr_t)b;
-    if (!ba && !bb) return 1;
+    /* C-01 §8.55: a value that is not bytes equals nothing (it used to be read as a NovaBytes, and
+       two of them -- or two 0s -- compared equal). */
+    NovaBytes* ba = nova_as_bytes(a);
+    NovaBytes* bb = nova_as_bytes(b);
     if (!ba || !bb) return 0;
     if (ba->size != bb->size) return 0;
     return memcmp(ba->data, bb->data, ba->size) == 0 ? 1 : 0;
@@ -34375,7 +34437,7 @@ int64_t nova_rt_bytes_from_list(int64_t handle) {
 }
 
 int64_t nova_rt_bytes_to_list(int64_t handle) {
-    NovaBytes* b = (NovaBytes*)(uintptr_t)handle;
+    NovaBytes* b = nova_as_bytes(handle);
     if (!b || b->size == 0) return nova_rt_list_create();
     int64_t out = nova_rt_list_create();
     for (int64_t i = 0; i < (int64_t)b->size; i++) {
@@ -34623,7 +34685,7 @@ int64_t nova_rt_list_last_where(int64_t handle, int64_t closure) {
 }
 
 int64_t nova_rt_bytes_size(int64_t handle) {
-    NovaBytes* b = (NovaBytes*)(uintptr_t)handle;
+    NovaBytes* b = nova_as_bytes(handle);
     if (!b) return 0;
     return (int64_t)b->size;
 }
