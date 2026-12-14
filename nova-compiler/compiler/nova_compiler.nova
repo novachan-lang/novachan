@@ -13615,6 +13615,23 @@ fn ir_field_owner_has_raw_scalar(b: IrBuilder, name: string) -> bool
             return true
     false
 
+// C-01 §8.37: the capitalised scalar spellings a field may be declared with (`x: Float`) as the
+// lower-case name the field-kind readers test. The type checker and the variant-payload binder
+// (ir_bind_variant_payload_type) already read `Float` as float, so a match on `Circle(r)` used
+// the slot raw while `c.radius` and the field-kind map read it as a shared value. ir_sdefs keeps
+// the source spelling (ire_field_is_managed and the FFI layout read it); ir_field_types and the
+// @sfkinds@ map hold this form.
+fn ir_field_decl_norm(t: string) -> string
+    if t == "Float"
+        return "float"
+    if t == "Int"
+        return "int"
+    if t == "String"
+        return "string"
+    if t == "Bool"
+        return "bool"
+    t
+
 // The IR type of a field whose declared type string is `ft`: the scalars, else `any`.
 fn ir_type_of_field_decl(ft: string) -> IrType
     if ft == "float"
@@ -15424,6 +15441,60 @@ fn s4_s_escapes(s: Stmt, var: string) -> int
                 return 1
     return 0
 
+// C-01 §8.37: does Expr e name any variable in `names`?
+fn s4_e_mentions(e: Expr, names: list) -> int
+    if e.tag == "ident" and contains(names, e.value)
+        return 1
+    for c in e.children
+        if s4_e_mentions(c, names) == 1
+            return 1
+    for f in e.fields
+        if s4_e_mentions(f, names) == 1
+            return 1
+    return 0
+
+// Adds to `taint` every variable s assigns (or binds as a loop variable) from a value that names a
+// tainted variable. Returns 1 when `taint` grew.
+fn s4_taint_step(s: Stmt, taint: list) -> int
+    let grew = 0
+    if (s.tag == "assign" or s.tag == "for") and s.name != "" and not contains(taint, s.name)
+        if s4_e_mentions(s.expr, taint) == 1
+            push(taint, s.name)
+            grew = 1
+    for bs in s.body
+        if s4_taint_step(bs, taint) == 1
+            grew = 1
+    if s4_stmt_is_block(s.tag) == 1
+        for es in s.else_body
+            if s4_taint_step(es, taint) == 1
+                grew = 1
+    return grew
+
+fn s4_s_returns_mention(s: Stmt, names: list) -> int
+    if s.tag == "return" and s4_e_mentions(s.expr, names) == 1
+        return 1
+    for bs in s.body
+        if s4_s_returns_mention(bs, names) == 1
+            return 1
+    if s4_stmt_is_block(s.tag) == 1
+        for es in s.else_body
+            if s4_s_returns_mention(es, names) == 1
+                return 1
+    return 0
+
+// C-01 §8.37: does a `return` inside loop s return a value computed from xs's elements? In the fast
+// clone xs is a typed float list, so such a return is a raw float there while the original returns
+// whatever xs really holds. The return-type analysis takes the first return it meets, the clone's,
+// so `fn counter_count(c, item) -> int` (c a dict, `return c[item]` in the loop) got return kind
+// float and every caller read the int as a double (3 printed as 1.48e-323, in both modes). Values
+// flow from xs only through assignments, so the taint set is xs plus everything assigned from it.
+fn s4_returns_from(s: Stmt, xs: string) -> int
+    let taint = [xs]
+    let grew = 1
+    while grew == 1
+        grew = s4_taint_step(s, taint)
+    return s4_s_returns_mention(s, taint)
+
 // does Stmt s mutate `var` in place? push(var,..) OR var[i]=.. (index-set). Over-detect -> safer bail.
 fn s4_s_mutates(s: Stmt, var: string) -> int
     // indexed-assign: Stmt("assign", "", rhs, .., else_body=[LHS index Expr])
@@ -15619,7 +15690,8 @@ fn s4_versioning(body: list, pnames: list) -> list
                 // fast read would unbox a non-float = corruption; s4_s_mutates only catches builtin
                 // mutators, so this escape-in-loop guard closes the user-function case). `f(xs[j])` passes
                 // an element (an index node), not xs, so it does NOT trip this.
-                if chosen == "" and s4_s_mutates(s, xs) == 0 and s4_s_escapes(s, xs) == 0
+                // A loop that returns a value computed from xs is not versioned (s4_returns_from).
+                if chosen == "" and s4_s_mutates(s, xs) == 0 and s4_s_escapes(s, xs) == 0 and s4_returns_from(s, xs) == 0
                     let esc = 0
                     let j = 0
                     while j < k
@@ -23404,7 +23476,7 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                         if dest != ""
                             rt[dest] = "float"
                         return IrInst(op, dest, ir_type_float(), args, value, num, effect, line)
-                    else if value == "nova_rt_sin" or value == "nova_rt_cos" or value == "nova_rt_tan" or value == "nova_rt_asin" or value == "nova_rt_acos" or value == "nova_rt_atan" or value == "nova_rt_atan2" or value == "nova_rt_log" or value == "nova_rt_log2" or value == "nova_rt_log10" or value == "nova_rt_exp" or value == "nova_rt_fabs" or value == "nova_rt_fmod" or value == "nova_rt_sqrt" or value == "nova_rt_pow" or value == "nova_rt_fmax" or value == "nova_rt_fmin" or value == "nova_rt_fmax_ri" or value == "nova_rt_fmax_li" or value == "nova_rt_fmin_ri" or value == "nova_rt_fmin_li" or value == "nova_rt_random_float" or value == "nova_rt_int_to_float" or value == "nova_rt_to_float" or value == "nova_rt_parse_float" or value == "nova_rt_float_from_bits" or value == "nova_rt_f32_from_bits" or value == "nova_rt_sinh" or value == "nova_rt_cosh" or value == "nova_rt_tanh" or value == "nova_rt_cbrt" or value == "nova_rt_hypot" or value == "nova_rt_clamp" or value == "nova_rt_copysign" or value == "nova_rt_fma" or value == "nova_rt_nextafter" or value == "nova_rt_lgamma" or value == "nova_rt_erf" or value == "nova_rt_rng_float" or value == "nova_rt_pi" or value == "nova_rt_e" or value == "nova_rt_simd_dot" or value == "nova_rt_simd_sum"
+                    else if ir_builtin_returns_raw_double(value)
                         rtype = "float"
                         _rawfloat = 1
                     else if contains(frt, "@bret@" + value)
@@ -24536,6 +24608,8 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                         mk_need = true
                                     else if (mk_kinds[mk_ck] == "a" or mk_kinds[mk_ck] == ".") and (ir_reg_type(rt, mk_ca) == "int" or ir_reg_type(rt, mk_ca) == "bool") and nova_emit_tags_active()
                                         mk_need = true
+                                    else if (mk_kinds[mk_ck] == "a" or mk_kinds[mk_ck] == ".") and ir_reg_type(rt, mk_ca) == "float"
+                                        mk_need = true
                                     else if mk_kinds[mk_ck] == "i" and (ir_reg_type(rt, mk_ca) == "any" or ir_reg_type(rt, mk_ca) == "val") and nova_emit_tags_active()
                                         mk_need = true
                                 mk_ck = mk_ck + 1
@@ -24546,9 +24620,16 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                     let mk_do = false
                                     let mk_do_tag = false
                                     let mk_do_untag = false
+                                    let mk_do_box = false
                                     if mk_i < len(mk_kinds)
                                         if mk_kinds[mk_i] == "f" and (ir_reg_type(rt, mk_a) == "any" or ir_reg_type(rt, mk_a) == "val")
                                             mk_do = true
+                                        else if (mk_kinds[mk_i] == "a" or mk_kinds[mk_i] == ".") and ir_reg_type(rt, mk_a) == "float"
+                                            // C-01 §8.37: an `any` field, a type-parameter field or an
+                                            // unknown type name is read UNIFORM by field_get, so a raw
+                                            // float goes in boxed, in both modes (raw, `Box { v: 2.5 }`
+                                            // printed 2.5's bits as an int).
+                                            mk_do_box = true
                                         else if (mk_kinds[mk_i] == "a" or mk_kinds[mk_i] == ".") and (ir_reg_type(rt, mk_a) == "int" or ir_reg_type(rt, mk_a) == "bool") and nova_emit_tags_active()
                                             // §8.22: a "." field (bool, an unknown type name such as
                                             // `Int`, a container) is read UNIFORM by field_get, so an
@@ -24572,6 +24653,8 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                         push(mk_new, mk_tagged)
                                     else if mk_do_untag
                                         push(mk_new, ir_untag_int_reg(rt, new_insts, mk_a, line))
+                                    else if mk_do_box
+                                        push(mk_new, ir_box_float_call(rt, new_insts, mk_a, line))
                                     else
                                         push(mk_new, mk_a)
                                     mk_i = mk_i + 1
@@ -24594,6 +24677,11 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 rt["@wbox@"] = fbc + 1
                                 push(new_insts, IrInst("call", fbr, ir_type_float(), [args[1]], "nova_rt_unbox_float", 0, "pure", line))
                                 push(new_insts, IrInst(op, dest, typ, [args[0], fbr], value, num, effect, line))
+                                handled = true
+                            else if fs_ft != "" and fs_ft != "float" and fs_ft != "int" and fs_ft != "string" and fs_ft != "str" and ir_reg_type(rt, args[1]) == "float"
+                                // C-01 §8.37: the field_set twin of the make_struct box above, both modes.
+                                let fs_box = ir_box_float_call(rt, new_insts, args[1], line)
+                                push(new_insts, IrInst(op, dest, typ, [args[0], fs_box], value, num, effect, line))
                                 handled = true
                             else if fs_ft != "" and fs_ft != "float" and fs_ft != "int" and fs_ft != "string" and fs_ft != "str" and (ir_reg_type(rt, args[1]) == "int" or ir_reg_type(rt, args[1]) == "bool") and nova_emit_tags_active()
                                 // §8.22: every field field_get reads UNIFORM (any, bool, an unknown
@@ -24829,6 +24917,7 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                     //                                     would decode a raw int.
                     //   frt any/val, register bool     -> tagged as the int 0/1 it is gate off (§8.22 B2).
                     //   frt bool,    register any/val  -> a tagged 0/1 decoded via nova_rt_uniform_to_bool (§8.22 R).
+                    //   frt any/val/none, register float -> boxed, in both modes (§8.37).
                     // Skipped for @export/@cdecl fns (a C host reads raw). Lambdas are NOT skipped
                     // (§8.22 T2): every callback result now leaves its trampoline uniform, and the
                     // runtime HOFs test it with nova_cb_truth, so a tagged 0 is false there. Address-
@@ -24844,11 +24933,19 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 rkind = frt[rfn]
                             let rregk = rt[rarg]
                             let rnew = ""
-                            if rkind == "int" and (rregk == "any" or rregk == "val")
+                            let rtags = nova_emit_tags_active()
+                            if rregk == "float" and (rkind == "" or rkind == "any" or rkind == "val")
+                                // C-01 §8.37: a raw float leaving a function its callers read as a
+                                // uniform value (`-> any`, a mixed-kind return, no frt entry) is boxed,
+                                // in both modes. Raw, str() printed its bits as an int (3.14 ->
+                                // 4614253070214989087) and, with tags on, an odd pattern read as a
+                                // tagged int. nova_rt_box_float leaves a box unchanged.
+                                rnew = ir_box_float_call(rt, new_insts, rarg, btline)
+                            else if rtags and rkind == "int" and (rregk == "any" or rregk == "val")
                                 rnew = ir_untag_int_reg(rt, new_insts, rarg, btline)
-                            else if (rkind == "any" or rkind == "val") and (rregk == "int" or rregk == "bool")
+                            else if rtags and (rkind == "any" or rkind == "val") and (rregk == "int" or rregk == "bool")
                                 rnew = ir_tag_int_call(rt, new_insts, rarg, btline)
-                            else if rkind == "bool" and (rregk == "any" or rregk == "val")
+                            else if rtags and rkind == "bool" and (rregk == "any" or rregk == "val")
                                 // §8.22 R: frt bool means the raw 0/1, but a dynamic read (a generic
                                 // field, a dict value) can hand back a tagged 0/1, and a tagged false
                                 // is the bit pattern 1, which a caller or the trampoline reads as a
@@ -25017,9 +25114,9 @@ fn ir_infer_types(func: IrFunction, frt: dict, fpt: dict) -> IrFunction
                 // C-01 GAP 2: name the function being typed so ir_infer_block can apply the
                 // return-edge coercion. Set ONLY here, never in ir_analyze_return_type (which
                 // also drives ir_infer_block): coercing returns while frt is still being solved
-                // would feed the coercion's own result type back into the solve. Gated.
-                if nova_emit_tags_active()
-                    rt["@cur_fn@"] = name
+                // would feed the coercion's own result type back into the solve. The int and bool
+                // coercions there are gated; the float box (§8.37) applies in both modes.
+                rt["@cur_fn@"] = name
                 if env("NOVA_EXP_DBG") == "1"
                     let _dbgs = ""
                     for _dk in keys(rt["@fslot@"])
@@ -25183,6 +25280,14 @@ fn ir_return_type_of(blocks: list, st: dict, frt: dict) -> string
 fn ir_ret_kind_pointer(rk: string, frt: dict) -> bool
     rk == "str" or rk == "list" or rk == "dict" or rk == "intlist" or rk == "floatlist" or contains(frt, "@sfkinds@" + rk)
 
+// The runtime builtins whose result is always raw double bits (each ends in memcpy/f2i of a C
+// double), so a call's result register is typed float and needs no unbox. One list for the typing
+// rule in ir_infer_one and the proof in ir_reg_is_raw_double. C-01 §8.37 added the tensor, list
+// float and ptr_read float builtins: untyped, str() printed tensor_get's 4.0 as 4616189618054758400
+// and, with tags on, an odd pattern read as a tagged int.
+fn ir_builtin_returns_raw_double(name: string) -> bool
+    find("|nova_rt_sin|nova_rt_cos|nova_rt_tan|nova_rt_asin|nova_rt_acos|nova_rt_atan|nova_rt_atan2|nova_rt_log|nova_rt_log2|nova_rt_log10|nova_rt_exp|nova_rt_fabs|nova_rt_fmod|nova_rt_sqrt|nova_rt_pow|nova_rt_fmax|nova_rt_fmin|nova_rt_fmax_ri|nova_rt_fmax_li|nova_rt_fmin_ri|nova_rt_fmin_li|nova_rt_random_float|nova_rt_int_to_float|nova_rt_to_float|nova_rt_parse_float|nova_rt_float_from_bits|nova_rt_f32_from_bits|nova_rt_sinh|nova_rt_cosh|nova_rt_tanh|nova_rt_cbrt|nova_rt_hypot|nova_rt_clamp|nova_rt_copysign|nova_rt_fma|nova_rt_nextafter|nova_rt_lgamma|nova_rt_erf|nova_rt_rng_float|nova_rt_pi|nova_rt_e|nova_rt_simd_dot|nova_rt_simd_sum|nova_rt_tensor_get|nova_rt_tensor_sum|nova_rt_list_sum_float|nova_rt_list_average|nova_rt_list_product_float|nova_rt_math_round_to|nova_rt_ptr_read_f64|nova_rt_ptr_read_f32|", "|" + name + "|") != -1
+
 // PERF P1 (beat-C struct math): is register `rv` PROVEN to hold raw double bits?
 // Mirrors the emitter's ire_proven_float exactly: a value is raw double iff it is float-
 // typed AND produced by a float-arith binop (-> fadd/fmul/...), a const_float, a float
@@ -25225,7 +25330,7 @@ fn ir_reg_is_raw_double(rv: string, rt: dict, defop: dict, defval: dict, frt: di
         return 0
     if op == "call"
         let cv = defval[rv]
-        if cv == "nova_rt_sin" or cv == "nova_rt_cos" or cv == "nova_rt_tan" or cv == "nova_rt_asin" or cv == "nova_rt_acos" or cv == "nova_rt_atan" or cv == "nova_rt_atan2" or cv == "nova_rt_log" or cv == "nova_rt_log2" or cv == "nova_rt_log10" or cv == "nova_rt_exp" or cv == "nova_rt_fabs" or cv == "nova_rt_fmod" or cv == "nova_rt_sqrt" or cv == "nova_rt_pow" or cv == "nova_rt_fmax" or cv == "nova_rt_fmin" or cv == "nova_rt_fmax_ri" or cv == "nova_rt_fmax_li" or cv == "nova_rt_fmin_ri" or cv == "nova_rt_fmin_li" or cv == "nova_rt_random_float" or cv == "nova_rt_int_to_float" or cv == "nova_rt_to_float" or cv == "nova_rt_parse_float" or cv == "nova_rt_float_from_bits" or cv == "nova_rt_f32_from_bits" or cv == "nova_rt_sinh" or cv == "nova_rt_cosh" or cv == "nova_rt_tanh" or cv == "nova_rt_cbrt" or cv == "nova_rt_hypot" or cv == "nova_rt_clamp" or cv == "nova_rt_copysign" or cv == "nova_rt_fma" or cv == "nova_rt_nextafter" or cv == "nova_rt_lgamma" or cv == "nova_rt_erf" or cv == "nova_rt_rng_float" or cv == "nova_rt_pi" or cv == "nova_rt_e" or cv == "nova_rt_simd_dot" or cv == "nova_rt_simd_sum"
+        if ir_builtin_returns_raw_double(cv)
             return 1
         if contains(frt, "@raw@" + cv)
             return 1
@@ -29202,7 +29307,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                                 if contains(b.ir_fmap, pname) and b.ir_fmap[pname] != fi
                                     b.ir_fmap_collision[pname] = 1
                                 b.ir_fmap[pname] = fi
-                                b.ir_field_types[name + "." + pname] = ptype
+                                b.ir_field_types[name + "." + pname] = ir_field_decl_norm(ptype)
                         fi = fi + 1
                 else if tag == "enum"
                     for variant in body
@@ -29218,7 +29323,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                                                 if contains(b.ir_fmap, vpname) and b.ir_fmap[vpname] != vfi
                                                     b.ir_fmap_collision[vpname] = 1
                                                 b.ir_fmap[vpname] = vfi
-                                                b.ir_field_types[vname + "." + vpname] = vptype
+                                                b.ir_field_types[vname + "." + vpname] = ir_field_decl_norm(vptype)
                                         vfi = vfi + 1
                 else if tag == "const"
                     // #35 const-fn-eval: fold a pure call-rooted initializer (e.g.
@@ -31377,7 +31482,8 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
         let _sfkinds = ""
         for _sfp in b.ir_sdefs[_sdn]
             match _sfp
-                Param(_pn, _pt, _pd) =>
+                Param(_pn, _pt_src, _pd) =>
+                    let _pt = ir_field_decl_norm(_pt_src)
                     if _pt == "float"
                         _sfkinds = _sfkinds + "f"
                     else if _pt == "any"
@@ -32182,8 +32288,10 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                         Param(_pn, _pt, _pd) =>
                             let _fn_str = ire_intern_string(e, _pn)
                             let _fn_len = len(_pn) + 1
-                            let _ft_str = ire_intern_string(e, _pt)
-                            let _ft_len = len(_pt) + 1
+                            // §8.37: the runtime's struct readers (str, to_json) test the lower-case name.
+                            let _ptn = ir_field_decl_norm(_pt)
+                            let _ft_str = ire_intern_string(e, _ptn)
+                            let _ft_len = len(_ptn) + 1
                             let _np = "%sfld.n" + str(fld_i)
                             let _npi = "%sfld.ni" + str(fld_i)
                             let _tp = "%sfld.t" + str(fld_i)
@@ -32628,7 +32736,7 @@ fn compile_module_ir(b: IrBuilder, mod_source: string, mod_name: string, visited
                                 if contains(b.ir_fmap, pname) and b.ir_fmap[pname] != fi
                                     b.ir_fmap_collision[pname] = 1
                                 b.ir_fmap[pname] = fi
-                                b.ir_field_types[name + "." + pname] = ptype
+                                b.ir_field_types[name + "." + pname] = ir_field_decl_norm(ptype)
                         fi = fi + 1
                 else if tag == "enum"
                     for variant in body
@@ -32644,7 +32752,7 @@ fn compile_module_ir(b: IrBuilder, mod_source: string, mod_name: string, visited
                                                 if contains(b.ir_fmap, vpname) and b.ir_fmap[vpname] != vfi
                                                     b.ir_fmap_collision[vpname] = 1
                                                 b.ir_fmap[vpname] = vfi
-                                                b.ir_field_types[vname + "." + vpname] = vptype
+                                                b.ir_field_types[vname + "." + vpname] = ir_field_decl_norm(vptype)
                                         vfi = vfi + 1
                 else if tag == "const"
                     // An imported module's top-level `const X = [...]` had NO branch in this loop

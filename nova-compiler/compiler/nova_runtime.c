@@ -21662,7 +21662,7 @@ static int64_t nova_tensor_flat_index(NovaTensor* t, NovaList* indices) {
     int64_t flat = 0;
     int64_t stride = 1;
     for (int64_t i = t->rank - 1; i >= 0; i--) {
-        int64_t idx = indices->data[i];
+        int64_t idx = nova_list_int_at(indices, i);   /* C-01 §8.37: a deopted index list is uniform (tagged ints) */
         if (idx < 0 || idx >= t->shape[i]) return -1;
         flat += idx * stride;
         stride *= t->shape[i];
