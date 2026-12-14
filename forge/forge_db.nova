@@ -88,31 +88,39 @@ fn pool_acquire_to(pool, ms: int) -> Result<int>
     else
         return err("pool acquire timeout")
 
+// Release a TRANSACTION's connection (with_tx / tx), on the normal exit and on a panic alike.
+// A connection may go back to the pool only OUTSIDE any transaction: if body_fn panics between
+// BEGIN and COMMIT (or a COMMIT fails and leaves the transaction open), the next borrower would
+// otherwise silently JOIN it -- read its uncommitted writes and lose its own when it is finally
+// discarded (_kat_tx_panic, pool of one). The acquire's crash-safe RETURN-to-pool cannot tell,
+// so the transaction helpers cancel it and defer this instead. C-01 §8.66: `defer` now also runs
+// on a panic (crash-safe defer, drained fault-isolated by the fiber trampoline), so the old
+// `defer pool_release` returned the dirty connection on exactly the path it was meant to skip.
+// Still inside a transaction -> ROLLBACK; if SQLite still reports one open, CLOSE the connection
+// (closing rolls back and frees its write lock) instead of returning it, so the pool shrinks by
+// one rather than serving a dirty connection or holding a lock that would block every writer.
+fn _tx_release(pool, db)
+    if db_in_tx(db)
+        db_exec(db, "ROLLBACK")
+    if db_in_tx(db)
+        db_close(db)
+    else
+        pool_release(pool, db)
+
 // Forge T2.7: run a body inside a DB TRANSACTION on a SINGLE pooled connection. Acquire one connection
 // (timeout-bounded -- a saturated pool returns err("pool acquire timeout") fast instead of parking this
 // task forever), BEGIN, run body_fn(db) (which does its writes via db_query(db, ...) on THAT SAME
 // connection -- a transaction can't span connections), then COMMIT if the body returns ok(..) or ROLLBACK
 // if it returns err(..) -> all-or-nothing. The connection is released back to the pool on every path
-// (defer). Returns the body's Result, or the acquire-timeout Result if the pool never freed one. NOTE:
-// this rolls back on a returned ERROR; rolling back on a PANIC would need runtime panic-recovery (which
-// NOVA lacks today) -> a transaction signals failure via err(), never a panic.
+// (defer, via _tx_release). Returns the body's Result, or the acquire-timeout Result if the pool never
+// freed one. A body that PANICS is rolled back by _tx_release before its connection is reused.
 fn with_tx(pool, body_fn) -> any
     let db = pool_acquire_to(pool, _DB_ACQUIRE_TIMEOUT_MS)?
-    // A TRANSACTION CONNECTION MUST NEVER BE AUTO-RETURNED ON A PANIC.
-    // The acquire above registers a crash-safe RETURN-to-pool, which is right for an ordinary
-    // borrow but WRONG here: if body_fn panics between BEGIN and COMMIT, that registration hands
-    // the connection back with its transaction neither committed nor rolled back, and the next
-    // borrower silently JOINS it. Measured with a pool of one (_kat_tx_panic): the next borrower
-    // read the panicking transaction's uncommitted INSERT -- read-your-own-writes, i.e. it really
-    // was inside that transaction. Its own writes would then be lost when the transaction is
-    // finally discarded. That is cross-request transaction contamination.
-    // Rolling back on the fault path is not an option: the cleanup registry is restricted to
-    // primitive, non-faulting operations, and a ROLLBACK is I/O. So the registration is CANCELLED
-    // instead -- on a panic the connection is simply not returned. The pool shrinks by one, which
-    // is bounded and strictly better than serving a dirty connection (and the PostgreSQL pool
-    // replaces a discarded connection on its next discard).
+    // A TRANSACTION CONNECTION MUST NEVER GO BACK TO THE POOL STILL INSIDE ITS TRANSACTION.
+    // See _tx_release: the acquire's crash-safe RETURN-to-pool is cancelled, and the deferred
+    // release (which also runs when body_fn panics) rolls back or closes before returning.
     cancel_on_exit_val(pool, db)
-    defer pool_release(pool, db)
+    defer _tx_release(pool, db)
     db_query(db, "BEGIN", [])
     let r = body_fn(db)
     db_query(db, ("COMMIT" if is_ok(r) else "ROLLBACK"), [])
@@ -186,28 +194,17 @@ fn pool_exec(pool, sql: string)
 // (db_query has no way to report failure -- see its own doc comment), directly contradicting this
 // function's "Atomic against other connections" promise: a batch where statement 2-of-3 failed would
 // still commit statements 1 and 3. Returns ok(n) (n = statements executed) or err(message) from the
-// first failing statement. (Rollback-on-handler-panic via crash isolation is a separate, larger
-// refinement NOVA doesn't have yet -- this is the explicit-statement-list, explicit-error form.)
+// first failing statement. A panic mid-batch is rolled back by _tx_release, as in with_tx.
 // The loop stays a loop: it SHORT-CIRCUITS on the first failure. It now carries the failing db_write
 // Result itself instead of an empty-string sentinel -- an err() whose message happened to be ""
 // previously read as success and COMMITted.
 fn tx(pool, statements) -> any
     let db = pool_acquire_to(pool, _DB_ACQUIRE_TIMEOUT_MS)?
-    // A TRANSACTION CONNECTION MUST NEVER BE AUTO-RETURNED ON A PANIC.
-    // The acquire above registers a crash-safe RETURN-to-pool, which is right for an ordinary
-    // borrow but WRONG here: if body_fn panics between BEGIN and COMMIT, that registration hands
-    // the connection back with its transaction neither committed nor rolled back, and the next
-    // borrower silently JOINS it. Measured with a pool of one (_kat_tx_panic): the next borrower
-    // read the panicking transaction's uncommitted INSERT -- read-your-own-writes, i.e. it really
-    // was inside that transaction. Its own writes would then be lost when the transaction is
-    // finally discarded. That is cross-request transaction contamination.
-    // Rolling back on the fault path is not an option: the cleanup registry is restricted to
-    // primitive, non-faulting operations, and a ROLLBACK is I/O. So the registration is CANCELLED
-    // instead -- on a panic the connection is simply not returned. The pool shrinks by one, which
-    // is bounded and strictly better than serving a dirty connection (and the PostgreSQL pool
-    // replaces a discarded connection on its next discard).
+    // A TRANSACTION CONNECTION MUST NEVER GO BACK TO THE POOL STILL INSIDE ITS TRANSACTION.
+    // See _tx_release: the acquire's crash-safe RETURN-to-pool is cancelled, and the deferred
+    // release (which also runs when body_fn panics) rolls back or closes before returning.
     cancel_on_exit_val(pool, db)
-    defer pool_release(pool, db)
+    defer _tx_release(pool, db)
     db_exec(db, "BEGIN")
     let count = 0
     let last = ok(0)

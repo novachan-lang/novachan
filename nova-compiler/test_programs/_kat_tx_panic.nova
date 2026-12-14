@@ -16,6 +16,11 @@
 //
 // This KAT is deliberately written to REPORT rather than assume: it prints what actually happens so
 // the behaviour is on record either way.
+//
+// C-01 §8.66: `defer` now also runs on a panic, so with_tx's `defer pool_release` returned the
+// connection still inside the transaction (this KAT failed, tags off and on). forge_db's
+// _tx_release now rolls the transaction back first (or closes the connection if it cannot), and
+// the check below accepts either documented answer: discarded, or returned OUTSIDE a transaction.
 
 import forge_db
 import sqlitex
@@ -59,12 +64,22 @@ fn main()
     let after = census(pool)
     let fails = 0
     print("pool after the panic : {after}")
-    if after != 0
-        print("FAIL: the dirty connection was RETURNED to the pool ({after} of 1).")
-        print("      The next borrower would silently join its abandoned transaction.")
-        fails += 1
-    else
+    if after == 0
         print("PASS: the connection was DISCARDED, not returned -- no contamination path.")
+    else
+        // Returned: acceptable only if it was rolled back first, i.e. the next borrower is OUTSIDE
+        // any transaction (SQLite's own autocommit flag) and cannot see the abandoned INSERT.
+        let c1 = recv(pool)
+        let inside = db_in_tx(c1)
+        let rows1 = db_query(c1, "SELECT count(*) AS n FROM katx", [])
+        let seen1 = parse_int(str(rows1[0][0])) if len(rows1) > 0 else 0 - 1
+        send(pool, c1)
+        if after == 1 and not inside and seen1 == 0
+            print("PASS: the connection was ROLLED BACK before it went back to the pool.")
+        else
+            print("FAIL: the dirty connection was RETURNED to the pool ({after} of 1, inside={inside}, sees {seen1}).")
+            print("      The next borrower would silently join its abandoned transaction.")
+            fails += 1
 
     // The abandoned transaction must not have committed either. Use a FRESH connection (the pool is
     // intentionally empty now) and a bounded wait, so a leaked write lock shows up as a failure
