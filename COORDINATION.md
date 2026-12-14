@@ -183,6 +183,18 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-14 11:27 IST — Account B — bootstrap seeds regenerated (master cross-platform CI fix)
+- Master's Cross-Platform CI went red after the 246a4f3f merge: defer_test, _kat_defer_panic,
+  _kat_orm_phase0 and forge_db_test failed to LINK on every OS (forge_db uses `defer`).
+- Root cause: that workflow builds the compiler from the checked-in seeds
+  `nova-compiler/compiler/nova_compiler_{linux,linux_arm64,macos,macos_x64}.ll` (last regenerated
+  2026-09-02). The old seed still emits `nova_rt_defer_pop`, which the 3.7 defer rework (1a61b3a4) removed.
+- Fix: regenerated all four seeds from the current source (`nova compile --target <t>`); triples and
+  datalayouts match the old seeds. Checked: a compiler built from the new linux seed compiles the source
+  to the same IR as gen6 (only the DIFile path differs), and defer_test / _kat_defer_panic link and pass.
+- Rule for both accounts: **a runtime change that removes or renames a `nova_rt_*` symbol must
+  regenerate the four seeds in the same commit**, or cross-platform CI breaks on the next master merge.
+
 ### 2026-12-14 11:05 IST — Account B — Phase 1: two wrong-answer fixes (C01 §8.23)
 - **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (WIP: compiler and runtime; pushed).
 - **Did:** with tags on, 21 builtin params registered as a bare type variable (fold seeds, fill
