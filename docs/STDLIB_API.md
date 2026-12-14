@@ -92,7 +92,8 @@ The runtime functions are implemented in `nova-compiler/test_programs/output/nov
 | `range(n)` | `int -> list<int>` | `[0, 1, ..., n-1]`. |
 | `range(a, b)` | `int, int -> list<int>` | `[a, a+1, ..., b-1]`. |
 | `range(a, b, step)` | `int, int, int -> list<int>` | Strided range. |
-| `sort(xs)` | `list<T> -> list<T>` | Stable sort (ascending). |
+| `sort(xs)` | `list<T> -> list<T>` | Sorts `xs` in place (ascending) and returns it. |
+| `sorted(xs)` | `list<T> -> list<T>` | A new list with the elements of `xs` in ascending order; `xs` is unchanged. |
 | `list_sort(xs)` | `list<T> -> list<T>` | Same as `sort`. |
 | `sort_by(xs, key)` | `list<T>, T -> int -> list<T>` | Sort by key function. |
 | `reverse(xs)` | `list<T> -> list<T>` | Reverse. |

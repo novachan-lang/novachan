@@ -6459,6 +6459,15 @@ int64_t nova_rt_list_sort(int64_t handle) {
     return handle;
 }
 
+/* C-01 §8.60: sorted(xs). A new list holding xs's elements in sort()'s order; xs itself is not
+   reordered, as in Python. The parser used to rename sorted to sort, which sorts in place, so
+   `let ys = sorted(xs)` also reordered xs. The result is always a fresh list (a value that is not
+   a list gives an empty one, as list_copy does), so its ownership never depends on the argument. */
+int64_t nova_rt_list_copy(int64_t handle);
+int64_t nova_rt_list_sorted(int64_t handle) {
+    return nova_rt_list_sort(nova_rt_list_copy(handle));
+}
+
 typedef int64_t (*nova_fn1)(int64_t env, int64_t arg);
 
 int64_t nova_rt_list_map(int64_t handle, int64_t closure) {
@@ -9555,11 +9564,20 @@ int64_t nova_rt_truthy(int64_t v) {
    consumers (str(), f-strings, `if`, `not`) read any box as true: `str(f())` printed `true` for a
    false box in both modes, and bool(x) did not exist (it compiled as a call through a slot named
    "bool" and segfaulted). A raw int with tags off is told from a pointer as nova_rt_type_of tells
-   it; a statically typed int goes to nova_rt_int_to_bool instead, which needs no such test. */
+   it; a statically typed int goes to nova_rt_int_to_bool instead, which needs no such test.
+   C-01 §8.60: split like nova_rt_untag_int. A declared bool struct field is read through this
+   (its slot holds the uniform int 0/1), so the 0/1 and the tagged int are answered before any
+   register is saved; everything else takes the out-of-line path (nova_to_bool_slow). */
+NOVA_NOINLINE static int64_t nova_to_bool_slow(int64_t v);
 int64_t nova_rt_to_bool(int64_t v) {
     if (v == 0) return 0;
-    if (NOVA_TAGS_ACTIVE && (v & 1)) return nova_tag_decode(v) != 0 ? 1 : 0;   /* a tagged int */
-    if (!NOVA_TAGS_ACTIVE && v == 1) return 1;                                /* a raw true */
+    if (NOVA_TAGS_ACTIVE && (v & 1)) return v != 1 ? 1 : 0;   /* a tagged int: only 1 decodes to 0 */
+    if (!NOVA_TAGS_ACTIVE && v == 1) return 1;                /* a raw true */
+    return nova_to_bool_slow(v);
+}
+/* Own line for NOVA_NOINLINE: tools/check_builtin_kinds.py reads this body as nova_rt_to_bool's. */
+NOVA_NOINLINE
+static int64_t nova_to_bool_slow(int64_t v) {
     if (nova_is_box(v)) return nova_rt_truthy(v) != 0 ? 1 : 0;   /* float by value, bool by payload, null false */
     /* C-01 §8.58: past the box test (wasm may place boxes low), a raw small int (gate off) is no
        object -- find_tag rejects addresses under 64 KB -- so skip the lookups; every dynamic `if`

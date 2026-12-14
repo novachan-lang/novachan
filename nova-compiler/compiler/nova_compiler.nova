@@ -2052,8 +2052,6 @@ fn parse_call_args(tokens: list, pos: int, callee: Expr, pe: list) -> ParseResul
                     _cn = "trim"
                 if _cn == "reversed"
                     _cn = "reverse"
-                if _cn == "sorted"
-                    _cn = "sort"
                 if _cn == "min" and len(cargs) == 1
                     _cn = "list_min"
                 if _cn == "max" and len(cargs) == 1
@@ -7237,6 +7235,10 @@ fn resolve_runtime_fn(name: string) -> string
         "nova_rt_range"
     else if name == "sort"
         "nova_rt_list_sort"
+    // C-01 §8.60: sorted(xs) is a new sorted list and leaves xs as it was, as in Python. The
+    // parser used to rename it to sort, which sorts its argument in place.
+    else if name == "sorted"
+        "nova_rt_list_sorted"
     else if name == "keys"
         "nova_rt_dict_keys"
     else if name == "values"
@@ -10221,6 +10223,7 @@ fn emit_runtime_declarations(cg: CodeGen)
     emit(cg, "declare i64 @nova_rt_str_remove_char(i64, i64) nounwind")
     emit(cg, "declare i64 @nova_rt_list_cumsum(i64) nounwind")
     emit(cg, "declare i64 @nova_rt_list_reverse_copy(i64) nounwind")
+    emit(cg, "declare i64 @nova_rt_list_sorted(i64) nounwind")
     emit(cg, "declare i64 @nova_rt_list_repeat_val(i64, i64) nounwind")
     emit(cg, "declare i64 @nova_rt_list_of_range(i64, i64) nounwind")
     emit(cg, "declare i64 @nova_rt_list_adjacent_pairs(i64) nounwind")
@@ -12276,6 +12279,9 @@ fn ir_bind_variant_payload_type(b: IrBuilder, variant: string, pos: int, binder:
                         return ir_type_float()
                     if _vpt == "int" or _vpt == "Int"
                         return ir_type_int()
+                    // C-01 §8.60: a bool payload binds as a bool, read through ir_emit_field_read.
+                    if _vpt == "bool" or _vpt == "Bool"
+                        return ir_type_bool()
                     if _vpt == "string" or _vpt == "String"
                         b.ir_locals[binder] = "string"
                         return ir_type_str()
@@ -13584,9 +13590,7 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                         let udest = ir_fresh_reg(b)
                         ir_emit_side(b, "call", udest, ir_type_any(), [obj, fir], "nova_rt_field_read_uniform", 0)
                         return udest
-                let dest = ir_fresh_reg(b)
-                ir_emit_inst(b, "field_get", dest, fld_type, [obj], value, fi)
-                return dest
+                return ir_emit_field_read(b, fld_type, obj, value, fi)
             else if tag == "if"
                 let cond = ir_lower_expr(b, children[0])
                 let if_slot = "__ifexpr_" + str(b.ir_lc)
@@ -13989,9 +13993,29 @@ fn ir_type_of_field_decl(ft: string) -> IrType
         return ir_type_float()
     if ft == "int"
         return ir_type_int()
+    // C-01 §8.60: a declared bool field reads as a bool (ir_emit_field_read converts the slot).
+    if ft == "bool"
+        return ir_type_bool()
     if ft == "string"
         return ir_type_str()
     ir_type_any()
+
+// C-01 §8.60: read field `name` (slot `fi`) of `obj` as `fld_type`. A declared bool field's slot
+// holds the uniform int 0/1 (raw with tags off, tagged with tags on: the §8.22 "." rule), or a
+// bool box when a uniform value was stored into it (`x.on = v` through an untyped receiver), and
+// the address-taken by-name read (nova_rt_field_get) hands back a box. Typed `any`, the raw 0/1
+// reached str(), f-strings and print as the int 1/0 in both modes. So the slot is read uniform and
+// converted by nova_rt_to_bool, which answers every one of those forms; the register is then a
+// bool and its consumers are the bool ones. Every other field keeps the single typed load.
+fn ir_emit_field_read(b: IrBuilder, fld_type: IrType, obj: string, name: string, fi: int) -> string
+    let dest = ir_fresh_reg(b)
+    if fld_type.kind == "bool"
+        let slot = ir_fresh_reg(b)
+        ir_emit_inst(b, "field_get", slot, ir_type_any(), [obj], name, fi)
+        ir_emit_inst(b, "call", dest, ir_type_int(), [slot], "nova_rt_to_bool", 0)
+        return dest
+    ir_emit_inst(b, "field_get", dest, fld_type, [obj], name, fi)
+    dest
 
 // 3.6: before reading field `name` from `obj` at its flat-map slot, check that obj's type hash
 // is one of the types declaring `name`; otherwise stop with a message naming the field and the
@@ -14132,8 +14156,7 @@ fn ir_destructure_ctor(b: IrBuilder, subj: string, pv: string, pfields: list, ne
                         b.ir_locals[_dc_fv] = _dc_ps
                     else
                         _dc_ty = ir_bind_variant_payload_type(b, pv, _dc_fi - 1, _dc_fv)
-                    let _dc_bd = ir_fresh_reg(b)
-                    ir_emit_inst(b, "field_get", _dc_bd, _dc_ty, [subj], _dc_fv, _dc_fi)
+                    let _dc_bd = ir_emit_field_read(b, _dc_ty, subj, _dc_fv, _dc_fi)
                     ir_emit_inst(b, "slot_store", "", ir_type_void(), [_dc_bd], _dc_fv, 0)
         _dc_fi = _dc_fi + 1
 
@@ -17310,6 +17333,7 @@ fn ti_build_stdlib() -> dict
     reg["items"] = NTypeScheme([-1, -2], nt_fn([nt_dict(T, U)], nt_list(nt_list(nt_any()))))
     reg["__destr_iter"] = NTypeScheme([-1], nt_fn([T], nt_list(nt_any())))
     reg["sort"] = NTypeScheme([-1], nt_fn([nt_list(T)], nt_list(T)))
+    reg["sorted"] = NTypeScheme([-1], nt_fn([nt_list(T)], nt_list(T)))
     reg["contains"] = NTypeScheme([-1, -2], nt_fn([T, U], nt_bool()))
     reg["del"] = NTypeScheme([-1, -2], nt_fn([nt_dict(T, U), T], nt_unit()))
     reg["map"] = NTypeScheme([-1, -2], nt_fn([nt_list(T), nt_fn([T], U)], nt_list(U)))
@@ -22899,6 +22923,10 @@ fn ir_const_fold(func: IrFunction) -> IrFunction
                                     // C-01 §8.58: no identity folds (x+0, x-0, x*1, x/1, x|0, x^0, x<<0, x&x, ...) here:
                                     // this pass runs before ir_infer_block, so x may be a uniform value (a bool box, a
                                     // string) whose arithmetic result is not x itself. LLVM folds them for typed ints.
+                                    // C-01 §8.60: nor the absorbing arithmetic folds x-x, x*0, 0*x and x%1 -> int 0:
+                                    // for a float x they gave the INT 0 (str printed 0 for 0.0), for NaN or inf the
+                                    // answer is NaN, x%1 of 5.5 is 0.5, and 0*-2.5 is -0.0. The bitwise absorbing
+                                    // folds (x&0, x^x, 0<<x, 0>>x) stay: their operands are decoded ints in every mode.
                                     else if op == "add" and len(args) == 2
                                         if contains(const_width, args[0]) or contains(const_width, args[1])
                                             push(new_insts, inst)
@@ -22925,9 +22953,6 @@ fn ir_const_fold(func: IrFunction) -> IrFunction
                                                         push(new_insts, IrInst("const_int", dest, ir_type_int(), [], str(result), result, "pure", line))
                                                     else
                                                         push(new_insts, inst)
-                                        else if args[0] == args[1]
-                                            const_vals[dest] = 0
-                                            push(new_insts, IrInst("const_int", dest, ir_type_int(), [], "0", 0, "pure", line))
                                         else
                                             push(new_insts, inst)
                                     else if op == "mul" and len(args) == 2
@@ -22942,12 +22967,6 @@ fn ir_const_fold(func: IrFunction) -> IrFunction
                                                         push(new_insts, IrInst("const_int", dest, ir_type_int(), [], str(result), result, "pure", line))
                                                     else
                                                         push(new_insts, inst)
-                                        else if contains(const_vals, args[0]) and const_vals[args[0]] == 0
-                                            const_vals[dest] = 0
-                                            push(new_insts, IrInst("const_int", dest, ir_type_int(), [], "0", 0, "pure", line))
-                                        else if contains(const_vals, args[1]) and const_vals[args[1]] == 0
-                                            const_vals[dest] = 0
-                                            push(new_insts, IrInst("const_int", dest, ir_type_int(), [], "0", 0, "pure", line))
                                         else
                                             push(new_insts, inst)
                                     else if op == "div" and len(args) == 2
@@ -22976,9 +22995,6 @@ fn ir_const_fold(func: IrFunction) -> IrFunction
                                                         push(new_insts, IrInst("const_int", dest, ir_type_int(), [], str(result), result, "pure", line))
                                                     else
                                                         push(new_insts, inst)
-                                        else if contains(const_vals, args[1]) and const_vals[args[1]] == 1
-                                            const_vals[dest] = 0
-                                            push(new_insts, IrInst("const_int", dest, ir_type_int(), [], "0", 0, "pure", line))
                                         else
                                             push(new_insts, inst)
                                     else if op == "bitand" and len(args) == 2
@@ -24109,7 +24125,7 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                         rtype = "str"
                     else if value == "nova_rt_regex_find" or value == "nova_rt_regex_replace" or value == "nova_rt_regex_replace_all" or value == "nova_rt_slice" or value == "nova_rt_upper" or value == "nova_rt_lower" or value == "nova_rt_trim" or value == "nova_rt_repeat" or value == "nova_rt_join" or value == "nova_rt_float_to_str" or value == "nova_rt_bool_to_str" or value == "nova_rt_read_file" or value == "nova_rt_read_line" or value == "nova_rt_path_join" or value == "nova_rt_path_parent" or value == "nova_rt_path_name" or value == "nova_rt_path_ext" or value == "nova_rt_cwd" or value == "nova_rt_self_exe_path" or value == "nova_rt_env" or value == "nova_rt_bytes_to_str" or value == "nova_rt_decode_utf8_lossy" or value == "nova_rt_str_char_at" or value == "nova_rt_hex" or value == "nova_rt_oct" or value == "nova_rt_bin" or value == "nova_rt_format" or value == "nova_rt_lstrip" or value == "nova_rt_rstrip" or value == "nova_rt_pad_left" or value == "nova_rt_pad_right" or value == "nova_rt_center" or value == "nova_rt_json_stringify" or value == "nova_rt_type_of" or value == "nova_rt_temp_dir" or value == "nova_rt_char_at" or value == "nova_rt_from_codepoint" or value == "nova_rt_which" or value == "nova_rt_dns_resolve" or value == "nova_rt_reverse_dns" or value == "nova_rt_hostname" or value == "nova_rt_tls_alpn" or value == "nova_rt_file_read_line" or value == "nova_rt_exit_reason" or value == "nova_rt_readlink"
                         rtype = "str"
-                    else if value == "nova_rt_list_create" or value == "nova_rt_list_append" or value == "nova_rt_list_concat" or value == "nova_rt_chars" or value == "nova_rt_range" or value == "nova_rt_range_from_to" or value == "nova_rt_list_sort" or value == "nova_rt_list_reverse" or value == "nova_rt_list_map" or value == "nova_rt_list_filter" or value == "nova_rt_list_slice" or value == "nova_rt_dict_keys" or value == "nova_rt_dict_values" or value == "nova_rt_dict_items" or value == "nova_rt_args"
+                    else if value == "nova_rt_list_create" or value == "nova_rt_list_append" or value == "nova_rt_list_concat" or value == "nova_rt_chars" or value == "nova_rt_range" or value == "nova_rt_range_from_to" or value == "nova_rt_list_sort" or value == "nova_rt_list_sorted" or value == "nova_rt_list_reverse" or value == "nova_rt_list_map" or value == "nova_rt_list_filter" or value == "nova_rt_list_slice" or value == "nova_rt_dict_keys" or value == "nova_rt_dict_values" or value == "nova_rt_dict_items" or value == "nova_rt_args"
                         rtype = "list"
                     else if value == "nova_rt_regex_split" or value == "nova_rt_regex_find_all" or value == "nova_rt_regex_captures" or value == "nova_rt_split" or value == "nova_rt_enumerate" or value == "nova_rt_zip" or value == "nova_rt_list_dir" or value == "nova_rt_flatten" or value == "nova_rt_sort_by" or value == "nova_rt_pmap" or value == "nova_rt_pfilter" or value == "nova_rt_tensor_shape" or value == "nova_rt_tensor_to_list" or value == "nova_rt_iter_collect" or value == "nova_rt_str_to_bytes" or value == "nova_rt_list_create_filled" or value == "nova_rt_await_all" or value == "nova_rt_set_to_list" or value == "nova_rt_semver_parse" or value == "nova_rt_read_lines" or value == "nova_rt_code_points" or value == "nova_rt_dns_resolve_all" or value == "nova_rt_udp_recv_from"
                         rtype = "list"
@@ -31170,6 +31186,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     ire_line(e, "declare i64 @nova_rt_str_remove_char(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_list_cumsum(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_list_reverse_copy(i64) nounwind")
+    ire_line(e, "declare i64 @nova_rt_list_sorted(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_list_repeat_val(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_list_of_range(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_list_adjacent_pairs(i64) nounwind")
@@ -33210,7 +33227,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
         // C-01 §8.22 T1: every dyn_call argument arrives UNIFORM. A target param whose body reads it
         // raw (declared int, or typed int/bool by its direct callers, ir_infer_types' `ek` rule)
         // is decoded here, the one edge every indirect call passes through. `map(xs, dbl)` with
-        // `fn dbl(x: int)` doubled the tag, 2*(2n+1), instead of n. Gated.
+        // `fn dbl(x: int)` doubled the tag, 2*(2n+1), instead of n. Both modes since C-01 §8.60 (below).
         let pi2 = 0
         while pi2 < npar
             if first_arg == 0
@@ -33223,9 +33240,16 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
             if contains(b.ir_bool_params, target + "#" + str(ncap + pi2))
                 tp_arg = "%u" + str(pi2)
                 ire_indent(e, tp_arg + " = call i64 @nova_rt_truthy(i64 %p" + str(pi2) + ")")
-            else if nova_emit_tags_active() and ir_tramp_param_raw(frt, fpt, target, ncap + pi2)
+            else if ir_tramp_param_raw(frt, fpt, target, ncap + pi2)
+                // C-01 §8.60: with tags off too. A uniform bool is its bool box in both modes (§8.58),
+                // so `map(bs, add1)` with `fn add1(x: int)` over a bool list added 1 to the box's
+                // address. nova_rt_bool_raw gives a box its 0/1 and leaves a raw int alone, the
+                // gate-off decode ir_untag_int_reg uses at every other uniform -> int edge.
                 tp_arg = "%u" + str(pi2)
-                ire_indent(e, tp_arg + " = call i64 @nova_rt_untag_int(i64 %p" + str(pi2) + ")")
+                let tp_dec = "nova_rt_bool_raw"
+                if nova_emit_tags_active()
+                    tp_dec = "nova_rt_untag_int"
+                ire_indent(e, tp_arg + " = call i64 @" + tp_dec + "(i64 %p" + str(pi2) + ")")
             call_str = call_str + "i64 " + tp_arg
             first_arg = 0
             pi2 = pi2 + 1
@@ -37666,7 +37690,8 @@ fn lsp_build_builtin_docs() -> dict
     d["code_points"] = "Returns a list of Unicode code points (integers) from a string."
     d["from_codepoint"] = "Converts an integer code point to a string character."
     d["str_chars"] = "Returns byte-level characters as a list (use code_points for Unicode)."
-    d["sort"] = "Returns a new list sorted in ascending order."
+    d["sort"] = "Sorts a list in place in ascending order and returns it."
+    d["sorted"] = "Returns a new list sorted in ascending order; the argument is unchanged."
     d["sort_by"] = "Returns a new list sorted by a key function: xs.sort_by(fn(x) x.field)."
     d["reverse"] = "Returns a new list with elements in reverse order."
     d["filter"] = "Returns a new list containing only elements matching a predicate."
