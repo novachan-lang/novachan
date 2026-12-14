@@ -9413,6 +9413,11 @@ int64_t nova_rt_truthy(int64_t v) {
            own truthiness was. Falsy nil is also universal (Python/Ruby/JS/Lua), so this is
            the semantic every developer already expects. */
         if (bx->kind == NOVA_BOX_NULL) return 0;
+        /* C-01 §8.43: a bool box answers its own value. It fell into the `return 1` below, so a
+           boxed `false` was truthy; that stayed hidden while bools reached `any` slots raw, and
+           surfaced once §8.35c boxed a bool read through a field whose owners disagree (Prism's
+           `if item.active` counted every entry active). */
+        if (bx->kind == NOVA_BOX_BOOL) return bx->payload != 0 ? 1 : 0;
         return 1;
     }
     return v != 0 ? 1 : 0;

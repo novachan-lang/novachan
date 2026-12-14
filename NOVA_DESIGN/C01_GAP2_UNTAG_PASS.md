@@ -2124,3 +2124,226 @@ single-handle family only; the collection handles (pq, deque, smap, lru, counter
 offheap, atomic, set, bytes and tensor handles have the same shape if one is held in an `int` slot,
 and none showed up in the census. `nova_field_slot_uniform` knows `int` only: a sized int field
 (`i32`, `u8`) in an erased struct still renders through the stored-value reader.
+
+### 8.40 Two names for one runtime remove, and a bool in a Result payload (Phase 1, 2026-12-14)
+
+**Found by** the census: `_kat_event_bus` ("Assertion failed: unsubscribe ok"),
+`_kat_anomaly_scorer` ("Assertion failed: anomaly above threshold") and `_kat_aws_sqs` (stopped at
+"FAIL G.delete.success: expected true", before the delete, list-queues and guard checks). Tags off
+all three pass. Two causes.
+
+**Cause 1 (§8.40), `remove` / `list_remove`.** Both surface names lower to `nova_rt_list_remove`,
+which returns the raw int 1 (removed) or 0 (absent). `remove` is registered `-> int`;
+`list_remove`, wired to the same runtime function in July, was registered `-> list` (`nt_list(T)`).
+The builtin int-result seeding (§8.8) marks a symbol `int` only when every name that lowers to it
+agrees, so the disagreement left the result of both untyped ("val"). With tags on the raw 1 was then
+read as a shared value, the tag of 0: `removed == 0` was true after a successful remove, so
+forge_event_bus's `eb_unsubscribe` answered "not subscribed", and `str(remove(xs, v))` printed 0.
+`list_remove`'s registration was also simply wrong in both modes: `list_remove(xs, v) + 1` was a
+type error and its result could be passed where a list was expected. A scan of every
+`resolve_runtime_fn` target against the registry found no other symbol whose names disagree on an
+int or bool result.
+
+**Fix 1.** `list_remove` is registered `-> int`, like `remove` and like `list_remove_at` (§8.18).
+The seeding then types both results raw `int`, and the compare and print use the int paths. No
+program in the repository used `list_remove`'s result as a list.
+
+**Cause 2 (§8.40b), a bool payload.** `ok`/`err`/`some` (and `format_one`, interpolation with a
+spec) store their argument as a shared value. Producer row 3 tagged a typed int argument and boxed a
+float, but a typed `bool` (`ok(true)`, `ok(score(v)? >= t)`) went in as the raw 0/1 that gate off
+stores, so unwrap read raw 1 as the tag of 0. forge_anomaly_scorer's `as_is_anomaly` gave
+`unwrap(a) == 1` false, std/net/aws_sqs's `sqs_parse_delete_response` returns `ok(true)` and the KAT's
+`if not v` took it as false, and `"{b:>5}"` printed 0. This was on the §8.22 open list.
+
+**Fix 2.** Row 3 also takes a `bool` argument, through `ir_bool_uniform_call` (§8.22): the raw 0/1 is
+tagged, and a bool box (a `-> bool` function reading a field dynamically) passes through unchanged.
+Gated on `nova_emit_tags_active()` like the int arm.
+
+**Evidence.** Two goldens. `c01_kat_list_remove_golden` (8 checks: remove found and absent, the list
+after, `== 0` after a remove, `list_remove` found and absent, the event-bus unsubscribe shape twice).
+`c01_kat_result_bool_golden` (10 checks: `unwrap(ok(true))`, `ok(compare)` against 1 and 0, the
+payload through an `any` return with `not` for true and false, `some(compare) == true`,
+`err(false) == false`, a bool in a formatted interpolation, and two negative controls with a bool
+box, false and true, that must pass through untouched). Old build (rc_e83 + rt57), tags on: 4 and 5
+fail; tags off 0. New: all pass tags off and on, at -O0, -O1 and -O2, and with NOVA_NO_FULLRC=1.
+The three census programs print the same with tags on as off, in both memory modes. All 34 c01
+goldens pass tags off and on. Runtime unchanged. Fixpoint 2c46dd509f0161c5.
+Sweep against rc_e83 + rt57 (quick tier plus every program that uses `remove(`/`list_remove(`,
+`ok`/`err`/`some` of a bool literal or a compare, or imports one of the 68 std, forge or prism
+modules that do; 143 of 143 attempted): tags off SAME 141 and FAILSAME 2 in both memory modes
+(emitted IR identical); tags on FIXED 6 (the three census programs, the two goldens,
+`list_dict_ops_test`), SAMEOUT 129, SKIP 8 (need a database or do not build standalone), none worse.
+SWEEP PASS.
+
+**Effect on speed, memory and safety.** One inline tag (or one `nova_rt_bool_to_uniform` call) per
+bool put into a Result, Option or formatted interpolation, tags on only. `remove`/`list_remove`
+results are now plain int compares instead of `nova_rt_eq_int` calls, tags on only (the seeding is
+gated). Memory: none. Safety: removal results and boolean Result payloads read the same in both
+modes.
+
+**Feeds and limits later phases.** The seeding's agreement rule turns any wrong registration of a
+name that shares a runtime symbol into a silent untyped result; a check at registry build time that
+names sharing a symbol agree on their signature would catch the next one. User-defined `Ok(...)`
+style constructors and other uniform-storing builtins with a bool argument go through the
+generic-parameter edges, which already tag bools (§8.22); only this producer row had the int-only
+test.
+
+### 8.41 remove() typed by a stale registration, a first int beside a later dynamic return, is_null of a shared 0, and dynamic `/` and `%` edge answers (Phase 1, 2026-12-14)
+
+**Found by** the census: `list_dict_ops_test` ("FAIL remove present"), `triex` (a prefix search
+lost "car" and "card"), `validate` (`v_required(0)` and `v_required(null)` gave "" for
+"required") and `forge_intmatrix_test` (Bareiss determinant disagreed with cofactor expansion in
+5 of 40 random trials). Each passed with tags off. Four separate causes.
+
+**8.41 Cause and fix.** The same cause as §8.40 (`list_remove` registered `-> list(T)` beside
+`remove -> int`, both lowering to `nova_rt_list_remove`); found independently by a parallel helper
+on `list_dict_ops_test`, and fixed by §8.40's one registration change. A scan of all 1,316
+registrations for other symbols whose names disagree on an int or bool result found none.
+
+**8.41b Cause.** `ir_return_type_of`: a function whose FIRST return is a plain int (`return 0`)
+and a later return a DYNAMIC value (a uniform parameter, a dict value, a list element) kept the
+int verdict (§8.33 widened only for a later pointer kind). With tags on its return edge decoded the
+dict the trie walk returns (`_trie_node`: `return 0` on a miss, `node` otherwise; even, so the
+decode left it alone) and every caller that passed the result on to a uniform parameter tagged
+the pointer, so `_trie_collect` read a garbage node. **Fix** (tags on only). A later `any`/`val`
+return that is not a `null` makes the function uniform, as it already did after a first `null`;
+a later float keeps the old int answer, so the S4 float fixpoint is not touched.
+
+**8.41c Cause.** `is_null(x)` lowers to `nova_rt_is_null`, a raw-address test (`x == 0` or the
+null box). With tags on, the int 0 or a `null` passed to an untyped parameter is the tag pattern 1
+there, so `is_null` reported "not null" where gate off says null (null is the int 0). `x == null`
+already handles this (`nova_rt_eq_null`, §8.21); `is_null` did not. Tagging `is_null`'s argument
+is not an option: it is on the FFI no-tag list, and a raw typed int 1 must stay not null.
+**Fix** (tags on only). A call to `is_null` whose argument is typed `any`/`val` becomes
+`nova_rt_is_null_u`, which also matches the tag of 0; typed int, bool and pointer arguments keep
+the raw test. Its result is seeded `@bret@` int like `is_null`'s bool.
+
+**8.41d Cause.** `nova_rt_div` returned `x / 0` and `x / -1` early and raw, and `nova_rt_mod`
+`x % 0` and `x % -1`, while every other integer result goes through `nova_tag_or_box`. With tags
+on a uniform slot read the raw `-x` as the tag of another int: the Bareiss step
+`(rowi[j] * pivot - rowi[k] * rowk[j]) / prev` with a pivot of -1 turned -5 / -1 into 2. The raw 0
+answers were read as none (harmless in arithmetic through `nova_null0`, but not the int 0).
+**Fix.** Both functions compute the integer answer, edge cases included, in one expression and
+re-tag it on the single exit. Gate off: same values (the tag call is dead code).
+
+**Evidence.** Three goldens, all with `attempted=N expected=N`:
+(the remove case is covered by §8.40's `c01_kat_list_remove_golden`) `c01_coll_dyn_return_golden`
+(6; old fails 1), `c01_coll_is_null_golden` (9; old fails 4), `c01_coll_divmod_golden` (8; old
+fails 2). New build: all pass tags off and on, -O0 and -O2, and with NOVA_NO_FULLRC=1. All
+`c01_` goldens match tags off with tags on. The four census programs now print the same tags off
+and on. Tags-on IR changed in 44 of 231 programs that use `is_null`, `remove` or an untyped
+function with a literal int return (the new declare line aside). Sweep (quick tier plus those 44,
+`forge_intmatrix_test` and programs using pivots or `/ -1`, `% -1`; 136 programs, attempted ==
+expected): tags on 125 SAMEOUT, 8 FIXED, 0 worse, 3 SKIP (two need sqlite3, absent here;
+`showcase` fails to build in both); gate off 134 OFF-SAMEOUT, 1 FAILSAME, 1 OFF-CHANGED
+(`_f31_scalar_det`, a timing line). `check_ir_attrs`: 0 problems. Fixpoint de733bb81014c6c9.
+
+**Effect on speed, memory and safety.** A function with an int first return and a dynamic later
+return now returns a uniform value: one tag on the int path and a decode at callers that need the
+int, in place of a wrong answer. `is_null` of a uniform value costs one extra compare. Div and mod
+are unchanged on the common path. Memory: none. Safety: no pointer is tagged through such a
+return, and none, 0 and false keep their gate-off meaning in `is_null`.
+
+**Feeds and limits later phases.** The first-return rule in `ir_return_type_of` is now a join in
+all but the float case; a TI-level typed return join (noted in §8.33) would retire it. The
+remaining runtime functions that return an early raw int under the gate should be checked the
+same way (div/mod were the only arithmetic entries found; `abs`, `neg`, `add`, `sub`, `mul`
+re-tag on every exit).
+
+### 8.42 ptr_read registered as returning a shared value, and try_send's value queued raw (Phase 1, 2026-12-14)
+
+**Found by** the census: `phase75_ffi_test` printed "FAIL assert_eq: expected 12345 but got 6172"
+and "expected 67890 but got 67890" with tags on, and `try_chan_test` printed "FAIL try_recv after
+send got=1 val=42". Tags off both pass. A third program on the list, `_green_sl2`, prints the
+wall-clock length of twenty `sleep(10)` calls; its lines (10..12) differ between runs of the same
+binary in each mode (three runs per mode), so it is timing noise, not a tag cause, and is left as
+it is.
+
+**Cause.** Two edges, each a value whose form the compiler did not know.
+1. (§8.42) `nova_rt_ptr_read` returns the 8 raw bytes at an address as a C int64, exactly like its
+   sized siblings `ptr_read_u8` .. `ptr_read_u64`, which are registered `nt_int()`. `ptr_read`
+   alone was registered `nt_any()`, so `ir_seed_builtin_int_abi` (§8.7) gave its symbol no raw-int
+   verdict and its result was typed uniform. With tags on an odd result was decoded as a tag
+   (12345 read as 6172, -7 as -4) and an even one compared unequal to the same typed int (the
+   `nova_rt_eq` raw/tagged split of §8.21). The write side was already right: `ptr_write`'s value
+   position is on `ir_tag_addr_param_unsafe`'s list, so a typed int is written raw.
+2. (§8.42b) Every channel carries uniform values (§8.26): `send` tags a typed int at the call edge
+   (`nova_rt_channel_send` position 1 in `ir_builtin_any_param`), and `recv`/`try_recv` hand the
+   queued value back as a shared value. `try_send(ch, v)` is registered with `v: T`, a bare type
+   variable, so it belongs on `ir_builtin_tvar_param`'s list (§8.23: "a value queued on a channel at
+   task exit" is there as `on_exit_send`), but it had been missed. A typed int went into the queue
+   raw: `try_recv`'s `[1, 42]` compared its 42 unequal to 42, an odd 7 came back as 3, and a plain
+   `recv` after `try_send` decoded the same way. `try_recv`'s own flag was already tagged in the
+   runtime (`nova_int_to_uniform`).
+
+**Fix.** At the registration and the edge list, not at each call.
+1. `reg["ptr_read"]` returns `nt_int()`, like its siblings. The §8.7 walk then marks
+   `nova_rt_ptr_read` as a raw-int result with tags on, and the value is tagged where it enters a
+   shared slot. An address read back through `ptr_read` stays raw in its `int` register and goes
+   back into `ptr_read`/`ptr_write`/`ptr_add` raw (position 0 of all of them is on the no-tag list).
+2. `nova_rt_try_send` joins `ir_builtin_tvar_param`'s position-1 row, so the call edge tags a typed
+   int or bool value exactly as it does for `send`.
+Both are gated as before (the §8.7 seed and the tvar list only act with `NOVA_EMIT_TAGS=1`); the
+gate-off IR of all 89 swept programs is byte-identical.
+
+**Evidence.** Two goldens. `c01_ffi_ptr_read_golden` (9 checks: an odd read compared, printed and
+stored in a list, an even read through an untyped compare, a negative read, a negative control,
+an address written to memory and read back then dereferenced, a read stored in a dict, a zeroed
+read). `c01_ffi_try_send_golden` (9 checks: try_send's result, try_recv of an even and an odd
+value, recv after try_send, try_recv after send, a negative control, a full bounded channel, the
+bounded value, a drain loop sum). Old build (rc_e83 + rt57), tags on: 5 of 9 fail in each; tags
+off 9/9. New: 9/9 each with tags off and on, at -O0, -O1 and -O2, and with `NOVA_NO_FULLRC=1`.
+`phase75_ffi_test` and `try_chan_test` now print the same with tags on as off (full output
+compared); `ptr_width_test` unchanged and passing. Sweep (quick tier plus every program using
+`try_send`, `try_recv`, `ptr_read`, `ptr_write`, `alloc_raw`, `on_exit_send` or forge's SSE
+hub, 89 of 89 attempted): gate off SAME 89/89 in both memory modes; tags on SAMEOUT 84, FIXED 4
+(the two goldens, `phase75_ffi_test`, `try_chan_test`), 1 SKIP (`_kat_orm_pool_balance`, the
+sweep's own skip), none broken or worse. No runtime change (check_ir_attrs not needed).
+Fixpoint 3c1fd75dc2692239.
+
+**Effect on speed, memory and safety.** Gate off: none (IR identical). Tags on: `ptr_read`'s result
+is now a typed int, so arithmetic on it uses plain integer ops instead of the generic helpers; one
+tag per typed int passed to `try_send`. Memory: none. Safety: raw memory reads and non-blocking
+channel values now answer as they do gate off.
+
+**Feeds and limits later phases.** An address read back with `ptr_read` and then stored in an
+`any` slot is now tagged, which `ptr_read` (position 0 not decoded) cannot undo; that is the
+W1004 case already warned about for `alloc_raw`/`ptr_add` results and waits for a distinct pointer
+type. `ptr_write`'s value stays `any`: a value that is already uniform (read from a dict) is
+written in its tagged form, which the sized `ptr_write_u64` (registered `int`, decoded at the edge)
+does not do; moving `ptr_write` to `int` would reject the float writes its `raw_float_safe` row
+allows, so it is left for Phase 2's sized ints. `remote_send`'s value is on the tvar list already;
+`select` was not audited here.
+
+### 8.43 A boxed `false` was truthy (Phase 1, 2026-12-14)
+
+**Found by** CI after the §8.34-8.39 merge: 11 Prism KATs failed in both memory modes with the tag
+gate off (`_kat_prism_ui_nav` "exactly one entry must be active, got 3", `_kat_prism_ui_grid` let a
+non-editable column be edited, `_kat_prism_ui_tree` "is_dir false", and eight more built on them).
+The parallel helpers' sweeps run `test_programs`; the Prism KATs live in `prism/kat`, so no local
+check saw them. Bisected to §8.35c.
+
+**Cause.** `nova_rt_truthy` (the truthiness of an `any` condition) answered a float box by its
+value and a null box as false, but every other box, a bool box included, as true. Bools mostly
+reached `any` slots raw (0/1), so the gap stayed hidden; it was on the open list as "false bool box
+truthy". §8.35c made a bool read through a field whose declaring types disagree come back boxed in
+both modes (right for printing: `true`, not `1`), and from then on `if item.active` was true for
+every item.
+
+**Fix.** `nova_rt_truthy` answers a bool box by its payload. That is the only change: the box
+stays (printing and equality need it), and conditions on statically typed bools keep the raw
+`icmp`. Ungated, because the box means the same in both modes.
+
+**Evidence.** New `c01_bool_box_truthy_golden` (8 checks: boxed false and true in `if`, `not`, a
+count over a list, a string owner of the same field, and raw-bool, float and null controls). Old
+runtime: 3 fail with tags off and 3 with tags on. New: 8/8 both. The 11 Prism KATs pass; the whole
+Prism KAT directory passes in both memory modes (below). check_ir_attrs: 0 problems.
+
+**Effect on speed, memory and safety.** One more compare on the box path of a dynamic condition;
+raw ints and typed conditions are untouched. Memory: none. Safety: a dynamic condition now agrees
+with the value it prints.
+
+**Feeds and limits later phases.** The helper brief now requires the Prism KAT directory
+(`tools/run_kat_dir.py`) for any change to field reads, boxes or the runtime, since `test_programs`
+does not cover it. Phase 2's typed field reads (monomorphisation) remove most disagreeing-owner
+reads, and with them most of these boxes.

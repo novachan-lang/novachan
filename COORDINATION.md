@@ -183,6 +183,14 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-14 19:30 IST — Account B — 1.3: batch 3 (C01 §8.40-8.42) and a boxed false (§8.43)
+- Three more parallel helpers fixed the last 9 real census programs (list_remove result, a bool in
+  ok/err/some, int-first dynamic returns, is_null of a shared 0, div/mod edges, ptr_read,
+  try_send). One duplicate fix (list_remove, found by two helpers) was merged once.
+- CI on the §8.34-8.39 push failed 11 Prism KATs (gate off): a boxed `false` was truthy, exposed
+  by §8.35c. Fixed in nova_rt_truthy (§8.43). Helpers now also run prism/kat locally.
+- 1.3's real list is empty; the rest of the census is timing/random noise.
+
 ### 2026-12-14 18:15 IST — Account B — 1.3: six parallel helpers, C01 §8.34-8.39
 - Remaining 1.3 causes split across helpers in isolated worktrees (3 at a time, two batches),
   each with its own fixpoint, goldens and sweep; merged one at a time; combined fixpoint

@@ -367,6 +367,15 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
   - [x] 1.1 true/false tagged values (C01 §8.21-8.22): pushed 2026-12-13; two independent reviews and a re-review; the missing `nova_ci.ps1` run is now CI's full regression in both memory modes plus the nova_ci sub-gates, green on a3529a4e (run 49177664329), 2026-12-14
   - [x] 1.2 land §8.15-8.21 with the null edge fixed: same evidence as 1.1
   - [ ] 1.3 container egress: int list items, struct fields, dict values read back typed
+    2026-12-14 (C01 §8.40-8.43, batch 3 of parallel helpers): list_remove's result typed int and a
+    bool in ok/err/some tagged (§8.40); a first int return beside a later dynamic return, is_null
+    of a shared 0, dynamic / and % edge answers (§8.41); ptr_read typed int and try_send's value
+    tagged (§8.42); a boxed false is falsy (§8.43, found by CI: 11 Prism KATs broke after §8.35c
+    boxed bools; the Prism KAT dir is now part of every helper's local check). The census list
+    of real 1.3 programs is empty; what still differs tags on vs off is timing/random noise
+    (_csprng, _f31_scalar, _green_rb2, _green_sl2, _kat_peer_addr, _stk_diag, _test_fn_ptr,
+    forge_csrf_test, mt_supervisor_test, parallel_test, prof_test, sys_test, test_crypto_stdlib,
+    _bench_dispatch's timing line). 1.3 closes when CI is green on this head.
     2026-12-14 (C01 §8.34-8.39, six parallel helpers in two batches, merged one at a time): the
     dyn-dispatch hash typed raw (§8.34); int dict-literal keys, imported extern return types,
     field reads with disagreeing owners (§8.35); assert_eq with a typed side, sized-int extern
