@@ -23268,8 +23268,10 @@ int64_t nova_rt_parse_int_safe(int64_t s_ptr) {
     return nova_rt_ok(nova_int_to_uniform((int64_t)v));
 }
 
-/* parse_float_safe(s) -> Result<float,string>. A NOVA float is its IEEE-754 i64
-   bit pattern, so ok() wraps the reinterpreted bits. */
+/* parse_float_safe(s) -> Result<float,string>. C-01 §8.56: a result's payload is a uniform slot,
+   so the float goes in as a float box (decision T), the form NOVA's own ok(x) stores. Raw bits
+   there read back as an int: unwrap printed 4.6e18 and a float param converted the bits'
+   integer value (§8.52). */
 int64_t nova_rt_parse_float_safe(int64_t s_ptr) {
     const char* s = (const char*)(uintptr_t)s_ptr;
     if (!s) return nova_rt_err((int64_t)(uintptr_t)nova_fat_str_create("null string", 11));
@@ -23283,7 +23285,7 @@ int64_t nova_rt_parse_float_safe(int64_t s_ptr) {
     if (*end != '\0') return nova_rt_err((int64_t)(uintptr_t)nova_fat_str_create("trailing characters", 19));
     int64_t bits;
     memcpy(&bits, &d, sizeof(bits));
-    return nova_rt_ok(bits);
+    return nova_rt_ok(nova_rt_box_float(bits));
 }
 
 /* RFC 3629 validity beyond raw bit-decoding. nova_utf8_decode only checks byte

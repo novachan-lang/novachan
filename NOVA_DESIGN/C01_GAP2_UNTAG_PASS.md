@@ -3318,3 +3318,24 @@ mode gives a usable answer for an int operand, so nothing correct can change.
   - `let a: any = 9` is held as a typed int register (the annotation is not a widening), so it is
     not a real uniform value. The golden uses list, dict, json and untyped-parameter values instead.
   - A bool register into a float parameter is not converted (none seen).
+
+### 8.56 parse_float_safe puts a float box in its result (Phase 1, 2026-12-14)
+**Found by** CI on the batch 6 push: `parse_safe_test` failed on Linux and Windows in both memory
+modes (`assert_near: expected 3.14 but got 4.61e18`). **Cause.** `nova_rt_parse_float_safe` was the
+one runtime builtin that stored a raw IEEE double in a result's payload. A result payload is a
+uniform slot, where decision T keeps floats as boxes (NOVA's own `ok(x)` stores a box). The raw
+bits read back as an int: `print(unwrap(p))` printed 4608308318706860032 and `unwrap_or(p, 0.0) * 2.0`
+printed 9.2e18 in both tag modes on every earlier build. `assert_near` happened to work because the
+runtime read its argument's bits as a double; §8.52 now converts a shared int into a float param by
+value, which exposed the bad payload. **Fix.** The builtin wraps the double with
+`nova_rt_box_float`. A survey of the registry found no other builtin whose result or option holds a
+float. **Evidence.** Golden `c01_float_result_golden` (9 checks; 2 controls pass everywhere): the
+old runtime fails 5 tags off and on at -O0 and -O2, the new one passes all 9 in both tag modes and
+with NOVA_NO_FULLRC=1; `parse_safe_test` passes; Prism 134/134; check_wasm_symbols PASS.
+**Effect on speed, memory and safety.** One 16-byte box per successful parse; no change elsewhere.
+**Feeds and limits later phases.** Any new runtime builtin returning `Result<float, _>` or an option
+of float must box the payload; check_builtin_kinds does not look inside sum types yet, so this
+rule is by review until it does. Found alongside: a `const` whose initializer is impure
+(`_kat_comptime`'s `ct_passthru`) is evaluated at every use, not once, so the KAT flakes when the
+clock ticks between two calls; it is pre-existing (rc_e87 also emits two calls) and queued for
+the next batch.
