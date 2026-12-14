@@ -262,8 +262,12 @@ int    unsetenv(const char* n) { (void)n; return 0; }
 int    putenv(char* s) { (void)s; return 0; }
 int    atexit(void(*f)(void)) { (void)f; return 0; }
 
-/* --- math (libm absent in wasm). isnan/isinf/isfinite are REAL (value-model float-to-str may use them);
-   the transcendental fns are declarations -- a pure value-model program never calls them (dead-stripped). --- */
+/* --- math (no libm in wasm). isnan/isinf/isfinite are REAL. The C99 functions the runtime calls
+   (sin..tanh, exp/log/pow, sqrt/floor/ceil/round, fma, hypot, nextafter, erf, lgamma, ...) are DEFINED
+   in nova_wasm_libm.c (musl-derived, <= 1 ulp except lgamma; included just below); fmod is defined further down.
+   These prototypes stay so the runtime compiles; any one of them that the runtime starts calling
+   without a definition shows up as an undefined symbol, which tools/check_wasm_runtime.py rejects
+   (an undefined symbol becomes a host import that a stub answers with 0). --- */
 int    isnan(double x) { return x != x; }
 int    isinf(double x) { return x != 0.0 && x + x == x; }
 int    isfinite(double x) { return !isnan(x) && !isinf(x); }
@@ -274,6 +278,8 @@ double sqrt(double),cbrt(double),floor(double),ceil(double),round(double),trunc(
 double pow(double,double),atan2(double,double),fmod(double,double),hypot(double,double),copysign(double,double);
 double fmax(double,double),fmin(double,double),remainder(double,double),nextafter(double,double),fdim(double,double);
 double ldexp(double,int),frexp(double,int*),modf(double,double*),fma(double,double,double);
+double erf(double),lgamma(double);
+#include "nova_wasm_libm.c"
 
 /* ===== S2b: POSIX I/O surface (wasm takes the POSIX #else branches; all DEAD in a value-model program) ===== */
 typedef long          time_t;
@@ -439,8 +445,6 @@ int  tolower(int c){ return (c>='A'&&c<='Z') ? c+32 : c; }
 int  isalpha(int c){ return (c>='a'&&c<='z')||(c>='A'&&c<='Z'); }
 int  isalnum(int c){ return isalpha(c) || (c>='0'&&c<='9'); }
 char* strdup(const char* s){ if(!s) return (char*)0; size_t n=strlen(s)+1; char* p=(char*)malloc(n); if(p) memcpy(p,s,n); return p; }
-double lgamma(double x){ (void)x; return 0.0; }   /* stats builtins: unreachable in a value-model program */
-double erf(double x){ (void)x; return 0.0; }
 /* fmod -- C99 exact floating-point remainder. Declared with the rest of libm above, but unlike
    sqrt/fabs/floor/ceil/trunc (which clang lowers to native wasm instructions) there is NO wasm
    instruction for fmod, so it stayed an UNRESOLVED IMPORT: `-Wl,--allow-undefined` turned it into

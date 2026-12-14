@@ -17078,7 +17078,10 @@ static int nova_debug_was_freed(void* p) {
 }
 #endif
 
-static void nova_rt_weak_invalidate(int64_t obj_handle);  /* forward */
+/* forward. NOT static: the definition below is the NOVA builtin weak_invalidate (the compiler declares
+   `void @nova_rt_weak_invalidate(i64)`), and a static first declaration gave it internal linkage, so a
+   program calling weak_invalidate failed to link (tools/check_wasm_runtime.py checks this now). */
+void nova_rt_weak_invalidate(int64_t obj_handle);
 static void nova_rc_free(void* ptr) {
     NovaMemTag tag = NOVA_RC_TAG(ptr);
     NOVA_MEM_LIVE_ADD(-1);
@@ -29766,6 +29769,9 @@ int64_t nova_rt_tls_upgrade(int64_t sock_val, int64_t host_val, int64_t verify_v
 #else
 /* Non-Windows without OpenSSL: TLS unavailable (build with -DNOVA_HAVE_OPENSSL). */
 int64_t nova_rt_tls_connect(int64_t host_val, int64_t port_val) { (void)host_val;(void)port_val; nova_set_error("tls: needs the OpenSSL build (-DNOVA_HAVE_OPENSSL)"); return 0; }
+/* Without it, a program calling tls_connect_insecure failed to link natively and was a silent
+   0-returning import on wasm. Same failure as tls_connect: there is no TLS stack to skip checks in. */
+int64_t nova_rt_tls_connect_insecure(int64_t host_val, int64_t port_val) { (void)host_val;(void)port_val; nova_set_error("tls: needs the OpenSSL build (-DNOVA_HAVE_OPENSSL)"); return 0; }
 int64_t nova_rt_tls_connect_alpn(int64_t a, int64_t b, int64_t c) { (void)a;(void)b;(void)c; nova_set_error("tls: needs the OpenSSL build (-DNOVA_HAVE_OPENSSL)"); return 0; }
 int64_t nova_rt_tls_alpn(int64_t a) { (void)a; return nova_rt_create_string((void*)""); }
 int64_t nova_rt_tls_listen(int64_t a, int64_t b, int64_t c) { (void)a;(void)b;(void)c; nova_set_error("tls: needs the OpenSSL build (-DNOVA_HAVE_OPENSSL)"); return 0; }
