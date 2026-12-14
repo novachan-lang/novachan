@@ -175,6 +175,7 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 | Roadmap phase order written into this file and the tracker (docs only) | Account B | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-13 16:42 |
 | Phase 0 items 0.1-0.7, plus the faster test loop the owner approved (quick tier, unchanged-IR skip, all cores), plus 0.0 Windows built from source in CI (owner, 2026-12-13) | Account B | `claude/c01-gap2-untag-pass` | **in progress: 0.0 pushed and run (default mode green); 0.4, 0.5 and the test loop tool pushed; next: 0.1, 0.3, 0.6, 0.7** | 2026-12-13 20:20 |
 | Phase 0 item 0.8, compiler fuzzing (tools/fuzz/, nightly workflow) and fixes for what it finds (compiler `ir_finish_block`, `parse_pattern`, `arms_end`, constructor-vs-scalar check, duplicate extern; runtime `nova_oa_reserve`, `nova_rt_range*`) | Account B | `claude/c01-gap2-untag-pass` | **in progress: tools and nightly pushed, 7 fixes found by it or near it; runs for a week before ticking** | 2026-12-14 04:55 |
+| Second worker (own machine): 1.7 wasm runtime symbols + CI import check; runtime/stdlib xfail rows in the 0.3 correctness suite (regex group quantifiers first); 0.8 nightly fuzz triage (runtime fixes mine, compiler findings handed to Account B here); Phase 4 `step(i)?` loop memory if runtime-only; test/CI tooling. Does NOT edit nova_compiler.nova or runtime tag/decode paths; same file touched by both -> Account B owns it | Worker 2 (Duet thread "second NOVA worker") | `claude/w2-runtime-tooling` (off master) | **in progress** | 2026-12-15 01:40 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 | Study: NOVA vs C, C++, Rust, Go, Java, JS, Python + 7 standards (docs only, no code) | unknown account (Duet deep-study thread) | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-12 21:51 |
 | PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | **paused** by the owner (work moved to the compiler); MD.1-MD.14 + ORM gate done, MD.15 WIP, MD.16 part 7 done | 2026-12-12 22:05 |
@@ -182,6 +183,14 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-15 01:40 IST — Worker 2 — second worker started; split claimed
+- **Branch / commits:** `master` (this claim), work on `claude/w2-runtime-tooling` (off master 83118496).
+- **Did:** owner asked for a second worker on its own machine. Claimed items outside the compiler
+  core (Claims row above); proposed the split to Account B's session.
+- **Next step:** 1.7 wasm runtime symbols and a CI check that a wasm module has no unexplained imports.
+- **Open risks / don't-do:** Worker 2 never pushes to `claude/c01-gap2-untag-pass`; merges to master one
+  at a time after green CI, rebased first.
 
 ### 2026-12-14 19:30 IST — Account B — 1.3: batch 3 (C01 §8.40-8.42) and a boxed false (§8.43)
 - Three more parallel helpers fixed the last 9 real census programs (list_remove result, a bool in
