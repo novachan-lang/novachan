@@ -119,15 +119,9 @@ void* malloc(size_t n) { size_t a=(n+15)&~(size_t)15; if (_wasm_libc_off+a>sizeo
 void* calloc(size_t n, size_t s) { size_t t=n*s; void* p=malloc(t); if (p) memset(p,0,t); return p; }
 void  free(void* p) { (void)p; }                                   /* bump: no individual free */
 void* realloc(void* p, size_t n) { void* q=malloc(n); if (p&&q) memcpy(q,p,n); return q; }  /* may over-copy within heap; safe */
-int   atoi(const char* s) { int r=0,sg=1; while (*s==' ')s++; if (*s=='-'){sg=-1;s++;} else if (*s=='+')s++; while (*s>='0'&&*s<='9') r=r*10+(*s++-'0'); return r*sg; }
-long long atoll(const char* s) { long long r=0; int sg=1; while (*s==' ')s++; if (*s=='-'){sg=-1;s++;} else if (*s=='+')s++; while (*s>='0'&&*s<='9') r=r*10+(*s++-'0'); return r*sg; }
-double strtod(const char* s, char** end) {
-    double r=0; int sg=1; while (*s==' ')s++; if (*s=='-'){sg=-1;s++;} else if (*s=='+')s++;
-    while (*s>='0'&&*s<='9') r=r*10+(*s++-'0');
-    if (*s=='.') { s++; double f=0.1; while (*s>='0'&&*s<='9'){ r+=(*s++-'0')*f; f*=0.1; } }
-    if (end) *end=(char*)s; return r*sg;
-}
-double atof(const char* s) { return strtod(s,(char**)0); }
+/* number parsing and formatting (strtod/strtof/atof, strto[u]l[l]/ato[l]i/atoll, [v]s[n]printf,
+   [v]sscanf): glibc-compatible output, correctly rounded; musl-derived, see the file header. */
+#include "nova_wasm_numfmt.c"
 void qsort(void* base, size_t n, size_t sz, int(*cmp)(const void*,const void*)) {
     char* a=(char*)base; unsigned char tmp[512]; if (sz>sizeof(tmp)) return;
     for (size_t i=1;i<n;i++) for (size_t j=i; j>0 && cmp(a+(j-1)*sz, a+j*sz)>0; j--) {
@@ -138,37 +132,6 @@ __attribute__((noreturn)) void abort(void) { __builtin_trap(); }
 __attribute__((noreturn)) void exit(int c)  { (void)c; __builtin_trap(); }
 __attribute__((noreturn)) void _exit(int c) { (void)c; __builtin_trap(); }
 char* getenv(const char* n) { (void)n; return (char*)0; }           /* no env in wasm */
-
-/* minimal vsnprintf/snprintf supporting %d %ld %lld %u %x %s %c %f %g %p %% (good enough for value-model
-   int/float-to-str; float fidelity refined in S4). Returns bytes that WOULD be written (C99). */
-static int _wasm_utoa(char* o, int cap, int* pos, unsigned long long v, int base, int upper) {
-    char buf[32]; int k=0; const char* dig = upper ? "0123456789ABCDEF" : "0123456789abcdef";
-    if (v==0) buf[k++]='0'; while (v){ buf[k++]=dig[v%base]; v/=base; }
-    int w=0; while (k>0){ if (*pos<cap-1) o[(*pos)++]=buf[--k]; else k--; w++; } return w;
-}
-int vsnprintf(char* o, size_t cap, const char* f, va_list ap) {
-    int pos=0; int total=0; if (cap==0) cap=1;
-    for (; *f; f++) {
-        if (*f!='%') { if (pos<(int)cap-1) o[pos++]=*f; total++; continue; }
-        f++; int lng=0; while (*f=='l'){lng++;f++;}
-        if (*f=='z'){f++;}
-        if (*f=='d'||*f=='i') { long long v = lng>=2 ? va_arg(ap,long long) : (long long)va_arg(ap,long);
-            if (lng==0) {} unsigned long long u; if (v<0){ if (pos<(int)cap-1)o[pos++]='-'; total++; u=(unsigned long long)(-v);} else u=(unsigned long long)v;
-            total+=_wasm_utoa(o,(int)cap,&pos,u,10,0); }
-        else if (*f=='u') { unsigned long long v = lng>=2 ? va_arg(ap,unsigned long long) : (unsigned long long)va_arg(ap,unsigned long); total+=_wasm_utoa(o,(int)cap,&pos,v,10,0); }
-        else if (*f=='x'||*f=='X') { unsigned long long v = lng>=2 ? va_arg(ap,unsigned long long) : (unsigned long long)va_arg(ap,unsigned long); total+=_wasm_utoa(o,(int)cap,&pos,v,16,*f=='X'); }
-        else if (*f=='p') { unsigned long long v=(unsigned long long)(size_t)va_arg(ap,void*); if(pos<(int)cap-1)o[pos++]='0'; if(pos<(int)cap-1)o[pos++]='x'; total+=2+_wasm_utoa(o,(int)cap,&pos,v,16,0); }
-        else if (*f=='c') { int c=va_arg(ap,int); if (pos<(int)cap-1)o[pos++]=(char)c; total++; }
-        else if (*f=='s') { const char* s=va_arg(ap,const char*); if(!s)s="(null)"; while (*s){ if (pos<(int)cap-1)o[pos++]=*s; s++; total++; } }
-        else if (*f=='f'||*f=='g'||*f=='e'||*f=='F'||*f=='G') { double d=va_arg(ap,double); if (d<0){ if(pos<(int)cap-1)o[pos++]='-'; total++; d=-d; }
-            unsigned long long ip=(unsigned long long)d; total+=_wasm_utoa(o,(int)cap,&pos,ip,10,0); double fr=d-(double)ip;
-            if (pos<(int)cap-1)o[pos++]='.'; total++; for (int i=0;i<6;i++){ fr*=10; int dd=(int)fr; if(pos<(int)cap-1)o[pos++]=(char)('0'+dd); fr-=dd; total++; } }
-        else if (*f=='%') { if (pos<(int)cap-1)o[pos++]='%'; total++; }
-        else { if (pos<(int)cap-1)o[pos++]=*f; total++; }
-    }
-    o[pos<(int)cap?pos:(int)cap-1]='\0'; return total;
-}
-int snprintf(char* o, size_t cap, const char* f, ...) { va_list ap; va_start(ap,f); int r=vsnprintf(o,cap,f,ap); va_end(ap); return r; }
 
 /* --- DEAD-in-wasm I/O/OS: declarations (+ trivial stubs where a definition eases linking). A pure value-
    model program never calls these; wasm-ld drops them. Signatures kept loose-but-compatible. --- */
@@ -343,11 +306,8 @@ struct epoll_event { unsigned int events; union { void* ptr; int fd; unsigned in
 #define EPOLL_CTL_DEL 2
 #define EPOLL_CTL_MOD 3
 /* misc libc (REAL) */
-long      atol(const char* s) { return (long)atoll(s); }
-long long strtoll(const char* s, char** end, int base) { (void)base; long long r=0; int sg=1; while(*s==' ')s++; if(*s=='-'){sg=-1;s++;} else if(*s=='+')s++; while(*s>='0'&&*s<='9') r=r*10+(*s++-'0'); if(end)*end=(char*)s; return r*sg; }
 int       isspace(int c) { return c==' '||c=='\t'||c=='\n'||c=='\r'||c=='\v'||c=='\f'; }
 char*     strncpy(char* d, const char* s, size_t n) { size_t i=0; for (; i<n && s[i]; i++) d[i]=s[i]; for (; i<n; i++) d[i]=0; return d; }
-int       sscanf(const char* s, const char* f, ...) { (void)s;(void)f; return 0; }   /* dead in value-model */
 /* socket/dir/file/time stubs (return failure; never reached in a value-model program) */
 int    socket(int a,int b,int c){(void)a;(void)b;(void)c;return -1;}
 int    bind(int s,const struct sockaddr* a,socklen_t l){(void)s;(void)a;(void)l;return -1;}
@@ -421,12 +381,6 @@ void*  dlopen(const char* p,int f){(void)p;(void)f;return (void*)0;}
 void*  dlsym(void* h,const char* s){(void)h;(void)s;return (void*)0;}
 int    dlclose(void* h){(void)h;return 0;}
 char*  dlerror(void){return (char*)0;}
-long   strtol(const char* s,char** end,int base){
-    long r=0; int sg=1; while(*s==' ')s++; if(*s=='-'){sg=-1;s++;} else if(*s=='+')s++;
-    if(base==16 && s[0]=='0' && (s[1]=='x'||s[1]=='X')) s+=2;
-    for(;;s++){ int d; if(*s>='0'&&*s<='9')d=*s-'0'; else if(*s>='a'&&*s<='f')d=*s-'a'+10; else if(*s>='A'&&*s<='F')d=*s-'A'+10; else break; if(base&&d>=base)break; r=r*(base?base:10)+d; }
-    if(end)*end=(char*)s; return r*sg;
-}
 char*  strrchr(const char* s,int c){const char* last=(const char*)0; for(;*s;s++) if(*s==(char)c) last=s; return (char*)(c?last:s);}
 
 /* nova_task_arena_cleanup USED to be `#ifdef _WIN32`-only in nova_runtime.c, so the carve supplied a

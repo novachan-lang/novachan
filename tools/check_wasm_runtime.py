@@ -28,7 +28,17 @@ Optional:
   --node NODE     link tools/wasm_libm/checksum_driver.c against the real wasm runtime object, run it
                   under node, and fail unless the module has no imports and every libm function's
                   result checksum equals the native build of the same code ("auto": use `node` from
-                  PATH if present, else skip).
+                  PATH if present, else skip). It also links tools/wasm_libm/numfmt_driver.c (snprintf,
+                  strtod/strtof, strtoll/strtoull, atoi/atoll/atof, sscanf) and fails unless every family's
+                  checksum equals the native build of nova_wasm_numfmt.c and, on a glibc >= 2.38 host,
+                  the families in NUMFMT_GLIBC_EQUAL also equal the host glibc.
+  --numfmt-test N build tools/wasm_libm/numfmt_test.c natively (it #includes nova_wasm_numfmt.c with
+                  prefixed names) and fail on any mismatch against the host glibc over roughly 8*N
+                  cases (strtod/strtof/strto*ll/ato*/snprintf/sscanf: values, output bytes, return
+                  values, end pointers, errno). Needs a glibc >= 2.38 x86-64 host (C23 strtol/scanf
+                  "0b" rules, 80-bit long double reference). glibc 2.39's own misrounding of some
+                  subnormal results is not copied; those cases are counted as KNOWN_GLIBC when an
+                  exact reference agrees with nova.
 Exit status: 0 = all checks passed, 1 = a check failed, 2 = could not build/run the tools.
 """
 import argparse
@@ -265,6 +275,110 @@ def node_test(clang, work, wasm_obj, node, n):
     return bad
 
 
+NUMFMT_FAMS = ["snprintf %.17g", "snprintf %.15g", "snprintf %.*f", "snprintf e/f/g/a specs", "snprintf integers",
+               "strtod decimal", "strtod hex", "strtof", "strtoll/strtoull", "atoi/atoll/atof", "sscanf", "long double %Lf/%Lg"]
+# families whose checksum must also equal the host glibc's. strtod/strtof can differ where glibc 2.39
+# misrounds a subnormal (nova rounds correctly); %Lg/%La differ because nova formats long double at
+# double precision.
+NUMFMT_GLIBC_EQUAL = {0, 1, 2, 3, 4, 8, 9, 10}
+
+NUMFMT_RUNNER = r"""
+const fs = require('fs');
+const mod = new WebAssembly.Module(fs.readFileSync(process.argv[2]));
+const imps = WebAssembly.Module.imports(mod).map(i => i.module + '.' + i.name);
+console.log('IMPORTS ' + JSON.stringify(imps));
+const e = new WebAssembly.Instance(mod, {}).exports;
+const n = parseInt(process.argv[3], 10), nf = parseInt(process.argv[4], 10);
+for (let f = 0; f < nf; f++) console.log(f + ' ' + BigInt.asUintN(64, e.numfmt_checksum(f, n)).toString());
+"""
+
+
+def host_glibc_ok():
+    import platform
+    lib, ver = platform.libc_ver()
+    try:
+        return lib == "glibc" and tuple(int(x) for x in ver.split(".")[:2]) >= (2, 38)
+    except ValueError:
+        return False
+
+
+def numfmt_node_test(clang, work, wasm_obj, node, n):
+    nf = len(NUMFMT_FAMS)
+    print("wasm number formatting/parsing under %s (checksums must equal the native build, N=%d):" % (node, n))
+    wasm_ld = find_tool(None, "WASM_LD", "wasm-ld", clang)
+    if not wasm_ld:
+        return ["wasm-ld not found (needed for --node)"]
+    drv = os.path.join(LIBM_TEST_DIR, "numfmt_driver.c")
+    dobj, wasm = os.path.join(work, "numfmt_drv.o"), os.path.join(work, "numfmt_drv.wasm")
+    r = run([clang] + WASM_CFLAGS + ["-c", drv, "-o", dobj])
+    if r.returncode != 0:
+        die("numfmt driver (wasm) build failed:\n" + r.stderr[-2000:])
+    r = run([wasm_ld, "--no-entry", "--gc-sections", "--allow-undefined", dobj, wasm_obj, "-o", wasm])
+    if r.returncode != 0:
+        die("wasm-ld failed:\n" + r.stderr[-2000:])
+    js = os.path.join(work, "numfmt_run.js")
+    open(js, "w").write(NUMFMT_RUNNER)
+    r = run([node, js, wasm, str(n), str(nf)], timeout=900)
+    if r.returncode != 0:
+        die("node failed:\n" + r.stderr[-2000:])
+    lines = r.stdout.splitlines()
+    imports = lines[0][len("IMPORTS "):] if lines and lines[0].startswith("IMPORTS ") else "?"
+    wasm_sums = [l for l in lines[1:] if l.strip()]
+    sums = {}
+    for label, extra in (("nova", ["-DNOVA", "-I", COMPILER_DIR]), ("glibc", [])):
+        if label == "glibc" and not host_glibc_ok():
+            print("    (host is not glibc >= 2.38: skipping the comparison with the host libc)")
+            continue
+        exe = os.path.join(work, "numfmt_drv_" + label)
+        rr = run([clang, "-O2", "-w", "-DNATIVE", "-DCHECKSUM_N=%d" % n] + extra + [drv, "-lm", "-o", exe])
+        if rr.returncode != 0:
+            die("numfmt driver (native %s) build failed:\n%s" % (label, rr.stderr[-2000:]))
+        sums[label] = [l for l in run([exe], timeout=900).stdout.split("\n") if l.strip()]
+    bad = []
+    if imports != "[]":
+        bad.append("the linked numfmt test module has wasm imports: " + imports)
+    if len(wasm_sums) != nf or len(sums["nova"]) != nf or ("glibc" in sums and len(sums["glibc"]) != nf):
+        bad.append("numfmt checksum output incomplete")
+        return bad
+    for i in range(nf):
+        st = []
+        if wasm_sums[i] != sums["nova"][i]:
+            bad.append("wasm numfmt results differ from the native build for: " + NUMFMT_FAMS[i])
+            st.append("DIFFERS from native nova")
+        else:
+            st.append("= native")
+        if "glibc" in sums:
+            same = wasm_sums[i] == sums["glibc"][i]
+            if i in NUMFMT_GLIBC_EQUAL:
+                st.append("= glibc" if same else "DIFFERS from glibc")
+                if not same:
+                    bad.append("wasm numfmt results differ from glibc for: " + NUMFMT_FAMS[i])
+            else:
+                st.append("= glibc" if same else "differs from glibc (allowed)")
+        print("    %-24s %s" % (NUMFMT_FAMS[i], ", ".join(st)))
+    print("    imports: %s" % imports)
+    return bad
+
+
+def numfmt_test(clang, work, n):
+    print("number formatting/parsing (native build of nova_wasm_numfmt.c vs the host glibc, N=%d):" % n)
+    if not host_glibc_ok():
+        print("    skipped: needs a glibc >= 2.38 host")
+        return []
+    exe = os.path.join(work, "numfmt_test")
+    r = run([clang, "-O2", "-w", "-I", COMPILER_DIR, os.path.join(LIBM_TEST_DIR, "numfmt_test.c"), "-lm", "-o", exe])
+    if r.returncode != 0:
+        die("numfmt_test build failed:\n" + r.stderr[-3000:])
+    r = run([exe, str(n)], timeout=3600)
+    for line in r.stdout.splitlines():
+        if line.startswith("RESULT ") or line.startswith("INFO "):
+            print("    " + line)
+    bad = [l for l in r.stdout.splitlines() if l.startswith("MISMATCH")]
+    if r.returncode != 0 or bad:
+        return ["numfmt_test: %d mismatch(es) against glibc, e.g. %s" % (len(bad), (bad[:1] or [r.stderr[-500:]])[0][:300])]
+    return []
+
+
 # order of the fid switch in checksum_driver.c
 LIBM_FUNCS_DRV = ["acos", "asin", "atan", "atan2", "cbrt", "ceil", "copysign", "cos", "cosh", "erf", "exp",
                   "fabs", "floor", "fma", "fmax", "fmin", "hypot", "lgamma", "log", "log10", "log2",
@@ -281,6 +395,8 @@ def main():
                     help="run the libm accuracy test with N random inputs per function")
     ap.add_argument("--node", metavar="NODE", help="run the wasm-vs-native libm checksum test under NODE ('auto' = node on PATH)")
     ap.add_argument("--node-n", type=int, default=100000, help="inputs per function for --node (default 100000)")
+    ap.add_argument("--numfmt-test", type=int, metavar="N", default=0,
+                    help="run the native numfmt-vs-glibc test with N as its size parameter (~8*N cases)")
     ap.add_argument("--work", help="keep build products in this directory (default: a temp dir)")
     a = ap.parse_args()
 
@@ -329,6 +445,9 @@ def main():
     if a.libm_test:
         failures += libm_test(clang, work, a.libm_test)
 
+    if a.numfmt_test:
+        failures += numfmt_test(clang, work, a.numfmt_test)
+
     if a.node:
         node = shutil.which("node") if a.node == "auto" else shutil.which(a.node)
         if not node:
@@ -338,6 +457,7 @@ def main():
                 die("node not found: " + a.node)
         else:
             failures += node_test(clang, work, wasm_obj, node, a.node_n)
+            failures += numfmt_node_test(clang, work, wasm_obj, node, max(1, a.node_n // 5))
 
     if not a.work:
         shutil.rmtree(work, ignore_errors=True)
