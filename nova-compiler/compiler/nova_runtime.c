@@ -13304,6 +13304,9 @@ static void nova_sched_notify_channel(int64_t ch_handle, int64_t value) {
 #else
     pthread_mutex_lock(&ch->lock);
 #endif
+    /* C01 §8.26: every channel carries uniform values (NOVA code tags an int it sends), so each
+       monitor notification sends the exit status through nova_int_to_uniform; raw, a crash's 1 read
+       back as 0 with tags on. */
     /* R-04: value is always the scalar exit_status (0/1), never heap-managed, so a failed
        grow here just drops the monitor notification instead of corrupting anything -- report it,
        don't crash while holding ch->lock. */
@@ -13897,7 +13900,7 @@ int64_t nova_rt_sched_run(void) {
             int64_t* _mons = t->monitors;
             if (_gml) NOVA_CS_UNLOCK(g_green_monitor_lock);
             for (int64_t i = 0; i < _mcount; i++)
-                nova_sched_notify_channel(_mons[i], t->exit_status);
+                nova_sched_notify_channel(_mons[i], nova_int_to_uniform(t->exit_status));
             nova_mailbox_drain_close(t->mailbox);   /* Erlang frontier Stage-0: free unread msgs + close (post-finish sends no-op) */
             if (t->save_queue) { nova_rc_dec(t->save_queue); t->save_queue = 0; }   /* Stage-1: free deferred msgs */
             t->status = 3;
@@ -14651,7 +14654,7 @@ static DWORD WINAPI nova_pool_worker(LPVOID arg) {
             proc->exit_status = ft->crashed ? 1 : 0;
             proc->exit_reason = nova_make_reason(ft->crashed);
             for (int64_t i = 0; i < proc->monitor_count; i++)
-                nova_rt_channel_send(proc->monitors[i], proc->exit_status);
+                nova_rt_channel_send(proc->monitors[i], nova_int_to_uniform(proc->exit_status));
             proc->finished = 1;
             LeaveCriticalSection(&proc->lock);
         } else if (task.future) {
@@ -14710,7 +14713,7 @@ static void* nova_pool_worker(void* arg) {
             proc->exit_status = ft->crashed ? 1 : 0;
             proc->exit_reason = nova_make_reason(ft->crashed);
             for (int64_t i = 0; i < proc->monitor_count; i++)
-                nova_rt_channel_send(proc->monitors[i], proc->exit_status);
+                nova_rt_channel_send(proc->monitors[i], nova_int_to_uniform(proc->exit_status));
             proc->finished = 1;
             pthread_mutex_unlock(&proc->lock);
         } else if (task.future) {
@@ -15311,7 +15314,7 @@ int64_t nova_rt_monitor(int64_t proc_handle) {
         if (!gt || gt->finished) {
             int64_t st = gt ? gt->exit_status : 1;   /* stale -> NOPROC(1); finished -> real exit_status */
             if (_gml) NOVA_CS_UNLOCK(g_green_monitor_lock);
-            nova_rt_channel_send(ch, st);
+            nova_rt_channel_send(ch, nova_int_to_uniform(st));
             return ch;
         }
         if (gt->monitor_count >= gt->monitor_cap) {
@@ -15338,7 +15341,7 @@ int64_t nova_rt_monitor(int64_t proc_handle) {
     EnterCriticalSection(&proc->lock);
     if (proc->finished) {
         LeaveCriticalSection(&proc->lock);
-        nova_rt_channel_send(ch, proc->exit_status);
+        nova_rt_channel_send(ch, nova_int_to_uniform(proc->exit_status));
         return ch;
     }
     if (proc->monitor_count >= proc->monitor_cap) {
@@ -15357,7 +15360,7 @@ int64_t nova_rt_monitor(int64_t proc_handle) {
     pthread_mutex_lock(&proc->lock);
     if (proc->finished) {
         pthread_mutex_unlock(&proc->lock);
-        nova_rt_channel_send(ch, proc->exit_status);
+        nova_rt_channel_send(ch, nova_int_to_uniform(proc->exit_status));
         return ch;
     }
     if (proc->monitor_count >= proc->monitor_cap) {

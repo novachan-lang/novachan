@@ -1331,3 +1331,42 @@ row in the list goes away. The field typing is the same fact Phase 2 needs anywa
 possible types); Phase 3 exhaustive ADTs can then type the `?.` binding directly and skip the
 guard. Phase 3.4 (overflow) and Phase 4 (exact RC) are unaffected: a `string` field read is still
 a borrowed read, as on the typed path.
+
+### 8.26 A crashed process reported "clean exit" to its monitor (Phase 1, 2026-12-14)
+
+**Found by** the 1.3 census: `deep_copy_depth_test` passed with tags off and failed with tags on
+("50000-deep deep_copy must be a contained crash, got 0"). The deep copy did panic as designed;
+the wrong part was the report. `receive(monitor(p))` gave 0 for a process that crashed.
+
+**Cause.** A channel carries uniform values: NOVA code tags an int it sends, and `receive` reads
+the slot as uniform. The runtime itself writes the exit status (0 clean, 1 crash) into monitor
+channels at six places: the green-task notify loop, both OS-thread notify loops, the "already
+finished or stale" answer in `monitor()` for a green task, and the same answer for an OS process
+on both platforms. All six sent the raw number, so with tags on a crash's 1 decoded as 0. That is
+the worst kind of wrong for supervision code: a crash looks like success and nothing restarts it.
+All six now go through `nova_int_to_uniform`, the same helper every other runtime producer of a
+uniform int uses (identity with tags off).
+
+**Evidence.** `c01_runtime_producer_golden` grew from 16 to 18 checks (a crash reports 1, a clean
+exit reports 0). Old runtime, tags on: the crash check fails with 0. New runtime: 18/18 in both
+modes and in the second memory mode. Sweep of the 353 programs using `spawn`, `monitor` or channels,
+old runtime vs new: tags off same output everywhere; tags on FIXED 14 (`crash_isolation_test`,
+`deep_copy_depth_test`, `exit_reason_test`, `green_monitor_test`, `green_supervisor_test`,
+`supcrash_test`, `overflow_recovery_test`, `linkx2`, `spawn_assign_body_test`,
+`_n1_stale_pid_test`, `forge_nursery_test`, `forge_otp_sweep_test`, `forge_sup_one_for_one_test`,
+`forge_task_test`), none worse. Four flagged as noisy were checked by hand: three print the same
+on both runtimes; `forge_recover_test` used to hang with tags on (its crash read as a clean exit,
+so it waited for a reply that never came) and now runs to a separate tags-on fault in Forge's
+concurrent serve path (a good request gets 401), tracked under 1.3.
+`check_ir_attrs.py`: 0 problems.
+
+**Effect on speed, memory and safety.** Gate off: no change (the helper is the identity). Gate on:
+one shift and or per monitor notification, which happens once per process exit. Memory: none.
+Safety: supervisors (Erlang-style restart on crash) now see crashes; before, with tags on, every
+crash read as a normal exit.
+
+**Feeds and limits later phases.** Phase 5 (concurrency at N>1) builds supervision trees on
+`monitor`; this is a precondition for any restart policy to be right. A general rule follows for
+the runtime audit: every runtime write into a channel, list, dict or `any` return must be uniform.
+A grep for `channel_send(` and `channel_enqueue(` in the runtime now shows only user values (already
+uniform) and these six.

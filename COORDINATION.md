@@ -183,6 +183,14 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-14 12:32 IST — Account B — 1.3: monitor exit status tagged (C01 §8.26)
+- With tags on, `receive(monitor(p))` gave 0 for a crashed process: the runtime wrote the raw
+  exit status into monitor channels at six places. All six use `nova_int_to_uniform` now.
+- `c01_runtime_producer_golden` 16 -> 18. Sweep of 353 process/channel programs: tags off same,
+  tags on FIXED 14 (supervisors, crash isolation, Forge nursery/OTP/task tests), none worse.
+- New open item: `forge_recover_test` tags on, the concurrent serve path answers a good request
+  with 401 (was hidden behind a hang).
+
 ### 2026-12-14 12:11 IST — Account B — CI fix: the 4 Result predicates stay read-only
 - windows-source run 49227188622 (69dc368d) failed `check_ir_attrs.py`: my missing-value guard made
   `is_ok/is_err/is_some/is_none` able to panic, but the compiler declares them readonly, so LLVM

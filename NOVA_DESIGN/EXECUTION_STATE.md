@@ -366,6 +366,11 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
   - [x] 1.1 true/false tagged values (C01 §8.21-8.22): pushed 2026-12-13; two independent reviews and a re-review; the missing `nova_ci.ps1` run is now CI's full regression in both memory modes plus the nova_ci sub-gates, green on a3529a4e (run 49177664329), 2026-12-14
   - [x] 1.2 land §8.15-8.21 with the null edge fixed: same evidence as 1.1
   - [ ] 1.3 container egress: int list items, struct fields, dict values read back typed
+    2026-12-14 (C01 §8.26): with tags on, a crashed process reported exit status 0 to its monitor
+    (the runtime wrote the raw number into the channel at six places). Fixed with
+    `nova_int_to_uniform`; 14 supervision and crash-isolation programs now pass with tags on.
+    Open from it: `forge_recover_test` with tags on, a good request in the concurrent serve path
+    gets 401 (it hung before, so this was hidden).
     2026-12-14 (C01 §8.25): with tags on, `f() else 43` gave 21 and `find_user(1)?.age ?? -1` gave 15
     for 31. `unwrap_or`'s default joins the tagged-argument list, and a field read through a receiver
     of unknown type is typed by its declaring types when they all agree (the 3.6 guard already
