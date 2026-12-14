@@ -24483,7 +24483,10 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 let do_untag = false
                                 if nova_emit_tags_active() and not do_box and not do_itof and not do_tag
                                     if contains(rt, a) and (rt[a] == "any" or rt[a] == "val")
-                                        if starts_with(value, "nova_rt_")
+                                        // §8.49: a declared extern (forge's `extern fn nova_rt_os_random(n: int)`
+                                        // too) is called with the ABI its declaration states, so it
+                                        // takes the declared-kind rule below, not the registry's.
+                                        if starts_with(value, "nova_rt_") and not contains(frt, "@extern@" + value)
                                             let bkey = "@bpint@" + value + "#" + str(ai)
                                             do_untag = contains(frt, bkey) and frt[bkey] == str(len(args))
                                         else
@@ -29367,6 +29370,11 @@ fn ir_builtin_int_param_read_uniform(pkey: string) -> bool
 fn ir_builtin_int_param_pass_raw(pkey: string) -> bool
     pkey == "nova_rt_kill#0"
 
+// C-01 §8.36 / §8.49: a declared extern type that crosses the C boundary as a raw integer: `int`,
+// `bool` (a raw 0/1) and the sized ints the wrapper truncates or sign-extends (ffi_llvm_type).
+fn ir_ffi_int_type(t: string) -> bool
+    t == "int" or t == "bool" or _is_sized_int_name(t) or t == "int32"
+
 fn ir_ntype_plain_int(t: NType) -> bool
     match t
         NType(k, n, ps, id) =>
@@ -31798,7 +31806,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
             let _xk = ""
             if _xr == "float"
                 _xk = "float"
-            else if _xr == "int" or _xr == "bool" or _is_sized_int_name(_xr) or _xr == "int32"
+            else if ir_ffi_int_type(_xr)
                 // C-01 §8.36: a sized C int (`-> i32`) is the same raw i64 the wrapper sign-extends
                 // (ffi_llvm_type). Untyped, the caller read it as uniform and, with tags on, decoded
                 // strcmp's 1 to 0 and compared its 0 against a tagged 0.
@@ -31825,6 +31833,11 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     // inert unless read by a gated branch.
     for _xn3 in keys(_xnames)
         frt["@extern@" + _xn3] = 1
+        // C-01 §8.49: an extern whose C signature needs a marshaling wrapper is CALLED by the
+        // wrapper's name (ir_ffi_wrapped: `abs(n: i32)` is called as nova_ffi_abs), so the rule
+        // keyed by the callee name must see that name too. Without it a typed int was tagged into
+        // it as into a uniform param whenever another caller passed a shared value (abs(-7) gave 13).
+        frt["@extern@nova_ffi_" + _xn3] = 1
     let _sft_keys = keys(b.ir_field_types)
     for _sfk in _sft_keys
         frt["@sf@" + _sfk] = b.ir_field_types[_sfk]
@@ -31917,6 +31930,23 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                                         if _g2_tk == "int" or _g2_tk == "str" or _g2_tk == "list" or _g2_tk == "dict"
                                             frt["@pdecl@" + _g2_fn + "#" + str(_g2_pi)] = _g2_tk
                         _g2_pi = _g2_pi + 1
+        // C-01 §8.49: an extern's declared params are its C ABI: one declared as a C integer
+        // (ir_ffi_int_type) is read raw, so the call edge decodes a uniform argument into it; any
+        // other declared type ("ffi") is passed as it is. Keyed under the wrapper's name as well,
+        // since a wrapped extern is called by that name. `unsafe labs(d["a"])` read the tag of -7.
+        for _g2_x in b.ir_externs
+            match _g2_x
+                Stmt(_g2xt, _g2xn, _g2xe, _g2xb, _g2xps, _g2xel, _g2xa, _g2xl) =>
+                    let _g2_xi = 0
+                    for _g2_xp in _g2xps
+                        match _g2_xp
+                            Param(_g2xpn, _g2xpt, _g2xpd) =>
+                                let _g2_xk = "ffi"
+                                if ir_ffi_int_type(_g2xpt)
+                                    _g2_xk = "int"
+                                frt["@pdecl@" + _g2xn + "#" + str(_g2_xi)] = _g2_xk
+                                frt["@pdecl@nova_ffi_" + _g2xn + "#" + str(_g2_xi)] = _g2_xk
+                        _g2_xi = _g2_xi + 1
         for _g2_s in stmts
             match _g2_s
                 Stmt(_g2t, _g2n, _g2e, _g2b, _g2pp, _g2eb, _g2anns, _g2sl) =>
