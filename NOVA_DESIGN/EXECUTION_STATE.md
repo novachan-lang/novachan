@@ -464,6 +464,13 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     right with tags off, weak registry walk under its lock, collection handles free their buffers
     (§8.64). CI's POSIX suites now rebuild the compiler from the branch source before testing
     (they tested the checked-in seed, so behaviour changes showed only after a seed refresh).
+    Batch 11: JSON writes NaN/infinity as null and a negative NaN prints `nan`; a cookie flag that
+    is false is left out (§8.65; `0 == null` waits on the owner: null and 0 share a representation
+    with tags off); by-value C structs follow the C ABI when registers run out and on Win64,
+    raw-address builtins decode shared arguments, a panicking forge_db transaction rolls back
+    before its connection returns to the pool (§8.66); generic struct types carry their type
+    arguments, so each use gets its own T and a wrong type through a generic field is rejected;
+    deferred errors name the right function (§8.67).
   - [ ] 1.6 module variables phase B and C, real storage (write rule = option 1)
     2026-12-14 (C01 §8.45, MODULE_STORAGE §11): phase B (main file) done locally, waits on CI: one
     runtime cell per computed top-level variable a function names; read-before-let stops with a

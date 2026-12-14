@@ -183,6 +183,13 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-14 04:25 IST — Account B — batch 11 (C01 §8.65-8.67)
+- JSON nan/inf as null, cookie false flags (§8.65); by-value struct ABI, raw-address builtins,
+  forge_db tx release on panic (§8.66); generic struct type arguments per use (§8.67, soundness).
+- Combined: fixpoint 6dece64111bc22b1; whole POSIX suite locally 3576/3576 both memory modes;
+  65 c01 goldens tags off and on; Prism both modes; attrs, wasm, kinds clean.
+- Open for the owner: whether null becomes its own value (recommended) instead of the int 0.
+
 ### 2026-12-14 02:56 IST — Account B — batch 10 (C01 §8.62-8.64); second worker split
 - §8.62 @opaque handles are ints at the C boundary (every forge_db/forge_orm program over SQLite
   crashed with tags on; unblocks roadmap 1.8). §8.63 bare variant and or-patterns, nan/inf print,

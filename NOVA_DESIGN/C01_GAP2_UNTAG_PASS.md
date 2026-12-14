@@ -4885,3 +4885,335 @@ runtime audit (weak registry lock, collection frees). Each was reproduced on the
   - The tags-off unbox for code 1 turns a float box passed to an int parameter into the double's
     bits. Tags on gives the box address. Both are wrong, and the checker cannot see through
     call_by_name.
+
+### 8.65 Serializers write only forms their readers accept; `null == 0` is a representation question (Phase 1, 2026-12-14)
+
+**Found by** the census of wrong library outputs. Four reports, reproduced on the batch 10 build
+(rc_e93 + rt68) in both tag modes before any change:
+
+1. `0 == null` is true, so serializers that test `x == null` write the int 0 as nil:
+   `mp_encode(0)` is `c0`, `ed_write(0)` is `nil`, `ed_write([1, null, 0])` is `[1 nil nil]`.
+2. A null inside a list prints as 0: `print(ed_parse("[1 nil 2]"))` is `[1, 0, 2]`, `print([null])`
+   is `[0]`, `str(null)` is `0`, and `type_of(null)` is `"int"`.
+3. `ck_serialize("a", "b", {"httponly": false})` wrote `a=b; Httponly=false`.
+4. `json_encode` wrote NaN and the infinities as bare `nan` / `-nan` / `inf` / `-inf` (not JSON; no
+   parser reads them back), and `buf_append_float` wrote a run-time NaN as `-nan` where `str()`
+   writes `nan` (§8.63).
+
+Tags off and tags on gave the same output for all four, so none of them is a tag-mode split. Items
+3 and 4 are plain library bugs and are fixed here. Items 1 and 2 are one cause, and it is not one
+this phase can fix without a language decision; it is reported below and left unchanged.
+
+**Cause (items 1 and 2).** `null` is lowered to `const_int 0` (`ir_lower_expr`, the `"null"` arm)
+and the type checker gives it the type `any`. With tags off, the int 0 in a uniform slot is also
+the raw word 0, so `null` and `0` are **the same bit pattern**: no `==`, `type_of`, printer or
+serializer can tell them apart, whatever code it runs. (With tags on they differ in a uniform slot,
+0 is the tagged word 1 and null the raw word 0, but every consumer decodes the raw 0 as the int 0,
+on purpose, to match tags off.) The LSP hover text says so outright: "in NOVA, `null` is
+indistinguishable from integer `0`". Because the brief says to stop rather than guess when the two
+cannot be told apart with tags off, nothing about null is changed in this section.
+
+The runtime already has a distinct null: the pinned singleton box `g_null_box`
+(`NOVA_BOX_NULL`, `nova_rt_null()`), with `nova_rt_eq` treating a null box as equal only to another
+null box, and arithmetic and truthiness treating it as 0 (the "NULL VALUE MODEL" note above
+`nova_is_null_box`). JSON decode already produces it. The compiler has an experiment switch,
+`NOVA_FIRSTCLASS_NULL=1`, that lowers the `null` literal to `nova_rt_null()`. Running the repro under
+that switch (rc_e93 + rt68, both tag modes, identical output) shows it fixes the direct cases and
+breaks others, so it is not ready to turn on:
+
+| shape | default | `NOVA_FIRSTCLASS_NULL=1` |
+|---|---|---|
+| `0 == null`, `isn(0)` | true | false (correct) |
+| `mp_encode(0)` first byte | `c0` (nil) | `00` (correct) |
+| `ed_write(0)` | `nil` | `0` (correct) |
+| `print([null])`, `str(null)`, `type_of(null)` | `[0]`, `0`, `int` | `[null]`, `null`, `null` (correct) |
+| `ed_write({"k": null})` (dict literal) | `{"k" nil}` | `{"k" 0}` (the null is lost) |
+| `ed_write(ed_parse("{:a nil}"))` | `nil` value | `0` (the decoder's null is lost) |
+| `type_of([0, null, 1][1])` (list literal) | `int` | `int` (the null is lost) |
+| `mp_decode(mp_encode([null, 1]))` | `[0, 1]` | `[0, 1]` (nil decodes to 0) |
+
+So the singleton exists, but several producers (dict and list literal stores, library decoders that
+assign `result = null` through a typed path) still turn it back into 0.
+
+**Recommendation (for the owner; not done here).** Make `null` the `NOVA_BOX_NULL` singleton in
+both tag modes, the same move §8.58 made for bools:
+
+- Lower the literal to the singleton (one load of a global). `x == null` where `x` is uniform
+  becomes a pointer compare against that global, so it stays one `icmp`. Where `x` has a scalar
+  static type (int, float, bool) the compare can fold to false at compile time, provided the type
+  checker also stops letting `null` (type `any` today) flow into a scalar slot; that rule is part
+  of the decision.
+- Keep null as 0 in arithmetic and falsy in truthiness (already true of the box), so `d[k] + 1` and
+  `while node` keep working.
+- Fix the producers the experiment shows losing it: list and dict literal stores, typed-path
+  assignments of `null` in library decoders (edn, msgpack), and any `return null` from a function
+  whose return kind is int.
+- Decide the one user-visible change on purpose: a missing dict key or field read, and every
+  `x == null` test on a value that may be the int 0, change meaning. There are 182 `== null` /
+  `!= null` tests in 48 std/lib/forge files and 202 in test_programs; the experiment's own comment
+  estimates 510 call sites. Each needs a look: some use `== null` to mean "0 or absent" today.
+
+This is a language behaviour that is hard to reverse, so it is the owner's call.
+
+**Fix (items 3 and 4).**
+
+- `ck_serialize` (std/net/cookie, both copies) skips an attribute whose value is `false` (the bool,
+  or the string `"false"`, matching how the existing `"true"` sentinel is read: by `str()` of the
+  value). A cookie has no spelling for "HttpOnly off" other than leaving the flag out, which is what
+  every browser cookie writer does. `_ck_truthy` (used by `ck_set_cookie`) already did this since
+  §8.61. Decision taken here: the string `"false"` is omitted too, for symmetry with the string
+  `"true"` being written as a bare flag; no real attribute value is the word `false`.
+- JSON: one helper, `json_fmt_double` (+ `jbuf_double`), now writes every JSON number in the
+  runtime: the float field of a struct, a float box in compact and in pretty JSON, a float
+  typed-array element, and `nova_rt_json_encode_float` (a statically float argument). A non-finite
+  value is written as `null`, as JavaScript's `JSON.stringify` does (lead's decision); finite values
+  keep their old precision (15 significant digits, 17 for typed arrays), so no finite output moves.
+- `buf_append_float` and `nova_rt_float_to_str` now share one helper, `nova_spell_nonfinite`, for
+  `nan` / `inf` / `-inf`, so a NaN's sign bit never reaches the text.
+
+**Evidence.** Golden `c01_nullzero_golden.nova`, 17 checks (cookie flags off by literal, string,
+through a function and computed at run time; JSON list, dict, scalar, through an untyped function,
+struct field, pretty, finite values kept; buffer NaN made at run time, through a function,
+infinities, finite values). On the old build (rc_e93 + rt68 + the old std) it fails 13 of 17 with
+tags off and with tags on. On the new build it passes 17/17 with tags off, tags on and
+`NOVA_NO_FULLRC=1`, at -O0, -O1 and -O2. Library programs of every touched module (27 programs:
+cookie, forge_cookie, msgpack, edn, json, ubjson, buffer users) give the same output old and new
+with tags off, and the same output tags off and tags on; `_kat_json_pretty` does not compile on
+either build (it calls `repr`, which does not exist), unchanged. Fixpoint `RECONVERGED 56b4aa693adc9116` (gen5.ll is byte-identical to rc_e93's: the compiler source is unchanged). Sweep (quick tier + `--grep 'json_encode|json_stringify|buf_append_float|std/net/cookie|forge_cookie|ck_serialize'`): attempted 149 = expected 149; gate off 137 OFF-SAMEOUT, 10 FAILSAME, 2 OFF-CHANGED (this golden, fixed; `_f31_scalar_det`, which prints elapsed ms); tags on 137 SAMEOUT, 1 FIXED (this golden), 1 BOTHWRONG (`_f31_scalar_det`, timing), 10 SKIP. ORM/SQLite sweep (`--grep '(?m)forge_db|forge_orm|sqlite'`, sqlite linked): attempted 163 = expected 163; gate off 152 OFF-SAMEOUT, 2 FAILSAME, 9 OFF-CHANGED, all explained: this golden, two timing prints (`_f31_scalar_det`, `_kat_orm_batch`), and six programs that need a PostgreSQL or MySQL server that is not running here (`_bdiag`, `_copybench`, `_mydiag`, `_myzero`, `_nulldrop`, `_orm_probe2`): they abort with a stack trace of ASLR addresses, and two runs of the OLD build differ the same way.
+`check_ir_attrs` 0 problems, `check_wasm_symbols` PASS, `check_builtin_kinds` PASS. Prism KATs (tags off): 134 of 134 passed, and 134 of 134 with `NOVA_NO_FULLRC=1`.
+
+**Effect on speed, memory and safety.** None on hot paths: the JSON and buffer helpers add one
+`isfinite` test per float written. No allocation changes. Safety: JSON output is now always valid
+JSON, which matters when it goes to another program (a browser, a log pipeline, `remote_send`).
+
+**Feeds and limits later phases.** Items 1 and 2 stay open until the owner decides the null
+representation; once decided, the producers listed in the table are the work list, and this golden
+gains the null checks. `json_decode` cannot read back a NaN that was written as `null` (it reads
+null); that is the JSON format's limit, the same as in JavaScript.
+
+### 8.66 By-value struct ABI: registers already taken and the Win64 one-double struct; a panicking transaction's connection; raw addresses from shared slots (Phase 1, 2026-12-14)
+
+**Found by** three reports. `_ffi_byval` printed `pair_diff(10, 3) = 70368744187808 (expect 7)` in
+every build and mode; `_kat_tx_panic` failed with tags OFF in the old and new build; and the raw-address
+builtins (`ptr_*`, `free_raw`, `str_from_cstr`) took a shared argument unchanged, which since §8.62
+(an @opaque handle is tagged in a shared slot) reaches them tagged.
+
+**Cause.**
+1. `_ffi_byval` itself was stale, not the compiler: it predates `byval<T>` and declared
+   `extern fn pair_diff(p: Pair)`. A plain @repr(C) param means "pass the heap data pointer" (the
+   LOCK-11 contract `ffi_repr_c_test` relies on), while its C host takes the struct by value, so C read
+   the pointer's bits as `p.a`. Checking every by-value shape against clang's own lowered signatures
+   (`clang --target=<T> -S -emit-llvm` of the C companion, 24 functions, three targets) found two real
+   classifier bugs of the same class:
+   - **SysV register exhaustion.** `_abi_struct_param_types` classified each struct alone and never
+     counted the argument registers the earlier parameters took (6 INTEGER, 8 SSE, one INTEGER for an
+     sret pointer). C passes a struct that no longer fits in the registers LEFT on the stack whole
+     (`ptr byval`); NOVA split it: `abi_p5(1,2,3,4,5, Pair(10,3))` put `p.a` in R9 and `p.b` on the
+     stack, the callee read both from the stack (got -485, want 715); the int after it took the stack
+     slot instead of R9; `Vec2` after seven doubles and after an `{i64, double}` the same.
+   - **Win64 <=8-byte struct param.** Win64 passes a one-double struct in an INTEGER register as raw
+     bits (clang: `double @abi_one_d(i64)`); NOVA declared `double`, which travels in XMM0 while the
+     callee reads RCX. The RETURN side already had this rule; the param side did not.
+   AAPCS64 matched clang already (its `[N x T]` array form leaves register allocation to LLVM).
+2. `forge_db.with_tx` / `tx` cancelled the acquire's crash-safe return and released with
+   `defer pool_release(pool, db)`, on the stated assumption that a defer does not run on a panic.
+   Crash-safe defer (roadmap 3.7) made every defer run on the panic drain, so the dirty connection
+   went back to the pool still inside its transaction: the next borrower was inside it
+   (`db_in_tx` true, saw the abandoned INSERT). Not a tags issue: fails tags off too.
+3. `ptr_read*`/`ptr_write*`/`ptr_add`/`ptr_diff`/`memcpy_unsafe`/`memset_unsafe`/`free_raw`/
+   `str_from_cstr` registered their address params `nt_any()`. A typed int address was kept raw by
+   the FFI no-tag list (`ir_tag_addr_param_unsafe`), but nothing decoded a SHARED argument: an @opaque
+   handle read back from a list, dict, channel or `any` parameter reached `ptr_write` as `(p<<1)|1`
+   and the program crashed (tags on). Likewise `ptr_add`'s result was `any`, so an odd address
+   (`ptr_add(p, 1)`) stored in a list read back as a tag.
+
+**Fix.**
+1. `_abi_struct_param_types(b, T, triple, int_used, sse_used)`: on x86-64 SysV (`_abi_is_sysv_x64`)
+   a struct whose INTEGER or SSE needs exceed the registers left is MEMORY (`ptr byval`). The extern
+   lowering counts the registers each lowered param takes (`_abi_sysv_regs`: a `double` piece is SSE,
+   any other piece INTEGER, `ptr byval` none), starting at one INTEGER for an sret return. Win64 <=8
+   bytes is always `i64`. The wrapper now loads each 8-byte slot as its LOWERED type (split of the
+   lowered list) instead of the field's kind, so the Win64 double field goes over as its i64 bits.
+   `_ffi_byval.nova` now declares `byval<Vec2>`/`byval<Pair>` (plus the host's `vec2_scale` return),
+   links its host with `@link_source`, and exits 1 on a wrong answer.
+2. `forge_db._tx_release(pool, db)` replaces the defer's `pool_release`: if SQLite reports the
+   connection inside a transaction (`sqlitex.db_in_tx`, new, `sqlite3_get_autocommit(db) == 0`), it
+   rolls back; if one is still open, it closes the connection (closing rolls back and frees the write
+   lock) instead of returning it. Decision: roll back and return rather than always discard, because
+   nothing replaces a discarded SQLite connection, so N panics would empty the pool (an outage), and the
+   KAT's own stated answer allows "rolled back before reuse". It also covers a COMMIT that fails and
+   leaves the transaction open. `_kat_tx_panic` now accepts either documented answer and checks the
+   returned connection is outside any transaction and cannot see the abandoned INSERT. The forge_pg and
+   forge_mysql transaction helpers already release explicitly (no defer) and were not changed.
+3. Registration-driven (§8.51): every raw-address param and result of those builtins is `nt_int()`
+   (an address is an int). The existing `@bpint@` call edge (§8.15) then decodes a shared argument and
+   passes a typed int raw; an address result is tagged where it enters a shared slot. Their entries
+   left the hand lists `ir_tag_addr_param_unsafe` and `ir_builtin_any_param` (no longer `any`
+   positions). Kept `nt_any()`: `ptr_write`'s VALUE (an int or a float's bits) and `is_null` (any
+   value; §8.41c already decodes a shared argument there).
+
+**Evidence.** Golden `c01_byval_golden.nova` (13 checks, libc only: handles through a list, dict,
+channel and `any` param into ptr_read/write of every width, an odd ptr_add address through a list,
+ptr_diff, memset result, str_from_cstr, is_null of a shared null handle, `lldiv` returned by value,
+`cabs` passed by value): old build (rc_e93 + rt68) tags off 13/13, tags on SEGFAULT; new build passes
+tags off and on at -O0, -O1, -O2 and with NOVA_NO_FULLRC=1. `ffi_byval_abi_test` (C companion) gains
+mixed `{i64,double}`/`{double,i64}` params and returns and five exhaustion cases: old build fails
+(715 -> -485, 7009 -> -5990, assert), new passes tags off and on and NO_FULLRC. Lowered signatures vs
+clang, 24 functions: Win64 old 1 mismatch (`abi_one_d`) -> 0; SysV old 5 -> 0; AAPCS64 0 -> 0.
+`_ffi_byval` prints 3.75 / 7 / (3.0, 4.5). `_kat_tx_panic` passes tags off and on; with the old
+forge_db and the new KAT it fails (`inside=true, sees 1`), the negative control. All 63 c01 goldens
+pass tags off and on. check_builtin_kinds PASS. Fixpoint ece2d35acf6262f9. Sweeps (attempted == expected both; each printed SWEEP FAIL only because of the OFF-CHANGED programs explained here): (a) quick tier plus every program that declares an extern or
+uses a raw-address builtin, avro, ubjson or byval (151): gate off SAMEOUT 149/148 and FAILSAME 1
+(`ffi_unsafe_required_test`, must not compile), OFF-CHANGED `_f31_scalar_det` (prints elapsed ms)
+and, in NO_FULLRC only, `_mn_churn` (prints a scheduler slot count): both have byte-identical IR old
+vs new; tags on SAMEOUT 125, FIXED 1 (the golden), BOTHWRONG 1 (`_f31_scalar_det`, timing), SKIP 24
+(wasm hosts and C companions; the nine FFI programs with a companion were linked by hand: output
+identical old vs new tags off and on, except `ffi_byval_abi_test`, now passing). (b) quick tier plus
+forge_db / forge_orm / sqlite with sqlite linked (163): gate off SAMEOUT 153 and FAILSAME 2 (the
+`_negty_ormcol*` negative tests); OFF-CHANGED 8, every one byte-identical IR old vs new: seven
+forge_orm programs that fault on the absent PostgreSQL / MySQL server and print a stack trace whose
+addresses change run to run (same binary run twice differs), and `_f31_scalar_det`; tags on SAMEOUT
+153, FIXED 1, BOTHWRONG 7 (the same timing / no-server programs), SKIP 2. Every `_kat_*` importing
+forge_db, forge_orm or sqlitex (14) passes tags off; forge_with_tx_test, forge_db_test,
+forge_typed_db_test, forge_pool_park_test, sqlitex_test and _kat_defer_panic pass tags off and on.
+
+**Effect on speed, memory and safety.** By-value calls: none (a different but equally short lowered
+signature; only shapes that were wrong change). Address builtins: a shared address argument now costs
+one decode call (`nova_rt_untag_int` tags on, `nova_rt_bool_raw` tags off); a typed address is
+unchanged. forge_db transactions: one `sqlite3_get_autocommit` call per release (two on the panic path).
+Safety: a struct no longer arrives half in a register and half on the stack, a C callee no longer reads
+an uninitialised RCX on Win64, `ptr_write` no longer writes through a tagged address, and a pooled
+SQLite connection never reaches the next request inside someone else's transaction.
+
+**Feeds and limits later phases.** `ptr_write`'s value stays `any`: a shared int VALUE written with
+tags on is written tagged (needs a typed value form or a float/int split; not changed because it would
+make `ptr_write(p, 2.5)` a type error). Structs with f32, sized-int or nested fields remain a hard
+"cannot classify" (unchanged). wasm32 by-value structs take the SysV-like path, which does not match
+clang's wasm C ABI (aggregates indirect); no wasm program uses byval today. The PostgreSQL and MySQL
+pools still discard (not close) a connection whose transaction body panicked.
+
+### 8.67 A generic struct is instantiated at each use; deferred errors name the function that made them (Phase 1, 2026-12-14)
+
+**Found by** the typesys task (RED, type-system soundness): `type Box<T>  v: T` used at two types
+in one program. Reproduced with the e93 build (rc_e93 + rt68), tags off and on alike (this is a
+checker bug; both modes compile the same accepted program):
+
+- `fn fi(a: Box<int>) -> int  a.v + 1` and `fn fs(b: Box<string>) -> string  b.v + "x"` in one
+  program: false error `expected int, found string (in function 'fs')`.
+- `fn s1(b: Box<string>) -> string  b.v` and `fn i1(b: Box<int>) -> int  b.v`: false error in i1.
+  A recursive `type Node<T>  val: T  kids: List<Node<T>>` used at int and string, and a generic
+  method `fn<T> Box.get(self: Box<T>) -> T` called on a Box<int> and a Box<string>: false errors.
+- `let b = Box("s")` then `let n: int = b.v` (also `print(b.v + 1)`): accepted; printed `s` or
+  `70368744178935`. The same for a non-generic `type P  x: int`: `let s: string = p.x` accepted.
+- `match Box("s")  Box(n) => print(n - 1)` and `let b: Box<int> = Box { v: "s" }`: accepted.
+- Deferred errors: `let x: int = "s"` at top level, followed by `fn helper()`, reported
+  `(in function 'helper')`.
+
+**Cause.** Three in the checker (`TiState`), none in codegen.
+
+1. A struct type was its bare name: `nt_struct("Box")` for every Box, and `Box<int>` in an
+   annotation was erased to it (LOCK-10 kept arguments only when one was a const generic). With
+   nothing per use to hold T, the field map in `ti_structs` was made ONCE at the declaration, with
+   one fresh variable per generic name, and the member rule returned that shared variable. The
+   first read that fixed T (`a.v + 1`) fixed it for every Box in the program; it even fixed the
+   constructor, whose generalized scheme quantified that same variable (a quantified variable that
+   is later bound is not renamed by `ti_instantiate`), so `Box("s")` after an int use was rejected.
+   A positional pattern `Box(v)` bound `v` to a fresh variable, unrelated to the subject.
+2. Constraints are solved in batches (`ti_solve` at the end of each function), so at a field read
+   the type of a local built in the same function (`let b = Box("s")`) was still a variable, and
+   the member rule gave `any` for a variable: every field read of such a local was unchecked.
+3. `ti_error_full` names `st.ti_in_fn` at the moment of the error, i.e. the function whose
+   `ti_solve` drained the constraint. Top-level code before a function is drained by that
+   function's solve.
+
+**Fix.** (`nova_compiler.nova`, comments tagged C-01 §8.67.)
+
+- A struct type carries its type arguments, one per generic name in declaration order:
+  `ti_struct_of`. The constructor returns `Box<T>` (and is generalized as before), a struct
+  literal gives `Box<fresh>`, and `ti_ann_to_type_g` keeps the arguments of any struct annotation
+  (`Box<int>`, `Pair<A, B>`, `Vec<3>`; the LOCK-10 const-only special case is now the general
+  rule). `ti_unify_d` already compared struct arguments pairwise when both sides carry them; a
+  bare `Box` (an annotation without arguments, an enum payload `Full(Box)`, an unannotated
+  `self`) carries none and stays compatible with every instance, so nothing that was accepted for
+  a bare annotation changes.
+- `ti_field_type`: a field read makes the field type from the declaration with the reader's own
+  type arguments (`ti_struct_gmap`: the value's arguments when it has one per generic name, else a
+  fresh variable each). A positional pattern on a struct (`Box(v)`) binds its payload the same
+  way from the subject's arguments (`ti_struct_args`); enum variants keep `ti_variant_ptypes`, and
+  the old "skip a `var` declared type" guard is gone because it could only drop the link to T.
+- The struct declaration, enum variant, imported struct/variant and import-check paths (six
+  copies of the same field-map/declaration/constructor code) now call one `ti_declare_struct`.
+- A field read whose object is still a variable first runs `ti_solve` and walks again, as `match`
+  already does for its subject.
+- `NConstraint` records `in_fn` (the function that made it); `ti_solve` sets `ti_in_fn` to it for
+  each unification and restores it after, so an error is named by the code that made it.
+  Top-level code gets no `(in function ...)` suffix.
+- `ti_type_str` prints arguments: `expected Box<int>, found Box<string>`.
+
+Decisions taken (owner preference: ordinary design decisions made here and reported):
+- List literals stay `list<any>` by design (heterogeneous lists), so `[Box(1), Box("s")]` and
+  `Node(1, [Node("s", [])])` still compile; the check stops at the list literal, as for
+  `[1, "s"]`.
+- An unannotated function returning `Box(1)` on one path and `Box("s")` on another still widens to
+  `any` (the TIER 1 tolerant return join).
+- Reassigning a local to another instance (`let b = Box(1)` then `b = Box("s")`) is now an error,
+  like `let x = 1` then `x = "s"` already was.
+
+**Evidence.**
+- Golden `test_programs/c01_generic_field_golden.nova` (14 checks: two annotations of one struct,
+  locals, generic fn returning a generic struct, two type params with swap, nested and
+  nested-two-param, literals, `List<T>` field, patterns, enum payload, method, field assign, float
+  field): old build (rc_e93) fails to compile with tags off and on (false `expected int, found
+  string (in function 'str_bang')`); new build `attempted=14 expected=14`, exit 0, tags off and
+  on, -O0 and -O2, and NOVA_NO_FULLRC=1.
+- Negative tests (must fail to compile; all rejected by the new build): `_negty_generic_field`
+  (Box<string> field read as int), `_negty_generic_arg` (Box<string> passed as Box<int>),
+  `_negty_generic_pattern` (pattern binder of a Box<string> used as int),
+  `_negty_generic_literal` (`let b: Box<int> = Box { v: "s" }`), `_negty_generic_local`
+  (field of a just-built local). The old build ACCEPTED three of them (pattern, literal, local:
+  wrong output); it rejected field and arg only by the shared-variable accident (field: at the
+  wrong line and function).
+- Compile census of all 4540 test programs (tags off, home with forge in lib), old vs new: the
+  same set compiles, except the golden (now compiles) and the new negatives (now fail). No other
+  program changed from accepted to rejected or back.
+- Adversarial shapes (22, in /tmp/work/h_typesys/adv): nested `Box<Box<int>>` mismatch, generic fn
+  returning a generic struct read at the wrong type, swapped `Pair<int, string>` field, both
+  orders of `Box<int>` vs `Box<string>` (unify symmetric), occurs check `b.v = b` for
+  `b: Box<T>` (reported as a recursive type), struct-literal spread changing T, recursive
+  `Node<T>`, generic method at two instances, `Reg<K, V>` with a `Map<K, V>` field at two
+  instances, closures over a list of boxes, unannotated params at two instances, bare `Box`
+  annotation at three instances, const generics `Vec<3>` vs `Vec<4>` (still rejected). Every
+  accepted one prints the same with tags off and on.
+- Fixpoint: RECONVERGED 85a02bf07dc4e69f.
+- Sweep `--grep '(?m)^type \w+<|<T>|_negty'` plus `_sroa_escape sroa_stress_test` (140
+  programs): tags on SAMEOUT 124, FIXED 1, SKIP 15, no new wrong output. Gate off: every
+  difference is intended or timing: the golden and three negatives change class because the old
+  build rejected/accepted them (EXIT), `_negty_generic_field` FAILDIFF (still rejected, now at the
+  right line and function), `_f31_scalar_det` OFF-CHANGED in one mode (prints elapsed ms).
+  ORM/SQLite sweep (`forge_db|forge_orm|sqlite`, sqlite3 linked, 163 programs): tags on SAMEOUT
+  152, BOTHWRONG 8; gate off OFF-CHANGED 8 = the same 8 (`_bdiag _copybench _f31_scalar_det
+  _kat_orm_batch _mydiag _myzero _nulldrop _orm_probe2`), whose IR is byte-identical old vs new
+  in both modes; they print timings or depend on the .db state (`_kat_orm_batch` prints a
+  different output on every run of one binary). Prism KATs (tags off): 134 of 134 passed, in both
+  memory modes. `_kat_query` and `_kat_query_import` (std/core/query, the only std generic
+  struct) pass tags off and on.
+
+**Effect on speed, memory and safety.** Checker only; generated IR is unchanged for every
+program in the corpus that compiled before, except two: a tags-on IR census of all 4540
+programs (old vs new) differs only in `_sroa_escape` and `sroa_stress_test`, where a closure reads
+a field of a captured local (`fn() v.x + v.y`); the function's return is now known to be int, so
+it is untagged once at the return. Both print the same as before, tags off and on. A field read now parses the field's
+annotation per read (one short string per read); compile time is unchanged within noise. Safety:
+three classes of wrongly accepted programs (field read of a fresh local, generic field read at a
+wrong type, positional pattern of a generic struct) are now rejected, and the false errors that
+pushed code toward untyped parameters are gone.
+
+**Feeds and limits later phases.**
+- The parser takes no type arguments in an enum variant payload (`Full(Box<int>)` is E0001) and
+  generic enums (`enum Opt<T>`) do not parse; a payload names the struct bare and gets fresh
+  variables per read.
+- `Option<X>` in an annotation is the inner type `X`, not a sum, so `fn f(o: Option<Box<int>>)`
+  rejects `f(some(Box(4)))` (pre-existing; found here, not changed).
+- List literals are `list<any>`; generic struct instances inside one are not compared.
+- A method's `self` without an annotation is a bare struct; `fn<T> Box.get(self: Box<T>) -> T`
+  gives the precise type.
