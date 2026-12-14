@@ -8,6 +8,21 @@
 
 ---
 
+## 0a. 2026-12-12 — ORM KATs gated on Linux (F-ORM.1, F-ORM.2)
+
+- **F-ORM.1 `_kat_orm_phase3` "access violation in `orm_ensure`" (PRISM_STATUS MB.2x) — NOT
+  reproducible on Linux.** With the current branch compiler it passes 11/11, and clean under valgrind
+  (no invalid read/write, no uninitialised use). `orm_ensure` is a one-line call to
+  `orm_create_table`. The crash was recorded on Windows in 2026-08; it is either fixed since or
+  Windows-only. ⏭ Re-run on a Windows host before closing MB.2x for good.
+- **F-ORM.2 `_kat_orm_stream` had never compiled**: it built `KsRow(i, ...)` rows above the
+  `type KsRow` declaration, and the compiler does not resolve a positional constructor of a type
+  declared later in the file ("unknown identifier"; the older seed and gen4 compilers fail the same
+  way, so it is not a branch regression). The KAT now declares the type first and passes on SQLite.
+  ⛔ The forward-reference limitation itself is a COMPILER item, left for the compiler owner.
+- New gate `nova-compiler/test_programs/_forge_orm_kat_gate.sh <compiler>`: all 11 `_kat_orm_*`
+  KATs, native, system SQLite; PostgreSQL/MySQL sections skip without their env. **11/11 pass.**
+
 ## 0. RECENT PROGRESS — reconciliation 2026-07-01 (read this first; the sections below predate it)
 
 The tables in §2–§6 were last reconciled *before* the 2026-06/07 Forge sprint. The following items they still show as ⬜ / 🟡 / open-bug are **shipped, tested, and committed** since — treat §0 as the override where it conflicts with a later section. (Each is gated `nova_ci`/`_forge_ci` both RC modes.)

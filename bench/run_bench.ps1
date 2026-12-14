@@ -2,9 +2,11 @@
 <#
 NOVA continuous benchmark harness.
 
-Compiles each program under bench/programs/, runs it once, parses the
-'BENCH <name> elapsed_ms=<n>' line and the rc_stats_dump() output, and
-appends one JSON record per (bench, mode) to bench/history.jsonl.
+Compiles each program under bench/programs/, runs it $Repeat times, parses the
+'BENCH <name> elapsed_ms=<n> check=<v>' line and the rc_stats_dump() output, and
+appends one JSON record per (bench, mode) to bench/history.jsonl. A bench FAILS when its check
+differs from bench/expected.txt (or it has no line there), or when its fastest run is 0 ms.
+bench_gate.py applies the same rules without PowerShell (the Linux CI gate).
 
 Run with:
     powershell -ExecutionPolicy Bypass -File bench/run_bench.ps1
@@ -60,6 +62,16 @@ switch ($Mode) {
 $commit = (git -C $repoRoot rev-parse --short HEAD).Trim()
 $ts = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
 
+# --- Expected answers (roadmap 0.1) ----------------------------------------
+# A wrong answer must fail the bench even when it is fast: a broken kernel can be the fastest run.
+$expected = @{}
+foreach ($eln in (Get-Content (Join-Path $PSScriptRoot "expected.txt"))) {
+    $t = $eln.Trim()
+    if ($t -eq "" -or $t.StartsWith("#")) { continue }
+    $parts = $t -split '\s+'
+    $expected[$parts[0]] = $parts[1]
+}
+
 # --- Discover benches ----------------------------------------------------
 $benches = Get-ChildItem -Path $progDir -Filter "*.nova" | ForEach-Object { $_.BaseName }
 Write-Host "NOVA bench harness -- commit $commit, mode $Mode"
@@ -71,6 +83,11 @@ $totalFail = 0
 $results   = @()
 
 foreach ($name in $benches) {
+    if (-not $expected.ContainsKey($name)) {
+        Write-Host "FAIL check: $name has no line in bench/expected.txt"
+        $totalFail++
+        continue
+    }
     $srcPath = Join-Path $progDir "$name.nova"
     $llPath  = Join-Path $progDir "$name.ll"
     $exePath = Join-Path $progDir "$name.exe"
@@ -99,6 +116,7 @@ foreach ($name in $benches) {
 
     # Run $Repeat times and keep the FASTEST sample (see the best-of-N note in the param block).
     $samples = @()
+    $check   = $null
     $rr      = $null
     $runFailed = $false
     for ($rep = 1; $rep -le $Repeat; $rep++) {
@@ -115,6 +133,7 @@ foreach ($name in $benches) {
             break
         }
         if ($sLine -match "elapsed_ms=(\d+)") { $samples += [int]$Matches[1] }
+        if ($sLine -match "check=(\S+)") { $check = $Matches[1] }
         # Keep the LAST successful run's streams for the rc_stats parse below. RC counts are
         # deterministic for a given binary, so any sample is equivalent for that purpose.
         $rr = $thisRun
@@ -126,6 +145,18 @@ foreach ($name in $benches) {
     }
 
     $elapsed = ($samples | Measure-Object -Minimum).Minimum
+    if ($check -ne $expected[$name]) {
+        Write-Host "FAIL check: $name check=$check, expected $($expected[$name])"
+        $totalFail++
+        Remove-Item -Force $llPath, $exePath -ErrorAction SilentlyContinue
+        continue
+    }
+    if ($elapsed -le 0) {
+        Write-Host "FAIL $name : fastest run is 0 ms, so the bench measures nothing; make it repeat its work"
+        $totalFail++
+        Remove-Item -Force $llPath, $exePath -ErrorAction SilentlyContinue
+        continue
+    }
     $spread  = ($samples | Measure-Object -Maximum).Maximum - $elapsed
     # A wide spread means the host was busy; the min is still sound, but say so out loud rather
     # than silently recording a number whose provenance nobody can reconstruct later.

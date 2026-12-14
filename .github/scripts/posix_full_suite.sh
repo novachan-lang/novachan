@@ -251,6 +251,9 @@ for n in names:
         continue
     ordinal += 1
     (ser if n in server else par).append(n)
+# Full (unsharded) count, so a CI aggregate can check that the shards add up to the whole list.
+with open(os.path.join(tp, '_posix_res', '_full_count.txt'), 'w') as f:
+    f.write("%d\n" % ordinal)
 with open(os.path.join(tp, '_posix_res', '_serial.txt'), 'w') as f:
     f.write("\n".join(ser) + ("\n" if ser else ""))
 sys.stderr.write("parallel=%d serial=%d\n" % (len(par), len(ser)))
@@ -260,6 +263,7 @@ PYEOF
 TOTAL=$(( $(wc -l < "$OUT/_tests.txt" | tr -d ' ') + $(wc -l < "$OUT/_serial.txt" 2>/dev/null | tr -d ' ') ))
 SHARD_N="${NOVA_SHARD_TOTAL:-1}"; SHARD_I="${NOVA_SHARD_INDEX:-0}"
 echo "canonical test list: $TOTAL tests in shard $SHARD_I/$SHARD_N (same source of truth as the Windows harness)"
+echo "SHARDLIST shard=$SHARD_I/$SHARD_N full=$(tr -d ' \n' < "$OUT/_full_count.txt") mine=$TOTAL"
 # Guard scaled to the shard: a broken extractor must never masquerade as a small clean run.
 MIN_EXPECT=$(( 3000 / SHARD_N ))
 [ "$TOTAL" -gt "$MIN_EXPECT" ] || { echo "::error title=posix-full::only $TOTAL tests resolved for shard $SHARD_I/$SHARD_N (expected >$MIN_EXPECT) -- extraction is broken, refusing to report a misleadingly small run"; exit 1; }
@@ -344,7 +348,11 @@ run_one() {
     # watchdog is enabled for the macOS probe runs so the next occurrence names where it is stuck.
   esac
   # RUN(1) failures print their own diagnosis to stdout/stderr; keep the first meaningful line.
-  if TMO "$rtmo" "./$exe" >>"$log" 2>&1; then
+  # stdout goes to its own file first (then onto the log) so the wrong-output check below reads
+  # exactly what the program printed, the same stream the Windows worker checks.
+  TMO "$rtmo" "./$exe" >"$OUT/$t.out" 2>>"$log"; local rc=$?
+  cat "$OUT/$t.out" >>"$log" 2>/dev/null
+  if [ "$rc" -eq 0 ]; then
     if grep -q "FAIL assert" "$log" 2>/dev/null; then
       # Carry the assertion text. "ASSERT" alone cannot distinguish a slightly-wrong number from
       # a wildly-wrong one, and that difference is the whole diagnosis: a corrupted large integer
@@ -359,10 +367,14 @@ run_one() {
       # token), so they must carry the WHOLE comparison. A diagnostic that invents a symptom is
       # worse than no diagnostic.
       echo "ASSERT[$(grep -m1 'FAIL assert' "$log" 2>/dev/null | tr '\n\r' '  ' | cut -c1-400)]" >"$OUT/$t.res"
+    elif [ "${NOVA_STRICT_OUTFAIL:-0}" = "1" ] && outfail "$t" "$OUT/$t.out"; then
+      # Exit 0 while printing a failure report: the Windows harness's SUSPECT-OUTFAIL rule, made a
+      # failure here. Off unless the job sets NOVA_STRICT_OUTFAIL=1 (the branch from-source jobs do).
+      echo "OUTFAIL[$(grep -m1 -E 'FAIL|Assertion failed' "$OUT/$t.out" | tr '\n\r' '  ' | cut -c1-300)]" >"$OUT/$t.res"
     else echo "PASS" >"$OUT/$t.res"; fi
     echo "$((SECONDS-t0)) $t ok" >>"$OUT/_times.txt"
   else
-    local c=$?
+    local c=$rc
     # 124 = GNU timeout, 142 = 128+SIGALRM, 137 = 128+SIGKILL. All three mean "hung".
     # 137 is new and NOT optional: now that TMO escalates to SIGKILL, a process that ignores
     # SIGTERM exits 137 rather than 124, and without this it would be misfiled as an ordinary
@@ -375,8 +387,21 @@ run_one() {
     else echo "RUN($c)[$(grep -m1 -iE 'fail|expect|got|error' "$log" 2>/dev/null | tr '\n\r' '  ' | cut -c1-400)]" >"$OUT/$t.res"; fi
     echo "$((SECONDS-t0)) $t rc=$c" >>"$OUT/_times.txt"
   fi
-  rm -f "$ll" "$exe"
+  rm -f "$ll" "$exe" "$OUT/$t.out"
 }
+# Same rule as $_of in nova-compiler/test_programs/_test_worker.ps1: an uppercase FAIL word or
+# "Assertion failed" on stdout, unless the only FAIL is a zero-count summary like "FAIL=0", and
+# not for the two tests whose subject is the test framework itself or the one owned by its own gate.
+# One deliberate difference: an "Assertion failed" line is never excused by a FAIL=0 summary here.
+outfail() {
+  case "$1" in _atest_test|_atest_fixes_test|_kat_null_absence) return 1 ;; esac
+  local f="$2"
+  grep -qE '(^FAIL|[^A-Za-z]FAIL)([^A-Za-z]|$)' "$f" 2>/dev/null || grep -q 'Assertion failed' "$f" 2>/dev/null || return 1
+  if grep -qE 'FAIL[[:space:]]*[=:][[:space:]]*0([^0-9]|$)' "$f" && ! grep -qE '^[[:space:]]*FAIL[ :]' "$f" \
+     && ! grep -q 'Assertion failed' "$f"; then return 1; fi
+  return 0
+}
+export -f outfail
 export -f run_one
 export OUT NOVA LINKF EXTRA_CFLAGS SQLITE_OBJ
 export -f TMO 2>/dev/null || true

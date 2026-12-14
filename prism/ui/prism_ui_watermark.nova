@@ -2,19 +2,27 @@ import prism_node
 import prism_arrange
 import prism_content
 
+// The watermark mark itself, in ONE place. A watermark has exactly two visual requirements and
+// they pull in opposite directions: it must be LARGE (it stamps the whole surface -- `text_step:
+// display` + bold) and it must be FAINT (it sits over readable content and must never win --
+// `tone: muted`). Both constructors below build their marks through here so the two can never
+// drift apart; a repeated watermark that rendered at a different size from a single one would look
+// like two different components.
+fn _prism_wm_mark(text: string) -> Result<PrismNode>
+    let lbl = prism_content.prism_label(text)?
+    prism_node.prism_node_style(lbl, {"tone": "muted", "text_step": "display", "weight": "bold"})
+
 // 1. Watermark: layer[content, watermark_label] — text overlaid on content
 fn prism_wm_watermark(content: list, text: string) -> Result<PrismNode>
     if len(content) == 0
         return err("prism_wm_watermark: content must not be empty")
     if len(text) == 0
         return err("prism_wm_watermark: text must not be empty")
-    let mut idx = 0
-    for c in content
-        if type_name(c) != "PrismNode"
-            return err("prism_wm_watermark: child " + str(idx) + " is not a PrismNode (got " + type_name(c) + ")")
-        idx += 1
+    let content_ok = prism_node.prism_node_all_nodes("prism_wm_watermark", "child", content)
+    if is_err(content_ok)
+        return err(unwrap_err(content_ok))
     let body = prism_arrange.prism_stack(content)?
-    let mark = prism_content.prism_label(text)?
+    let mark = _prism_wm_mark(text)?
     prism_arrange.prism_layer([body, mark])
 
 // 2. Stamp: band[stamp_label] — a standalone badge/stamp label
@@ -22,7 +30,12 @@ fn prism_wm_stamp(text: string) -> Result<PrismNode>
     if len(text) == 0
         return err("prism_wm_stamp: text must not be empty")
     let lbl = prism_content.prism_label("[" + text + "]")?
-    prism_arrange.prism_band([lbl])
+    let band = prism_arrange.prism_band([lbl])?
+    // A stamp is a BADGE, not a wash over the page: pill silhouette, bold, and `tone: warn`
+    // because every real use of this ("DRAFT", "EXPIRED", "DO NOT DISTRIBUTE") is a caveat the
+    // reader is meant to notice. The pill needs the tone -- `.prism-shape-pill` has a transparent
+    // border and no background of its own.
+    prism_node.prism_node_style(band, {"tone": "warn", "shape": "pill", "weight": "bold"})
 
 // 3. Confidential watermark: preset watermark with "CONFIDENTIAL" text
 fn prism_wm_confidential(content: list) -> Result<PrismNode>
@@ -41,17 +54,12 @@ fn prism_wm_repeated(content: list, text: string, repeat_count: int) -> Result<P
         return err("prism_wm_repeated: text must not be empty")
     if repeat_count <= 0
         return err("prism_wm_repeated: repeat_count must be > 0")
-    let mut idx = 0
-    for c in content
-        if type_name(c) != "PrismNode"
-            return err("prism_wm_repeated: child " + str(idx) + " is not a PrismNode (got " + type_name(c) + ")")
-        idx += 1
+    let content_ok = prism_node.prism_node_all_nodes("prism_wm_repeated", "child", content)
+    if is_err(content_ok)
+        return err(unwrap_err(content_ok))
     let body = prism_arrange.prism_stack(content)?
     let marks = []
-    idx = 0
-    while idx < repeat_count
-        let m = prism_content.prism_label(text)?
-        marks.push(m)
-        idx += 1
+    for i in 0..repeat_count
+        marks.push(_prism_wm_mark(text)?)
     let overlay = prism_arrange.prism_stack(marks)?
     prism_arrange.prism_layer([body, overlay])

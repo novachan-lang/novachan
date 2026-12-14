@@ -29,7 +29,9 @@ If the owner tells you which account you are, use that label. If you can't tell,
 
 1. `git fetch origin` (with a depth if the clone is shallow) and list **every** remote branch
    (`git ls-remote origin` / `git branch -r`). Work often lives on a branch, not on `master`.
-2. Read the newest **Handoff log** entry below, then the **Claims** table.
+2. Read the newest **Handoff log** entry and the **Claims** table — in this file on `master` AND on
+   every active `claude/` branch. Work in progress keeps its claim and log on its own branch until it
+   is merged, so the branch copy is usually the newest.
 3. Read `EXECUTION_STATE.md`'s top `CURRENT FOCUS` entry. If the handoff entry names a branch, read
    that branch's copy of `EXECUTION_STATE.md` too (it may be ahead of master's).
 4. Check that the newest commit on every active branch is covered by a handoff entry. If not, the
@@ -39,8 +41,8 @@ If the owner tells you which account you are, use that label. If you can't tell,
 
 ## Claiming work (so the two accounts never collide)
 
-- Before starting a task, add a row to **Claims** and push it to `master` straight away (a one-line
-  commit). Then start.
+- Before starting a task, add a row to **Claims** and push it straight away (a one-line commit) on
+  the branch where the work happens. Then start. Never touch `master` from a work branch's session.
 - One claim per task. If a task is already claimed and its `updated` time is under 24 hours old,
   do not touch it: pick the next unblocked item, or ask the owner.
 - A claim older than 24 hours with no newer commit on its branch is stale: you may take it over.
@@ -49,6 +51,72 @@ If the owner tells you which account you are, use that label. If you can't tell,
   directly on `master`. Docs-only commits (this file, tracker ticks) may go to `master`.
 - Merging a branch into `master` is the owner's call unless they have said otherwise. Record the
   merge in the handoff log.
+
+## Pushing, and when a unit of work counts as completed (owner's rule, 2026-12-12)
+
+**Push after every completed unit**, not only at the end of a session. A unit is one finished step
+on the tracker: a design section, a gated code slice, an audit table, a fix. More than one session
+can commit to the same branch, so always `git pull --rebase` on that branch before you push, then
+check with `git ls-remote origin <branch>`.
+
+Only call a unit **completed** (in a commit message, the tracker, a handoff entry, or a message to
+the owner) when it meets CLAUDE.md's Definition of Done:
+
+1. Implemented to the standard, with no known wrong behaviour left in it.
+2. Gated green, at the tier the change needs (CLAUDE.md rule 4). For compiler or runtime work:
+   reconverge gen5 == gen6, regression in both memory modes, ASan clean on the touched paths.
+3. A known-answer test (KAT) or regression test wired in that proves the new behaviour.
+4. `EXECUTION_STATE.md`, this file's Claims row and a Handoff entry updated **in the same commit**.
+5. Any doc the work proved wrong is corrected in that commit too.
+
+Anything short of that is pushed as `WIP:` and the tracker says what is missing (which gate did not
+run, which test is not wired, which known hole is open). Write the missing items down; don't
+round them up to "done". If a gate cannot run on your host (for example `nova_ci.ps1` needs
+PowerShell), say so in the commit message and the handoff entry.
+
+## Test loop on Linux (2026-12-13, owner approved): `tools/nova_sweep.py`
+
+One tool runs safety-contract checks 2-4 (gate-off IR byte-identical, gate-on differential, both
+memory modes) for a candidate compiler against a base compiler. Each build is `COMPILER,RT_OFF.o,RT_ON.o`
+(build the tags-on runtime with `-DNOVA_TAGS_ACTIVE=1`, roadmap 0.5).
+
+- **After each change: the quick tier** (48 programs: every `*golden*` plus `tools/sweep_quick.txt`;
+  add `--grep REGEX` or program names to cover what the change touches). About 8 s cold, 2 s warm.
+  `python3 tools/nova_sweep.py --base BASE --cand CAND --tier quick`
+- **Once per push: the full tier** (every program in test_programs; `tools/sweep_heavy.txt`, the
+  three 12-14 GB programs, only with `--include-heavy`). Same command with `--tier full`.
+- **Exit 0 only if** attempted == expected > 0 and nothing is DIFF, FAILDIFF, EXIT, OFF-CHANGED,
+  BROKEN, BOTHWRONG-WORSE or a candidate compile/link failure. A result that changes between fresh
+  reruns of the same binary is marked `-NOISE` and listed for a human; it does not pass silently.
+- **All cores:** `--jobs` defaults to the CPU count. A memory guard (cgroup-aware) kills any step
+  that would push the machine under its floor and reruns that program alone, so the kernel never
+  picks a victim; a program too big even alone is reported MEMLIMIT, never dropped.
+- **Unchanged-IR skip:** a compile is reused only when the compiler binary, every .nova/.toml source,
+  the NOVA_* variables and the folder are unchanged; a run is reused only when the IR, the runtime
+  object, the C compiler and flags, the NOVA_* variables, the timeout, the platform and every data file
+  in test_programs are unchanged (files the suite itself rewrites are listed in
+  `tools/sweep_volatile.txt`, and the sweep names any other data file a program changed). A timeout, a
+  signal death, MEMLIMIT or NOISE is never cached. What the cache cannot see: run-time inputs from
+  outside the repo (network, clock, /tmp); a program that depends on them shows up as NOISE.
+- **Measured (4 CPUs, 14.3 GB):** the hand-run full sweep took 32.7 min; the tool took 24.0 min
+  from an empty cache with the same result (attempted 4,478 = expected). Both of those compiled
+  without a library install, so about 1,150 programs that import forge, prism or std failed to
+  compile on BOTH builds and were never checked. With the install (now built by the tool), every
+  one of them is checked: 4,349 compile instead of 3,201, and an empty-cache full run takes 39.5 min.
+  A rerun measured on 12-13 (39.6 min, 90 compile hits) was not a clean rerun: during the run
+  before it, a local posix-suite run rewrote nova-compiler/lib and a harness file was edited, and
+  both are (correctly) cache inputs, so nearly every key changed. The clean back-to-back pair was
+  stopped unfinished: since CI runs the full suite in about 15 min on 35 jobs, a local full sweep
+  is no longer a routine step (see below).
+- **Where each check runs (2026-12-13, coordinator note after the owner asked why testing is
+  slow):** locally, run the quick tier plus the programs nearest the change (`--grep`), then push
+  and let CI's sharded run be the full gate; a red CI run is a failed gate and is fixed before the
+  next item. Run a local full sweep only for what CI does not cover yet (gate-on comparisons).
+  Every check is as strict as before; only where it runs changed.
+- **Proven not to hide a regression:** swapping base and candidate (old e21 as the candidate) gives
+  15 BROKEN and exit 1; changing the runtime object, a NOVA_* variable, a data file, a library .nova
+  file or the compiler each re-did exactly the steps that depend on it.
+- `nova_ci.ps1` (Windows, PowerShell) is still the full gate; this tool does not replace its other stages.
 
 ## End-of-session protocol (do this BEFORE the limit, not after)
 
@@ -59,7 +127,7 @@ Your session can be cut off mid-sentence. Assume you have less time than you thi
    that says what does and doesn't work yet.
 2. Tick `EXECUTION_STATE.md` in the same commit (or the final one), as CLAUDE.md requires.
 3. Update your **Claims** row: `released` if done, or `paused` with the branch and the exact next step.
-4. Add a **Handoff log** entry at the top of the log (template below) and push it to `master`.
+4. Add a **Handoff log** entry at the top of the log (template below) and push it on the same branch.
 5. Check the push: `git ls-remote origin` must show your branch at your last commit.
 
 ### Handoff entry template
@@ -78,16 +146,790 @@ Keep each entry under ~15 lines. Detail belongs in commit messages and design do
 
 ---
 
+## Roadmap order (2026-12-13): both accounts follow it
+
+Work follows the eight-phase roadmap (Claude Doc "NOVA roadmap", 2026-12-13); the phase list, items,
+decisions and the ten-check safety contract are in `NOVA_DESIGN/EXECUTION_STATE.md` under
+"ROADMAP (2026-12-13)". In short:
+
+1. **Phase 0, measure honestly** (scripts and CI only; runs beside Phase 1): bench gate fails on a
+   wrong checksum or 0 ms, correctness suite with expected-fails, real two-mode runs
+   (`NOVA_NO_FULLRC=1`), `NOVA_TAGS_ACTIVE` as `#ifndef`, PRISM KATs in Linux CI, failed link exits non-zero.
+2. **Phase 1, finish C-01** (exact tags, then flip both gates together).
+3. **Phase 2**, one type system and monomorphization (C-23). 4. **Phase 3**, fail closed.
+5. **Phase 4**, memory. 6. **Phase 5**, concurrency. 7. **Phase 6**, fast compiles. 8. **Phase 7**, platforms and honest numbers.
+
+Decisions (owner's go-ahead, 2026-12-13): Phase 0 first; GPU through LLVM's own backends first, MLIR
+later; CPython 3.12+; module-variable write rule option 1. Take the next unblocked item, claim its row
+below first, and never claim a Phase 1 item the other account holds (one branch, one owner per edge).
+
+---
+
 ## Claims
 
 | Task | Account | Branch | Status | Updated (IST) |
 |---|---|---|---|---|
-| C-01 gap 2 (consumer/untag pass) | Account A | `claude/c01-gap2-untag-pass` | paused after milestone 1; milestone 2 not started | 2026-12-12 13:49 |
+| C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
+| C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **in progress: decision T; gap 3 pushed; module variables phase A and the closure capture fix pushed; gate-on index, call, compare, producer, dict key and null edges and true/false as uniform values pushed as WIP (roadmap 1.1, 1.2); next: Phase 0, then 1.3 onward; module variables phase B is 1.6 (owner chose option 1)** | 17:50 |
+| C-01 gap 2 milestone 2, design U (alternative, parked in `NOVA_DESIGN/c01_gap2_m2a_uniform/`) | Account A | `claude/c01-gap2-m2a-uniform` | **closed: T chosen (see Decisions below); do not continue U.** Its gap 3 fix is ported, credited | 2026-12-12 23:35 |
+| Roadmap phase order written into this file and the tracker (docs only) | Account B | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-13 16:42 |
+| Phase 0 items 0.1-0.7, plus the faster test loop the owner approved (quick tier, unchanged-IR skip, all cores), plus 0.0 Windows built from source in CI (owner, 2026-12-13) | Account B | `claude/c01-gap2-untag-pass` | **in progress: 0.0 pushed and run (default mode green); 0.4, 0.5 and the test loop tool pushed; next: 0.1, 0.3, 0.6, 0.7** | 2026-12-13 20:20 |
+| Phase 0 item 0.8, compiler fuzzing (tools/fuzz/, nightly workflow) and fixes for what it finds (compiler `ir_finish_block`, `parse_pattern`, `arms_end`, constructor-vs-scalar check, duplicate extern; runtime `nova_oa_reserve`, `nova_rt_range*`) | Account B | `claude/c01-gap2-untag-pass` | **in progress: tools and nightly pushed, 7 fixes found by it or near it; runs for a week before ticking** | 2026-12-14 04:55 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
+| Study: NOVA vs C, C++, Rust, Go, Java, JS, Python + 7 standards (docs only, no code) | unknown account (Duet deep-study thread) | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-12 21:51 |
+| PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | **paused** by the owner (work moved to the compiler); MD.1-MD.14 + ORM gate done, MD.15 WIP, MD.16 part 7 done | 2026-12-12 22:05 |
 
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-14 05:06 IST — Account B — first clean fuzz run; Phase 0 waits on the nightly week
+
+CI for a3529a4e green; the fuzz run on it found nothing beyond the known gate-on class (9,425
+generated programs, 2,020 mutants). The nightly cron only fires from master, so the week of runs
+starts when the owner merges (asked). Branch head a3529a4e plus this docs commit.
+
+### 2026-12-14 04:55 IST — Account B — `dup_extern` fixed
+
+Local fuzzing on f714c566 found only the known repeated-extern case, so I fixed it: the type
+checker reports "duplicate extern declaration" (same file); `dup_extern` is now a pass row and its
+known.txt line is gone. The fuzzer also treats ASan's own "failed to allocate" as a tool error.
+
+### 2026-12-14 04:21 IST — Account B — two crashes in `match` found while probing the runaway
+
+Pushed the runaway fix as 36044c5e. Probing near it: a statement after `match s` at the same indent
+became the match's only arm (compiled, then segfaulted); `receive` the same (hung). A new helper
+`arms_end` in the parser makes arms need to be indented past the start of the keyword's line, for both. And the type
+checker now rejects a constructor pattern against int/float/bool/string/range/list/dict for any name,
+not only registered enum variants (it compiled and segfaulted). Rows `match_no_arms`,
+`receive_no_arms`, `match_ctor_on_int`. Fixpoint caca0032f1430c5c.
+
+### 2026-12-14 04:12 IST — Account B — compiler runaway found by the fuzz smoke, fixed
+
+CI for a54a5548 green (49171388052). Fuzz smoke shard 1 (no runner lost now) found a line swap that
+made the compiler loop in `parse_pattern`'s constructor-field loop, one error per turn, until memory
+ran out. Fixed: stop when a turn makes no progress; `syntax_error` caps at 100 errors and then
+returns EOF so no parse loop can run away. `correctness/ctor_pattern_runaway`; the correctness
+runner compiles under a 4 GiB cap on Linux. Fixpoint 6b5317d5b22ae928.
+
+### 2026-12-14 03:45 IST — Account B — two more bugs found by capping the fuzzer (both fixed)
+
+The first CI fuzz smoke lost shard 1: a mutated test ran away and the runner shut down. `nova_fuzz.py`
+now caps every child (output 256 MiB to files, 1 MiB read back; address space 3 GiB; under ASan
+`hard_rss_limit_mb=2048`, `allocator_may_return_null`). Capping exposed:
+**(1) runtime, wrong behaviour:** a fixed 16 GiB address reservation meant every program crashed
+under any lower `ulimit -v`, and the compiler printed usage and exited 0. `nova_oa_reserve` halves
+to 64 MiB (`correctness/memcap_start`, run under a 1 GiB cap through the new `.memlimit` sidecar).
+**(2) runtime, wrong answer:** `range(n)`/`a..b` returned [] above n = 1e8 (or on OOM), so such
+loops ran zero times; `range_step`'s `i += step` overflowed (UB, endless) near the int64 limits.
+Now `nova_range_count` (exact) + `nova_range_list` (panics when it cannot hold the list):
+`correctness/range_edges` (Python-exact at the limits) and `range_huge` (clear error). Old fails,
+new passes, in default, NO_FULLRC and gate-on; ASan/UBSan clean; fixpoint unchanged. The list a
+range loop still builds is new roadmap item 2.8 (counted loop). The entry below first said 04:10, a
+wrong clock reading; its commits are 1ca3f8d5 (03:14) and 0980c259 (03:21).
+
+### 2026-12-14 03:14 IST — Account B — 0.8 fuzz tools + a wrong-answer fix they found
+
+`tools/fuzz/nova_gen.py` writes NOVA programs and computes their answers itself (oracle);
+`tools/fuzz/nova_fuzz.py gen` builds each with six builds and shrinks any difference on the AST;
+`mutate` edits real tests and runs them under ASan (`tools/fuzz/known.txt` lists what is filed).
+Nightly: `.github/workflows/fuzz-nightly.yml` (cron needs master; a push to the fuzz files runs a
+smoke pass). **Wrong-answer fix (compiler, RED):** statements after `break`/`continue`/`return`
+were prepended to the next block and ran on the other path (`ir_finish_block`, `ir_start_block`).
+Fixpoint holds (rc_e62, c9664d576091a456). Proof that nothing else changes: a scratch build that logs
+every dropped instruction found 0 drops compiling the compiler and all 4,543 test programs (tags
+off); the same scan run again in both tag modes (logging any block closed with no label or
+started with leftover instructions) flagged only the new golden `dead_after_jump` itself. Golden `dead_after_jump` fails old, passes
+new, in default, `NOVA_NO_FULLRC=1` and gate-on. Filed: `dup_extern` (xfail). Gate-on `list_reduce`
+ignores the closure: Phase 1 item 1.4. CI run 49162817034 for a027e93a was green on all 30 jobs:
+0.3, 0.4, 0.6 ticked. Phase 0 gate: `bench/gate_selftest.py` (new CI step after the slowdown
+gate) plants a wrong checksum and a +15% slower runtime and requires both gates to fail and their
+controls to pass; locally PASSED (ratio 1.150). Side note: the old `emit`/`codegen_*` backend has no callers (dead code).
+
+### 2026-12-14 02:45 IST — Account B — 0.8 fuzzing design committed
+
+Design first, as the roadmap asks: `NOVA_DESIGN/FUZZ_0_8_DESIGN.md`. The generator evaluates its own
+programs with NOVA's int rules, so it is the oracle as well as the source (Csmith only compares builds).
+Six builds per file, AST-level shrinking, mutation under ASan, nightly and non-blocking. Side finding:
+the old `emit`/`codegen_*` backend (~10,900-11,040) has no callers and emits a raw `shl` (poison for
+large counts); the live `ire_line` backend guards shifts. It is dead code, to remove under the standards.
+
+### 2026-12-14 02:21 IST — Account B — 0.3 harnesses for the 5 study bugs; 3 runtime fixes found on the way
+
+- `run_correctness.py` sidecars (Linux only, else SKIP): `.sanitize` (ASan/TSan + report regex),
+  `.runtime` (extra runtime C flags), `.preload.c` (LD_PRELOAD shim), `.setup` (a command run
+  first; makes tls_verify's throwaway certificate). An unbuildable sidecar FAILs even an xfail row. New rows: pmap_race, drop_resurrect, tls_verify
+  (xfail, for 5.1, 4.6 and the Phase 6 TLS gate), escape_alias_swap (pass, guards 4.4),
+  secure_random_fallback and dir_walk_tree (pass, fixed here). 57 rows.
+- Fix: random_bytes/secure_bytes/uuid4 filled bytes from C rand() when /dev/urandom failed; one
+  fail-closed `nova_secure_random_bytes` now (os_random shares it).
+- Fix: `dir_walk` kept 1 MB of paths on the stack and overflowed on every call
+  (test_crypto_stdlib died there), capped pending dirs at 256 and followed symlink loops. Heap
+  stack now; links are listed, not entered (as os.walk / WalkDir). wasm shim gained `lstat`.
+- Fix (CI was red: windows-subgates `_wasm_exec_gate`, wx_heap native 136 vs wasm 135): since
+  Fix 3 moved the small-int str cache to the object area, wasm puts it below 64 KB and
+  `nova_is_readable_str` rejected it, so str(0..9999) was "" in wasm. The exact cache test now
+  runs before the 64 KB floor. All 6 wasm cases match native locally.
+
+### 2026-12-14 02:00 IST — Account B — `r?` on a stored Result now unwraps (wrong-answer fix)
+
+- `nova_rt_try_unwrap_value` decides by checking the value (`nova_result_probe`), not the per-task
+  `is_result` flag. Before, `let r = f()` then `r?` passed the Result through and dropped an Err.
+  This was the real cause of `_branch_merge_test`. Runtime only; compiler IR unchanged, fixpoint
+  still 40a839e0d7e2bdbd. New correctness row `try_from_variable` (51 rows).
+- `tools/nova_sweep.py --gate-off-run` now also runs gate-off outputs when the two runtimes differ
+  (same IR proved nothing for a runtime-only change).
+- Open for Phase 4: a 5M-iteration `step(i)?` loop holds 0.23 GB (Result wrappers kept).
+
+### 2026-12-14 01:15 IST — Account B — `@comptime` fails closed (3.5); unknown fields (3.6)
+
+- `@comptime` now runs on the same compile-time engine as `const X = f()`; the old `_ct_*`
+  evaluator is deleted. A call it cannot fold is `error[E1323]` with the reason. Tail
+  expressions and if/else values fold; the engine gained `upper`/`lower`/`slice`/`contains`.
+- Untyped field reads: a name no type declares is `E1007` at compile time; otherwise the read
+  checks the receiver's type hash and panics (`nova_rt_field_missing`) instead of reading past
+  the object. Ambiguous names now go through `nova_rt_field_get_strict`. New runtime symbols:
+  `nova_rt_field_missing`, `nova_rt_field_get_strict`. `IrBuilder` gained `ir_in_interp`.
+- Fixpoint 40a839e0d7e2bdbd. CI for 3.7 (1a61b3a4) failed only on GitHub artifact downloads.
+
+### 2026-12-14 00:48 IST — Account B — `??`/`?.` once, defer once per registration (roadmap 3.7)
+
+- `defer EXPR` is now a by-value closure pushed on the task's defer stack and run LIFO at every
+  function exit (not at break/continue) and on panic. Runtime ABI changed: `nova_rt_defer_push`
+  takes (fn_ptr, closure); `nova_rt_defer_mark`/`nova_rt_defer_run_to` are new; `defer_pop` is gone.
+- `some(x) =>` and `none =>` in a match are now compile errors (they never meant Some/None).
+- Roadmap 0.2 ticked after its first green CI run. Fixpoint 7888e929dc5d1d58.
+
+### 2026-12-14 00:31 IST — Account B — runtime declaration attributes (roadmap 3.8); sub-gate fixes
+
+- Compiler: 18 runtime calls lost a wrong `readonly`, 41 went `readnone` to `readonly`. A new
+  `readonly`/`readnone` must be confirmed by `tools/check_ir_attrs.py` (CI) or listed with a
+  reason in `tools/ir_attrs_debt.txt`. Fixpoint e8f3fc967a81236a.
+- The first `windows-subgates` run found the wasm runtime broken (WIFSIGNALED missing from the
+  wasm shim, fixed) and `_mtrue_repro.nova` never committed (recreated).
+
+### 2026-12-14 00:18 IST — Account B — cross-language bench in CI (roadmap 0.2)
+
+- Job `cross-language-bench` runs `NOVA_DESIGN/nova_vs_languages_bench/ci_bench.py`: the 9 study
+  rows in NOVA, C, Rust and Go, answers checked, times and memory in the job summary. Wrong answers
+  fail unless the row is known_wrong; times are not gated. Cite its job summary for speed claims.
+
+### 2026-12-14 00:13 IST — Account B — nova_ci sub-gates in CI (roadmap 0.6, second half)
+
+- New Windows job `windows-subgates` runs `_ci_subgates.ps1`, which takes the gate list from
+  nova_ci.ps1, so a new `& .\_x.ps1` line there is gated in CI with no second list. A gate that
+  prints SKIP fails unless `_ci_subgates_skip.txt` names it with a reason.
+
+### 2026-12-14 00:09 IST — Account B — Prism KATs in Linux CI (roadmap 0.6, first half)
+
+- `tools/run_kat_dir.py` + CI step "Prism KATs on Linux": all 134 `prism/kat/_kat_*.nova`, both
+  modes (81 had no Linux run before). Adding a KAT to prism/kat is enough to have it gated.
+
+### 2026-12-14 00:05 IST — Account B — compiler .ll cache keyed on flags (roadmap 0.4 a)
+
+- `nova_compile_file` writes `<out>.key` (compiler binary + mtime, target, 23 NOVA_* flag values)
+  and reuses a .ll only when it matches. A new `env("NOVA_...")` read in the compiler must be added
+  to `nova_cache_key`'s list or to NOT_KEYED in `tools/check_cache_key.py`, or CI fails.
+
+### 2026-12-13 23:58 IST — Account B — roadmap 0.1 slowdown gate
+
+- `bench/instr_gate.py` plus CI step "Slowdown gate": every bench under valgrind, built by the
+  commit before the push and by the push; above 1.10x the base's instructions fails, both modes.
+  Needs `bench/expected.txt` to stay right. Warns and passes when the base cannot be built.
+
+### 2026-12-13 23:49 IST — Account B — ints read as text at low addresses fixed (runtime)
+
+- With tags off, an `any` int equal to the address of the small-int text cache (a .bss table) was
+  treated as that string. Non-PIE builds and valgrind put the image in ordinary integer range, so
+  the dict bench summed wrong under valgrind. The cache now lives in the high object area; the
+  never-used string pool is removed. New correctness row `int_low_address` (links `-no-pie`).
+
+### 2026-12-13 23:32 IST — Account B — dict_clear, flatten, format, TOML fixed (runtime)
+
+- `dict_clear` releases entries and resets the index; `list_flatten_all/once` use one helper that
+  checks the memory tag; `format()` and `{x:spec}` interpolation share `nova_format_value`; the TOML
+  section buffer no longer overflows. Four more correctness rows flipped to pass.
+
+### 2026-12-13 23:25 IST — Account B — closure builtins fixed (runtime)
+
+- 14 runtime HOFs (list_partition/flat_map/reduce/zip_with/scan/min_by/max_by/sum_by/index_where,
+  list_for_each/map_indexed/group_by, dict_filter/map_values) crashed on every call: they treated
+  the closure record as a function pointer. They now call `nova_clo1`/`nova_clo2`. New runtime code
+  that takes a closure must use those helpers. Correctness rows flipped to pass.
+
+### 2026-12-13 23:17 IST — Account B — roadmap 0.3 correctness suite
+
+- `nova-compiler/test_programs/correctness/`: 33 cases (study probes, generic add, one per study
+  bug), `MANIFEST.txt` marks known bugs xfail. `run_correctness.py` fails on a pass row that fails,
+  an xfail row that passes, or a missing file. CI step "Correctness suite", both memory modes.
+- When you fix one of these bugs, flip its row to `pass` in the same commit or CI goes red.
+- Folder is outside the posix suite's program list; nothing else picks these files up.
+
+### 2026-12-13 23:09 IST — Account B — roadmap 0.1 bench gate
+
+- Every bench prints `check=<exact answer>`; `bench/expected.txt` holds the answers (computed in
+  Python). `bench/bench_gate.py` fails a wrong or missing answer, a 0 ms fastest run, a bench with no
+  answer, an answer with no bench, or any compile/link/run failure. `run_bench.ps1` applies the same
+  rules. CI step "Bench gate" (windows-source.yml, linux-seed) runs it in both memory modes.
+- `matmul_64` is now 200 products of non-uniform matrices; `fib_recursive` is fib(34).
+
+### 2026-12-13 22:59 IST — Account B — type passes re-infer only what changed (WIP)
+
+- Compiler: `ir_collect_param_types` and `ir_analyze_return_type` cache each function's result with
+  its inputs (`ir_fn_sig`: parameter seeds + `frt` of every function it names) and replay it while
+  they are unchanged. Self-compile 20.9 s to 15.9 s, 7.09 GB to 4.88 GB; output byte-identical;
+  fixpoint 2d9fdc5e6248e77a; quick sweep (237) SAME both modes, gate on SAMEOUT.
+- Found: the pass loop oscillates (period 2) on ~36 parameter types, so it always hits the 6-pass
+  cap. Recorded in EXECUTION_STATE with the cause; the fix changes codegen and needs its own check.
+
+### 2026-12-13 22:38 IST — Account B — string character read looks its type up once (WIP)
+
+- Runtime only: a generic `s[i]` on a string called `nova_mem_find_tag` four times; now once.
+  -1.9% instructions compiling `_kat_prism_ui_profile.nova`. Quick sweep with every program that
+  indexes (1,310 programs): gate off identical in both modes; gate on SAMEOUT except the known
+  BOTHWRONG list and 2 timing-noise programs. Compiler unchanged (gen5 identical).
+- Found: strings built with `+` have no length header, so `len(s)` and `s[i]` are O(n) and an
+  index loop over one is O(n^2). Recorded in EXECUTION_STATE (Phase 4) with the sites to audit.
+
+### 2026-12-13 22:21 IST — Account B — closing param-type pass skipped when it would repeat (WIP)
+
+- Exact: skipped only when the pass loop converged and the parameter map came back identical
+  (`ir_fpt_same`). -4.7% instructions on `_kat_prism_ui_profile.nova` (with 6.0: -32% total);
+  self-compile unchanged because its loop stops at the 6-pass cap. RECONVERGED 605eb2c11c1139f3;
+  old and new compilers emit byte-identical IR for the compiler; quick sweep (138 programs incl.
+  map/filter users) IR SAME in both modes, gate on SAMEOUT. Full suite: CI.
+- Profile now: `nova_mem_find_tag` 43% (goes with roadmap 1.9), inference 56% inclusive.
+- **Next:** 6.3 lexer, then Phase 0 items.
+
+### 2026-12-13 22:08 IST — Account B — 0.7 toolchain exit codes; inference rounds stop once settled (WIP)
+
+- **0.7 done:** `nova run` on Linux always exited 0 (Windows launch path, and `system()` returned
+  the raw wait status). One helper `nova_run_exe_cmd` now launches the program on every OS (run,
+  test, coverage, bench, debug, repl; four copies of Windows-only code removed); `system()` returns
+  the real exit code on Linux and macOS. New CI step "Toolchain exit codes on Linux" in
+  `windows-source.yml`, checked locally and with a negative control (the previous build fails it).
+  New `_kat_system_exit`. Left for 7.1: `watch`, and the `cmd /c set` compile step of cov and debug.
+- **Compile speed (roadmap 6.0, pulled forward):** measured before changing anything. Roadmap 6.1's
+  target (`resolve_runtime_fn`) is under 1% of compile time; repeated type-inference rounds were
+  38%. `ir_infer_rounds` now stops after the first round that changes nothing, which is exact.
+  Self-compile 26.9 s to 21.0 s (-22%), peak memory 9.78 GB to 7.09 GB (-27%); the old and new
+  compilers produce byte-identical IR for the compiler itself.
+- **Checks:** reconverge RECONVERGED e06a6ab29ca876c4 (110 s, was 130 s); quick sweep plus every
+  program that calls `system(`, both memory modes, gate off and on: SWEEP PASS, all IR SAME
+  (FAILSAME are the old compiler copies, BOTHWRONG are the known gate-on cases). Full suite: CI.
+- **Speed, memory, safety:** compiled programs unchanged; the compiler is faster and smaller.
+- **CI fix:** the CI run on 8950d956 went red without running a test: `apt-get update` failed because a third-party apt source on the runner image (packages.microsoft.com) answered 403. Every workflow now installs clang through `.github/scripts/install_clang.sh`, which reports and tolerates an update error and still fails loudly if clang itself cannot be installed.
+- **Next:** CI result, 6.3 lexer, `nova_mem_find_tag` cost (1.9), Phase 0 items.
+
+### 2026-12-13 21:40 IST — Account B — an int main's return value is the exit code (WIP)
+
+- **Owner decision, done:** `fn main() -> int` now exits with main's return value (explicit or the
+  implicit last expression), as C, Rust and Zig do; 0..255 pass through, anything else exits 1 so
+  `return 256` cannot read as success. A main with no return type exits 0 as before, and its IR is
+  byte-identical (gate-off sweep: 46 SAME). Spec: docs/LANGUAGE_SPEC.md section 6.
+- **Why:** 12 KATs report failure with `return 1` and were passing silently when they failed.
+  Repo scan of all 84 int mains in the repo (none in forge, prism, std or examples): only
+  `wasm_stackguard_test` returned a non-status value; it now prints the depth and returns 0.
+- **Checks:** fixpoint (rc_e48, eec0d449a1d85cca); exit 3, 0, 255, 300 -> 1, -1 -> 1, implicit 7,
+  value from a spawned process, top-level code + int main, panic -> 1, each with tags off and on,
+  FULLRC on and off, 1 and 4 carriers; all 73 int-main tests that compile exit 0; quick tier plus
+  every int-main test, gate off and on: SWEEP PASS.
+- **Speed, memory, safety:** two calls once per run, only for an int main; nothing else changes.
+  The exit value is written by the root task and read after every carrier is joined.
+- **Next:** 0.7 toolchain exit codes, compile speed, 6.3 lexer, Phase 0 items.
+
+### 2026-12-13 21:00 IST — Account B — Windows result, readlink fix, CI sharded 8 ways, roadmap in repo
+
+- **Windows from source, second run (61492ac7):** both memory modes 3,592 PASS / 0 FAIL; the only
+  red was `_kat_perms` wrong output, now diagnosed and fixed: symlink works on GitHub's Windows
+  runners but readlink was unsupported there. readlink now reads the reparse point on Windows; the
+  test exits 1 on failure. Linux runtime object byte-identical.
+- **CI sharded (owner):** `windows-source.yml` now runs the Windows regression in 8 shards per
+  mode, adds a Linux posix-suite regression with the branch's own compiler (8 shards x 2 modes,
+  wrong output fatal), and a `shard-totals` job that is the single green/red answer: it fails if a
+  shard is red, missing, or the shard counts do not add up to the whole list.
+  `_run_final_regression.ps1` and `posix_full_suite.sh` take `NOVA_SHARD_TOTAL`/`NOVA_SHARD_INDEX`
+  and print a `SHARDLIST` line; unset, they behave as before (master jobs unchanged).
+- **Roadmap in repo:** `NOVA_DESIGN/ROADMAP.md` is the owner's roadmap Doc with status marks;
+  EXECUTION_STATE.md stays the live tracker. A resume note and unpushed WIP are kept in the project
+  folder (`novachan/RESUME.md`).
+- **Findings for the owner:** `fn main() -> int` ignores its return value (always exits 0);
+  recommendation in EXECUTION_STATE. Stale `nova-compiler/lib/prism_ui_*` copies.
+- **Result (run 49127225408 on bc185e08): all 35 jobs green**, both platforms, both modes, shard
+  totals exact (Windows 3,592, Linux 3,571); push to result 15.4 min vs 46 min before (Windows only).
+- **Next:** 6.1 builtin lookup (one-line `@memo` on `resolve_runtime_fn`,
+  measured), 6.3 lexer, then Phase 0 items 0.1, 0.3, 0.6, 0.7.
+
+### 2026-12-13 20:20 IST — Account B — Windows from source: result; test loop tool; 0.4 and 0.5
+
+- **Windows from source (0.0), first run on 4c30c4af's compiler and runtime:** built from the Linux
+  seed, reconverged on Linux (`fd3f22910c16e97c`) and natively on Windows (w2 == w3), and the
+  Linux-emitted Windows IR equals the Windows-emitted one byte for byte. Full regression with that
+  compiler: default mode 3,592 PASS / 0 FAIL (same as master); `NOVA_NO_FULLRC=1` 3,586 PASS /
+  6 FAIL. The 6 are leak tests that only hold with FULLRC on: they fail the same way with the old
+  compiler (checked on Linux), so they now skip when `NOVA_NO_FULLRC=1`. Both modes also show
+  `_kat_perms` printing FAIL and exiting 0; master's Windows job shows the same line, so it is not
+  from this branch. The workflow now reruns each failing test and prints its output so the cause shows.
+- **0.4:** `nova_ci.ps1`, `_forge_ci.ps1`, `windows-fullrc` and `posix-fullrc` now set
+  `NOVA_NO_FULLRC=1` (they set `NOVA_T8_FULLRC`, read by nothing). **0.5:** `NOVA_TAGS_ACTIVE` is
+  `#ifndef`; runtime objects byte-identical. Details in EXECUTION_STATE.
+- **Test loop:** `tools/nova_sweep.py` (section "Test loop on Linux" above). Building it found a
+  hole in every Linux sweep so far, mine included: no forge/prism/std install, so about 1,150
+  programs never compiled on either build. Rerun with the install on 4c30c4af vs the pre-branch
+  build: gate off identical on all 4,478 programs in both modes; gate on 1,520 FIXED, and 4 new
+  problems in programs that were invisible before: `_forge_readiness` BROKEN, `_exf_forge`,
+  `forge_2sat_test`, `forge_omap_test` worse (gate on only, so nothing changes for users while tags
+  stay off). They are now Phase 1 items before the flip (1.8).
+- **Next:** the new Windows run; time the reruns; then the 4 gate-on items, `_kat_perms`, and 0.1.
+
+### 2026-12-13 19:05 IST — Account B — Windows built from source in CI (Phase 0.0)
+
+- **What:** new `.github/workflows/windows-source.yml`, triggered by every push to `claude/**` and by
+  hand. Three jobs: `linux-seed` (seed, 3-pass reconverge, cross-emit Windows IR with
+  `--target windows`), `windows-build` (build `nova.exe` from that IR and the branch's
+  `nova_runtime.c`, native 3-pass reconverge w2 == w3, and a check that Linux-emitted and
+  Windows-emitted Windows IR are byte-identical, reported as a warning if not), `windows-regression`
+  (full `_run_final_regression.ps1` with the new compiler, FULLRC and `NOVA_NO_FULLRC=1` in parallel).
+- **Why:** every Windows job in `cross-platform.yml` tests the committed `gen3_test.exe` (2026-09-07),
+  and only on master, so compiler and runtime changes on branches were never built or run on Windows.
+- **Unchanged:** `cross-platform.yml` and `release.yml` are untouched. Its `windows-fullrc` job still
+  sets `NOVA_T8_FULLRC`, which nothing reads; fixing that there is item 0.4.
+- **Wrong output:** the shared script fails on compile, link, run exit, timeout and `FAIL assert`, and
+  only warns on a test that prints FAIL and exits 0; this workflow fails on those too.
+- **Checked locally:** the Linux seed (2026-09-07) builds this branch's source to the same fixpoint
+  as the hand build (`fd3f22910c16e97c`); `compile --target windows` IR differs from the Linux IR only
+  in triple and datalayout and compiles to a valid COFF object. The Windows runtime build is first
+  tried by the CI run itself.
+- **Next:** read the run's result and fix what it finds; then commit the faster test loop tooling.
+
+### 2026-12-13 17:50 IST — Account B — gate on: true/false and null as uniform values, plus §8.15–§8.21 (WIP)
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes). Previous `e3f8f8ff`.
+- **Did:** roadmap items 1.1 and 1.2 together. §8.15–§8.21 (builtin call edge, producer rule, dict
+  keys, null edge) and §8.22: with tags on a bool in a shared slot is the tagged int 0/1, every
+  function value crosses one uniform boundary (its trampoline), and the runtime tests callback
+  results with `nova_cb_truth`. Two independent reviews and my own re-review found 7 more edges;
+  all fixed at the root. 8 new goldens, the last `c01_review_edge_golden` (27 checks).
+- **Verified:** gen5 == gen6 (`fd3f22910c16e97c`); gate-off runtime machine code identical
+  function by function; full sweep: gate-off IR identical on all 3,200 compiling programs in both real memory modes, gate on 1,092 fixed and 0 broken; ASan 88 runs, 0 reports; speed: gate off no change in work, gate on +3.6% instructions only on a bool-callback benchmark the old build got wrong (details in §8.22; two timing-method findings in EXECUTION_STATE). **Not run:** `nova_ci.ps1`.
+- **Learned:** `NOVA_T8_FULLRC` is read by nothing, so "both memory modes" must use
+  `NOVA_NO_FULLRC=1` (roadmap 0.4). A `bool` register can hold a bool box from a dynamic read:
+  never tag it as an int.
+- **Next step:** roadmap Phase 0 (claim it in the table first), then Phase 1 items 1.3 onward.
+- **Open risks:** raw floats with the low bit set are read as tagged ints under the gate (`_orf_test`,
+  `_f31_scalar` with seed 3, old build too); this blocks the gate flip. `_sched_hrrn_test`,
+  `_hof_bench` and `_sched_rr_test` use 12 to 14 GB with tags on; keep them out of parallel sweeps.
+
+### 2026-12-13 16:42 IST — Account B — roadmap phase order recorded (docs only)
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes). Previous `b3719f7c`.
+- **Did:** wrote the roadmap's eight phases, the decisions taken and the ten-check safety contract
+  into `EXECUTION_STATE.md` and the section above, so both accounts work in the same order.
+- **Found:** the regression scripts' `NOVA_T8_FULLRC` is read by nothing (FULLRC is the default; the
+  switch is `NOVA_NO_FULLRC=1`), so earlier "both memory modes" runs, mine included, ran one mode
+  twice. From now on the second mode is `NOVA_NO_FULLRC=1` (roadmap item 0.4).
+- **Next:** finish 1.1 + 1.2 (true/false + null, C01 §8.21-8.22: third sweep, ASan both real modes,
+  speed, review, docs), push only if every gate passes, then Phase 0.
+
+### 2026-12-13 02:58 IST — Account B — gate on: list, string and bytes positions from shared values decoded
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes). Previous `5acc2d3f`.
+- **Did:** C01 §8.14, the consumer gap's INDEX EDGE. With tags on, an index proven uniform (a
+  comprehension variable, a value read from a dict or list) is decoded before a list, bytes or
+  string read or write; dict keys are left as stored. New runtime `nova_rt_index_key_u`. Golden
+  `c01_index_edge_golden.nova` (10 checks).
+- **Verified:** gen5 == gen6; old compiler gate on fails 9/10, new 10/10 in NORMAL and FULLRC, gate
+  off and on; ASan/UBSan 0 reports; gate-off IR identical on all 4,473 test programs; gate on vs
+  the gate-off answers: 88 programs fixed, 0 made worse. **Not run:** `nova_ci.ps1`.
+- **Learned:** fixing reads alone broke `_bresenham_test` and `kvstorex`, whose wrong writes were
+  found by equally wrong reads. Decode both sides of an edge together.
+- **Next step:** phase B still waits on the owner's write-rule answer; next gate-on item is the
+  call edge to builtins that take a raw int position.
+
+### 2026-12-13 01:12 IST — Account B — closures keep their own local over a same-named top-level name
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes). Previous `f69ff1a6`.
+- **Did:** `filter_captures` now keeps a captured local even when a top-level list or dict has the
+  same name (finding 2 of the module-storage review). Before, the closure silently read and wrote the
+  module's value. New golden `closure_local_shadow_golden.nova` (8 checks).
+- **Verified:** gen5 == gen6; old compiler fails 8/8, new passes 8/8 in NORMAL and FULLRC, gate off
+  and on; ASan/UBSan 0 errors (leaks only from start-up module state, unchanged); gate-off IR
+  identical on all 4,472 other test programs. **Not run:** `nova_ci.ps1`.
+- **Found:** gate on, `[xs[i] * 10 for i in 0..3]` gives `[20, 0, 0]` (C01 §8.14, consumer gap).
+- **Next step:** phase B waits on the owner's answer to the write rule (does `x = ...` in a function
+  change a top-level x); meanwhile the gate-on consumer gap.
+
+### 2026-12-13 00:45 IST — Account B — module variables, phase A: fail closed (WIP, Standard 2)
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this `WIP:` commit (pushed: yes). Previous `ff931569`.
+- **Did:** design `NOVA_DESIGN/MODULE_STORAGE_2026_12_13.md`. Draft 1 (real storage for top-level
+  variables) was rejected by an independent adversarial review, recorded in §8 with all 12 findings.
+  Landed phase A: E1015, a compile error when a function names a top-level variable it cannot see
+  (it read 0, "" or a null closure before), checked in imported modules too; a reassigned top-level
+  name is no longer pasted into functions with its first value. New golden
+  `module_var_scope_golden.nova`, 6 rejection tests in `_neg_type_tests.ps1`.
+- **Verified:** gen5 == gen6; 0 programs changed or newly rejected (4,458 test programs, 9,499
+  files); old compiler accepts all 6 rejection tests; goldens pass both modes; ASan/UBSan clean.
+  **Not run:** `nova_ci.ps1`.
+- **Found:** gate on, a top-level int variable compared against a list element is wrong (C01 §8.13,
+  pre-existing). Lowercase `none =>` in a match arm emits invalid LLVM (`nova_rt_eq(i64 , ...)`);
+  it fails loudly at clang, not silently; not yet filed.
+- **Next step:** phase B design, answering the §10 questions first.
+
+### 2026-12-12 23:56 IST — Account B — negative module constants read as 0 in functions (WIP, Standard 2)
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this `WIP:` commit (pushed: yes). Previous `f05933c5`.
+- **Did:** the module-constant folder now folds unary minus, so `let A = -5` (and `-(2 * 3)`,
+  `-A`, the smallest int) is a literal inside functions instead of 0. New golden
+  `module_neg_const_golden.nova` (10 checks). Doc: `C01_GAP2_UNTAG_PASS.md` §8.12.
+- **Verified:** gen5 == gen6; gate-off IR identical on all 4,458 programs except the 2 that read
+  the skip list sentinel (intended, output unchanged); goldens 10/10, 11/11, 32/32, 145/145 in both
+  modes; ASan/UBSan clean; old compiler fails 8 of the 10 new checks. **Not run:** `nova_ci.ps1`.
+- **Found (gate off, pre-existing):** a top-level scalar the folder cannot fold (`len(...)`, float
+  math, strings) reads 0 in every function and in `main`; a top-level scalar reassigned later is
+  stale in functions; `NOVA_MAX_CONSTS` overflow is silent. Plan in §8.12: real module storage.
+- **Next step:** design module scalar storage (written before code, RED), then implement it.
+
+### 2026-12-12 23:35 IST — Account B — gap 3: ints of 2^62 and up survive `any` slots (WIP)
+- **Credit:** the fix is **Account A's** (design U, `54a66141` on `claude/c01-gap2-m2a-uniform`, which
+  this account did not touch). Ported under T: the compiler half only (every tag site boxes an
+  out-of-range int instead of dropping its top bit). U's runtime hunks were not ported: they tag
+  list storage, which T keeps raw.
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this `WIP:` commit (pushed: yes). Previous `8cfcd0fd`.
+- **Did:** all IR-level and text-level tag sites (closure captures, lambda returns, comparisons,
+  mixed list literals, index_set, the dyn-call trampoline) go through an inlined helper that tags
+  when the int fits and calls `nova_rt_tag_int` to box when it does not. The inline helper keeps the
+  speed (a closure loop went 0.40 s with a plain call, 0.32 s with the helper, same as before).
+  Removed the old inline tagger. New golden `c01_bigint_tag_golden.nova` (11 checks).
+- **Verified:** gen5 == gen6; gate-off output identical on all 4,458 programs; goldens 11/11,
+  32/32, 145/145 in both modes, ASan/UBSan clean; old compiler fails 9 of the 11 new checks; gate on
+  across all programs, 2 fixed and 0 broken. **Not run:** `nova_ci.ps1` (no PowerShell here).
+- **Found:** (1) the gate-on consumer gap: an `any` arriving in a param the compiler treats as int is
+  not decoded (it printed 2n+1 before; a big int now shows as a box address or fails loudly);
+  (2) gate off, a top-level `let A = -5` reads as 0 inside a function (§8.11).
+- **Next step:** the `let A = -5` bug (Standard 2), then the consumer gap, then raw-int builders.
+
+### 2026-12-12 22:26 IST — Account B — decisions: T over U; the 7 standards are the roadmap
+- **Decisions (owner left both to this account, 2026-12-12):**
+  1. **Gap 2 M2 uses design T (typed int writes); design U is closed.** Measured: tagging every list
+     element costs 1.5x-3.1x on compute-bound int loops, 10x once big ints box, writes 2.7-8x; T's
+     raw path measured 1.0-1.2x (Standard 1 asks 1.2x of C). Raw packed storage is also what SIMD,
+     GPU transfer and zero-copy FFI need, and it matches C-23 making typed lists the default. Full
+     record: `C01_GAP2_UNTAG_PASS.md` §8.10. **Account A: please do not continue U.** Its gap 3 fix
+     and two smaller parts are being ported under T, credited to Account A.
+  2. **The compiler is the focus, and "done" means the 7 standards** of
+     `NOVA_DESIGN/NOVA_VS_LANGUAGES_STUDY_2026_12_12.md` (already on this branch, `457fde51`), each with
+     a CI gate. Order after gap 2 and gap 3: standard 1 (C-01 finished, then C-23), 2, 3. Also in
+     `EXECUTION_STATE.md` ROADMAP.
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this `WIP:` commit (pushed: yes). Previous `7310ca35`.
+- **Did:** 17 list/dict builtins returning a stored int read both storage kinds; `list_median` no
+  longer reorders its input. `C01_GAP2_UNTAG_PASS.md` §8.9.
+- **Verified (Linux):** golden 32/32 both modes (old runtime fails the 3 new checks); runtime
+  differential on all programs, both modes (commit message). **Not run:** `nova_ci.ps1`.
+- **Next step:** gap 3 (ints of 2^62 and up), porting Account A's `54a66141` fix.
+
+### 2026-12-12 22:05 IST — Duet PRISM thread — PRISM/Forge track PAUSED (owner moved work to the compiler)
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
+- **Did:** PRISM_STATUS MD.16 (7): ui kit `prism_ui_caption`, `prism_ui_opt_label`,
+  `prism_ui_opt_caption` replace about 50 copied caption pairs and six private `_opt_part` helpers.
+  `_kat_prism_ui_kit` §12 added (load-bearing).
+- **Verified:** PRISM KAT 134/134; DOM style, patch and build-web gates (compiler built from this
+  branch after c2ea436).
+- **Stopped at:** owner's request; nothing left uncommitted.
+- **Next step (when resumed):** MD.16 for transfer, confirm, sort, carousel, countdown, progress,
+  skeleton; MD.15 needs a Windows run of `_prism_build_web.ps1`; then the Forge Linux sweep failures
+  (panics in etag, file, pctdecode, routing_correctness, static tests; splaytree size after 5
+  inserts; resilient_client's unknown `retryx`).
+- **For the compiler owner:** an untyped field read resolves by name through the global field
+  table and silently takes slot 0 when the defining type is not registered yet (EXECUTION_STATE
+  `[!]`); MD.4 wasm bool defect still open.
+
+### 2026-12-12 21:57 IST — Duet PRISM thread — coding-standard pass: one node-list check, one spaced list
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
+- **Did:** PRISM_STATUS MD.16 (6): 46 copied "every element is a PrismNode" loops in 27 widgets are
+  one `prism_node_all_nodes`; five gap-between loops are one `prism_arrange.prism_spaced`. Widget
+  error texts kept (no `?` prefix). New KAT checks for both, verified load-bearing.
+- **Verified:** PRISM KAT 134/134; DOM style, patch and build-web gates; all on a compiler built
+  from this branch after the gap-2 commit c2ea436.
+- **Next step:** the remaining widgets (transfer, confirm, sort, card, carousel, countdown,
+  progress, skeleton), then the Forge test failures.
+
+### 2026-12-12 21:51 IST — unknown account (Duet deep-study thread) — NOVA vs other languages study + 7 standards
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes). Docs and benchmark sources only.
+- **Did:** line-by-line read of `nova_compiler.nova` and `nova_runtime.c` (at master 91f1c3b), 9 benchmarks
+  in NOVA, C, Rust, Go, Java, JS and Python, correctness probes. Report:
+  `NOVA_DESIGN/NOVA_VS_LANGUAGES_STUDY_2026_12_12.md`; sources: `NOVA_DESIGN/nova_vs_languages_bench/`.
+- **Finding:** NOVA ties C on typed code, trails 100-570x and can print wrong answers when values fall back
+  to `any`. Two root causes: silent `any` fallback (no exact tags C-01, no monomorphization C-23) and
+  fail-open errors plus partial RC. The report's 7 standards each have a CI gate: (1) no silent `any`,
+  every benchmark within 1.2x C annotated or not; (2) fail closed, wrong output fails the build;
+  (3) zero LSan/ASan leaks, RSS within 1.5x Rust; (4) TSan clean, spawn within 2x Go; (5) self-compile
+  under 10 s / 1 GB; (6) bootstrap and `nova run` on Linux/macOS/Windows; (7) benchmarks that fail on 0 ms
+  or wrong output.
+- **Verified:** measurements on Linux x64, 4 cores, clang 18; no code changed, no gates needed.
+- **Next step:** owner picks which standard to take on first; a bug table with line numbers is in the report.
+- **Don't-do:** the study's C-01 notes describe master, not this branch's milestone 1/2 work.
+
+### 2026-12-12 21:55 IST — Account A — design U parked as a patch folder (no code on this branch changed)
+- **Branch / commits:** this commit on `claude/c01-gap2-untag-pass` adds `NOVA_DESIGN/c01_gap2_m2a_uniform/`
+  only; the code is commit `54a66141` on `claude/c01-gap2-m2a-uniform` (pushed: yes).
+- **Did:** milestone 2 as design U (uniform list storage, §7.6 point 2), built in parallel with T before
+  this file was seen. Also closes gap 3 (all tagging through `nova_rt_tag_int`).
+- **Verified (Linux, on its own branch):** gate off, gen5 == gen6 and IR identical to master (full 4,453
+  before the review fixes, 1,587 after, 0 differ); gate on, core 58/64, ptr golden 145/145. **Not run:**
+  `nova_ci.ps1`, the full 4,453 after the review fixes.
+- **Stopped at:** WIP, at the owner's request. Nothing applied here, so T's code is untouched.
+- **Next step:** owner chooses U or T. Under T, port the folder README's items 1-3 (gap 3, the 457-entry
+  raw-result table, callback indexes) instead of re-deriving them.
+- **Don't-do:** don't apply `m2a_uniform.patch` on this branch; it conflicts with T in `nova_rt_range`.
+
+### 2026-12-12 21:37 IST — Duet PRISM thread — coding-standard pass: first six ui widgets
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
+- **Did:** PRISM_STATUS MD.16 (5): `steps`, `segment`, `chip`, `anchor` each had the same
+  validate-and-build loop in two or three public functions; now one private builder each, chained
+  with `result_and_then` so the tested error text is unchanged. `error` and `result` share their
+  repeated blocks.
+- **Verified:** each widget's KAT; PRISM KAT 134/134; DOM style, patch and build-web gates.
+- **Next step:** one shared node-list check (25 widgets copy it), then the remaining widgets.
+
+### 2026-12-12 21:26 IST — Duet PRISM thread — coding-standard pass: node style, renderers, Forge pages
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
+- **Did:** PRISM_STATUS MD.16 (4): one `prism_node_class` replaces the two class composers in
+  render_html and emit; `prism_node` style helpers, `prism_html_sheet_path_ok` and `prism_forge`'s
+  three page response copies brought to the bar. MD.3's row updated to name the shared function.
+- **Verified:** PRISM KAT 134/134; DOM style, patch and build-web gates.
+- **Next step:** the ported ui widgets.
+
+### 2026-12-12 21:16 IST — Duet PRISM thread — palette colours resolved to the wrong hex (fixed)
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
+- **Did:** PRISM_STATUS MD.16 (3): `prism_look`'s `_prism_color_to_value` read `c.r/c.g/c.b/c.a`
+  untyped, so a real palette's white resolved to `#ffff`. It now calls `prism_color_to_hex`.
+  `_kat_prism_style_b` gained a `PrismColor` slot check.
+- **Verified:** the new check fails with the old code and passes with the fix; PRISM KAT 134/134;
+  DOM style, patch and build-web gates.
+- **Next step:** the other PRISM files touched today.
+
+### 2026-12-12 21:07 IST — Duet PRISM thread — coding-standard pass: DOM patch module (and two bug fixes)
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
+- **Did:** PRISM_STATUS MD.16 (second file): `prism_dom_patch.nova` rewritten to the coding bar;
+  pick markup moved into `prism_dom_emit_pick_tracked`. Fixed dropdown options rendering empty on
+  both DOM and HTML (MD.14's row corrected) and a root that was never rebuilt. Patch gate gained a
+  root case and a check that the real option markup is present.
+- **Verified:** patch gate (tree + root), each fix load-bearing (reverting it fails the gate);
+  PRISM KAT 134/134; DOM style gate; build-web gate.
+- **For the compiler owner (not fixed here, compiler is out of scope):** an untyped field read whose
+  name is not yet in the global field table silently reads slot 0 (empty string native, trap on
+  wasm). It should be a compile error. See EXECUTION_STATE.
+- **Next step:** same pass on the other PRISM files touched today.
+
+### 2026-12-12 20:48 IST — Duet PRISM thread — coding-standard pass: stylesheet module
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
+- **Did:** PRISM_STATUS MD.16 (first file): `prism/style/prism_stylesheet.nova` rewritten to the
+  CLAUDE.md bar (comprehensions, `join`, dict tables, `Result` helpers, no duplicated weight table).
+- **Verified:** PRISM KAT 134/134, DOM style gate, build-web gate; generated CSS for classic and
+  ocean is byte-identical to the previous commit's.
+- **Next step:** same pass on `prism_dom_patch.nova`, then the rest of today's PRISM files.
+
+### 2026-12-12 20:26 IST — Duet PRISM thread — WIP: Windows web build ships prism.css (not run)
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes), marked WIP.
+- **Did:** PRISM_STATUS MD.15: `_prism_build_web.ps1` gained the stylesheet step and `<link>`, mirroring
+  the verified `.sh`.
+- **Verified:** nothing: there is no PowerShell on this host, and the step could not be run. That is
+  why this is WIP and not DONE.
+- **Next step (needs Windows):** `.\_prism_build_web.ps1 _prism_dom_style_probe.nova "" ocean`, check
+  `web_*/prism.css` exists with light + dark rules, `index.html` links it under the CSP, then mark
+  MD.15 DONE.
+
+### 2026-12-12 20:25 IST — Duet PRISM thread — resumed; Forge ORM KATs gated on Linux
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes). Claim active again.
+- **Did:** FORGE_STATUS §0a: new `_forge_orm_kat_gate.sh`; `_kat_orm_stream` fixed (it had never
+  compiled: constructor used above its `type`). The `_kat_orm_phase3` orm_ensure crash (MB.2x) does
+  not reproduce on Linux.
+- **Verified (Linux):** `_forge_orm_kat_gate.sh` 11/11; `_kat_orm_phase3` clean under valgrind. Only
+  test scripts and docs changed, so the PRISM KAT is unaffected. **Not run:** Windows (where the
+  crash was seen). No compiler or runtime file touched.
+- **For the compiler owner:** a positional constructor of a type declared LATER in the file is
+  "unknown identifier" (seed and gen4 too). Repro: use `Pt(1, 2)` in a fn above `type Pt`.
+- **Next step:** `_prism_build_web.ps1` ships `prism.css` (written blind; no PowerShell here).
+
+### 2026-12-12 19:36 IST — Duet PRISM thread — pausing; state of the framework track
+- **Branch / commits:** `claude/c01-gap2-untag-pass`; this session pushed `429d122`, `53dc4f0`,
+  `bdfd4c5`, `aa01b80`, `b14a087`, `c49c369`, `7215dd8`, `3a6609c`, `725368c`, `240be03`, `976db03`,
+  `8d92ede` and this entry. Claim set to paused.
+- **Did:** PRISM_STATUS MD.1-MD.14: presentation channel end to end (classes, generated stylesheet,
+  Forge serving, POSIX web build) and the browser update path made real (keyed lists, and every
+  interactive control except a press with children keeps its element across a re-render).
+- **Verified (Linux):** full PRISM KAT 134/134; `_prism_dom_style_gate.sh`, `_prism_dom_patch_gate.sh`,
+  `_prism_build_web_gate.sh` all pass. **Not run:** PowerShell gates; `prism_dom_host.js` in a real
+  browser or jsdom (the property mirroring for value/checked/selected is untested by any gate).
+- **Open for others:** MD.4 runtime defect (wasm bools from dict/list read true) for the gap-2 owner;
+  MD.2 compiler defect (a nonexistent field read compiled); `_prism_build_web.ps1` ships no CSS.
+- **Next step:** a browser-level test of `prism_dom_host.js`; `press` with children in place. Forge's
+  next item is unchanged: the `_kat_orm_phase3` access violation in `orm_ensure` (`forge/forge_orm.nova`).
+
+### 2026-12-12 19:36 IST — Duet PRISM thread — dropdowns keep their element when the selection moves
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
+- **Did:** PRISM_STATUS MD.14: `_mount_pick` tracks `<option>` handles; `_patch_leaf` moves the
+  selection in place; host mirrors `selected` into the option property.
+- **Verified (Linux):** `_prism_dom_patch_gate.sh` pass (dropdown must keep its element); full PRISM
+  KAT 134/134; DOM style gate pass; build-web gate pass. **Not run:** the real browser host
+  (`node --check` only); the PowerShell gates. No compiler or runtime file touched.
+- **Stopped at:** done for this unit.
+- **Next step:** a `press` with children (icon + text) patched in place; then a real-browser run of
+  `prism_dom_host.js` to exercise the property mirroring that no gate here can reach.
+
+### 2026-12-12 19:31 IST — Duet PRISM thread — sliders keep their element on re-render
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
+- **Did:** PRISM_STATUS MD.13: `_patch_leaf` updates a `range` slider's bounds and value in place.
+- **Verified (Linux):** `_prism_dom_patch_gate.sh` pass (slider must keep its element); full PRISM KAT
+  134/134; DOM style gate pass; build-web gate pass. **Not run:** the PowerShell gates. No compiler or
+  runtime file touched.
+- **Stopped at:** done for this unit.
+- **Next step:** `pick` in place (track its `<option>` handles at mount).
+
+### 2026-12-12 19:26 IST — Duet PRISM thread — button captions and labels change in place
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
+- **Did:** PRISM_STATUS MD.12: new host op `prism_dom_set_own_text` (host + fake DOM); `_patch_leaf`
+  updates a label or text-only button's text on the live element, so a focused button keeps focus.
+- **Verified (Linux):** `_prism_dom_patch_gate.sh` pass (tree gained a caption change; label and button
+  must keep their element); full PRISM KAT 134/134; DOM style gate pass; build-web gate pass. **Not
+  run:** the real browser host (`node --check` only); the PowerShell gates. No compiler or runtime
+  file touched.
+- **Stopped at:** done for this unit.
+- **Next step:** `pick` and `range` in place.
+
+### 2026-12-12 19:20 IST — Duet PRISM thread — inputs keep focus when their value re-renders
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
+- **Did:** PRISM_STATUS MD.11: `prism_dom_patch._patch_leaf` updates a text entry or checkbox on the
+  live element instead of rebuilding it; `prism_dom_host.js` mirrors `value`/`checked` into properties.
+- **Verified (Linux):** `_prism_dom_patch_gate.sh` pass (now asserts both controls keep their element);
+  full PRISM KAT 134/134; DOM style gate pass; build-web gate pass. **Not run:** the host's property
+  mirroring in a real browser (fake DOM has attributes only); the PowerShell gates. No compiler or
+  runtime file touched.
+- **Stopped at:** done for this unit.
+- **Next step:** same in-place patch for `press` (buttons hold focus too), `pick` and `range`.
+
+### 2026-12-12 19:16 IST — Duet PRISM thread — keyed lists now update in the browser
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
+- **Did:** PRISM_STATUS MD.10: rewrote `prism_dom_patch`'s reconciler (fragment-aware footprints,
+  keyed matching that keeps elements); public `prism_dom_mounted_handle/kids`; fake DOM now moves
+  attached nodes on insert like a real one; README's false "keyed reconciliation" claim corrected.
+- **Verified (Linux):** new `_prism_dom_patch_gate.sh` pass; full PRISM KAT 134/134; DOM style gate
+  pass; build-web gate pass. **Not run:** the PowerShell gates (no Windows host). No compiler or
+  runtime file touched.
+- **Stopped at:** done for this unit.
+- **Next step:** MD.11, leaf widgets patched in place so an `<input>` keeps focus.
+
+### 2026-12-12 19:08 IST — Duet PRISM thread — PRISM web apps build on Linux/macOS, with the theme
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
+- **Did:** PRISM_STATUS MD.9: `nova-compiler/test_programs/_prism_build_web.sh` (POSIX twin of the
+  `.ps1`) plus `prism.css` generation and link; new `_prism_build_web_gate.sh`.
+- **Verified (Linux):** `_prism_build_web_gate.sh` pass. No `.nova` changed since `c49c369` (PRISM KAT
+  134/134 there). **Not run:** the `.ps1` (no Windows host; it still ships no stylesheet).
+- **Stopped at:** done for this unit.
+- **Next step:** on a Windows host, give `_prism_build_web.ps1` the same `prism.css` step.
+
+### 2026-12-12 19:02 IST — Duet PRISM thread — pages link the stylesheet; Forge serves it
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
+- **Did:** PRISM_STATUS MD.8: `prism_html_render_page_linked` (same-origin `.css` paths only) and
+  `prism_forge_stylesheet_handler` / `prism_forge_handler_styled`. A styled page now works end to end.
+- **Verified (Linux):** full PRISM KAT via `_prism_kat_gate.sh` (count in the commit message), incl.
+  new `_kat_prism_page_style` and the extended `_kat_prism_forge` (real socket). **Not run:** the
+  PowerShell gates. No compiler or runtime file touched.
+- **Stopped at:** done for this unit.
+- **Next step:** the wasm side: have `_prism_build_web.ps1` emit `prism.css` and link it from its
+  `index.html` (needs a Windows host to run), or the Forge `_kat_orm_phase3` crash.
+
+### 2026-12-12 22:05 IST — Account B — gap 2 M2 item 1: builtin int results typed (WIP)
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this `WIP:` commit (pushed: yes). Previous
+  unit `c2ea4363`. `master` untouched.
+- **Did:** a builtin call's int result kind now comes from its registration (gate on only), and the
+  `remote_*` socket parameters joined the no-tag list. Details: `C01_GAP2_UNTAG_PASS.md` §8.8.
+- **Found:** `node_*`/`remote_spawn` return raw sockets typed `nt_int()`; the no-tag list's Tier B
+  had missed them (`C01_FFI_NO_TAG_LIST.md` updated).
+- **Verified (Linux):** gate on, all 4,458 programs: 35 fixed, 0 broken; gate off: IR identical on
+  all 4,458; golden 29/29 both modes; gen5 == gen6. **Not run:** `nova_ci.ps1`.
+- **Stopped at:** WIP, gate-on holes §8.7 items 2-4.
+- **Next step:** runtime raw-int builders (§8.7 item 2), the 11 adversary probes still differing.
+- **Note:** the previous entry and the claim row said 22:30 IST; the real commit time of
+  `c2ea4363` was 21:26 IST, corrected here.
+
+### 2026-12-12 21:26 IST — Account B — gap 2 M2 item 1: int args, aggregates, equality (WIP)
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this `WIP:` commit (pushed: yes). Previous
+  unit `b7611b84`. `master` untouched at `d7524ed7`.
+- **Did:** edge E9 (tag int args to 21 list builtins), int aggregates, list equality across kinds,
+  and reset two emitter maps per function. Details and checks: `C01_GAP2_UNTAG_PASS.md` §8.7.
+- **Found:** the emitter's float/int literal marks leaked between functions (gate on: equal lists
+  compared unequal; gate off: needless float boxing on `==`, output unchanged on every program).
+- **Verified (Linux):** golden gate off 29/29, gate on 28/29 (negative control 9 fail), gen5 == gen6,
+  ASan/UBSan clean. **Not run:** `nova_ci.ps1`.
+- **Stopped at:** WIP, gate-on holes open (§8.7).
+- **Next step:** derive builtin result kinds from their registrations (§8.7 open item 1).
+
+### 2026-12-12 21:00 IST — Account B — gap 2 M2 item 1: decision T, first code commit (WIP)
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, design `f6da85da`, code in this `WIP:` commit
+  (pushed: yes). `master` untouched at `d7524ed7`.
+- **Did:** typed int writes (§8), deopt-on-entry in 254 runtime functions, golden test. Details,
+  checks and open holes: `C01_GAP2_UNTAG_PASS.md` §8.6.
+- **Found:** a gate-off bug master still has: floats pushed onto a list print as raw bits through
+  `list_copy`, `list_first`, `list_last`, `list_take`, `list_reverse_copy`. Fixed on this branch.
+- **Verified (Linux):** gate off identical on all 4,458 programs (52 noise diffs read), gen5 == gen6,
+  ASan/UBSan clean, golden 24/24 with a negative control. **Not run:** `nova_ci.ps1`.
+- **Stopped at:** WIP, because the gate-on holes in §8.6 are open.
+- **Next step:** tag raw int args to list builtins in the compiler (§8.6 class 1), then classes 2-4.
+
+### 2026-12-12 18:57 IST — Duet PRISM thread — stylesheet for the presentation classes
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes).
+- **Did:** PRISM_STATUS MD.7: `prism/style/prism_stylesheet.nova` builds CSS for all 21 style classes
+  from a theme (light, dark, or both under a media query). Class names now come from one function.
+- **Verified (Linux):** full PRISM KAT via `_prism_kat_gate.sh` (count in the commit message), new
+  `_kat_prism_stylesheet` 18/18. **Not run:** the PowerShell gates. No compiler or runtime file touched.
+- **Stopped at:** done for this unit.
+- **Next step:** serve the sheet: a same-origin `<link>` from `prism_html_render_page` and a Forge
+  route for it (strict CSP has no `style-src`, so an inline `<style>` would be blocked).
+
+### 2026-12-12 18:50 IST — Duet PRISM thread — renderers paint the style channel; DOM backend links and matches HTML
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (pushed: yes). Earlier units of this
+  claim: `429d122d` (port + `prism_node_style`), `bdfd4c5c` (widget_b KAT, trackers).
+- **Did:** PRISM_STATUS MD.3-MD.6. HTML and DOM renderers paint `prism-<channel>-<value>` classes;
+  patch updates them. emit/patch/a11y/render_html now link into one program. New runnable DOM gate.
+- **Verified (Linux):** `_prism_kat_gate.sh` full PRISM KAT (count in the commit message), and
+  `_prism_dom_style_gate.sh` (wasm mount + patch == render_html): pass. **Not run:**
+  `_prism_kat_gate.ps1`, `nova_ci.ps1` (no PowerShell). No compiler or runtime file touched.
+- **Stopped at:** done for this unit.
+- **Next step:** a theme stylesheet that maps the `prism-*` classes to the palette.
+- **For Account B (gap 2):** PRISM_STATUS **MD.4**: under wasm32 every bool read back out of a dict
+  or list is the box pointer, so it is always true. `nova_unbox_cannot_be_box`'s region is never
+  reserved under wasm (`mmap` is a stub), so its fast reject lets every box through as a plain value.
+  PRISM works around it; the runtime fix fits your "`bool` into `any`, wasm" item.
+
+### 2026-12-12 18:45 IST — Account B — added the push and "completed" rule
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, the commit adding the section above (pushed: yes).
+- **Did:** wrote down the owner's rule: push after every completed unit, pull --rebase first, and
+  "completed" means CLAUDE.md's Definition of Done. Docs only.
+- **Stopped at:** gap 2 milestone 2 is still paused on the §7.6 int-list question, waiting on the owner.
+
+### 2026-12-12 18:45 IST — Account B — stopped: design K conflicts with intlist raw storage
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, `4dc140b3` (WIP code) + the docs commit after it
+  (pushed: yes). `master` untouched at `d7524ed7`.
+- **Found:** with the gate on, pushing onto or index-setting an int literal or a `range` list gives
+  wrong values (`[1,2,3].push(4)` prints `[3, 5, 7, 4]`). Cause and the two ways forward are in
+  `C01_GAP2_UNTAG_PASS.md` §7.6. Gate off is unaffected.
+- **Stopped at:** paused. Do not build on `4dc140b3` until §7.6 is decided.
+- **Next step:** decide K-with-full-intlist-marking vs design U (§7.6 points 1-2); then either
+  extend or revert the `4dc140b3` code. Add the §7.6 probe as a gate-on test either way.
+
+### 2026-12-12 18:15 IST — Account B — gap 2 M2 item 1: first slice of the container contract (WIP)
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, design `fbedb7eb`, code in the `WIP:` commit
+  after it (pushed: yes).
+- **Did:** design K from `C01_GAP2_UNTAG_PASS.md` §7: kind-1 raw-int lists, tag on generic egress,
+  kind-aware typed read `nova_rt_list_get_i`, deopt 1 -> 0, range builders and `contains`. All gated.
+- **Verified:** gate-off output identical on 66 programs; gate on 57/66 match (was 52); reconverge
+  gen5 == gen6; ASan/UBSan clean on 9 programs. **Not run:** `nova_ci.ps1`, full IR diff.
+- **Stopped at:** WIP. Details and the two known holes are in §7.5.
+- **Next step:** the §7.4 runtime audit (raw-int builders and `data[i]` egress), starting with
+  `nova_rt_list_insert_at`; then diagnose the 9 still-differing programs.
+- **Open risks:** the gate is still OFF in master and on this branch; do not flip it.
+
+### 2026-12-12 18:00 IST — Account B — claimed gap 2 milestone 2 on this branch
+- **Branch / commits:** `claude/c01-gap2-untag-pass`; `c773338c` cherry-picks the coordination file
+  and tracker checkpoint (master `d7524ed7`) onto this branch. Owner's instruction: work only on this
+  branch, do not touch `master`.
+- **Next step:** milestone 2 item 1, container egress contract (`C01_GAP2_UNTAG_PASS.md` §6).
 
 ### 2026-12-12 afternoon IST — Account B — added this file, caught the tracker up
 - **Branch / commits:** `master`, the commit that added this file (pushed: yes).

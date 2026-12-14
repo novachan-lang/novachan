@@ -1,0 +1,1005 @@
+From 54a66141550c20d04f2bc7e74ce91041e64f983b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 12 Dec 2026 15:17:23 +0000
+Subject: [PATCH] WIP C-01 gap 2 milestone 2a: uniform list storage, review
+ fixes, gap 3 closed (gate off)
+
+Stopped mid-milestone at the owner's request; RESUME_HERE.md is the handoff.
+
+Gated behind NOVA_EMIT_TAGS / NOVA_TAGS_ACTIVE, both still off by default.
+- Lists hold uniform elements under the gate: literals, appends, index stores
+  and fills tag; proven-int reads decode; contains/elem params/trampolines follow.
+- All tagging routes through nova_rt_tag_int (boxes |n| >= 2^62): gap 3 closed.
+- Review fixes: ir_builtin_ret_raw types raw runtime results; pfor/each_index
+  pass tagged indexes; append_itag counted as a mutator.
+
+Checked: fixpoint p6 == p6b == p6c; gate-off IR identical to master (full run
+before the review fixes, 1,587-program partial after, 0 differ); core 58/64 and
+ptr golden 145/145 with the gate on.
+
+Not done: runtime producer/consumer sweep (2b), bools, struct fields, dict keys,
+abs and normx_xcheck regressions, wasm runtime symbols, nova_ci.ps1.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md        | 118 ++++++++--
+ NOVA_DESIGN/EXECUTION_STATE.md            |  28 ++-
+ RESUME_HERE.md                            | 174 ++++++++++++++
+ nova-compiler/compiler/nova_compiler.nova | 268 ++++++++++++++++++----
+ nova-compiler/compiler/nova_runtime.c     |  65 ++++--
+ 5 files changed, 579 insertions(+), 74 deletions(-)
+ create mode 100644 RESUME_HERE.md
+
+diff --git a/NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md b/NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md
+index 18234280..6a27617e 100644
+--- a/NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md
++++ b/NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md
+@@ -1,6 +1,6 @@
+-# C-01 Gap 2 — the consumer / untag pass (milestone 1)
++# C-01 Gap 2 — the consumer / untag pass (milestones 1 and 2a)
+ 
+-Status: **milestone 1 landed, gate still OFF** (`NOVA_EMIT_TAGS` unset, `NOVA_TAGS_ACTIVE 0`).
++Status: **milestones 1 and 2a landed, gate still OFF** (`NOVA_EMIT_TAGS` unset, `NOVA_TAGS_ACTIVE 0`).
+ Branch `claude/c01-gap2-untag-pass`, 2026-12-12. Parent plan: `C01_TAGGED_VALUES_MIGRATION_PLAN.md`
+ (gap 2 of the three structural gaps found by the 2026-09-18 tagged-gate trial). Producer catalogue:
+ `C01_COMPILER_PRODUCER_AUDIT.md`.
+@@ -57,8 +57,9 @@ Symmetric to E3, the trampoline could decode an argument whose target view is `"
+ built-in HOF over an int list (`[1,2,3].map(dbl)` -> `[0, 4, 2]`), because the runtime HOFs pass
+ **raw** list elements to the trampoline. Untagging there violates §2. Reverted. It becomes correct
+ only once the runtime container/HOF egress contract (milestone 2 below) hands elements over uniform.
++**Landed in milestone 2a (section 6)**, once list elements became uniform.
+ 
+-## 5. Results (gate ON, emit=1 + runtime tags=1, vs the gate-off reference)
++## 5. Milestone 1 results (gate ON, emit=1 + runtime tags=1, vs the gate-off reference)
+ 
+ * `show(5)` repro: prints 5 in all four emit/runtime combinations.
+ * 64 core CI tests: **54 match** (was 46 on master with the gate on).
+@@ -82,19 +83,104 @@ Gate OFF (the shipped mode):
+ * Not run: `nova_ci.ps1` itself (the Linux host used has no PowerShell).
+ * New runtime functions: 19/19 known-answer round trips and division edges under gcc ASAN+UBSAN.
+ 
+-## 6. Milestone 2 — what still blocks flipping the gate
+-
+-1. **Container egress contract (R4).** Homogeneous int lists, struct `Int` fields and dict values
+-   store ints raw, but their reads (`list_get`, `index_get`, `field_get`, ...) are typed `any`. Until
+-   the store tags or the read is typed raw, "explicit any/val = uniform" (§2) does not hold for those
+-   registers, and E1/E2 can decode a raw value. This is the cause of 9 of the 10 remaining core-test
+-   mismatches and the 3 newly-wrong programs above.
+-2. **Runtime HOF egress.** `map`/`filter`/`reduce` hand raw elements to trampolines (§4).
+-3. **Booleans into `any`.** A raw `bool` 0/1 crossing a user-fn edge is not tagged
+-   (`identity(true)` prints 0). Needs the same edges to treat `"bool"` as a raw scalar.
+-4. **Gap 3.** `ir_tag_int_reg` overflow at |n| >= 2^62.
+-5. `nova_runtime_wasm.c` lacks `nova_rt_untag_int`/`div_i64`/`mod_i64` (as it already lacks the
+-   `itag` helpers); needed before a gate-on wasm build.
++## 6. Milestone 2a — uniform list storage (2026-12-12)
++
++### 6.1 The container rule (decided)
++
++With the gate on, **every list element is uniform** (a tagged int, a box, or a pointer), including
++the elements of a homogeneous `intlist`. The old exception (a proven all-int list stored raw) is gone.
++Why this and not an element-kind marker on the list ("option K"): a marker has to survive aliasing
++(`let b = a`, a list passed to a fn that pushes a string) and every deopt path, and each runtime
++function would branch on it. Uniform storage needs no marker: the compiler decodes where it reads a
++proven-int element and tags where it writes one; the runtime decodes where it does int arithmetic on
++elements and tags where it appends an int it computed.
++
++### 6.2 Compiler edits (`nova_compiler.nova`, all gated)
++
++| Edit | Where | Rule |
++|---|---|---|
++| make_list | `ir_infer_one`, make_list | `ml_tag_ints` no longer excludes all-int literals: each int element is tagged (`"i"` kind). |
++| append | `ir_infer_one`, `nova_rt_list_append` intlist fast path | Under the gate the call goes to `nova_rt_list_append_itag` (tags in the runtime); the list keeps its `intlist` typing. |
++| index_set | `ir_infer_one`, index_set | The `is_int_safe_intlist` raw-store exception is removed; an int value stored into any list is tagged (itag marker). |
++| fill | `ir_infer_one`, `nova_rt_list_create_filled` | An int fill value calls new `nova_rt_list_create_filled_itag`. |
++| typed read | `ir_infer_block`, first handled branch | An `index_get` whose result is proven `int` becomes a uniform read (`rt` = `"val"`) plus `nova_rt_untag_int`. |
++| contains | `ir_infer_block` | `nova_rt_contains` with a proven-int item calls new `nova_rt_contains_ik` (tags the needle only when the container really is a list, so dict/str `in` are unchanged). |
++| builtin element params | new `ir_builtin_elem_param`, used by E1 | 25 (builtin, arg) pairs whose argument is compared with, or stored as, a list/set/dict element (`index_of`, `list_remove`, `set_add`, `dict_get_or` default, ...) tag an int argument. |
++| trampoline args | trampoline emitter | The section 4 edit, now valid: a target param whose view is `int` gets `nova_rt_untag_int` on the uniform argument the runtime HOF hands over. |
++| HOF lambda mono | `__lambda_` param narrowing | Under the gate a lambda over an `intlist` keeps an `any` param (its argument is a uniform element). |
++| dynamic comparison | `ir_infer_block`, new eq/neq/lt/le/gt/ge branch | Operand type `any` with one side a proven raw int and the other EXPLICITLY any/val: the int side is tagged (`binary_search`: `xs[mid] == key` never matched). |
++| emitter literal state | `ire_emit_function` | `ire_const_int` is reset per function. It leaked across functions, so a register named like an int literal in another function was tagged twice (the `filter` lambda returned wrong results). `ire_const_float` has the same leak but is also read with the gate off, so changing it would change gate-off IR; left as is and tracked here. |
++| overflow-safe tag (closes gap 3) | `ir_tag_int_reg`, `ire_emit_tag_int`, closure-capture and lambda-return tags | Every compiler tag site now calls `nova_rt_tag_int` (boxes \|n\| >= 2^62 as `NOVA_BOX_INT`). The inline `shl`/`or` dropped the top bit, which uniform list literals made reachable: `[1, 2^62, -3]` stored -2^62 and `sum`/`min`/`max`/`in` were wrong. Cost: one runtime call per tag, gate-on only; an inline fast path with an out-of-line slow call needs CFG splitting in the emitter and is left for the perf pass before the flip. |
++
++### 6.2b Fixes from the adversarial review (REJECT, 6 findings)
++
++| Finding | Fix |
++|---|---|
++| 1. Trampoline arg decode assumed every runtime caller passes uniform args; `pfor` and `list_each_index` passed a raw index | Runtime: both pass `nova_tag_or_box(i)` under `NOVA_TAGS_ACTIVE`. `reduce` init is fixed by finding 4. Other callers that pass raw dict keys are part of the dict-key item (section 7). |
++| 2. `"val"` was taken as proof of uniform, but `ir_infer_one` types EVERY unknown runtime result `"val"`, including builtins that return a raw count/index/flag | New `ir_builtin_ret_raw` (457 runtime functions, derived mechanically from `ti_build_stdlib` Int/Bool returns via `resolve_runtime_fn`, minus those whose result is a stored element): under the gate their result is typed `"int"`. |
++| 3. `nova_rt_list_append_itag` was not counted as a mutator in the emitter's RC/escape pass, so push-built local int lists were never freed (1.47 GB vs 660 MB) | Added to `_is_mut` in the call emitter. |
++| 4. Element params incomplete (`list_replace_at`, `list_insert_at`, `list_nth_or`, `list_intersperse`, `list_replace_all`, `reduce` init, ...) | `ir_builtin_elem_param` extended with every T/U param that is also a list element, dict value or callback param in the same `ti_build_stdlib` signature. |
++| 5. Runtime functions comparing elements with raw `==` fail for \|n\| >= 2^62 (a fresh box never equals the stored box) | Open, milestone 2b (runtime consumer sweep). |
++| 6. E1 untag of a raw runtime result | Fixed by finding 2's typing. |
++
++The reviewer's repro programs now match the gate-off reference except finding 5 and `abs(0 - 3) == three`
++(also wrong in milestone 1; not investigated).
++
++### 6.3 Runtime edits (`nova_runtime.c`)
++
++Ungated new functions (called only from gated compiler output): `nova_rt_list_create_filled_itag`,
++`nova_rt_contains_ik`. Gated by `NOVA_TAGS_ACTIVE` (identical code when 0): `nova_rt_range` and
++`nova_rt_range_from_to` produce tagged elements; `nova_rt_intlist_to_str`, `nova_rt_sum`, the int path
++of `nova_rt_sum_any` (result re-tagged: it is typed `any`), `nova_rt_list_min` and `nova_rt_list_max`
++decode elements. Unchanged on purpose: `min_any`/`max_any` return an element (already uniform), and
++the int sort comparator is monotone on tagged ints.
++
++### 6.4 Results
++
++Gate ON (emit=1 + runtime tags=1, against the gate-off reference):
++* 64 core CI tests: **58 match** (milestone 1: 54). Same after the review fixes.
++* `value_model_ptr_golden`: **145 / 145** (attempted=145 expected=145; milestone 1: 127). The 18
++  |n| >= 2^62 failures were gap 3.
++* 401-program differential, milestone 1 vs 2a, both gate-on (after the review fixes): 87 fixed,
++  2 newly wrong, 138 wrong in both, 99 right in both, 74 skipped. `_hof_bench` is not a correctness
++  change: it times out at 15 s in every mode (it runs about 45 s gate-off too). The newly wrong one, `normx_xcheck`, is the runtime producer
++  sweep (6.5): `code_points` appends raw ints that a typed read now decodes.
++* Probe of range/sum/min/max/fill/contains/append with an element of 2^62, built against a runtime
++  compiled with gcc ASAN+UBSAN: clean, and gate-on output identical to gate-off.
++
++Gate OFF (the shipped mode):
++* Self-compile fixpoint: three successive builds byte-identical.
++* Master and new compiler produce byte-identical IR for every one of the 4,453 test programs that
++  compiles (the rest fail identically under both), measured before the review fixes. After them the
++  run was cut short by a session restart at 1,587 programs: 1,044 identical, 543 fail identically,
++  0 differ. Every review fix is behind `nova_emit_tags_active()` or `NOVA_TAGS_ACTIVE`.
++  `NOVA_NO_FULLRC=1` on the 64 core tests: 64/64 identical (after the fixes).
++* Not run: `nova_ci.ps1` itself (no PowerShell on the Linux host used).
++
++### 6.5 Known limitation: `@opaque` addresses in containers
++
++An FFI address stored in a list is now tagged. A typed-int read decodes it losslessly, but a generic
++read handed straight to a `ptr_*` builtin would see the tagged word. Keep `@opaque` handles out of
++generic containers until the FFI audit (`C01_FFI_NO_TAG_LIST.md` §5.3) closes this.
++
++## 7. What still blocks flipping the gate
++
++1. **Runtime producer and consumer sweep (milestone 2b).** About 50 runtime sites append an int they
++   computed into a list (`enumerate`, `code_points`, `range_step`, `cumsum`, `semver_parse`,
++   `tensor_shape`, `find_all_indices`, `zip_index`, ...), and about 120 functions do arithmetic or
++   comparisons on raw `l->data[i]`. Each must tag on append and decode on read under
++   `NOVA_TAGS_ACTIVE`. This is the cause of `stdlib_test` and `normx_xcheck`.
++2. **Booleans into `any`.** A raw `bool` 0/1 crossing a user-fn or lambda edge is not made uniform
++   (`identity(true)` prints 0; a `filter` predicate returning raw 1 is read as tag 0). Causes
++   `map_filter_test` and `generics_test`.
++3. **Struct fields.** Typed `Int` fields stay raw; `nova_rt_field_get` must tag an int field on egress
++   under the gate, and typed field reads need their typing fixed (`struct_methods_test`,
++   `struct_advanced_test`, `match_advanced_test`).
++4. **Dict keys.** Int keys are passed raw everywhere and compared by representation; making them
++   uniform touches hashing and every key-producing runtime function (`keys`, `items`).
++5. `nova_runtime_wasm.c` lacks `nova_rt_untag_int`/`div_i64`/`mod_i64`, the `itag` helpers and the
++   two new functions; needed before a gate-on wasm build.
++6. Perf of the overflow-safe tag call (6.2), before GATE 4/5 can be re-measured with the gate on.
+ 
+ The flag-day rule from the migration plan stands: the compiler and runtime gates flip together, and
+ only after every item above closes.
+diff --git a/NOVA_DESIGN/EXECUTION_STATE.md b/NOVA_DESIGN/EXECUTION_STATE.md
+index 6074a396..2fe21955 100644
+--- a/NOVA_DESIGN/EXECUTION_STATE.md
++++ b/NOVA_DESIGN/EXECUTION_STATE.md
+@@ -8,7 +8,7 @@
+ > regression BOTH modes → ASAN on risk surface → commit. Kill-on-timeout always. No cracked foundations.
+ 
+ 
+-## ▶ CURRENT FOCUS (2026-12-12) — C-01 STAGE 2, GAP 1 CLOSED, GAP 2 MILESTONE 1 LANDED (gate still OFF)
++## ▶ CURRENT FOCUS (2026-12-12) — C-01 STAGE 2, GAPS 1 AND 3 CLOSED, GAP 2 MILESTONES 1 + 2a LANDED (gate still OFF)
+ 
+ The 2026-09-18 full-corpus tagged-gate trial (`ab9ae778`, diagnostic-only, no source touched)
+ found Stage 2's "19 producer rows wired" was the wrong shape of done — three STRUCTURAL gaps,
+@@ -26,8 +26,18 @@ not missing rows. Status:
+    (gate off, zero behavior change); a `str_repeat("ab",3)` probe with `NOVA_EMIT_TAGS=1`
+    reproduced the bug pre-fix (printed "ab" 7×, i.e. count 3 tagged to 7) and confirmed fixed
+    post-fix (3×, correct).
+-2. **No consumer/untag catalogue — MILESTONE 1 LANDED 2026-12-12 (branch
+-   `claude/c01-gap2-untag-pass`); milestone 2 OPEN.** Full design + results:
++2. **No consumer/untag catalogue — MILESTONES 1 AND 2a LANDED 2026-12-12 (branch
++   `claude/c01-gap2-untag-pass`); milestone 2b OPEN.** Milestone 2a (section 6 of the design doc):
++   with the gate on every list element is now uniform, including homogeneous int lists; typed int
++   reads decode, typed writes/appends/fills tag, 25 builtin element params tag, `in` on a list uses
++   new `nova_rt_contains_ik`, trampolines decode int args, dynamic comparisons tag a raw int facing
++   an explicit any/val, per-function reset of `ire_const_int` (it leaked across functions); runtime
++   range/sum/min/max/intlist_to_str follow the rule. Gate ON: core CI 58/64, `value_model_ptr_golden`
++   145/145, 401-program differential 86 fixed / 1 newly wrong (`normx_xcheck`, runtime producer
++   sweep). Gate OFF: fixpoint byte-identical, 4,453-program IR identical to master, NO_FULLRC 64/64.
++   **Open (2b and after):** runtime producer/consumer sweep (~50 append sites, ~120 functions reading
++   raw `data[i]`), bool into `any`, struct `Int` fields, dict keys, wasm runtime symbols.
++   Milestone 1 detail follows. Full design + results:
+    [`C01_GAP2_UNTAG_PASS.md`](C01_GAP2_UNTAG_PASS.md). Core rule: int decode is NOT idempotent (a raw
+    odd int is bit-identical to a tagged one), so every fn param/return gets ONE ABI from the callee's
+    own view and each edge coerces to it; an untag only ever touches a register whose `rt` is
+@@ -45,7 +55,11 @@ not missing rows. Status:
+    untag was tried and reverted), `bool` into `any`, wasm runtime symbols. Not yet run: full
+    `nova_ci.ps1` both modes (no PowerShell on the Linux host used).
+ 3. **`ir_tag_int_reg` emits raw `shl`/`bitor` instead of calling the exported overflow-safe
+-   `nova_rt_tag_int` — OPEN.** Why `nova_rt_tag_int` (C-01-P1) is called from zero sites today:
++   `nova_rt_tag_int` — CLOSED 2026-12-12 (gap 2 milestone 2a).** `ir_tag_int_reg`,
++   `ire_emit_tag_int` and the closure-capture and lambda-return tag sites all call
++   `nova_rt_tag_int` now (boxes |n| >= 2^62); this took `value_model_ptr_golden` from 127 to 145/145.
++   The cost is one runtime call per tag with the gate on; an inline fast path is a perf item before
++   the flip. Original note: Why `nova_rt_tag_int` (C-01-P1) is called from zero sites today:
+    nothing on the compiler side calls out to it. Tracked, not fixed (`ir_tag_int_reg`'s own doc
+    comment at `nova_compiler.nova:23638` explains why a branch-free lowering isn't achievable at
+    that call site without CFG-splitting support `ir_infer_block` doesn't have).
+@@ -53,7 +67,11 @@ not missing rows. Status:
+ `NOVA_EMIT_TAGS` stays unset (gate off) until all three close — see
+ `NOVA_DESIGN/C01_TAGGED_VALUES_MIGRATION_PLAN.md` / `C01_COMPILER_PRODUCER_AUDIT.md` /
+ `C01_FFI_NO_TAG_LIST.md` for full derivation detail. Next: gap 2 milestone 2 (container egress
+-contract), then gap 3.
++contract), then gap 3. **Updated 2026-12-12:** gap 3 closed; next is gap 2 milestone 2b (runtime
++producer/consumer sweep), then bool, struct fields and dict keys.
++**WIP handoff 2026-12-12:** milestone 2a plus the adversarial-review fixes are committed as WIP on
++`claude/c01-gap2-m2a-uniform` (a competing design K is on `claude/c01-gap2-untag-pass`; owner to choose) (gate off, fixpoint holds, gate-off IR identical to master).
++Start from `RESUME_HERE.md` at the repo root.
+ 
+ ⚠️ **This file was last updated 2026-08-30, a month before this entry** — the deep-audit campaign
+ (2026-09-11 to 2026-09-19, 50+ findings across `nova_compiler.nova`/`nova_runtime.c`, commits
+diff --git a/RESUME_HERE.md b/RESUME_HERE.md
+new file mode 100644
+index 00000000..d81eba42
+--- /dev/null
++++ b/RESUME_HERE.md
+@@ -0,0 +1,174 @@
++# RESUME HERE — C-01 gap 2 handoff (2026-12-12)
++
++Start here if you are a new Claude session picking up the C-01 tagged-values work. Read this file,
++then `NOVA_DESIGN/EXECUTION_STATE.md` (the live tracker), then `NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md`
++(full design, edit tables and results). Everything below is checked against the code as of the
++commit that added this file.
++
++## 1. Where things stand
++
++- **Branch:** `claude/c01-gap2-m2a-uniform`. It forks from `claude/c01-gap2-untag-pass` at `9b94052c`
++  (milestone 1), which was made from master `91f1c3b3`. Never push to master; no PR has been opened.
++  The older branch `c01-gap2-untag-pass` is unrelated and stays untouched.
++- **Read this first: there are two competing milestone 2 designs.** While this work was in progress,
++  another session ("Account B", see `COORDINATION.md` on `claude/c01-gap2-untag-pass`) pushed its own
++  milestone 2 to `claude/c01-gap2-untag-pass` (commits `fbedb7eb`..`f6da85da`): **design K**, where an
++  all-int list keeps raw int64 storage marked `elem_kind = 1` and the runtime tags on egress
++  (`nova_rt_list_mark_int`, `nova_rt_list_get_i`, kind-1 paths in `list_get`/`iter_get`/`contains`/
++  `range`). This branch holds **Option U**: every list element is uniform (tagged) under the gate.
++  They conflict directly (for example `nova_rt_range` marks kind 1 there and tags elements here), so
++  this branch was NOT rebased onto it. Choosing one design is the owner's decision; do not merge the
++  two branches until it is made. Points for the choice: U keeps one element representation and needs
++  no kind checks on reads, but makes every typed int read and write pay a tag or decode; K keeps
++  int-list loops raw and fast, but every runtime function reading `data[i]` must handle kind 1, and a
++  missed one silently mistags.
++- **Commits on this branch:**
++  - `9b94052c` — gap 2 milestone 1: the consumer/untag pass (edges E1-E8, `nova_rt_untag_int`,
++    `nova_rt_div_i64`, `nova_rt_mod_i64`).
++  - the commit that adds this file (on `claude/c01-gap2-m2a-uniform`) — gap 2 milestone 2a, **WIP**: uniform list storage, the review
++    fixes, and gap 3 (overflow-safe tagging) closed.
++- **Tagging is OFF by default** on both sides: compiler gate `nova_emit_tags_active()` reads env
++  `NOVA_EMIT_TAGS=1`; runtime gate is `#define NOVA_TAGS_ACTIVE 0` in `nova_runtime.c`. With the gates
++  off, output is identical to master (checked, see section 4). Both gates must flip together, and only
++  after every item in section 3 closes.
++
++## 2. What milestone 2a changed (all gated)
++
++The rule now: with the gate on, **every list element is uniform** (tagged int, box or pointer),
++including homogeneous int lists. The compiler decodes where it reads a proven-int element and tags
++where it writes one. The runtime must decode where it does int arithmetic on elements and tag where it
++appends an int it computed (that runtime sweep is only partly done; section 3).
++
++`nova-compiler/compiler/nova_compiler.nova`:
++| Function / site | Change | State |
++|---|---|---|
++| `ir_infer_one`, make_list | all-int literals tagged too (`ml_tag_ints`) | done, tested |
++| `ir_infer_one`, `nova_rt_list_append` intlist path | calls `nova_rt_list_append_itag` | done, tested |
++| `ir_infer_one`, index_set | removed the raw-store exception; int stores tagged | done, tested |
++| `ir_infer_one`, `nova_rt_list_create_filled` | int fill calls `nova_rt_list_create_filled_itag` | done, tested |
++| `ir_infer_one`, unknown runtime result | `ir_builtin_ret_raw` (new, 457 builtins) types raw Int/Bool results `"int"` instead of `"val"` | done, tested |
++| `ir_infer_block`, index_get | proven-int read = uniform read + `nova_rt_untag_int` | done, tested |
++| `ir_infer_block`, contains | int needle calls `nova_rt_contains_ik` | done, tested |
++| `ir_infer_block`, new eq/neq/lt/le/gt/ge branch | raw int facing explicit any/val is tagged | done, tested |
++| `ir_builtin_elem_param` (new) | element/dict-value/callback params tag an int arg (E1) | done, tested |
++| `ir_tag_int_reg`, `ire_emit_tag_int`, closure-capture and lambda-return tags | all call `nova_rt_tag_int` (boxes \|n\| >= 2^62). Closes gap 3 | done, tested; perf cost not measured |
++| trampoline emitter | decodes a uniform arg for a target param whose view is int | done, tested |
++| HOF lambda mono | under the gate an intlist lambda param stays any | done, tested |
++| `ire_emit_function` | per-function reset of `ire_const_int` | done, tested |
++| call emitter `_is_mut` | `nova_rt_list_append_itag` counts as a mutator (memory fix) | done, tested |
++
++`nova-compiler/compiler/nova_runtime.c`:
++| Function | Change | State |
++|---|---|---|
++| `nova_rt_list_create_filled_itag`, `nova_rt_contains_ik` | new, ungated (only called from gated output) | done, ASAN-clean |
++| `nova_rt_range`, `nova_rt_range_from_to` | tag elements under `NOVA_TAGS_ACTIVE` | done |
++| `nova_rt_intlist_to_str`, `nova_rt_sum`, `nova_rt_sum_any`, `nova_rt_list_min`, `nova_rt_list_max` | decode elements under the gate | done |
++| `nova_rt_pfor` (both paths), `nova_rt_list_each_index` | pass a tagged index under the gate | done, not yet in an ASAN probe (see 5) |
++
++Docs updated in the same commit: `NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md` (section 6 and 7) and
++`NOVA_DESIGN/EXECUTION_STATE.md`.
++
++## 3. What to do next, in order
++
++1. **Milestone 2b: runtime producer/consumer sweep in `nova_runtime.c`.** About 50 sites append an
++   int they computed into a list (`enumerate`, `list_enumerate`, `for_kv_init` pairs, `range_step`,
++   `code_points`, `tensor_shape`, `semver_parse`, `list_running_sum`, `cumsum`, `min_max`, `sliding_*`,
++   `find_all_indices`, `span_indices`, `range_inclusive`, `zip_index`, `await_any`, `select`, ...), and
++   about 120 functions do arithmetic or `==` on raw `l->data[i]` (`list_max_val`, `list_median`,
++   `list_sum_int`, `dict_values_max`, `list_count_eq`, ...). Suggested shape: a helper
++   `nova_list_push_int(list, n)` = `nova_rt_list_append(list, NOVA_TAGS_ACTIVE ? nova_tag_or_box(n) : n)`
++   and a decode macro for reads. Each element-returning Int builtin then returns a uniform value, so
++   check it is NOT in `ir_builtin_ret_raw`'s table (that table already excludes the ones listed in its
++   comment). Find candidates with `grep -n 'nova_rt_list_append(' nova_runtime.c` (519 sites; most pass
++   `l->data[i]` through and are already fine). This fixes `stdlib_test`, `normx_xcheck` and review
++   finding 5 (\|n\| >= 2^62 equality inside the runtime).
++2. **Bools into `any`.** A raw bool 0/1 crossing a user-fn or lambda edge is not made uniform; a
++   `filter` predicate returning raw 1 is decoded as tag 0. Fixes `map_filter_test`, `generics_test`.
++3. **Struct fields.** `nova_rt_field_get` should tag an int field on egress under the gate; typed field
++   reads need their typing fixed (`struct_methods_test`, `struct_advanced_test`, `match_advanced_test`).
++4. **Dict keys.** Int keys are raw everywhere and compared by representation; making them uniform
++   touches hashing and every key-producing function (`keys`, `items`, dict HOF callbacks that pass
++   `d->keys[i]` to a trampoline that now decodes int params).
++5. Then: `abs(0 - 3) == three` is wrong with the gate on (also in milestone 1, not investigated);
++   `ire_const_float` has the same cross-function leak `ire_const_int` had (fixing it changes gate-off
++   IR, so it needs its own careful change); `nova_runtime_wasm.c` lacks all the new runtime symbols;
++   measure the perf of the `nova_rt_tag_int` call before the flip.
++6. Run `nova_ci.ps1` in both memory modes on a machine with PowerShell (never run on this branch).
++
++## 4. How to build and test (Linux, used for this work)
++
++Kill-on-timeout on every binary run (`timeout -k 2 N`). Paths relative to the repo root.
++
++```
++export NOVA_HOME=$PWD/nova-compiler NOVA_NO_CACHE=1
++SRC=nova-compiler/compiler
++# runtime objects: gate off (rt0) and gate on (rt1)
++clang -O1 -c -o rt0.o $SRC/nova_runtime.c -Wno-everything
++sed 's/^#define NOVA_TAGS_ACTIVE 0$/#define NOVA_TAGS_ACTIVE 1/' $SRC/nova_runtime.c > rt_tags.c
++clang -O1 -c -o rt1.o rt_tags.c -I$SRC -Wno-everything
++# seed compiler from the checked-in Linux IR, then build from source
++clang -O1 -o nova_seed $SRC/nova_compiler_linux.ll rt0.o -lpthread -ldl -lm -Wno-everything
++timeout 300 ./nova_seed compile -o g4.ll $SRC/nova_compiler.nova && clang -O1 -o nova_g4 g4.ll rt0.o -lpthread -ldl -lm -Wno-everything
++```
++
++- **Self-compile fixpoint (must hold):** with the gate off, A compiles the source to `a.ll`, link it,
++  that binary compiles the source to `b.ll`, link, compile again to `c.ll`; `md5sum` of all three must
++  match. Last result: `22164abb9fe64dbf2c644bd1da62a59e` three times (each build about 50 s).
++- **Gate-off identity:** build a master compiler (checkout `91f1c3b3`, same recipe) and compare the
++  `.ll` each compiler emits for every `nova-compiler/test_programs/*.nova` with `NOVA_EMIT_TAGS` unset
++  (compile in place, from `test_programs/`). Every program must give byte-identical IR or fail
++  identically (same exit code and stderr). Last full run: 3,190 identical, 1,263 identical failures,
++  0 differ (before the review fixes); after them, a partial run of 1,587 had 0 differ. Repeat with
++  `NOVA_NO_FULLRC=1` on the 64 core tests (64/64 identical).
++- **Gate-on checks** (compare each against the gate-off reference = no `NOVA_EMIT_TAGS` + `rt0.o`;
++  the gate-on build is `NOVA_EMIT_TAGS=1` + `rt1.o`):
++  - core suite: the 64 CI core tests; last 58/64 match. Remaining 6: `generics_test`,
++    `match_advanced_test`, `map_filter_test`, `stdlib_test`, `struct_advanced_test`,
++    `struct_methods_test`.
++  - golden: `test_programs/value_model_ptr_golden.nova` must print `attempted=145 expected=145` and
++    PASS (now does with the gate on; milestone 1 was 127). `value_model_golden.nova` has 2 float-return
++    failures that are the same on master.
++  - 401-program differential sample: last 186 of 326 buildable programs correct with the gate on
++    (milestone 1: 101).
++- **ASAN:** build the runtime with `gcc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined`
++  for both gate values and link a probe; run with `ASAN_OPTIONS=detect_leaks=0`.
++
++Note: the helper scripts used for these runs lived in a temporary container and are gone; the
++recipes above are what they did.
++
++## 5. Known problems and dead ends
++
++- **Int decode is not idempotent.** A raw odd int is bit-identical to a tagged one. Only untag a
++  register whose `rt` entry is explicitly `"any"`/`"val"`, and only where that is true proof (the review
++  found `"val"` was assigned to raw runtime results; `ir_builtin_ret_raw` now covers that).
++- **Trampoline argument decode** broke `[1,2,3].map(dbl)` in milestone 1 (runtime passed raw
++  elements) and was reverted then. It is back now and correct only because list elements are uniform
++  and `pfor`/`each_index` were fixed. Any runtime HOF that passes a computed raw int or a raw dict key
++  to a callback will break it again (dict HOFs still do; item 4 above).
++- Inline `shl`/`or` tagging silently dropped the top bit for \|n\| >= 2^62; never reintroduce it.
++- The last ASAN probe of `pfor`/`each_index` did not run: the probe used `zs.each_index(...)`, which
++  lowers to an undefined `@nova_rt_each_index` on master too (a pre-existing naming bug; use
++  `list_each_index(zs, f)`).
++
++## 6. The deep study (other thread), for context
++
++Report: https://claude.ai/artifact/5QGHPb6Cb7RS2Ee7F9o8pF ("NOVA vs other languages: where we stand
++and the standards to meet").
++
++Two root causes:
++1. **When the compiler is unsure of a type it falls back to an untyped word and guesses at run time.**
++   HM types are flattened to strings for the IR and re-derived flow-insensitively; no
++   monomorphization (C-23), so a param becomes `any` when two call sites disagree; C-01 tags are off,
++   so the runtime guesses a value's type from its address.
++2. **Errors and memory fail open instead of failing closed.** Out-of-bounds, unmatched match, divide
++   by zero become 0 or ""; ownership is partial (RC counts container membership only, no cycle
++   collector); thread-starting builtins do not set the multithreaded flag.
++
++Seven standards, each a CI gate: (1) no silent `any`; (2) fail closed by default; (3) correct and
++lean memory (zero LSan/ASan reports, peak within 1.5x of Rust); (4) race-free concurrency at Go's
++level (zero TSan reports); (5) fast compiles (self-compile under 10 s and 1 GB); (6) works the same
++on Linux, macOS and Windows; (7) honest benchmarks.
++
++**Open decision for the owner:** what "fail closed" means for runtime errors such as out-of-bounds or
++divide by zero: a Go-style runtime stop (panic) or a Rust-style compile error where it can be proven.
++Not decided; do not pick one without asking.
+diff --git a/nova-compiler/compiler/nova_compiler.nova b/nova-compiler/compiler/nova_compiler.nova
+index 601fb5f4..75f73c94 100644
+--- a/nova-compiler/compiler/nova_compiler.nova
++++ b/nova-compiler/compiler/nova_compiler.nova
+@@ -23016,6 +23016,10 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
+                                         st[lslot] = "intlist"
+                                     if dest != ""
+                                         rt[dest] = "intlist"
++                                    // C-01 GAP 2 milestone 2: an intlist's storage is uniform
++                                    // under the gate too (see make_list), so the int is tagged.
++                                    if nova_emit_tags_active()
++                                        return IrInst(op, dest, typ, args, "nova_rt_list_append_itag", num, effect, line)
+                                 return inst
+                             else
+                                 if vt == "float" and st[lslot] == "floatlist"
+@@ -23096,6 +23100,10 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
+                             rt[dest] = "intlist"
+                         else
+                             rt[dest] = "list"
++                    // C-01 GAP 2 milestone 2: the fill value lands in container storage, which
++                    // is uniform under the gate, so an int fill value is tagged by the runtime.
++                    if ir_reg_type(rt, args[1]) == "int" and nova_emit_tags_active()
++                        return IrInst(op, dest, typ, args, "nova_rt_list_create_filled_itag", num, effect, line)
+                     return inst
+                 if (value == "nova_rt_for_iter_init" or value == "nova_rt_for_destr_init") and len(args) == 1
+                     let fi_type = ir_reg_type(rt, args[0])
+@@ -23244,6 +23252,8 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
+                         // the unbox — bitcasting a box pointer as double is the 2.6e-311 bug.
+                         if rtype == "float" and contains(frt, "@raw@" + value)
+                             _rawfloat = 1
++                    if rtype == "any" and ir_builtin_ret_raw(value) == 1
++                        rtype = "int"
+                     if rtype == "any"
+                         rtype = "val"
+                     rt[dest] = rtype
+@@ -23269,7 +23279,8 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
+                 // fast path) -- ml_all_int is only known after a full pass over args,
+                 // so whether an int element needs "i" (C-01 Stage 2 producer row 15,
+                 // C01_COMPILER_PRODUCER_AUDIT.md §2: a MIXED list's int elements must
+-                // be tagged; a proven all-int literal's must NOT, per audit §5.2) is
++                // be tagged; audit §5.2 exempted a proven all-int literal, but since gap 2
++                // milestone 2a list storage is uniform, so those are tagged too) is
+                 // decided in a second pass below, once ml_all_int is final.
+                 let ml_all_int = len(args) > 0
+                 let ml_all_float = len(args) > 0
+@@ -23279,7 +23290,13 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
+                         ml_all_int = false
+                     if mk != "float"
+                         ml_all_float = false
+-                let ml_tag_ints = nova_emit_tags_active() and not ml_all_int
++                // C-01 GAP 2 milestone 2 (container rule, NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §M2):
++                // with tagging on, EVERY int a container holds is uniform (tagged), including a
++                // proven all-int literal. The raw-intlist exception (audit §5.2) is unsound once
++                // reads untag: the "intlist" fact is lost across a call/return/field and a generic
++                // read then sees a raw int it cannot tell from a tag. Typed intlist reads untag
++                // instead (ir_infer_block). Gate off: ml_tag_ints is false, IR unchanged.
++                let ml_tag_ints = nova_emit_tags_active()
+                 let ml_kinds = ""
+                 for ml_a in args
+                     let mk = ir_reg_type(rt, ml_a)
+@@ -23345,19 +23362,12 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
+                 let is_marker = value
+                 if len(args) == 3
+                     let isk = "@slot@" + args[0]
+-                    // C-01 Stage 2 producer row 13 (C01_COMPILER_PRODUCER_AUDIT.md §2): proven when
+-                    // the target STAYS a homogeneous intlist across this store (value is int and the
+-                    // slot was already "intlist") -- that storage is raw/untagged by design, so an
+-                    // int value must NOT be tagged there. Every other target (dict, heterogeneous
+-                    // list, or unknown/untracked) needs tagging, below.
+-                    let is_int_safe_intlist = false
++                    // A non-int store demotes a homogeneous intlist slot to "list".
+                     if contains(rt, isk)
+                         let isslot = rt[isk]
+                         if contains(st, isslot) and st[isslot] == "intlist"
+                             if ir_reg_type(rt, args[2]) != "int"
+                                 st[isslot] = "list"
+-                            else
+-                                is_int_safe_intlist = true
+                     if ir_reg_nn(rt, args[1]) == 1
+                         is_nn = 1
+                     // Mark float/bool values so the emitter boxes them into the Any element slot.
+@@ -23365,7 +23375,10 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
+                         is_marker = "fbox"
+                     if ir_reg_type(rt, args[2]) == "bool"
+                         is_marker = "bbox"
+-                    if ir_reg_type(rt, args[2]) == "int" and nova_emit_tags_active() and not is_int_safe_intlist
++                    // C-01 Stage 2 producer row 13: with the gate on, an int stored into ANY
++                    // container is tagged -- including a homogeneous intlist (gap 2 milestone 2:
++                    // container storage is uniform; typed intlist reads untag).
++                    if ir_reg_type(rt, args[2]) == "int" and nova_emit_tags_active()
+                         is_marker = "itag"
+                 return IrInst(op, dest, typ, args, is_marker, is_nn, effect, line)
+             else if op == "field_get"
+@@ -23620,6 +23633,98 @@ fn ir_builtin_any_param(name: string, idx: int) -> int
+         return 1
+     0
+ 
++// C-01 GAP 2 milestone 2a (adversarial review finding 2): a runtime call whose result
++// ir_infer_one has no row for is typed "val", and "val" is what every untag/tag edge reads as
++// PROOF of a uniform value. For a builtin that returns a computed Int or Bool (a count, an
++// index, a flag) the C function returns it RAW, so "val" was a lie: `list_count_val(xs, 2) ==
++// two` tagged one side only. This table lists those runtime functions -- derived mechanically
++// from ti_build_stdlib (declared return nt_int()/nt_bool(), mapped through resolve_runtime_fn)
++// -- and under the gate their result is typed "int" (a raw scalar; bools print as 1/0 exactly as
++// the gate-off reference does). Left out on purpose until the milestone-2b runtime sweep makes
++// them decode: Int-declared functions whose result IS a stored element or arithmetic over stored
++// elements (list_max_val, list_median, list_sum_int, dict_values_max, ...), which still hand back
++// a uniform value. Gate off: returns 0, typing unchanged.
++fn ir_builtin_ret_raw(name: string) -> int
++    if not nova_emit_tags_active()
++        return 0
++    let r0 = "|nova_rt_abi_version|nova_rt_all_match|nova_rt_all_truthy|nova_rt_alloc_count|nova_rt_any_match|nova_rt_any_truthy|nova_rt_arena_scope_enter|nova_rt_arena_scope_exit|nova_rt_arena_used|nova_rt_arr_add|nova_rt_arr_create|nova_rt_arr_dot|nova_rt_arr_fill|nova_rt_arr_free|nova_rt_arr_get|nova_rt_arr_set|nova_rt_arr_size|nova_rt_assert_approx|nova_rt_assert_contains|nova_rt_assert_eq|nova_rt_assert_false|nova_rt_assert_ne|nova_rt_assert_near|nova_rt_assert_throws|nova_rt_assert_true|nova_rt_at_exit|nova_rt_atomic_add|nova_rt_atomic_cas|nova_rt_atomic_get|nova_rt_atomic_set|nova_rt_bool|nova_rt_buffer_len|nova_rt_build_file_mtime|nova_rt_build_needs_rebuild|nova_rt_bytes_equal|nova_rt_bytes_get|nova_rt_bytes_len|nova_rt_bytes_size|nova_rt_ceil|nova_rt_char_count|"
++    if find(r0, "|" + name + "|") != -1
++        return 1
++    let r1 = "|nova_rt_chdir|nova_rt_checked_add|nova_rt_checked_mul|nova_rt_checked_sub|nova_rt_chmod|nova_rt_clock_ns|nova_rt_clz|nova_rt_contains|nova_rt_copy_file|nova_rt_counter_get|nova_rt_counter_total|nova_rt_cov_export_lcov|nova_rt_cov_get|nova_rt_cov_hit|nova_rt_cov_mark|nova_rt_cpu_count|nova_rt_crc32|nova_rt_ct_eq|nova_rt_ctz|nova_rt_cycle_collect|nova_rt_dap_send|nova_rt_datetime_add_days|nova_rt_datetime_add_hours|nova_rt_datetime_day|nova_rt_datetime_diff|nova_rt_datetime_hour|nova_rt_datetime_minute|nova_rt_datetime_month|nova_rt_datetime_parse|nova_rt_datetime_second|nova_rt_datetime_timestamp|nova_rt_datetime_weekday|nova_rt_datetime_year|nova_rt_dbg_disable|nova_rt_dbg_enable|nova_rt_dbg_hook|nova_rt_dbg_pop_frame|nova_rt_dbg_push_frame|nova_rt_dbg_remove_bp|nova_rt_dbg_set_bp|"
++    if find(r1, "|" + name + "|") != -1
++        return 1
++    let r2 = "|nova_rt_deque_is_empty|nova_rt_deque_len|nova_rt_dict_all|nova_rt_dict_any|nova_rt_dict_count|nova_rt_dict_count_if|nova_rt_dict_count_values|nova_rt_dict_delete|nova_rt_dict_for_each|nova_rt_dict_free_local|nova_rt_dict_has_all_keys|nova_rt_dict_has_key|nova_rt_dict_has_value|nova_rt_dict_is_empty|nova_rt_dict_keys_count|nova_rt_dict_max_key|nova_rt_dict_min_key|nova_rt_dict_size|nova_rt_dict_size_of|nova_rt_dict_update_value|nova_rt_dict_values_count|nova_rt_doc_entry_count|nova_rt_ecs_destroy|nova_rt_ecs_entity|nova_rt_ecs_has|nova_rt_ecs_set|nova_rt_ecs_world|nova_rt_ends_with|nova_rt_fiber_is_done|nova_rt_fiber_resume|nova_rt_fiber_yield|nova_rt_file_chmod|nova_rt_file_close|nova_rt_file_eof|nova_rt_file_exists|nova_rt_file_flush|nova_rt_file_mtime|nova_rt_file_open|nova_rt_file_seek|nova_rt_file_size|"
++    if find(r2, "|" + name + "|") != -1
++        return 1
++    let r3 = "|nova_rt_file_tell|nova_rt_file_write|nova_rt_find|nova_rt_float_bits|nova_rt_float_to_bits|nova_rt_float_to_int|nova_rt_floor|nova_rt_fmt_check|nova_rt_fnv1a|nova_rt_from_hex|nova_rt_gcd|nova_rt_gen_next|nova_rt_getpid|nova_rt_gpu_alloc|nova_rt_gpu_available|nova_rt_gpu_free|nova_rt_gpu_kernel_run|nova_rt_gpu_read|nova_rt_gpu_sync|nova_rt_gpu_write|nova_rt_hash|nova_rt_hot_load|nova_rt_hot_reload|nova_rt_hot_reload_watch|nova_rt_hot_sym|nova_rt_hot_unload|nova_rt_htonl|nova_rt_htons|nova_rt_http_close|nova_rt_http_listen|nova_rt_index_of|nova_rt_int_pow|nova_rt_io_poll_add|nova_rt_io_poll_close|nova_rt_io_poll_create|nova_rt_io_poll_remove|nova_rt_io_set_nonblocking|nova_rt_is_arena_mode|nova_rt_is_dir|nova_rt_is_err|"
++    if find(r3, "|" + name + "|") != -1
++        return 1
++    let r4 = "|nova_rt_is_file|nova_rt_is_none|nova_rt_is_null|nova_rt_is_ok|nova_rt_is_some|nova_rt_is_valid_utf8|nova_rt_isinf|nova_rt_isnan|nova_rt_iter_all|nova_rt_iter_any|nova_rt_iter_count|nova_rt_iter_sum|nova_rt_kill|nova_rt_kill_pending|nova_rt_lcm|nova_rt_len_any|nova_rt_list_all|nova_rt_list_all_equal|nova_rt_list_any|nova_rt_list_argmax|nova_rt_list_argmin|nova_rt_list_contains|nova_rt_list_count|nova_rt_list_count_by|nova_rt_list_count_distinct|nova_rt_list_count_eq|nova_rt_list_count_if|nova_rt_list_count_val|nova_rt_list_count_where_gt|nova_rt_list_count_where_lt|nova_rt_list_every_pair|nova_rt_list_free_local|nova_rt_list_has_duplicates|nova_rt_list_index_of_max|nova_rt_list_index_of_min|nova_rt_list_index_of_val|nova_rt_list_index_where|nova_rt_list_is_empty|nova_rt_list_is_kind2|nova_rt_list_is_palindrome|"
++    if find(r4, "|" + name + "|") != -1
++        return 1
++    let r5 = "|nova_rt_list_is_sorted|nova_rt_list_is_sorted_desc|nova_rt_list_is_subset|nova_rt_list_is_superset|nova_rt_list_last_index_of|nova_rt_list_max_consecutive|nova_rt_list_max_index|nova_rt_list_min_index|nova_rt_list_mismatch|nova_rt_list_none|nova_rt_list_prefix_match|nova_rt_list_print|nova_rt_list_unique_count|nova_rt_list_weighted_sum|nova_rt_live_count|nova_rt_lockfile_write|nova_rt_log_get_level|nova_rt_lru_cap|nova_rt_lru_has|nova_rt_lru_hits|nova_rt_lru_len|nova_rt_lru_misses|nova_rt_mailbox_len|nova_rt_make_dir|nova_rt_math_clamp|nova_rt_math_factorial|nova_rt_math_fib|nova_rt_math_fibonacci|nova_rt_math_gcd|nova_rt_math_is_prime|nova_rt_math_lcm|nova_rt_math_pow_int|nova_rt_math_sign|nova_rt_memo_lock|nova_rt_memo_unlock|nova_rt_mkdir|nova_rt_mkdir_p|nova_rt_mmap_byte|nova_rt_mmap_close|nova_rt_mmap_len|"
++    if find(r5, "|" + name + "|") != -1
++        return 1
++    let r6 = "|nova_rt_murmur3|nova_rt_node_accept|nova_rt_node_connect|nova_rt_node_listen|nova_rt_node_send|nova_rt_ntohl|nova_rt_ntohs|nova_rt_offheap_free|nova_rt_offheap_get|nova_rt_offheap_len|nova_rt_offheap_set|nova_rt_offheap_set_f64|nova_rt_ord|nova_rt_panic|nova_rt_parse_int|nova_rt_path_exists|nova_rt_path_within|nova_rt_pid_send|nova_rt_popcount|nova_rt_pq_is_empty|nova_rt_pq_len|nova_rt_pq_peek_priority|nova_rt_proc_close_stdin|nova_rt_proc_open|nova_rt_proc_wait|nova_rt_proc_write_stdin|nova_rt_process_monitor|nova_rt_prof_enter|nova_rt_prof_exit|nova_rt_prof_export_flame|nova_rt_prof_get_ns|nova_rt_prof_start|nova_rt_prof_stop|nova_rt_ptr_diff|nova_rt_ptr_read_i16|nova_rt_ptr_read_i32|nova_rt_ptr_read_i8|nova_rt_ptr_read_u16|nova_rt_ptr_read_u32|nova_rt_ptr_read_u64|"
++    if find(r6, "|" + name + "|") != -1
++        return 1
++    let r7 = "|nova_rt_ptr_write_f32|nova_rt_ptr_write_f64|nova_rt_ptr_write_u16|nova_rt_ptr_write_u32|nova_rt_ptr_write_u64|nova_rt_random_int|nova_rt_recv_begin|nova_rt_recv_begin_timed|nova_rt_recv_commit|nova_rt_recv_defer|nova_rt_recv_timed_out|nova_rt_regex_match|nova_rt_reload_requested|nova_rt_remote_send|nova_rt_remote_spawn|nova_rt_remove_dir|nova_rt_remove_file|nova_rt_rename_path|nova_rt_reschedule|nova_rt_result_tag|nova_rt_ringbuf_cap|nova_rt_ringbuf_is_full|nova_rt_ringbuf_len|nova_rt_rng_int|nova_rt_rng_next|nova_rt_rotl|nova_rt_rotr|nova_rt_round|nova_rt_sched_carrier_count|nova_rt_sched_run|nova_rt_sched_slot_count|nova_rt_secure_zero|nova_rt_semver_compare|nova_rt_semver_compatible|nova_rt_semver_satisfies|nova_rt_set_add|nova_rt_set_env|nova_rt_set_has|nova_rt_set_len|nova_rt_set_remove|"
++    if find(r7, "|" + name + "|") != -1
++        return 1
++    let r8 = "|nova_rt_shutdown_requested|nova_rt_simd_ready|nova_rt_sizeof_ptr|nova_rt_smap_has|nova_rt_smap_len|nova_rt_socket_option|nova_rt_starts_with|nova_rt_str_atoi|nova_rt_str_byte_at|nova_rt_str_byte_count|nova_rt_str_byte_len|nova_rt_str_byte_length|nova_rt_str_char_code|nova_rt_str_char_count|nova_rt_str_codepoint_at|nova_rt_str_compare|nova_rt_str_contains_any|nova_rt_str_count|nova_rt_str_count_char|nova_rt_str_count_consonants|nova_rt_str_count_lines|nova_rt_str_count_lower|nova_rt_str_count_occurrences|nova_rt_str_count_substr|nova_rt_str_count_upper|nova_rt_str_count_vowels|nova_rt_str_count_words|nova_rt_str_ends_with_any|nova_rt_str_equals_ignore_case|nova_rt_str_hamming_distance|nova_rt_str_hash|nova_rt_str_index_of|nova_rt_str_index_of_last|nova_rt_str_is_alnum|nova_rt_str_is_alpha|nova_rt_str_is_alpha_only|nova_rt_str_is_anagram|nova_rt_str_is_ascii|nova_rt_str_is_balanced|nova_rt_str_is_blank|"
++    if find(r8, "|" + name + "|") != -1
++        return 1
++    let r9 = "|nova_rt_str_is_consonant|nova_rt_str_is_digit|nova_rt_str_is_email|nova_rt_str_is_empty|nova_rt_str_is_float|nova_rt_str_is_hex|nova_rt_str_is_identifier|nova_rt_str_is_int|nova_rt_str_is_ipv4|nova_rt_str_is_lower|nova_rt_str_is_lower_only|nova_rt_str_is_numeric|nova_rt_str_is_numeric_strict|nova_rt_str_is_palindrome|nova_rt_str_is_palindrome_ignore_case|nova_rt_str_is_pangram|nova_rt_str_is_printable|nova_rt_str_is_sentence|nova_rt_str_is_space|nova_rt_str_is_title|nova_rt_str_is_title_case|nova_rt_str_is_upper|nova_rt_str_is_upper_only|nova_rt_str_is_url|nova_rt_str_is_vowel|nova_rt_str_is_whitespace|nova_rt_str_last_index_of|nova_rt_str_levenshtein|nova_rt_str_lines_count|nova_rt_str_match_count|nova_rt_str_similarity|nova_rt_str_starts_with_any|nova_rt_str_to_int_or|nova_rt_str_word_count|nova_rt_symlink|nova_rt_system|nova_rt_target_is_wasm|nova_rt_tarray_bytes|nova_rt_tarray_fill|nova_rt_tarray_get|"
++    if find(r9, "|" + name + "|") != -1
++        return 1
++    let r10 = "|nova_rt_tarray_kind|nova_rt_tarray_len|nova_rt_tarray_push|nova_rt_tarray_pushf|nova_rt_tarray_set|nova_rt_tarray_setf|nova_rt_task_cancel_exit|nova_rt_task_cancel_exit_val|nova_rt_task_on_exit_send|nova_rt_tcp_accept|nova_rt_tcp_connect|nova_rt_tcp_listen|nova_rt_tcp_peer_port|nova_rt_tcp_send|nova_rt_tcp_send_bytes|nova_rt_tcp_wait_readable|nova_rt_tensor_argmax|nova_rt_tensor_rank|nova_rt_tensor_size|nova_rt_test_reset|nova_rt_test_run|nova_rt_test_run_tap|nova_rt_test_summary|nova_rt_time_ms|nova_rt_timestamp_ms|nova_rt_tls_accept|nova_rt_tls_connect|nova_rt_tls_connect_alpn|nova_rt_tls_connect_insecure|nova_rt_tls_listen|nova_rt_tls_listen_alpn|nova_rt_tls_send|nova_rt_tls_send_bytes|nova_rt_to_i16|nova_rt_to_i32|nova_rt_to_i64|nova_rt_to_i8|nova_rt_to_int|nova_rt_to_u16|nova_rt_to_u32|"
++    if find(r10, "|" + name + "|") != -1
++        return 1
++    let r11 = "|nova_rt_to_u64|nova_rt_to_u8|nova_rt_udp_bind|nova_rt_udp_send|nova_rt_umask|nova_rt_wasm_compile|nova_rt_wasm_free|nova_rt_wasm_run|nova_rt_weak_alive|nova_rt_write_bytes|nova_rt_ws_init|nova_rt_ws_send|nova_rt_ws_shutdown|nova_rt_ws_spawn|nova_rt_ws_steal_count|nova_rt_ws_task_count|nova_rt_ws_upgrade|"
++    if find(r11, "|" + name + "|") != -1
++        return 1
++    0
++
++
++// ── C-01 GAP 2 milestone 2: ELEMENT-VALUED builtin params ──────────────────────────────────
++// Container storage is uniform under the gate (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §M2), so a
++// builtin that COMPARES an argument against stored elements/values, or STORES it as one, must
++// receive it uniform too: `10 in [10, 20]` compared a raw 10 against a tagged 21 and printed
++// false. These are not `any` in the address sense (ir_builtin_any_param), so they live in their
++// own list. Each entry was checked against its runtime body (nova_rt_eq against data[i]/a dict
++// VALUE, or a store into data[]).
++//
++// Dict KEYS are deliberately NOT here: the compiler passes int keys raw at every key site
++// (index_get/index_set/dict literal/dict_get/has), and a dict compares keys by representation,
++// so a tagged probe would miss a raw-stored key. nova_rt_contains takes an element for a list
++// but a KEY for a dict, and the container is often not statically known (a top-level `lst`), so
++// an int item goes to nova_rt_contains_ik instead (ir_infer_block), which tags only for a list.
++// nova_rt_index_of is list-only, so its item is always an element.
++fn ir_builtin_elem_param(name: string, idx: int, ctype: string) -> int
++    if not nova_emit_tags_active()
++        return 0
++    // Added after the adversarial review: the rest of the element-typed params, derived
++    // mechanically from ti_build_stdlib (a T/U param that also appears as a list/set element, a
++    // dict VALUE, or a callback param of the same signature -- an accumulator init is handed to
++    // the callback, whose trampoline decodes it). Dict KEY params are left out (see above);
++    // push and list_create_filled are tagged by their itag routing instead, so they are not here.
++    let e0 = "|nova_rt_list_repeat_val|nova_rt_list_filled|"
++    if idx == 0 and find(e0, "|" + name + "|") != -1
++        return 1
++    let e1b = "|nova_rt_list_reduce|nova_rt_list_reduce_right|nova_rt_list_interpose|nova_rt_list_intersperse|nova_rt_list_scan|nova_rt_list_scan_left|nova_rt_list_replace_all|"
++    if idx == 1 and find(e1b, "|" + name + "|") != -1
++        return 1
++    let e2b = "|nova_rt_list_nth|nova_rt_list_nth_or|nova_rt_list_zip_longest|nova_rt_list_insert_at|nova_rt_list_insert_at_index|nova_rt_list_replace_at|nova_rt_list_replace_all|nova_rt_reduce|"
++    if idx == 2 and find(e2b, "|" + name + "|") != -1
++        return 1
++    let e1 = "|nova_rt_index_of|nova_rt_list_contains|nova_rt_list_remove|nova_rt_list_without|nova_rt_list_count_val|nova_rt_list_index_of_val|nova_rt_list_last_index_of|nova_rt_list_prepend|nova_rt_list_count_eq|nova_rt_list_span_indices|nova_rt_list_skip_while|nova_rt_list_split_when|nova_rt_list_find_all_indices|nova_rt_set_add|nova_rt_set_has|nova_rt_set_remove|nova_rt_dict_has_value|nova_rt_dict_count_values|nova_rt_dict_key_of_value|nova_rt_dict_filter_values|nova_rt_dict_keys_with_value|"
++    if idx == 1 and find(e1, "|" + name + "|") != -1
++        return 1
++    let e2 = "|nova_rt_list_insert|nova_rt_dict_update_value|nova_rt_dict_get_or|nova_rt_dict_get_default|"
++    if idx == 2 and find(e2, "|" + name + "|") != -1
++        return 1
++    0
++
+ // ── C-01 STAGE 2 GATE (compiler side) ────────────────────────────────────────────────────
+ // Mirrors nova_runtime.c's `#define NOVA_TAGS_ACTIVE 0` (NOVA_DESIGN/
+ // C01_TAGGED_VALUES_MIGRATION_PLAN.md). Purpose: future producer edits (tagging an int at
+@@ -23671,19 +23776,13 @@ fn nova_emit_tags_active() -> bool
+ // before Stage 2 can be called complete: either a one-line exported `nova_rt_tag_int` runtime
+ // wrapper around the existing (unexported) nova_tag_or_box, or CFG-splitting support in
+ // ir_infer_block. Tracked, not fixed, here.
++//
++// C-01 GAP 2 milestone 2: the P1 note above is now CLOSED -- this delegates to ir_tag_int_call
++// (`call @nova_rt_tag_int`, which boxes |n| >= 2^62 as NOVA_BOX_INT). The inline shl/bitor form
++// silently dropped the top bit, which uniform container storage made reachable from ordinary
++// list literals. Gated callers only.
+ fn ir_tag_int_reg(rt: dict, new_insts: list, a: string, line: int) -> string
+-    let tgc1 = 0
+-    if contains(rt, "@wbox@")
+-        tgc1 = rt["@wbox@"]
+-    let tgr1 = "%wtag" + str(tgc1)
+-    rt["@wbox@"] = tgc1 + 1
+-    let tgc2 = rt["@wbox@"]
+-    let tgr2 = "%wtag" + str(tgc2)
+-    rt["@wbox@"] = tgc2 + 1
+-    push(new_insts, IrInst("shl", tgr1, ir_type_int(), [a, "1"], "<<", 0, "pure", line))
+-    push(new_insts, IrInst("bitor", tgr2, ir_type_int(), [tgr1, "1"], "|", 0, "pure", line))
+-    rt[tgr2] = "any"
+-    tgr2
++    ir_tag_int_call(rt, new_insts, a, line)
+ 
+ // ── C-01 GAP 2 CONSUMER helper: decode a register PROVEN to hold a uniform (`any`) value ──────
+ // Emits `call @nova_rt_untag_int(a)` (runtime: odd -> arithmetic shift, NOVA_BOX_INT -> payload,
+@@ -23750,7 +23849,29 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
+                 let handled = false
+                 match ti
+                     IrInst(op, dest, typ, args, value, num, effect, line) =>
+-                        if op == "call" and contains(fpt, value) and len(args) > 0 and value != "nova_rt_format_one" and value != "nova_rt_ok" and value != "nova_rt_err" and value != "nova_rt_some"
++                        if op == "index_get" and dest != "" and nova_emit_tags_active() and contains(rt, dest) and rt[dest] == "int"
++                            // C-01 GAP 2 milestone 2: ir_infer_one typed this a proven intlist read
++                            // ("int"). Under the gate an intlist's storage is uniform (tagged), so the
++                            // element is read into a uniform temp and decoded into `dest`. The decode
++                            // is a call (nova_rt_untag_int), not an inline ashr, because a runtime
++                            // producer may have boxed an int >= 2^62 (NOVA_BOX_INT). Gate off: never
++                            // taken, so the raw read is unchanged.
++                            let ugc = 0
++                            if contains(rt, "@wbox@")
++                                ugc = rt["@wbox@"]
++                            let ugr = "%wlget" + str(ugc)
++                            rt["@wbox@"] = ugc + 1
++                            push(new_insts, IrInst(op, ugr, ir_type_any(), args, value, num, effect, line))
++                            rt[ugr] = "val"
++                            push(new_insts, IrInst("call", dest, ir_type_int(), [ugr], "nova_rt_untag_int", 0, "pure", line))
++                            handled = true
++                        else if op == "call" and value == "nova_rt_contains" and len(args) == 2 and nova_emit_tags_active() and ir_reg_type(rt, args[1]) == "int"
++                            // C-01 GAP 2 milestone 2: `n in c` with a raw int n. The runtime decides
++                            // by c's kind: a list's elements are uniform (tag n), a dict's keys are
++                            // raw (keep n). See ir_builtin_elem_param.
++                            push(new_insts, IrInst(op, dest, typ, args, "nova_rt_contains_ik", num, effect, line))
++                            handled = true
++                        else if op == "call" and contains(fpt, value) and len(args) > 0 and value != "nova_rt_format_one" and value != "nova_rt_ok" and value != "nova_rt_err" and value != "nova_rt_some"
+                             let pm = fpt[value]
+                             let new_args = []
+                             let ai = 0
+@@ -23803,6 +23924,8 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
+                                     if starts_with(value, "nova_rt_")
+                                         if ir_builtin_any_param(value, ai) == 1 and ir_tag_addr_param_unsafe(value, ai) == 0
+                                             do_tag = true
++                                        else if ir_builtin_elem_param(value, ai, ir_reg_type(rt, args[0])) == 1
++                                            do_tag = true
+                                     else if contains(frt, "@pdecl@" + value + "#" + akey3)
+                                         // C-01 GAP 2: a DECLARED concrete param is the callee's ABI (its
+                                         // body reads it raw -- ir_infer_types' `ek` rule), whatever the
+@@ -24071,6 +24194,36 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
+                                         push(a_args, aa)
+                                 push(new_insts, IrInst(op, dest, typ, a_args, value, num, effect, line))
+                                 handled = true
++                        else if (op == "eq" or op == "neq" or op == "lt" or op == "le" or op == "gt" or op == "ge") and len(args) == 2 and nova_emit_tags_active()
++                            // C-01 GAP 2 milestone 2: a DYNAMIC comparison (operand type "any" --
++                            // one side is val/any) of a statically-proven RAW int against a value
++                            // explicitly typed any/val. Since container storage is uniform, the
++                            // val side is TAGGED (`xs[mid]` read from an untyped list param), so
++                            // the raw int must be tagged too or nova_rt_eq compares 2k+1 with k
++                            // (searchx: binary_search never found its key). Only when the OTHER
++                            // operand is EXPLICITLY any/val -- a mere default "any" could be a raw
++                            // int the inferrer lost track of. Tagged through the runtime call, not
++                            // shl/bitor: a constant-folded shl of a literal would become a fresh
++                            // const_int and the emitter's literal row 16 would tag it a second
++                            // time. Gated -- inert while NOVA_EMIT_TAGS is unset.
++                            let cmp_dyn = false
++                            match typ
++                                IrType(ctk, _, _, _) =>
++                                    if ctk == "any"
++                                        cmp_dyn = true
++                            if cmp_dyn
++                                let ca0 = args[0]
++                                let ca1 = args[1]
++                                let ck0 = ir_reg_type(rt, ca0)
++                                let ck1 = ir_reg_type(rt, ca1)
++                                let ce0 = contains(rt, ca0) and (rt[ca0] == "any" or rt[ca0] == "val")
++                                let ce1 = contains(rt, ca1) and (rt[ca1] == "any" or rt[ca1] == "val")
++                                if ck0 == "int" and ce1
++                                    ca0 = ir_tag_int_call(rt, new_insts, ca0, line)
++                                else if ck1 == "int" and ce0
++                                    ca1 = ir_tag_int_call(rt, new_insts, ca1, line)
++                                push(new_insts, IrInst(op, dest, typ, [ca0, ca1], value, num, effect, line))
++                                handled = true
+                         else if op == "slot_store" and len(args) == 1 and contains(st, value) and (st[value] == "any" or st[value] == "val")
+                             // Storing a RAW float into a GENERIC slot (e.g. a loop-
+                             // carried accumulator that widened to "any", or an explicit
+@@ -24862,7 +25015,10 @@ fn ir_collect_param_types(all_fns: list, frt: dict, tramp_map: dict, prev_fpt: d
+                                                         if contains(rt, iargs[0])
+                                                             _lt = rt[iargs[0]]
+                                                         let _ek = ""
+-                                                        if _lt == "intlist"
++                                                        // C-01 GAP 2 milestone 2: with the gate on an intlist's
++                                                        // elements are uniform (tagged) when the runtime HOF
++                                                        // passes them, so the lambda param stays `any`.
++                                                        if _lt == "intlist" and not nova_emit_tags_active()
+                                                             _ek = "int"
+                                                         else if _lt == "floatlist"
+                                                             _ek = "float"
+@@ -25508,11 +25664,14 @@ fn ire_fresh_tmp(e: IrEmitter, prefix: string) -> string
+ // VARIABLE shift amount against the 1<<64 poison case). `dest_prefix` must be unique per call
+ // site (the comparison's own `dest` register, which is unique per instruction) so the two
+ // temp names below never collide across sibling comparisons in the same function.
++//
++// C-01 GAP 2 milestone 2: now a call to the OVERFLOW-SAFE @nova_rt_tag_int, not inline shl/or.
++// The inline form dropped the top bit of any |n| >= 2^62 (it never boxed): once all-int list
++// literals became uniform, `[1, 2^62, -3]` stored -2^62 and sum/min/max/contains were wrong
++// (ASAN probe). Callers are all gated, and so is the declare.
+ fn ire_emit_tag_int(e: IrEmitter, src: string, dest_prefix: string) -> string
+-    let t1 = dest_prefix + ".tg1"
+     let t2 = dest_prefix + ".tg2"
+-    ire_indent(e, t1 + " = shl i64 " + src + ", 1")
+-    ire_indent(e, t2 + " = or i64 " + t1 + ", 1")
++    ire_indent(e, t2 + " = call i64 @nova_rt_tag_int(i64 " + src + ")")
+     t2
+ 
+ // LOCK-4 inc3b: wrap a raw i64 arithmetic result to a sized WIDTH `w`. Unsigned (u8/u16/u32) ->
+@@ -26403,7 +26562,7 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
+                         // double either way -- the existing consumer semantics are preserved.
+                         ire_emit_farray_read(e, dest, args[0], args[1])
+                         call_inlined = true
+-                if (value == "nova_rt_list_create" or value == "nova_rt_list_create_filled") and dest != ""
++                if (value == "nova_rt_list_create" or value == "nova_rt_list_create_filled" or value == "nova_rt_list_create_filled_itag") and dest != ""
+                     e.ire_reg_types[dest] = "list"
+                 if (value == "nova_rt_for_iter_init" or value == "nova_rt_for_destr_init" or value == "nova_rt_for_kv_init") and len(args) == 1 and dest != ""
+                     if contains(e.ire_reg_types, args[0])
+@@ -26467,7 +26626,10 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
+                     // escapes is caught elsewhere: by the slot_store alias-mark (let y=x) above, by appearing
+                     // as a VALUE arg at the site that stores it into another aggregate, or by the returned-slot
+                     // guard. Monotone: this only REMOVES a spurious escape mark for a provably-non-escaping op.
+-                    let _is_mut = call_name == "nova_rt_list_append" or call_name == "nova_rt_list_append_fbox" or call_name == "nova_rt_list_append_bbox" or call_name == "nova_rt_list_append_fraw" or call_name == "nova_rt_dict_set" or call_name == "nova_rt_dict_set_fbox" or call_name == "nova_rt_dict_set_bbox"
++                    // C-01 gap 2 (review finding 3): nova_rt_list_append_itag is the gated int push and
++                    // must count as a mutator too, or every push-built local int list escapes and its
++                    // scope-exit list_free_local is dropped (1.47 GB vs 660 MB peak in a push loop).
++                    let _is_mut = call_name == "nova_rt_list_append" or call_name == "nova_rt_list_append_itag" or call_name == "nova_rt_list_append_fbox" or call_name == "nova_rt_list_append_bbox" or call_name == "nova_rt_list_append_fraw" or call_name == "nova_rt_dict_set" or call_name == "nova_rt_dict_set_fbox" or call_name == "nova_rt_dict_set_bbox"
+                     if not _is_norc
+                         let _cai = 0
+                         if _is_mut
+@@ -26652,9 +26814,8 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
+                         // 16/17's shared inline shl/or tag helper) rather than a runtime call --
+                         // no new declare needed, and it's the same fast-path-only tag encoding
+                         // used project-wide (see ir_tag_int_reg's own P1 note: no >63-bit box
+-                        // fallback yet). The inference side never emits "i" for a proven all-int
+-                        // literal (that stays the raw intlist fast path), so this is unreachable
+-                        // there.
++                        // fallback yet). Since gap 2 milestone 2 a proven all-int literal gets "i"
++                        // too (container storage is uniform under the gate).
+                         ev = ire_emit_tag_int(e, args[i], dest + ".it" + str(i))
+                     ire_indent(e, "call i64 @nova_rt_list_append(i64 " + dest + ", i64 " + ev + ")")
+                     if contains(e.ire_load_origin, args[i])
+@@ -27008,10 +27169,10 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
+                         // this pass's own byte-identical requirement. Only the int path is
+                         // gated behind nova_emit_tags_active(); the float gap is left exactly as
+                         // documented in the audit's row-19 note.
+-                        let cap_tag1 = dest + ".c" + str(ci) + ".tag1"
+                         let cap_tag2 = dest + ".c" + str(ci) + ".tag2"
+-                        ire_indent(e, cap_tag1 + " = shl i64 " + args[ci] + ", 1")
+-                        ire_indent(e, cap_tag2 + " = or i64 " + cap_tag1 + ", 1")
++                        // Gap 2 milestone 2: overflow-safe tag call (boxes |n| >= 2^62); the
++                        // inline shl/or dropped the top bit.
++                        ire_indent(e, cap_tag2 + " = call i64 @nova_rt_tag_int(i64 " + args[ci] + ")")
+                         cap_val = cap_tag2
+                     ire_indent(e, "store i64 " + cap_val + ", ptr " + cap_gep + ", align 8")
+                     // W5b soundness: every capture is now referenced by the
+@@ -27123,10 +27284,10 @@ fn ire_emit_terminator(e: IrEmitter, term: IrInst)
+                         // UB-avoidance guard is needed here (contrast ire_line's general "shl"
+                         // op case, which guards a VARIABLE shift amount against the 1<<64 poison
+                         // case). Gated -- inert while NOVA_EMIT_TAGS is unset.
+-                        let rtg1 = args[0] + ".rettag1"
+                         let rtg2 = args[0] + ".rettag2"
+-                        ire_indent(e, rtg1 + " = shl i64 " + args[0] + ", 1")
+-                        ire_indent(e, rtg2 + " = or i64 " + rtg1 + ", 1")
++                        // Gap 2 milestone 2: overflow-safe tag call (boxes |n| >= 2^62); the
++                        // inline shl/or dropped the top bit.
++                        ire_indent(e, rtg2 + " = call i64 @nova_rt_tag_int(i64 " + args[0] + ")")
+                         rv = rtg2
+                     if target_needs_stack_guard(e.ire_target) == 1
+                         ire_indent(e, "call void @nova_rt_stack_exit()")
+@@ -27338,6 +27499,14 @@ fn ire_emit_function(e: IrEmitter, func: IrFunction)
+     e.ire_owned = {}             // total-RC S1: per-function reset (owned provenance must not leak across fn boundaries)
+     e.ire_fullrc_drop = {}       // total-RC S3: per-function reset (recomputed by the pre-pass below when NOVA_T8_FULLRC=1)
+     e.ire_s5_struct_ptr = {}     // #15 S5 ABI: per-function reset (populated by make_struct emission for stackable dests)
++    // C-01 GAP 2 milestone 2: per-function reset. Register names (%rN) repeat across functions, so
++    // a literal %r2 in one function marked the NEXT function's %r2 (a nova_rt_mod result) as an
++    // int literal, and the gated eq/lt/... rows tagged that already-uniform value a second time
++    // (`filter(fn(x) x % 2 == 0)` kept nothing). Read only behind the gate, so the reset cannot
++    // change gate-off output. (ire_const_float has the same cross-function shape; it is read with
++    // the gate OFF, so changing it is out of this milestone's gate-off-identical scope -- noted in
++    // C01_GAP2_UNTAG_PASS.md.)
++    e.ire_const_int = {}
+     match func
+         IrFunction(name, params, ret_type, blocks, type_params, is_extern) =>
+             // Anonymous lambdas (__lambda_*) are always called via a closure (any
+@@ -28403,6 +28572,8 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
+     // block failed that check).
+     if nova_emit_tags_active()
+         ire_line(e, "declare i64 @nova_rt_list_append_itag(i64, i64) nounwind")
++        ire_line(e, "declare i64 @nova_rt_list_create_filled_itag(i64, i64) nounwind")
++        ire_line(e, "declare i64 @nova_rt_contains_ik(i64, i64) nounwind")
+     ire_line(e, "declare i64 @nova_rt_list_pop(i64) nounwind")
+     ire_line(e, "declare i64 @nova_rt_list_insert(i64, i64, i64) nounwind")
+     ire_line(e, "declare i64 @nova_rt_list_remove(i64, i64) nounwind")
+@@ -30834,7 +31005,24 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
+         while pi2 < npar
+             if first_arg == 0
+                 call_str = call_str + ", "
+-            call_str = call_str + "i64 %p" + str(pi2)
++            // C-01 GAP 2 milestone 2: every caller of a trampoline hands it UNIFORM values (a
++            // dyn_call tags its int args; a runtime HOF passes container elements, which are
++            // uniform now that int lists are). A target param whose ABI is raw int -- the callee
++            // view: declared kind, else the fpt union -- gets the arg decoded here. This was the
++            // rejected milestone-1 edit: it broke `[1,2,3].map(dbl)` only because int-list
++            // elements were still raw then. Gated.
++            let _tr_pv = "any"
++            if nova_emit_tags_active()
++                let _tr_pk = "@pdecl@" + target + "#" + str(ncap + pi2)
++                if contains(frt, _tr_pk)
++                    _tr_pv = frt[_tr_pk]
++                else if contains(fpt, target) and contains(fpt[target], str(ncap + pi2))
++                    _tr_pv = fpt[target][str(ncap + pi2)]
++            if _tr_pv == "int"
++                ire_indent(e, "%u" + str(pi2) + " = call i64 @nova_rt_untag_int(i64 %p" + str(pi2) + ")")
++                call_str = call_str + "i64 %u" + str(pi2)
++            else
++                call_str = call_str + "i64 %p" + str(pi2)
+             first_arg = 0
+             pi2 = pi2 + 1
+         call_str = call_str + ")"
+diff --git a/nova-compiler/compiler/nova_runtime.c b/nova-compiler/compiler/nova_runtime.c
+index e553559e..707a8fdf 100644
+--- a/nova-compiler/compiler/nova_runtime.c
++++ b/nova-compiler/compiler/nova_runtime.c
+@@ -3957,6 +3957,28 @@ int64_t nova_rt_list_append_bbox(int64_t handle, int64_t v) {
+ int64_t nova_rt_list_append_itag(int64_t handle, int64_t n) {
+     return nova_rt_list_append(handle, nova_rt_tag_int(n));
+ }
++/* C-01 gap 2 milestone 2: `[v] * n` / create_filled with a statically-int fill value. The fill
++   lands in container storage, which is uniform under the gate. Same callee-rewrite reason and
++   same ungated, nothing-calls-it-when-off inertness as nova_rt_list_append_itag above.
++   Declare as: declare i64 @nova_rt_list_create_filled_itag(i64, i64) nounwind */
++int64_t nova_rt_list_create_filled_itag(int64_t count, int64_t value) {
++    return nova_rt_list_create_filled(count, nova_rt_tag_int(value));
++}
++/* C-01 gap 2 milestone 2: `n in c` where the compiler knows n is a RAW int. A list's elements
++   are uniform, so the probe is tagged for a list; a dict's int keys are stored raw, so the probe
++   stays raw for a dict (and for anything else). The tag may box an int >= 2^62; that box is
++   released here. Ungated like its siblings: only the compiler's gated rewrite calls it.
++   Declare as: declare i64 @nova_rt_contains_ik(i64, i64) nounwind */
++int64_t nova_rt_contains(int64_t container, int64_t item);
++int64_t nova_rt_contains_ik(int64_t container, int64_t n) {
++    if (container != 0 && nova_mem_find_tag((void*)(uintptr_t)container) == NOVA_MEM_LIST) {
++        int64_t t = nova_rt_tag_int(n);
++        int64_t r = nova_rt_contains(container, t);
++        if (!(t & 1)) nova_rc_dec(t);
++        return r;
++    }
++    return nova_rt_contains(container, n);
++}
+ 
+ int64_t nova_rt_list_get(int64_t handle, int64_t index) {
+     void* p = (void*)(uintptr_t)handle;
+@@ -4225,7 +4247,9 @@ int64_t nova_rt_intlist_to_str(int64_t handle) {
+     for (int64_t i = 0; i < list->size; i++) {
+         if (i > 0) { buf[pos++] = ','; buf[pos++] = ' '; }
+         char tmp[32];
+-        int n = snprintf(tmp, sizeof(tmp), "%lld", (long long)list->data[i]);
++        /* C-01 gap 2 milestone 2: under the gate an intlist's elements are uniform; decode. */
++        int64_t iv = NOVA_TAGS_ACTIVE ? nova_rt_untag_int(list->data[i]) : list->data[i];
++        int n = snprintf(tmp, sizeof(tmp), "%lld", (long long)iv);
+         if (n < 0) n = 0;
+         while (pos + (size_t)n + 4 >= cap) {
+             cap *= 2;
+@@ -6137,7 +6161,10 @@ int64_t nova_rt_range(int64_t n) {
+     list->size = n;
+     list->cap  = n;
+     list->elem_kind = 0;
+-    for (int64_t i = 0; i < n; i++) list->data[i] = i;
++    /* C-01 gap 2 milestone 2: container storage is uniform under the gate, so range's ints are
++       tagged (they always fit: n <= 1e8). Gate off: the raw loop, unchanged. */
++    if (NOVA_TAGS_ACTIVE) { for (int64_t i = 0; i < n; i++) list->data[i] = nova_tag_or_box(i); }
++    else for (int64_t i = 0; i < n; i++) list->data[i] = i;
+     return (int64_t)(uintptr_t)list;
+ }
+ 
+@@ -6153,7 +6180,10 @@ int64_t nova_rt_range_from_to(int64_t from, int64_t to) {
+     list->size = n;
+     list->cap  = n;
+     list->elem_kind = 0;
+-    for (int64_t i = 0; i < n; i++) list->data[i] = from + i;
++    /* C-01 gap 2 milestone 2: tagged under the gate, as in nova_rt_range. tag_or_box keeps an
++       endpoint near 2^62 exact (boxed) rather than dropping its top bit. */
++    if (NOVA_TAGS_ACTIVE) { for (int64_t i = 0; i < n; i++) list->data[i] = nova_tag_or_box(from + i); }
++    else for (int64_t i = 0; i < n; i++) list->data[i] = from + i;
+     return (int64_t)(uintptr_t)list;
+ }
+ 
+@@ -15391,8 +15421,10 @@ static void* nova_pfor_worker(void* arg) {
+     NovaPForTask* t = (NovaPForTask*)arg;
+     int64_t* rec = (int64_t*)(uintptr_t)t->closure;
+     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
++    /* C-01 gap 2: a callback argument is uniform under the gate (the trampoline decodes an
++       int param), so the index is tagged. Indexes are far below 2^62: no box is allocated. */
+     for (int64_t i = t->start; i < t->end; i++)
+-        fn(t->closure, i);
++        fn(t->closure, NOVA_TAGS_ACTIVE ? nova_tag_or_box(i) : i);
+ #ifdef _WIN32
+     return 0;
+ #else
+@@ -15407,7 +15439,7 @@ int64_t nova_rt_pfor(int64_t start, int64_t end, int64_t closure) {
+     if (nt == 1) {
+         int64_t* rec = (int64_t*)(uintptr_t)closure;
+         nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
+-        for (int64_t i = start; i < end; i++) fn(closure, i);
++        for (int64_t i = start; i < end; i++) fn(closure, NOVA_TAGS_ACTIVE ? nova_tag_or_box(i) : i);
+         return 0;
+     }
+ 
+@@ -20490,9 +20522,10 @@ int64_t nova_rt_sum(int64_t handle) {
+     NovaList* l = (NovaList*)(uintptr_t)handle;
+     if (!l || l->size == 0) return 0;
+     if (l->elem_kind == 2) return nova_rt_sum_f(handle);  /* raw doubles -> float sum */
++    /* C-01 gap 2 milestone 2: under the gate an intlist's elements are uniform; decode each. */
+     int64_t acc = 0;
+     for (int64_t i = 0; i < l->size; i++) {
+-        acc += l->data[i];
++        acc += NOVA_TAGS_ACTIVE ? nova_rt_untag_int(l->data[i]) : l->data[i];
+     }
+     return acc;
+ }
+@@ -20516,9 +20549,11 @@ int64_t nova_rt_sum_any(int64_t handle) {
+     for (int64_t i = 0; i < l->size; i++) {
+         if (nova_is_box(l->data[i])) return nova_rt_box_float(nova_rt_sum_f(handle));
+     }
++    /* C-01 gap 2 milestone 2: the compiler types this result "any", so under the gate it must be
++       uniform: decode each element, sum, and tag (or box) the total. Gate off: unchanged. */
+     int64_t acc = 0;
+-    for (int64_t i = 0; i < l->size; i++) acc += l->data[i];
+-    return acc;
++    for (int64_t i = 0; i < l->size; i++) acc += NOVA_TAGS_ACTIVE ? nova_rt_untag_int(l->data[i]) : l->data[i];
++    return NOVA_TAGS_ACTIVE ? nova_tag_or_box(acc) : acc;
+ }
+ 
+ /* CYCLE 3-G (same class as nova_rt_sum_any): min()/max() over a list whose element
+@@ -20588,9 +20623,11 @@ int64_t nova_rt_list_min(int64_t handle) {
+     NovaList* l = (NovaList*)(uintptr_t)handle;
+     if (!l || l->size == 0) return 0;
+     if (l->elem_kind == 2) return nova_rt_list_min_f(handle);  /* S4 Stage-0: raw doubles -> float min */
+-    int64_t min_val = l->data[0];
++    /* C-01 gap 2 milestone 2: under the gate the elements are uniform; compare and return decoded. */
++    int64_t min_val = NOVA_TAGS_ACTIVE ? nova_rt_untag_int(l->data[0]) : l->data[0];
+     for (int64_t i = 1; i < l->size; i++) {
+-        if (l->data[i] < min_val) min_val = l->data[i];
++        int64_t v = NOVA_TAGS_ACTIVE ? nova_rt_untag_int(l->data[i]) : l->data[i];
++        if (v < min_val) min_val = v;
+     }
+     return min_val;
+ }
+@@ -20599,9 +20636,11 @@ int64_t nova_rt_list_max(int64_t handle) {
+     NovaList* l = (NovaList*)(uintptr_t)handle;
+     if (!l || l->size == 0) return 0;
+     if (l->elem_kind == 2) return nova_rt_list_max_f(handle);  /* S4 Stage-0: raw doubles -> float max */
+-    int64_t max_val = l->data[0];
++    /* C-01 gap 2 milestone 2: under the gate the elements are uniform; compare and return decoded. */
++    int64_t max_val = NOVA_TAGS_ACTIVE ? nova_rt_untag_int(l->data[0]) : l->data[0];
+     for (int64_t i = 1; i < l->size; i++) {
+-        if (l->data[i] > max_val) max_val = l->data[i];
++        int64_t v = NOVA_TAGS_ACTIVE ? nova_rt_untag_int(l->data[i]) : l->data[i];
++        if (v > max_val) max_val = v;
+     }
+     return max_val;
+ }
+@@ -31907,7 +31946,7 @@ int64_t nova_rt_list_each_index(int64_t handle, int64_t closure) {
+     typedef int64_t (*nova_fn2)(int64_t, int64_t, int64_t);
+     nova_fn2 fn = (nova_fn2)(uintptr_t)rec[0];
+     for (int64_t i = 0; i < l->size; i++) {
+-        fn(closure, i, l->data[i]);
++        fn(closure, NOVA_TAGS_ACTIVE ? nova_tag_or_box(i) : i, l->data[i]); /* C-01 gap 2: uniform callback arg */
+     }
+     return handle;
+ }
+-- 
+2.43.0
+

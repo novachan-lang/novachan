@@ -1,0 +1,129 @@
+import prism_node
+import prism_content
+import prism_palette
+import prism_color
+import prism_render_html
+import prism_stylesheet
+
+// KAT for prism_stylesheet (prism/style/prism_stylesheet.nova), PRISM_STATUS MD.7.
+// Proves: every class the style vocabulary can produce has exactly one rule (none missing, none
+// extra), values come from the palette and the token scales, role is emitted before the narrower
+// channels, every one of the 18 palettes builds, no unresolved `palette.` reference leaks into
+// CSS, the output is deterministic, and the classes a rendered tree carries are all defined.
+
+fn kat_check(cond: bool, msg: string) -> int
+    if cond
+        return 1
+    else
+        print("FAIL: " + msg)
+        return 0
+
+fn count_of(hay: string, needle: string) -> int
+    len(split(hay, needle)) - 1
+
+fn rule_for(css: string, sel: string) -> string
+    for line in split(css, "\n")
+        if starts_with(line, sel + " \{ ")
+            return line
+    ""
+
+fn slot_hex(name: string, dark: bool, slot: string) -> string
+    let p = unwrap(prism_palette.prism_palette_named(name, dark))
+    prism_color.prism_color_to_hex(unwrap(prism_palette.prism_palette_slot(p, slot)))
+
+fn main()
+    let mut pass_count = 0
+    let mut total = 0
+    print("=== KAT: prism_stylesheet ===")
+    let r = prism_stylesheet.prism_stylesheet_css_for("classic", false)
+    total += 1
+    pass_count += kat_check(is_ok(r), "A0 classic light builds")
+    if is_err(r)
+        print("  " + unwrap_err(r))
+        exit(1)
+    let css = unwrap(r)
+
+    // ── A. exactly one rule per (channel, value), and nothing else ──
+    let n_values = 0
+    let n_once = 0
+    for ch in prism_node.prism_node_style_channels()
+        for v in prism_node.prism_node_style_values(ch)
+            n_values += 1
+            let sel = prism_stylesheet.prism_stylesheet_selector(ch, v)
+            if count_of(css, sel + " \{ ") == 1
+                n_once += 1
+            else
+                print("FAIL: A rule count for " + sel + " = " + str(count_of(css, sel + " \{ ")))
+    total += 1
+    pass_count += kat_check(n_once == n_values and n_values == 21, "A1 all 21 classes have exactly one rule")
+    total += 1
+    pass_count += kat_check(count_of(css, "\n") == n_values, "A2 no extra rules (" + str(count_of(css, "\n")) + " lines)")
+
+    // ── B. values come from the palette and the token scales ──
+    let warn = slot_hex("classic", false, "warn")
+    total += 1
+    pass_count += kat_check(contains(rule_for(css, ".prism-tone-warn"), "color: " + warn + ";"), "B1 tone-warn uses the palette's warn " + warn)
+    total += 1
+    pass_count += kat_check(contains(rule_for(css, ".prism-text-step-title"), "font-size: 20px; line-height: 30px;"), "B2 title = type token 20/30")
+    total += 1
+    pass_count += kat_check(contains(rule_for(css, ".prism-weight-bold"), "font-weight: 700;"), "B3 bold = 700")
+    total += 1
+    pass_count += kat_check(contains(rule_for(css, ".prism-shape-pill"), "border-radius: 9999px; padding: 0 8px;"), "B4 pill = radius pill + space sm")
+    let danger = rule_for(css, ".prism-role-danger")
+    total += 1
+    pass_count += kat_check(contains(danger, "color: " + warn + ";") and contains(danger, "border: 1px solid " + warn + ";"), "B5 role danger inks and edges with warn")
+    let primary = rule_for(css, ".prism-role-action-primary")
+    total += 1
+    pass_count += kat_check(contains(primary, "background: " + slot_hex("classic", false, "accent") + ";") and contains(primary, "cursor: pointer;"), "B6 action_primary fills accent, pointer cursor")
+    total += 1
+    pass_count += kat_check(contains(rule_for(css, ".prism-shape-callout"), "var(--prism-tone, currentColor)"), "B7 callout follows the tone")
+
+    // ── C. role first, so an explicit tone wins over a role's ink ──
+    let lines = split(css, "\n")
+    total += 1
+    pass_count += kat_check(starts_with(lines[0], ".prism-role-") and starts_with(lines[6], ".prism-tone-"), "C1 the 6 role rules come first, tone next")
+
+    // ── D. all 18 palettes build, nothing unresolved, dark differs ──
+    let built = 0
+    let leaked = 0
+    for name in prism_palette.prism_palette_names()
+        for dark in [false, true]
+            let rr = prism_stylesheet.prism_stylesheet_css_for(name, dark)
+            if is_ok(rr)
+                built += 1
+                if contains(unwrap(rr), "palette.")
+                    leaked += 1
+            else
+                print("FAIL: D " + name + ": " + unwrap_err(rr))
+    total += 1
+    pass_count += kat_check(built == 18, "D1 all 18 palettes build (" + str(built) + ")")
+    total += 1
+    pass_count += kat_check(leaked == 0, "D2 no unresolved palette. reference in any sheet")
+    let dark_css = unwrap(prism_stylesheet.prism_stylesheet_css_for("classic", true))
+    total += 1
+    pass_count += kat_check(rule_for(dark_css, ".prism-tone-accent") != rule_for(css, ".prism-tone-accent"), "D3 dark accent differs from light")
+    let auto = unwrap(prism_stylesheet.prism_stylesheet_css_auto("classic"))
+    total += 1
+    pass_count += kat_check(starts_with(auto, css) and contains(auto, "@media (prefers-color-scheme: dark) \{\n  .prism-role-surface \{ "), "D4 auto = light rules + dark under the media query")
+    total += 1
+    pass_count += kat_check(unwrap(prism_stylesheet.prism_stylesheet_css_for("classic", false)) == css, "D5 deterministic")
+    total += 1
+    pass_count += kat_check(is_err(prism_stylesheet.prism_stylesheet_css_for("nope", false)), "D6 unknown palette is an Err")
+
+    // ── E. the classes a rendered tree actually carries are all defined ──
+    let lbl = unwrap(prism_content.prism_label("Hi"))
+    let styled = unwrap(prism_node.prism_node_style(lbl, {"tone": "ok", "text_step": "heading", "weight": "medium", "shape": "pill", "role": "action_quiet"}))
+    let html = unwrap(prism_render_html.prism_html_render(styled))
+    let classes = prism_node.prism_node_style_classes(styled)
+    let defined = 0
+    let n_cls = 0
+    for c in split(classes, " ")
+        n_cls += 1
+        if contains(html, c) and count_of(css, "." + c + " \{ ") == 1
+            defined += 1
+    total += 1
+    pass_count += kat_check(n_cls == 5 and defined == 5, "E1 every class on a fully styled node is rendered and defined")
+
+    print("TOTAL " + str(pass_count) + "/" + str(total) + " passed")
+    if pass_count != total
+        exit(1)

@@ -178,21 +178,13 @@ Three stages, fails fast, non-zero exit on any failure:
 ✅ **RUN** — a full pass (`-SkipReconverge`) measured **2850 PASS / 0 FAIL / 0 SKIP**, wall time
 **2063 s (~34 min)**. Budget ~50+ min with reconverge.
 
-> ### ⚠ KNOWN GATE DEFECT — "both memory modes" is currently ONE mode run twice
+> ### Both memory modes (fixed by roadmap 0.4, 2026-12-13/14)
 >
-> 📖 **SOURCE**, verified three ways. `nova_ci.ps1` stage 3 unsets `NOVA_T8_FULLRC` for pass 1
-> and sets `NOVA_T8_FULLRC=1` for pass 2. But:
-> - the compiler reads **`NOVA_NO_FULLRC`**, not `NOVA_T8_FULLRC` (`nova_compiler.nova:23782`)
-> - FULLRC is **default-ON** (the pass runs *unless* `NOVA_NO_FULLRC=1`)
-> - `NOVA_T8_FULLRC` appears in the runtime and compiler **only inside comments**; there is no
->   `#ifdef NOVA_T8_FULLRC` in `nova_runtime.c` and no runtime `getenv` for it, so building the
->   runtime with `-DNOVA_T8_FULLRC=1` is also a **no-op**
->
-> Consequence: both stage-3 passes run with FULLRC **on**. The "regression both modes" claim in
-> the final banner is not currently true, ~28 min per run is spent re-running an identical pass,
-> and the genuine non-FULLRC path is untested. Note also that `leak_baseline_test.nova` *asserts
-> FULLRC drops ARE firing*, so simply flipping pass 1 to `NOVA_NO_FULLRC=1` would fail that test —
-> a real fix needs the test to become mode-aware. **Tracked, not yet fixed.**
+> FULLRC is the default. The second mode is **`NOVA_NO_FULLRC=1`**, the variable the compiler reads.
+> `nova_ci.ps1` stage 3, `_forge_ci.ps1`, both CI workflows and the older per-iteration gate scripts
+> (`_iter88..100_gate.ps1`, `_s1_rtti_gate.ps1`, `_s2_gate.ps1`) now set it. They used to set
+> `NOVA_T8_FULLRC`, which nothing reads, so "both modes" ran the default twice. `leak_baseline_test`
+> checks the mode and asserts no FULLRC drops under `NOVA_NO_FULLRC=1`.
 
 ### 3.2 Regression suite alone
 
@@ -365,7 +357,7 @@ Some test suites skip their live-PG arm unless `PGPASSWORD` is set — set it to
 | Var | Effect |
 |---|---|
 | `NOVA_REGRESSION_COMPILER` | Use a different compiler binary than `gen3_test.exe` |
-| `NOVA_T8_FULLRC` | ⚠ **DEAD** — set by `nova_ci.ps1` but read by nothing. See the gate defect in §3.1 |
+| `NOVA_T8_FULLRC` | **DEAD**, read by nothing; no script sets it since roadmap 0.4. Use `NOVA_NO_FULLRC=1` for the second mode |
 
 ---
 

@@ -1,0 +1,513 @@
+name: NOVA Windows from source
+
+# WHY THIS WORKFLOW EXISTS (2026-12-13)
+#
+# Every Windows job in cross-platform.yml tests the COMMITTED gen3_test.exe, a binary last rebuilt
+# on 2026-09-07. So a change to nova_compiler.nova or nova_runtime.c was never compiled, linked or
+# run on Windows by CI: the Windows jobs kept passing on a three-month-old compiler, and they only
+# run on master anyway. This workflow closes that gap for every branch the two Duet accounts push:
+#
+#   1. linux-seed    builds the compiler from the checked-in Linux seed, rebuilds it from the
+#                    branch's source to a byte-identical fixpoint (gen5 == gen6), then has that
+#                    fixpoint compiler emit the compiler's own IR for Windows (--target windows).
+#                    There is no Windows seed IR in the repo; cross-emitting from a fixpoint
+#                    compiler is how a from-source Windows build gets started without trusting
+#                    the stale gen3_test.exe.
+#   2. windows-build builds nova.exe from that IR and the branch's nova_runtime.c, then runs the
+#                    same 3-pass reconverge NATIVELY on Windows (w1 -> w2 -> w3, w2 == w3). It also
+#                    compares the Linux-emitted Windows IR with the Windows-emitted one; they should
+#                    be byte-identical, and a difference means codegen depends on the HOST.
+#   3. windows-regression runs the full _run_final_regression.ps1 suite with the newly built
+#                    compiler, in BOTH real memory modes (FULLRC default, and NOVA_NO_FULLRC=1),
+#                    each split across 8 runners. It fails on any test FAIL (compile, LINK, run
+#                    exit, timeout, assert) AND on any test that prints a FAIL report but exits 0
+#                    (wrong output).
+#   4. linux-regression runs the full posix suite (.github/scripts/posix_full_suite.sh) with the
+#                    Linux compiler built from the branch's source in step 1, both memory modes,
+#                    8 runners each, with NOVA_STRICT_OUTFAIL=1 so wrong output fails there too.
+#   5. shard-totals  checks that nothing was dropped by the split: for each platform and mode, all
+#                    8 shards reported, they agree on the full test count, their counts add up to
+#                    it, and each shard's result line accounts for every test it was given. It is
+#                    red if any shard job was red. This is the one check to read.
+#
+# WHY 8 SHARDS (2026-12-13): one Windows runner gets 2 test workers (the script reserves half the
+# cores), so the suite took 33-38 minutes per mode. Split 8 ways each shard is ~3,592/8 tests.
+#
+# Existing jobs in cross-platform.yml are deliberately left unchanged; this file adds coverage only.
+# NOTE on memory modes: cross-platform.yml's windows-fullrc job sets NOVA_T8_FULLRC, which nothing
+# reads (FULLRC is already the default). The real second mode is NOVA_NO_FULLRC=1 (roadmap 0.4).
+
+on:
+  push:
+    branches: ['claude/**']
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-seed:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang
+        run: bash .github/scripts/install_clang.sh
+      - name: Build from seed, reconverge, cross-emit Windows IR
+        run: |
+          set -euo pipefail
+          cd nova-compiler/compiler
+          export NOVA_NO_CACHE=1
+          grep -q 'x86_64-unknown-linux-gnu' nova_compiler_linux.ll || { echo "::error::Linux seed IR missing or not Linux-targeted"; exit 1; }
+          build() { timeout -k 10 1200 clang -O2 -o "$1" "$2" nova_runtime.c -lpthread -ldl -lm -Wno-everything; }
+          emit()  { timeout -k 10 1800 "$1" nova_compiler.nova "$2"; }
+          build nova_seed nova_compiler_linux.ll
+          emit ./nova_seed gen4.ll;  build nova_gen4 gen4.ll
+          emit ./nova_gen4 gen5.ll;  build nova_gen5 gen5.ll
+          emit ./nova_gen5 gen6.ll
+          if ! cmp -s gen5.ll gen6.ll; then
+            echo "::error title=linux reconverge::DIVERGED gen5 != gen6. First: $(diff gen5.ll gen6.ll | head -4 | paste -sd ' ' -)"
+            exit 1
+          fi
+          echo "::notice title=linux reconverge::RECONVERGED gen5 == gen6 ($(sha256sum gen5.ll | cut -c1-16))"
+          timeout -k 10 1800 ./nova_gen5 compile --target windows -o win_seed.ll nova_compiler.nova
+          grep -q 'target triple = "x86_64-pc-windows-msvc"' win_seed.ll || { echo "::error::cross-emitted IR is not Windows-targeted"; exit 1; }
+          echo "Windows seed IR: $(sha256sum win_seed.ll)"
+        timeout-minutes: 60
+      # Roadmap 0.7: the toolchain reports the real exit code on Linux. `nova run` passes the
+      # program's own exit code through (before, POSIX system() returned the raw wait status and
+      # 3 became 768, which exit() truncated to 0), `nova test` fails on a failing test, and a
+      # failed link exits non-zero instead of running a stale binary.
+      - name: Toolchain exit codes on Linux (roadmap 0.7)
+        run: |
+          # GitHub runs this with bash -e; the checks below expect non-zero exits, so turn -e off.
+          set +e -uo pipefail
+          N="$PWD/nova-compiler/compiler/nova_gen5"
+          T="$(mktemp -d)"; cd "$T"; mkdir tests
+          printf 'fn main() -> int\n    print("hello from run")\n    return 3\n' > r3.nova
+          printf 'fn main()\n    print("ok")\n' > r0.nova
+          printf 'fn main() -> int\n    return 0\n' > tests/ok_test.nova
+          printf 'fn main() -> int\n    return 2\n' > tests/bad_test.nova
+          python3 -c "open('broken_rt.c','w').write('/* ' + 'x' * 200 + ' */\nnot C;\n')"
+          fail=0
+          check() { if [ "$2" = "$3" ]; then echo "ok   $1 exit $2"; else echo "::error title=roadmap 0.7::$1 exited $2, expected $3"; fail=1; fi; }
+          out=$(timeout -k 10 300 "$N" run r3.nova 2>&1); check "nova run (main returns 3)" $? 3
+          echo "$out" | grep -q "hello from run" || { echo "::error title=roadmap 0.7::nova run lost the program output"; fail=1; }
+          timeout -k 10 300 "$N" run r0.nova >/dev/null 2>&1; check "nova run (no return type)" $? 0
+          timeout -k 10 300 "$N" test >/dev/null 2>&1; check "nova test (one failing test)" $? 1
+          NOVA_RUNTIME="$T/broken_rt.c" timeout -k 10 300 "$N" run r0.nova >/dev/null 2>&1; check "nova run (failed link)" $? 1
+          NOVA_RUNTIME="$T/broken_rt.c" timeout -k 10 300 "$N" build r0.nova >/dev/null 2>&1; check "nova build (failed link)" $? 1
+          exit $fail
+        timeout-minutes: 15
+      # Roadmap 0.4: the compiler's .ll build cache is keyed on the compiler binary, the target and
+      # every NOVA_* flag that can change the .ll, so a .ll built in one memory or tag mode is never
+      # served to a build in another. Static half: every env("NOVA_...") read is keyed or listed
+      # as file/tool-only. Dynamic half: rebuilds under NOVA_EMIT_TAGS=1 / NOVA_NO_FULLRC=1 after
+      # a default build must equal a cache-off build, and a repeat must be served from the cache.
+      - name: Build cache key (roadmap 0.4)
+        run: |
+          set +e -uo pipefail
+          timeout -k 10 600 python3 tools/check_cache_key.py --compiler "$PWD/nova-compiler/compiler/nova_gen5" --work "$RUNNER_TEMP/ck"
+          rc=$?
+          [ $rc -eq 0 ] || echo "::error title=roadmap 0.4::compiler build cache serves a .ll built under other flags"
+          exit $rc
+        timeout-minutes: 15
+      # Roadmap 0.1: every benchmark must give its exact answer (bench/expected.txt) and measure
+      # something (a fastest run of 0 ms fails), in both memory modes. Timing is printed, never
+      # gated: hosted runners are too noisy for that. bench/README.md has the rules.
+      # Roadmap 3.8: every readonly/readnone the compiler puts on a runtime declaration must match
+      # what clang infers from nova_runtime.c (both tag modes), or be listed with its reason in
+      # tools/ir_attrs_debt.txt. A wrong one is a miscompile (two d.keys() calls merged into one list).
+      - name: Runtime declaration attributes (roadmap 3.8)
+        run: timeout -k 10 900 python3 tools/check_ir_attrs.py
+        timeout-minutes: 15
+      - name: Bench gate (roadmap 0.1)
+        run: |
+          set +e -uo pipefail
+          N="$PWD/nova-compiler/compiler/nova_gen5"
+          R="$PWD/nova-compiler/compiler/nova_runtime.c"
+          export NOVA_NO_CACHE=1
+          timeout -k 10 900 python3 bench/bench_gate.py --compiler "$N" --runtime "$R"; a=$?
+          NOVA_NO_FULLRC=1 timeout -k 10 900 python3 bench/bench_gate.py --compiler "$N" --runtime "$R"; b=$?
+          [ $a -eq 0 ] || echo "::error title=roadmap 0.1::bench gate failed (default memory mode)"
+          [ $b -eq 0 ] || echo "::error title=roadmap 0.1::bench gate failed (NOVA_NO_FULLRC=1)"
+          [ $a -eq 0 ] && [ $b -eq 0 ]
+        timeout-minutes: 30
+      # Roadmap 0.1, the slowdown half: every bench is run under valgrind (instruction counts, not
+      # wall time, so a shared runner's noise does not hide a 10% loss) by the compiler and runtime
+      # of the commit before this push and by this one; more than 1.10x the base's instructions
+      # fails, in both memory modes. The base compiler is the base's nova_compiler.nova built by
+      # this push's gen5 and linked with the base's runtime. If the base cannot be built (first
+      # push of a branch, or a base the new compiler rejects) the step warns and passes.
+      - name: Slowdown gate (roadmap 0.1)
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set +e -uo pipefail
+          sudo apt-get install -y -qq valgrind > /dev/null || { echo "::error title=roadmap 0.1::valgrind install failed"; exit 1; }
+          N="$PWD/nova-compiler/compiler/nova_gen5"
+          R="$PWD/nova-compiler/compiler/nova_runtime.c"
+          B="$RUNNER_TEMP/base"; mkdir -p "$B"
+          export NOVA_NO_CACHE=1
+          BASE="${BEFORE:-}"
+          case "$BASE" in ""|0000000000000000000000000000000000000000) BASE="$(git rev-parse HEAD^ 2>/dev/null)";; esac
+          git fetch -q --depth=1 origin "$BASE" 2>/dev/null
+          if ! git show "$BASE:nova-compiler/compiler/nova_compiler.nova" > "$B/nova_compiler.nova" 2>/dev/null \
+             || ! git show "$BASE:nova-compiler/compiler/nova_runtime.c" > "$B/nova_runtime.c" 2>/dev/null; then
+            echo "::warning title=roadmap 0.1::no base commit to compare against ($BASE); slowdown gate skipped"; exit 0
+          fi
+          ( cd "$B" && timeout -k 10 1800 "$N" nova_compiler.nova base.ll > emit.log 2>&1 \
+            && timeout -k 10 1200 clang -O2 -o nova_base base.ll nova_runtime.c -lpthread -ldl -lm -Wno-everything )
+          if [ ! -x "$B/nova_base" ]; then
+            echo "::warning title=roadmap 0.1::base $BASE did not build with this compiler; slowdown gate skipped"; exit 0
+          fi
+          G="bench/instr_gate.py"
+          timeout -k 10 1200 python3 "$G" --base-compiler "$B/nova_base" --base-runtime "$B/nova_runtime.c" --compiler "$N" --runtime "$R" --work "$RUNNER_TEMP/ig_a"; a=$?
+          NOVA_NO_FULLRC=1 timeout -k 10 1200 python3 "$G" --base-compiler "$B/nova_base" --base-runtime "$B/nova_runtime.c" --compiler "$N" --runtime "$R" --work "$RUNNER_TEMP/ig_b"; b=$?
+          [ $a -eq 0 ] || echo "::error title=roadmap 0.1::slowdown gate failed against $BASE (default memory mode)"
+          [ $b -eq 0 ] || echo "::error title=roadmap 0.1::slowdown gate failed against $BASE (NOVA_NO_FULLRC=1)"
+          [ $a -eq 0 ] && [ $b -eq 0 ]
+        timeout-minutes: 60
+      # Phase 0 gate: the two gates above must really fail when they should. bench/gate_selftest.py
+      # plants a wrong checksum (bench gate must fail, the right one must pass) and a ~15% slower
+      # runtime (slowdown gate must fail, the base against itself must pass). Green means both
+      # gates still have teeth; a gate that passes everything turns this step red.
+      - name: Phase 0 gate self-test
+        run: |
+          set +e -uo pipefail
+          command -v valgrind > /dev/null || sudo apt-get install -y -qq valgrind > /dev/null
+          export NOVA_NO_CACHE=1
+          timeout -k 10 1800 python3 bench/gate_selftest.py --compiler "$PWD/nova-compiler/compiler/nova_gen5" \
+            --runtime "$PWD/nova-compiler/compiler/nova_runtime.c" --work "$RUNNER_TEMP/gst" \
+            || { echo "::error title=Phase 0 gate::a planted wrong answer or slowdown was not caught"; exit 1; }
+        timeout-minutes: 35
+      # Roadmap 0.3: the correctness suite (test_programs/correctness/MANIFEST.txt). A pass row
+      # that fails, an expected-fail row that starts passing, or a missing case turns CI red,
+      # in both memory modes. Known bugs stay listed as xfail until their fix flips them.
+      - name: Correctness suite (roadmap 0.3)
+        run: |
+          set +e -uo pipefail
+          N="$PWD/nova-compiler/compiler/nova_gen5"
+          R="$PWD/nova-compiler/compiler/nova_runtime.c"
+          C="nova-compiler/test_programs/correctness/run_correctness.py"
+          export NOVA_NO_CACHE=1
+          timeout -k 10 1200 python3 "$C" --compiler "$N" --runtime "$R" --work "$RUNNER_TEMP/cs_a"; a=$?
+          NOVA_NO_FULLRC=1 timeout -k 10 1200 python3 "$C" --compiler "$N" --runtime "$R" --work "$RUNNER_TEMP/cs_b"; b=$?
+          [ $a -eq 0 ] || echo "::error title=roadmap 0.3::correctness suite failed (default memory mode)"
+          [ $b -eq 0 ] || echo "::error title=roadmap 0.3::correctness suite failed (NOVA_NO_FULLRC=1)"
+          [ $a -eq 0 ] && [ $b -eq 0 ]
+        timeout-minutes: 45
+      # Roadmap 0.6: the Prism KATs (prism/kat/_kat_*.nova, discovered, not listed) on Linux, both
+      # memory modes. 81 of them are not copies in test_programs, so no other Linux job runs them.
+      # Same rule as _prism_kat_gate.ps1: exit 0 and no line starting with FAIL; an empty set fails.
+      - name: Prism KATs on Linux (roadmap 0.6)
+        run: |
+          set +e -uo pipefail
+          N="$PWD/nova-compiler/compiler/nova_gen5"
+          R="$PWD/nova-compiler/compiler/nova_runtime.c"
+          timeout -k 10 1500 python3 tools/run_kat_dir.py --compiler "$N" --runtime "$R" --jobs 4 --work "$RUNNER_TEMP/pk_a"; a=$?
+          NOVA_NO_FULLRC=1 timeout -k 10 1500 python3 tools/run_kat_dir.py --compiler "$N" --runtime "$R" --jobs 4 --work "$RUNNER_TEMP/pk_b"; b=$?
+          [ $a -eq 0 ] || echo "::error title=roadmap 0.6::Prism KATs failed (default memory mode)"
+          [ $b -eq 0 ] || echo "::error title=roadmap 0.6::Prism KATs failed (NOVA_NO_FULLRC=1)"
+          [ $a -eq 0 ] && [ $b -eq 0 ]
+        timeout-minutes: 60
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win-seed-ll
+          path: nova-compiler/compiler/win_seed.ll
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nova-linux
+          path: nova-compiler/compiler/nova_gen5
+          retention-days: 3
+
+  windows-build:
+    needs: linux-seed
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: win-seed-ll
+          path: nova-compiler/compiler
+      - name: Build nova.exe from source and reconverge on Windows (w2 == w3)
+        shell: pwsh
+        run: |
+          Set-Location nova-compiler/compiler
+          $env:NOVA_NO_CACHE = "1"
+          clang --version
+          # Every binary run is killed on timeout: a runaway compiler must not hang the runner.
+          function Run-Timed([string]$exe, [string]$argline, [int]$sec) {
+            $p = Start-Process -FilePath $exe -ArgumentList $argline -NoNewWindow -PassThru
+            $null = $p.Handle   # cache the handle, or ExitCode reads back as null after the wait
+            if (-not $p.WaitForExit($sec * 1000)) {
+              & taskkill /F /T /PID $p.Id | Out-Null
+              Write-Host "::error::TIMEOUT after $sec s: $exe $argline"; exit 1
+            }
+            if ($p.ExitCode -ne 0) { Write-Host "::error::exit $($p.ExitCode): $exe $argline"; exit 1 }
+          }
+          function Build([string]$exe, [string]$ll) {
+            Run-Timed "clang" "-O2 -o $exe $ll nova_runtime.c -lws2_32 -ladvapi32 -D_CRT_SECURE_NO_WARNINGS -w" 1200
+            if (-not (Test-Path $exe)) { Write-Host "::error::LINK FAILED: $exe from $ll"; exit 1 }
+          }
+          Build "nova_w1.exe" "win_seed.ll"
+          Run-Timed (Resolve-Path .\nova_w1.exe).Path "nova_compiler.nova w2.ll" 1800
+          Build "nova_w2.exe" "w2.ll"
+          Run-Timed (Resolve-Path .\nova_w2.exe).Path "nova_compiler.nova w3.ll" 1800
+          $h1 = (Get-FileHash win_seed.ll -Algorithm SHA256).Hash
+          $h2 = (Get-FileHash w2.ll -Algorithm SHA256).Hash
+          $h3 = (Get-FileHash w3.ll -Algorithm SHA256).Hash
+          Write-Host "linux-emitted windows IR: $h1"
+          Write-Host "w2.ll (windows-emitted):  $h2"
+          Write-Host "w3.ll (windows-emitted):  $h3"
+          if ($h2 -ne $h3) {
+            Write-Host "::error title=windows reconverge::DIVERGED w2 != w3 (compiler not at a fixpoint on Windows)"
+            exit 1
+          }
+          Write-Host "::notice title=windows reconverge::RECONVERGED w2 == w3 ($($h2.Substring(0,16)))"
+          if ($h1 -ne $h2) {
+            # Reported, not fatal: the Windows fixpoint above is the gate. A difference here means
+            # the compiler's output depends on the host it runs on, which is worth fixing separately.
+            Write-Host "::warning title=host-dependent codegen::Linux-emitted Windows IR differs from Windows-emitted IR"
+          } else {
+            Write-Host "::notice title=cross-host determinism::Linux-emitted Windows IR == Windows-emitted IR"
+          }
+          Copy-Item nova_w2.exe ..\test_programs\nova_src.exe -Force
+        timeout-minutes: 90
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nova-src-exe
+          path: nova-compiler/test_programs/nova_src.exe
+          retention-days: 3
+
+  windows-regression:
+    needs: windows-build
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [fullrc, nofullrc]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    env:
+      NOVA_SHARD_INDEX: ${{ matrix.shard }}
+      NOVA_SHARD_TOTAL: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: nova-src-exe
+          path: nova-compiler/test_programs
+      - name: Full regression with the from-source compiler (${{ matrix.mode }}, shard ${{ matrix.shard }} of 8)
+        shell: pwsh
+        run: |
+          Set-Location nova-compiler/test_programs
+          if (-not (Test-Path .\nova_src.exe)) { Write-Host "::error::from-source compiler missing"; exit 1 }
+          $env:NOVA_REGRESSION_COMPILER = "nova_src.exe"
+          if ("${{ matrix.mode }}" -eq "nofullrc") { $env:NOVA_NO_FULLRC = "1" }
+          # Same reason as cross-platform.yml: the image exports PGPASSWORD with the service stopped.
+          $env:PGPASSWORD = ""
+          # A child process, so the script's own `exit` cannot skip the checks below.
+          pwsh -NoProfile -File .\_run_final_regression.ps1 2>&1 | Tee-Object -FilePath regression.log
+          $code = $LASTEXITCODE
+          $all = @(Get-Content regression.log -ErrorAction SilentlyContinue)
+          @($all | Where-Object { $_ -match '^SHARDLIST |=== RESULTS:' }) | Set-Content summary.txt
+          $summary = @($all | Where-Object { $_ -match 'RESULTS:' }) -join ' '
+          if (-not $summary) { Write-Host "::error::suite produced no RESULTS line (died early, exit=$code)"; exit 1 }
+          Write-Host "::notice title=${{ matrix.mode }} summary::$summary"
+          $fails = @($all | Where-Object { $_ -match '^(FAIL|TIMEOUT)' } | Select-Object -First 20)
+          if ($fails.Count -gt 0) { Write-Host "::error title=${{ matrix.mode }} FAILS::$(($fails -join ' | '))" }
+          # Wrong output: a test that prints its own FAIL report but exits 0. The shared script only
+          # warns on these; this job treats them as failures.
+          $wrong = @($all | Where-Object { $_ -match '^\s+UNEXPECTED: ' })
+          # DIAGNOSTICS: the shared script keeps only an exit code for most failures, so rebuild and
+          # rerun each failing test (at most 10) and print what it said. Kill-on-timeout throughout.
+          $names = @(@($fails | ForEach-Object { ($_ -split '\s+')[1] }) + @($wrong | ForEach-Object { ($_ -split ':\s*')[1].Trim() }) |
+                     Where-Object { $_ } | Select-Object -Unique -First 10)
+          $env:NOVA_HOME = (Resolve-Path ..).Path   # the install the regression just synced lib/ and std/ into
+          $env:NOVA_NO_CACHE = "1"
+          foreach ($n in $names) {
+            Write-Host "::group::rerun $n (${{ matrix.mode }})"
+            $p = Start-Process .\nova_src.exe -ArgumentList "$n.nova _diag.ll" -NoNewWindow -PassThru
+            $null = $p.Handle
+            if ($p.WaitForExit(180000)) {
+              $p = Start-Process clang -ArgumentList "-O1 -w -o _diag.exe _diag.ll ..\compiler\nova_runtime.c -lws2_32 -ladvapi32 -D_CRT_SECURE_NO_WARNINGS" -NoNewWindow -PassThru
+              $null = $p.Handle
+              if ($p.WaitForExit(300000) -and (Test-Path _diag.exe)) {
+                $p = Start-Process .\_diag.exe -NoNewWindow -PassThru -RedirectStandardOutput _diag.out -RedirectStandardError _diag.err
+                $null = $p.Handle
+                if (-not $p.WaitForExit(60000)) { & taskkill /F /T /PID $p.Id | Out-Null; Write-Host "(timed out)" }
+                Write-Host "exit=$($p.ExitCode)"
+                Get-Content _diag.out -TotalCount 40 -ErrorAction SilentlyContinue
+                Get-Content _diag.err -TotalCount 20 -ErrorAction SilentlyContinue
+              } else { & taskkill /F /T /PID $p.Id 2>$null | Out-Null; Write-Host "(link failed or timed out)" }
+            } else { & taskkill /F /T /PID $p.Id | Out-Null; Write-Host "(compile timed out)" }
+            Remove-Item _diag.ll,_diag.exe,_diag.out,_diag.err -ErrorAction SilentlyContinue
+            Write-Host "::endgroup::"
+          }
+          if ($wrong.Count -gt 0) {
+            Write-Host "::error title=${{ matrix.mode }} wrong output::$(($wrong -join ' | '))"
+            exit 1
+          }
+          exit $code
+        timeout-minutes: 60
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sum-windows-${{ matrix.mode }}-${{ matrix.shard }}
+          path: nova-compiler/test_programs/summary.txt
+          retention-days: 3
+
+  windows-subgates:
+    # Roadmap 0.6: the nova_ci.ps1 sub-gates (cross-module soundness, negative type tests, N>1 carriers,
+    # move, null absence, comptime, wasm, ...) with the from-source compiler. Before this job they ran
+    # only when someone ran nova_ci.ps1 by hand. The list is read from nova_ci.ps1 itself; see
+    # _ci_subgates.ps1 for the rules (one gate at a time, kill on timeout, SKIP is not a pass).
+    needs: windows-build
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: nova-src-exe
+          path: nova-compiler/test_programs
+      - name: nova_ci sub-gates (shard ${{ matrix.shard }} of 3)
+        shell: pwsh
+        run: |
+          Set-Location nova-compiler/test_programs
+          if (-not (Test-Path .\nova_src.exe)) { Write-Host "::error::from-source compiler missing"; exit 1 }
+          # The gates call the compiler gen3_test.exe, the name the local bootstrap installs it under.
+          Copy-Item .\nova_src.exe .\gen3_test.exe -Force
+          $env:NOVA_HOME = (Resolve-Path ..).Path
+          $env:PGPASSWORD = ""
+          pwsh -NoProfile -File .\_ci_subgates.ps1 -Shard ${{ matrix.shard }} -Shards 3
+          exit $LASTEXITCODE
+        timeout-minutes: 120
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: subgate-logs-${{ matrix.shard }}
+          path: nova-compiler/test_programs/_subgate_logs
+          retention-days: 3
+
+  cross-language-bench:
+    # Roadmap 0.2: the 9 study benchmarks, NOVA against C, Rust and Go on the same machine. Fails on a
+    # build or run error, a wrong answer (unless the row is marked known_wrong), a known_wrong row that
+    # became right, or a program past 12 GB. Timing is recorded in the job summary, never gated.
+    needs: linux-seed
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: nova-linux
+          path: nova-linux
+      - name: Install clang
+        run: bash .github/scripts/install_clang.sh
+      - name: NOVA vs C, Rust, Go
+        run: |
+          set +e -uo pipefail
+          chmod +x nova-linux/nova_gen5
+          rustc --version; go version
+          timeout -k 10 600 clang -O2 -c -w -o "$RUNNER_TEMP/rt.o" nova-compiler/compiler/nova_runtime.c || exit 1
+          timeout -k 10 3000 python3 NOVA_DESIGN/nova_vs_languages_bench/ci_bench.py \
+            --compiler "$PWD/nova-linux/nova_gen5" --runtime-obj "$RUNNER_TEMP/rt.o" \
+            --reps 3 --work "$RUNNER_TEMP/xb" --json "$RUNNER_TEMP/cross_language_bench.json"
+        timeout-minutes: 60
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cross-language-bench
+          path: ${{ runner.temp }}/cross_language_bench.json
+          retention-days: 30
+
+  linux-regression:
+    needs: linux-seed
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [fullrc, nofullrc]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    env:
+      NOVA_SHARD_INDEX: ${{ matrix.shard }}
+      NOVA_SHARD_TOTAL: 8
+      NOVA_STRICT_OUTFAIL: 1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang
+        run: bash .github/scripts/install_clang.sh
+      - uses: actions/download-artifact@v4
+        with:
+          name: nova-linux
+          path: nova-compiler/compiler
+      - name: Full posix suite with the from-source compiler (${{ matrix.mode }}, shard ${{ matrix.shard }} of 8)
+        run: |
+          cd nova-compiler/compiler
+          [ -f nova_gen5 ] || { echo "::error::from-source compiler missing"; exit 1; }
+          mv nova_gen5 nova && chmod +x nova   # the suite runs nova-compiler/compiler/nova
+          cd ../..
+          if [ "${{ matrix.mode }}" = "nofullrc" ]; then export NOVA_NO_FULLRC=1; fi
+          bash .github/scripts/posix_full_suite.sh 2>&1 | tee posix.log
+          code=${PIPESTATUS[0]}
+          grep -E '^SHARDLIST |=== POSIX FULL SUITE:' posix.log > summary.txt || true
+          exit $code
+        timeout-minutes: 60
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sum-linux-${{ matrix.mode }}-${{ matrix.shard }}
+          path: summary.txt
+          retention-days: 3
+
+  shard-totals:
+    needs: [windows-regression, linux-regression]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sum-*
+          path: sums
+      - name: Check every shard reported and the shards add up to the whole suite
+        env:
+          WIN_RESULT: ${{ needs.windows-regression.result }}
+          LINUX_RESULT: ${{ needs.linux-regression.result }}
+        run: |
+          python3 - <<'PY'
+          import glob, os, re, sys
+          bad = []
+          for plat in ("windows", "linux"):
+              for mode in ("fullrc", "nofullrc"):
+                  shards, fulls, mine_sum = set(), set(), 0
+                  for d in glob.glob("sums/sum-%s-%s-*" % (plat, mode)):
+                      i = int(d.rsplit("-", 1)[1])
+                      txt = open(os.path.join(d, "summary.txt")).read() if os.path.exists(os.path.join(d, "summary.txt")) else ""
+                      m = re.search(r"SHARDLIST shard=(\d+)/(\d+) full=(\d+) mine=(\d+)", txt)
+                      if not m or int(m.group(1)) != i or int(m.group(2)) != 8:
+                          bad.append("%s %s shard %d: no valid SHARDLIST line" % (plat, mode, i)); continue
+                      full, mine = int(m.group(3)), int(m.group(4))
+                      if plat == "windows":
+                          r = re.search(r"RESULTS: (\d+) PASS, (\d+) FAIL, (\d+) SKIP", txt)
+                          got = sum(map(int, r.groups())) if r else None
+                      else:
+                          r = re.search(r"POSIX FULL SUITE: (\d+) PASS, (\d+) FAIL \(of (\d+)\)", txt)
+                          got = int(r.group(1)) + int(r.group(2)) if r and int(r.group(3)) == mine else None
+                      if got != mine:
+                          bad.append("%s %s shard %d: results cover %s of its %d tests" % (plat, mode, i, got, mine))
+                      shards.add(i); fulls.add(full); mine_sum += mine
+                  ok = shards == set(range(8)) and len(fulls) == 1 and mine_sum == next(iter(fulls), -1)
+                  print("%-8s %-9s shards=%d full=%s sum=%d %s" % (plat, mode, len(shards), sorted(fulls), mine_sum, "OK" if ok else "MISMATCH"))
+                  if not ok:
+                      bad.append("%s %s: shards %s, full counts %s, shard counts add to %d" % (plat, mode, sorted(shards), sorted(fulls), mine_sum))
+          for name, res in (("windows-regression", os.environ["WIN_RESULT"]), ("linux-regression", os.environ["LINUX_RESULT"])):
+              if res != "success":
+                  bad.append("%s jobs: %s" % (name, res))
+          for b in bad:
+              print("::error title=shard totals::" + b)
+          sys.exit(1 if bad else 0)
+          PY

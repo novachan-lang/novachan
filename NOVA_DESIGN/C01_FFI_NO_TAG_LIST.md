@@ -107,6 +107,15 @@ an `int`". Recorded so Stage 3 (the real `ptr` type) knows its actual scope:
 | `tls_connect`, `tls_connect_insecure`, `tls_connect_alpn`, `tls_accept`, `tls_listen`, `tls_listen_alpn` | `nt_int()` (`:17893-17899`) | `(int64_t)(uintptr_t)calloc(...)` | **none** |
 | an integer literal or computed offset used as an address | `nt_int()` | whatever the programmer meant | `unsafe` block only |
 
+| `node_connect`, `node_listen`, `node_accept`, `remote_spawn` (added 2026-12-12, gap 2 M2 §8.8; missed by the first pass) | `nt_int()` | a raw OS socket | **Tier A.3**: `nova_rt_remote_accept/send/recv/close/spawn` param 0 on `ir_tag_addr_param_unsafe` |
+
+Since gap 2 M2 §8.8 (`ir_seed_builtin_int_returns`), every builtin registered `nt_int()` produces a
+**statically int** value with the gate on, so this table is no longer hypothetical: any of them that
+returns a handle, and reaches an `any` parameter the runtime reads raw, needs a row here. Found by
+`distributed_channel_test` (the server printed `server received: 0`); the other int-typed socket
+producers (`tcp_*`, `udp_bind`, `http_listen`, `file_open`, `proc_open`, `io_poll_create`) feed only
+`nt_int()` parameters, checked by registration.
+
 **Verified NOT to be producers** (checked, so the next pass does not re-derive them): every other
 handle family returns `nt_any()`, so its handles are never statically `int` and row 1 cannot reach
 them — `mmap_open`, `offheap_create`, `atomic_new`, `arena_create`/`arena_alloc`, `bytes_create`,

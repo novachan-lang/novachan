@@ -360,6 +360,18 @@ fn prism_node_branch(kind: PrismNodeKind, attrs: dict, children: list) -> Result
 fn prism_node_keyed(kind: PrismNodeKind, attrs: dict, children: list, key: string) -> Result<PrismNode>
     prism_node_new(kind, attrs, children, some(key))
 
+// Widget-side check of a caller's node list: `items` back unchanged when every element is a
+// PrismNode, otherwise the widget's own error for the first one that is not,
+// "<fn_name>: <what> <i> is not a PrismNode (got <type>)". prism_node_new guards the same thing
+// for memory safety; this gives each widget the error text that names ITS argument. Callers
+// propagate it with `if is_err(r) / return err(unwrap_err(r))` or `result_and_then`, not `?`,
+// because `?` would prefix the widget's error with the caller's name and line.
+fn prism_node_all_nodes(fn_name: string, what: string, items: list) -> Result<list>
+    for i, it in items
+        if type_name(it) != "PrismNode"
+            return err(fn_name + ": " + what + " " + str(i) + " is not a PrismNode (got " + type_name(it) + ")")
+    ok(items)
+
 // ── Accessors ──────────────────────────────────────────────────────────────────────────
 
 fn prism_node_kind(n: PrismNode) -> PrismNodeKind
@@ -433,7 +445,127 @@ fn prism_node_attr_bool(n: PrismNode, name: string, default_val: bool) -> bool
         let v = n.attrs[name]
         let tn = type_name(v)
         if tn == "bool"
-            return v
+            // NOT `return v`. Under wasm32 a bool read back out of a dict arrives as its BOX
+            // pointer, not 0/1 (nova_unbox_cannot_be_box's region fast-reject is never armed
+            // there: mmap is a stub, so g_oa_region_base/cap stay 0 and every value is waved
+            // through as "not a box"). The pointer is non-zero, so `return v` made EVERY bool
+            // attr -- flexible: false, checked: false, disabled: false -- true in the browser.
+            // `str` takes the structural slow path and reads the box correctly on both
+            // targets. Runtime defect recorded in PRISM_STATUS (MD.4); drop this once fixed.
+            return str(v) == "true"
         if tn == "int" and (v == 0 or v == 1)
             return v == 1
     default_val
+
+// ── Presentation channel: prism_node_style ───────────────────────────────────────────────────
+// WHY THIS EXISTS. The 2026-12-12 design pass made the ui/ widgets state their visual rank
+// ("a card must look like a card": a title is `text_step: title`, a caption is `tone: muted`,
+// a destructive confirm is `role: danger`). 52 ui/ modules call this function, and it was never
+// committed -- those edits landed only in the generated nova-compiler/lib/ copy, so every one of
+// those widgets failed to LINK (`undefined value @nova_rt_prism_node_style`). This is that
+// function, written to the contract the call sites and their comments already assume.
+//
+// THE VOCABULARY IS CLOSED, LIKE THE NODE VOCABULARY (axiom A7). Five channels, each with a
+// fixed value set. An unknown channel or value is a typed Err, never a silent no-op: a typo
+// such as `"tone": "mutd"` would otherwise render at full ink with no error anywhere, which is
+// exactly the class of failure prism_ui_confirm's header says this function must prevent
+// ("an unknown role is a typed error here rather than a silently unstyled button").
+//   tone       muted | accent | ok | warn        -- the palette's four SEMANTIC colour slots
+//   text_step  caption | body | title | heading | display    -- the type scale, smallest first
+//   weight     light | normal | medium | bold    -- same names as prism_look's weight values
+//   shape      pill | callout                    -- the two container silhouettes ui/ needs
+//   role       surface | field | action_primary | action_quiet | danger | muted
+//              -- exactly prism_theme_roles(); restated here because core/ must not import
+//              style/ (core is the bottom layer). _kat_prism_node_style asserts the two lists
+//              are equal, so they cannot drift apart silently.
+//
+// WHY THE VALUES ARE STORED UNDER `style_<channel>`, NOT UNDER THE BARE NAME. Two reasons, both
+// real collisions found by reading the backends, not hypothetical:
+//   1. `role` already means the ARIA role (prism_node_role). A bare attrs["role"] = "surface" on a
+//      container would be written out by prism_dom_patch's attribute sync as role="surface" -- an
+//      invalid ARIA role that a screen reader announces as garbage.
+//   2. prism_dom_patch copies a container's attrs to DOM attributes verbatim, so `tone`/`weight`
+//      would become junk attributes. The `style_` prefix gives backends one test
+//      (prism_node_is_style_attr) to route these to CLASSES instead of attributes.
+//
+// NODES ARE VALUES. Styling returns a NEW node with a copied attrs dict; the input node is
+// unchanged, so a node shared in two places cannot be restyled behind the other's back.
+// Re-styling the same channel replaces it (last write wins), so a caller can override a
+// widget's default rank without first clearing it.
+//
+// PUBLIC API
+//   prism_node_style(n, style)          -> Result<PrismNode>   validate + apply (copy)
+//   prism_node_style_channels()         -> list                the five channel names
+//   prism_node_style_values(channel)    -> list                closed value set ([] if unknown)
+//   prism_node_style_get(n, channel)    -> string              "" when unset
+//   prism_node_is_style_attr(attr_name) -> bool                true for the stored `style_*` keys
+//   prism_node_style_classes(n)         -> string              "prism-tone-muted prism-weight-bold"
+//                                                              in fixed channel order, "" if none
+//   prism_node_class(n, base)           -> string              base + those classes (the class attr)
+
+fn prism_node_style_channels() -> list
+    ["tone", "text_step", "weight", "shape", "role"]
+
+fn prism_node_style_values(channel: string) -> list
+    match channel
+        "tone" => ["muted", "accent", "ok", "warn"]
+        "text_step" => ["caption", "body", "title", "heading", "display"]
+        "weight" => ["light", "normal", "medium", "bold"]
+        "shape" => ["pill", "callout"]
+        "role" => ["surface", "field", "action_primary", "action_quiet", "danger", "muted"]
+        _ => []
+
+fn _prism_style_key(channel: string) -> string
+    "style_" + channel
+
+fn prism_node_is_style_attr(attr_name: string) -> bool
+    len(attr_name) > 6 and slice(attr_name, 0, 6) == "style_" and slice(attr_name, 6, len(attr_name)) in prism_node_style_channels()
+
+fn prism_node_style(n: PrismNode, style: dict) -> Result<PrismNode>
+    // Validate EVERYTHING before building anything, so a bad entry never yields a half-styled node.
+    for ch in keys(style)
+        let allowed = prism_node_style_values(ch)
+        if len(allowed) == 0
+            return err("prism_node_style: unknown style channel '" + ch + "' (expected one of " + join(prism_node_style_channels(), ", ") + ")")
+        let v = style[ch]
+        if not is_string(v)
+            return err("prism_node_style: channel '" + ch + "' needs a string value (got " + type_name(v) + ")")
+        if not (v in allowed)
+            return err("prism_node_style: '" + v + "' is not a valid " + ch + " (expected one of " + join(allowed, ", ") + ")")
+    let attrs = {}
+    for k in keys(n.attrs)
+        attrs[k] = n.attrs[k]
+    for ch in keys(style)
+        attrs[_prism_style_key(ch)] = style[ch]
+    // Same children, same key, same cached depth/count: styling never changes the tree's shape,
+    // so the §16 bounds already proven for `n` still hold and need no re-walk.
+    ok(PrismNode(n.kind, attrs, n.children, n.key, n.depth, n.count))
+
+fn prism_node_style_get(n: PrismNode, channel: string) -> string
+    let k = _prism_style_key(channel)
+    if k in n.attrs
+        let v = n.attrs[k]
+        if is_string(v)
+            return v
+    ""
+
+// The CSS class form: "prism-<channel>-<value>" with `_` written as `-`, emitted in the fixed
+// channel order above so the same style always yields the same string (stable markup, stable
+// hydration comparison between prism_render_html and prism_dom_emit).
+// The class one (channel, value) pair renders as. ONE definition, shared by the renderers (through
+// prism_node_style_classes) and by style/prism_stylesheet, so a selector and the class it targets
+// cannot drift apart.
+fn prism_node_style_class(channel: string, value: string) -> string
+    "prism-" + replace(channel, "_", "-") + "-" + replace(value, "_", "-")
+
+fn prism_node_style_classes(n: PrismNode) -> string
+    let set = [ch for ch in prism_node_style_channels() if prism_node_style_get(n, ch) != ""]
+    join([prism_node_style_class(ch, prism_node_style_get(n, ch)) for ch in set], " ")
+
+// The class attribute of the element that realises `n`: its kind class `base` plus the presentation
+// channel, e.g. "prism-label prism-tone-muted". ONE definition for every renderer (prism_render_html,
+// prism_dom_emit, prism_dom_patch), so server and client markup cannot drift apart. Only that element
+// gets these: inner scaffolding (a tab's button, a hint's tip) does not, because the style was
+// stated about the node.
+fn prism_node_class(n: PrismNode, base: string) -> string
+    join([c for c in [base, prism_node_style_classes(n)] if c != ""], " ")

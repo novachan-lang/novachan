@@ -269,6 +269,10 @@ Mutates an existing binding or container slot. Compound assignment (`+=`, `-=`, 
 
 Covered in [Tutorial §4](TUTORIAL.md#4-control-flow). When used as a statement, the block's value is discarded.
 
+`range(n)`, `a..b` and `range_step(start, stop, step)` give exactly the integers Python's `range` gives, for every int64 input (a `step` of 0 gives no elements). Today they build a list, so `for i in range(n)` holds `n` integers in memory; a range too large for memory stops the program with the error `range: out of memory for its elements` (or `too many elements`). Before 2026-12-14 any `range(n)` with `n` above 100,000,000 silently came back empty, so a loop over it ran zero times, and `range_step` near the int64 limits could loop forever. Lowering `for` over a range to a counted loop with no list is planned performance work.
+
+The arms of a `match` (and of `receive`) are indented past the start of the line that holds the keyword (so `_ => match n % 3` may put its arms under the `_`), and there must be at least one; a statement at that line's own indent ends the match, so a match with no indented arms is the error "match has no arms". A constructor pattern such as `Foo(x)` matches only an enum or struct value: against an int, float, bool, string, range, list or dict it is a type error, whatever the name. (Before 2026-12-14 both mistakes compiled: the following statement became the only arm, and a constructor against an int read a tag from the int, so the program crashed or, for `receive`, waited forever. Rows `match_no_arms`, `receive_no_arms`, `match_ctor_on_int`.)
+
 ### `return`
 
 Returns from the enclosing function. May appear in any block. The last expression of a block is an implicit return; explicit `return` is for early-exit.
@@ -276,6 +280,10 @@ Returns from the enclosing function. May appear in any block. The last expressio
 ### `break`, `continue`
 
 Loop control. `break` exits the nearest enclosing loop. `continue` jumps to the next iteration.
+
+Statements after `return`, `break` or `continue` in the same block are unreachable and never run;
+the compiler drops them. (Before 2026-12-14 they ran on the path that did not jump, a wrong-answer bug
+the 0.8 fuzzer found; `correctness/dead_after_jump` guards it.)
 
 ### `import`
 
@@ -295,6 +303,27 @@ fn name(params) -> return_type
 - Parameters may carry type annotations or not.
 - The return type is optional; omitted means inferred.
 - The body is a block.
+
+### `main` and the exit code
+
+`fn main()` is the program's entry point; without one, top-level statements run in order.
+
+- `fn main()` with no return type: the process exits 0 when main returns.
+- `fn main() -> int`: main's return value is the process exit code, as in C, Rust and Zig. This
+  includes an implicit return (the body's last expression). Values 0 to 255 are passed through;
+  any other value (negative, or 256 and up) exits 1. POSIX keeps only the low 8 bits, so `return 256`
+  would otherwise exit 0 and read as success; NOVA fails closed instead, the same way on every OS.
+- `exit(n)` still ends the program immediately with code `n` from anywhere.
+- A crash in main (an uncaught panic) exits 1 either way.
+- Under `--target wasm` the host calls main directly and receives its return value.
+
+```nova
+fn main() -> int
+    if run_checks() == 0
+        return 0
+    print("checks failed")
+    1
+```
 
 ### Function types
 
@@ -385,6 +414,8 @@ import math { sin, cos }             // bring sin, cos into scope unqualified
 
 NOVA uses **process-isolated, refcounted, escape-analyzed** memory.
 
+Programs start and allocate normally under an address-space cap (`ulimit -v`, `RLIMIT_AS`, a sandbox). The runtime reserves up to 16 GiB of address space (not memory) for its objects and halves the reservation until the system accepts it, down to 64 MiB; only the largest heap a program can reach depends on it. Before 2026-12-14 the fixed 16 GiB reservation meant every program crashed under any lower cap, and the compiler printed its usage text and exited 0.
+
 ### Heap discipline
 
 - Lists, dicts, strings (non-constant), structs, tuples, closures, channels, and processes are heap-allocated.
@@ -424,6 +455,8 @@ extern fn strlen(s: string) -> int
 ```
 
 Declares a function symbol resolved at link time from the named library.
+
+A file may declare a given extern once; a second declaration of the same name is the error "duplicate extern declaration" (before 2026-12-14 it reached LLVM as two definitions and clang rejected the module with no NOVA line named).
 
 ### Argument types
 
@@ -505,7 +538,7 @@ The `unsafe` keyword is currently advisory at the source level; future work will
 Stages:
 
 1. **Lexer** — tokenizes UTF-8 source into a stream.
-2. **Parser** — Pratt-style precedence parser builds an AST.
+2. **Parser** — Pratt-style precedence parser builds an AST. It reports at most 100 syntax errors, then one line saying it stopped (2026-12-14: a malformed constructor pattern used to loop, adding an error each turn until memory ran out; that loop now stops when it makes no progress, and the cap bounds any other).
 3. **Type inferrer** — Hindley-Milner with constraint solving, plus trait conformance.
 4. **IR builder** — lowers AST to a basic-block IR with named registers.
 5. **Optimizer** — tail-call optimization, dead-block elimination, dead-instruction elimination, constant folding, escape analysis.

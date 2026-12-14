@@ -138,6 +138,7 @@ import prism_node
 import prism_arrange
 import prism_content
 import prism_ui_kit
+import std/core/result
 
 // ── File-tree data: a plain recursive value, independent of PrismNode ───────────────────────────
 // Fields are `tve_`-prefixed -- see header. `tve_children` stays a bare `list` (never
@@ -178,14 +179,21 @@ fn prism_tve_dir(name: string, children: list) -> Result<PrismTvEntry>
 // `text`/`icon` attrs an icon_text node does not) and (`_prism_tv_header` below) its own inline
 // wrapper. Same reasoning `prism_ui_token.nova`'s `prism_tk_tag_closable` gives for building its
 // close icon directly rather than through `prism_ui_icon_text`.
-fn _prism_tv_content_children(label: string, tv_icon: PrismIcon?) -> Result<list>
+// `is_branch` decides the label's WEIGHT and nothing else. A file tree is scanned by shape --
+// directories first, then the files under them -- and rendering a folder name at the same weight
+// as the files inside it removes the only cue that says which is which. The icon is muted in both
+// cases: it is an affordance marker, not content (same treatment prism_ui_sort gives its drag
+// handle and prism_ui_data gives its tree chevron).
+fn _prism_tv_content_children(label: string, tv_icon: PrismIcon?, is_branch: bool) -> Result<list>
+    let lbl0 = prism_content.prism_label(label)?
+    let lbl = lbl0
+    if is_branch
+        lbl = prism_node.prism_node_style(lbl0, {"weight": "medium"})?
     match tv_icon
-        None =>
-            let lbl = prism_content.prism_label(label)?
-            ok([lbl])
+        None => ok([lbl])
         Some(icon) =>
-            let g = prism_content.prism_glyph(icon)?
-            let lbl = prism_content.prism_label(label)?
+            let g0 = prism_content.prism_glyph(icon)?
+            let g = prism_node.prism_node_style(g0, {"tone": "muted"})?
             ok([g, lbl])
 
 // Queryable attrs every leaf/branch carries directly on itself (see header: attrs = state,
@@ -200,14 +208,14 @@ fn _prism_tv_attrs(label: string, tv_icon: PrismIcon?) -> dict
 // `children[0]` of the branch's own `stack` (see header on why leaf is `band` and branch is
 // `stack`).
 fn _prism_tv_header(label: string, tv_icon: PrismIcon?) -> Result<PrismNode>
-    let content_children = _prism_tv_content_children(label, tv_icon)?
+    let content_children = _prism_tv_content_children(label, tv_icon, true)?
     prism_arrange.prism_band(content_children)
 
 // ── Leaf: a terminal tree node ────────────────────────────────────────────────────────────────
 fn prism_tv_leaf(label: string, tv_icon: PrismIcon?) -> Result<PrismNode>
     if len(label) == 0
         return err("prism_tv_leaf: label must not be empty")
-    let content_children = _prism_tv_content_children(label, tv_icon)?
+    let content_children = _prism_tv_content_children(label, tv_icon, false)?
     let attrs = _prism_tv_attrs(label, tv_icon)
     prism_node.prism_node_branch(prism_node.prism_kind_band(), attrs, content_children)
 
@@ -222,9 +230,9 @@ fn prism_tv_branch(label: string, children: list, tv_expanded: bool, tv_icon: Pr
         return err("prism_tv_branch: label must not be empty")
     if len(children) == 0
         return err("prism_tv_branch: children must not be empty")
-    for idx, c in children
-        if type_name(c) != "PrismNode"
-            return err("prism_tv_branch: child " + str(idx) + " is not a PrismNode (got " + type_name(c) + ")")
+    let children_ok = prism_node.prism_node_all_nodes("prism_tv_branch", "child", children)
+    if is_err(children_ok)
+        return err(unwrap_err(children_ok))
     let header = _prism_tv_header(label, tv_icon)?
     let base_attrs = _prism_tv_attrs(label, tv_icon)
     let attrs = dict_merge(base_attrs, {"tv_expanded": tv_expanded})
@@ -236,16 +244,13 @@ fn prism_tv_branch(label: string, children: list, tv_expanded: bool, tv_icon: Pr
 
 // ── Tree container: wraps root nodes ─────────────────────────────────────────────────────────
 // `roots` is a bare `list` (not `list<PrismNode>`, mirroring `prism_node.nova`'s own caution for
-// its `children` field), so every element is guarded with the same `type_name(...) != "PrismNode"`
+// its `children` field), so every element is guarded with the same `prism_node_all_nodes`
 // check every other bare-list-of-nodes constructor in this codebase tree uses
 // (`prism_tk_tag_group`, `prism_tv_branch` above).
 fn prism_tv_tree(roots: list) -> Result<PrismNode>
     if len(roots) == 0
         return err("prism_tv_tree: roots must not be empty")
-    for idx, r in roots
-        if type_name(r) != "PrismNode"
-            return err("prism_tv_tree: root " + str(idx) + " is not a PrismNode (got " + type_name(r) + ")")
-    prism_arrange.prism_stack(roots)
+    result_and_then(prism_node.prism_node_all_nodes("prism_tv_tree", "root", roots), (xs) => prism_arrange.prism_stack(xs))
 
 // ── File tree: PrismTvEntry data -> a rendered tree ──────────────────────────────────────────
 // Recursive by construction (same idiom `std/core/tree.nova`'s own `t_map`/`t_count` use): a
@@ -326,9 +331,9 @@ fn prism_tv_search_tree(roots: list, query: string) -> Result<PrismNode>
         return err("prism_tv_search_tree: query must not be empty")
     if len(roots) == 0
         return err("prism_tv_search_tree: roots must not be empty")
-    for idx, r in roots
-        if type_name(r) != "PrismNode"
-            return err("prism_tv_search_tree: root " + str(idx) + " is not a PrismNode (got " + type_name(r) + ")")
+    let roots_ok = prism_node.prism_node_all_nodes("prism_tv_search_tree", "root", roots)
+    if is_err(roots_ok)
+        return err(unwrap_err(roots_ok))
     let query_lower = lower(query)
     let kept = []
     for r in roots

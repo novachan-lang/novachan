@@ -1,0 +1,121 @@
+// C-01 gap 3 golden (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.11).
+//
+// With tags on, an int that crosses into an `any` slot is encoded as (n<<1)|1 when it fits in
+// 63 bits and boxed otherwise. Every check below pushes an int at or beyond that edge (2^62,
+// -2^62-1, 2^63-1, -2^63) through one producer site and reads it back. A site that tags inline
+// without the box fallback drops the top bit and prints a wrong value instead of passing. The
+// expected strings are the language's semantics, identical with tags on or off.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 11
+
+// The edge values come from functions, not top-level lets, so this golden tests only the tag
+// sites and not module-constant folding (that has its own golden, module_neg_const_golden).
+fn big() -> int
+    return 4611686018427387904
+
+fn neg() -> int
+    return 0 - 4611686018427387905
+
+fn max_int() -> int
+    return 9223372036854775807
+
+fn min_int() -> int
+    return 0 - 9223372036854775807 - 1
+
+type Holder
+    v: any
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+fn ident(x: any) -> any
+    x
+
+fn apply(f, x)
+    f(x)
+
+fn mixed_literal() -> string
+    let xs = [big(), "s", neg(), max_int(), min_int()]
+    return str(xs[0]) + " " + str(xs[2]) + " " + str(xs[3]) + " " + str(xs[4])
+
+fn any_param() -> string
+    return str(ident(big())) + " " + str(ident(neg())) + " " + str(ident(max_int()))
+
+fn closure_capture() -> string
+    let k = big() + 7
+    let add = fn(x) x + k
+    return str(apply(add, 1))
+
+fn lambda_return() -> string
+    let f = fn(x) max_int() - x
+    let g = fn(x) neg() - x
+    return str(apply(f, 0)) + " " + str(apply(g, 0))
+
+fn dict_store() -> string
+    let d = {"a": 1}
+    d["b"] = neg()
+    d["c"] = max_int()
+    return str(d["b"]) + " " + str(d["c"])
+
+fn any_list_set() -> string
+    let xs = ["x", "y"]
+    xs[0] = big()
+    xs.push(min_int())
+    return str(xs[0]) + " " + str(xs[2])
+
+fn compare_literal() -> string
+    let xs = [big(), "s"]
+    let v = xs[0]
+    return str(v == 4611686018427387904) + " " + str(v == 0) + " " + str(v != 4611686018427387904)
+
+fn struct_field() -> string
+    let h = Holder(big())
+    let a = str(h.v)
+    h.v = neg()
+    return a + " " + str(h.v)
+
+fn some_payload() -> string
+    let o = some(max_int())
+    let r = ok(neg())
+    return str(unwrap(o)) + " " + str(unwrap(r))
+
+fn channel_payload() -> string
+    let ch = channel()
+    send(ch, big())
+    send(ch, min_int())
+    let a = recv(ch)
+    let b = recv(ch)
+    return str(a) + " " + str(b)
+
+fn arith_on_any() -> string
+    let xs = [big(), "s"]
+    let v = xs[0]
+    return str(v + neg()) + " " + str(v - 1)
+
+fn main()
+    check("mixed list literal", mixed_literal(), "4611686018427387904 -4611686018427387905 9223372036854775807 -9223372036854775808")
+    check("any parameter", any_param(), "4611686018427387904 -4611686018427387905 9223372036854775807")
+    check("closure capture", closure_capture(), "4611686018427387912")
+    check("lambda return", lambda_return(), "9223372036854775807 -4611686018427387905")
+    check("dict store", dict_store(), "-4611686018427387905 9223372036854775807")
+    check("any list set and push", any_list_set(), "4611686018427387904 -9223372036854775808")
+    check("compare against literal", compare_literal(), "true false false")
+    check("struct any field", struct_field(), "4611686018427387904 -4611686018427387905")
+    check("option and result payload", some_payload(), "9223372036854775807 -4611686018427387905")
+    check("channel payload", channel_payload(), "4611686018427387904 -9223372036854775808")
+    check("arithmetic on any", arith_on_any(), "-1 4611686018427387903")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] != 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)
+    print("c01_bigint_tag_golden PASS")

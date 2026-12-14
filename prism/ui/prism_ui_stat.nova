@@ -61,7 +61,7 @@
 // Same tolerance as `prism_ui_kit.prism_ui_field_row`'s `note: string?` and `prism_fb_alert`'s
 // `detail: string?`: "no prefix" and "prefix is the empty string" are different facts, and treating
 // `Some("")` as "render a blank label in the value row" would be indistinguishable from a rendering
-// bug to anyone reading the output. `_prism_st_opt_part` is the ONE place this degradation happens,
+// bug to anyone reading the output. `prism_ui_kit.prism_ui_opt_label` is the ONE place this degradation happens,
 // shared by both `st_prefix` and `st_suffix` rather than re-derived per call site.
 //
 // ── WHY prism_st_card/prism_st_dashboard VALIDATE "ANY PrismNode", NOT "MUST BE A prism_st_* NODE" ─
@@ -71,7 +71,7 @@
 // node" is therefore not enforceable, and even if it were, a caller legitimately wanting a plain
 // label or a divider between cards would be blocked for no real safety gain. Both functions instead
 // take the same generic, already-proven-safe guard `prism_tk_tag_group`/`prism_tl_timeline` use:
-// `type_name(x) != "PrismNode"` per element, naming the offending index and actual type. The KAT
+// `prism_node_all_nodes` per element, naming the offending index and actual type. The KAT
 // proves this with a deliberately MIXED list (real stat cards plus one plain label), mirroring
 // `prism_ui_token`'s own tag-group test for the identical "accepts any PrismNode" contract.
 //
@@ -106,9 +106,11 @@
 //       -> flow(cards); `cards` is a bare list (same runtime-checked discipline), rejects an empty
 //       list and a non-PrismNode element (named by index and actual type).
 
+import prism_node
 import prism_arrange
 import prism_content
 import prism_ui_kit
+import std/core/result
 
 // ── Direction: closed, 3 values (see header) ─────────────────────────────────────────────────
 enum PrismStDirection
@@ -139,27 +141,25 @@ fn prism_st_direction_icon(d: PrismStDirection) -> PrismIcon
         StFlat() => prism_content.prism_icon_minus()
 
 // ── Shared: an optional text part that degrades a blank Some("") to absent (see header) ─────────
-fn _prism_st_opt_part(text: string?) -> Result<list>
-    match text
-        None => ok([])
-        Some(t) =>
-            if len(t) == 0
-                return ok([])
-            let node = prism_content.prism_label(t)?
-            ok([node])
-
 // ── Single stat: optional prefix/suffix around the value, label below ───────────────────────────
 fn prism_st_stat(st_label: string, st_value: string, st_prefix: string?, st_suffix: string?) -> Result<PrismNode>
     if len(st_label) == 0
         return err("prism_st_stat: st_label must not be empty")
     if len(st_value) == 0
         return err("prism_st_stat: st_value must not be empty")
-    let label_node = prism_content.prism_label(st_label)?
-    let value_node = prism_content.prism_label(st_value)?
-    let prefix_parts = _prism_st_opt_part(st_prefix)?
-    let suffix_parts = _prism_st_opt_part(st_suffix)?
+    // A STAT IS A NUMBER THAT SHOULD DOMINATE ITS CAPTION. Every part of this used to emit the
+    // same body-size label, so "3" and "Projects" rendered identically and the stat read as two
+    // unrelated words. The value takes the display step, the caption drops to caption size in the
+    // muted tone, and the whole thing sits on a surface -- the standard stat-card shape, expressed
+    // entirely in design-system steps rather than in pixels chosen here.
+    let label_node = prism_ui_kit.prism_ui_caption(st_label)?
+    let value0 = prism_content.prism_label(st_value)?
+    let value_node = prism_node.prism_node_style(value0, {"text_step": "display", "weight": "bold"})?
+    let prefix_parts = prism_ui_kit.prism_ui_opt_label(st_prefix)?
+    let suffix_parts = prism_ui_kit.prism_ui_opt_label(st_suffix)?
     let value_row = prism_arrange.prism_band([...prefix_parts, value_node, ...suffix_parts])?
-    prism_arrange.prism_stack([value_row, label_node])
+    let shell = prism_arrange.prism_stack([value_row, label_node])?
+    prism_node.prism_node_style(shell, {"role": "surface"})
 
 // ── Stat with a trend indicator: value + direction icon + change text, label below ──────────────
 fn prism_st_trend(st_label: string, st_value: string, st_direction: PrismStDirection, st_change: string) -> Result<PrismNode>
@@ -200,17 +200,17 @@ let PRISM_ST_CARD_GAP = 8
 // ── Card: a titled wrapper around any caller-built stat content ──────────────────────────────────
 // `children` is a bare `list` (not `list<PrismNode>` -- mirroring prism_node.nova's own
 // self-referential-generic caution, and prism_tk_tag_group's/prism_tl_timeline's identical choice
-// for the identical reason), so every element is guarded with the same `type_name(...) !=
-// "PrismNode"` check, naming the offending index and actual type on rejection. See header for why
+// for the identical reason), so every element is guarded with the same
+// `prism_node_all_nodes` check, naming the offending index and actual type on rejection. See header for why
 // this accepts ANY PrismNode rather than requiring a `prism_st_*` provenance that cannot be checked.
 fn prism_st_card(title: string, children: list) -> Result<PrismNode>
     if len(title) == 0
         return err("prism_st_card: title must not be empty")
     if len(children) == 0
         return err("prism_st_card: children must not be empty")
-    for idx, c in children
-        if type_name(c) != "PrismNode"
-            return err("prism_st_card: child " + str(idx) + " is not a PrismNode (got " + type_name(c) + ")")
+    let children_ok = prism_node.prism_node_all_nodes("prism_st_card", "child", children)
+    if is_err(children_ok)
+        return err(unwrap_err(children_ok))
     let title_node = prism_content.prism_label(title)?
     let gap_node = prism_arrange.prism_gap(some(PRISM_ST_CARD_GAP))?
     prism_arrange.prism_stack([title_node, gap_node, ...children])
@@ -224,7 +224,4 @@ fn prism_st_card(title: string, children: list) -> Result<PrismNode>
 fn prism_st_dashboard(cards: list) -> Result<PrismNode>
     if len(cards) == 0
         return err("prism_st_dashboard: cards must not be empty")
-    for idx, c in cards
-        if type_name(c) != "PrismNode"
-            return err("prism_st_dashboard: card " + str(idx) + " is not a PrismNode (got " + type_name(c) + ")")
-    prism_arrange.prism_flow(cards)
+    result_and_then(prism_node.prism_node_all_nodes("prism_st_dashboard", "card", cards), (xs) => prism_arrange.prism_flow(xs))

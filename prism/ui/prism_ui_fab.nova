@@ -86,9 +86,24 @@ fn prism_fab_button(accessible_name: string, glyph: string) -> Result<PrismNode>
     if len(glyph) == 0
         return err("prism_fab_button: glyph must not be empty")
     let g = prism_content.prism_label(glyph)?
-    prism_interact.prism_press(accessible_name, [g])
+    // THE ONE COMPONENT IN THIS LIBRARY WHERE `action_primary` IS UNAMBIGUOUS. The styling rule
+    // is that at most one call to action exists per view and everything else stays quiet -- and a
+    // floating action button is, by definition, that one action: Material's FAB exists to be the
+    // single most prominent affordance on the screen. Rendered as a default press it is a small
+    // bordered transparent control, which is the exact opposite of what the component is for.
+    //
+    // Every constructor below builds on this one, so where a FAB is NOT the single action --
+    // inside a group, or as a speed dial's mini-actions -- those callers explicitly demote it. N
+    // primary buttons in one stack is the same thing as no primary button at all.
+    let btn = prism_interact.prism_press(accessible_name, [g])?
+    prism_node.prism_node_style(btn, {"role": "action_primary"})
 
 // ── 2. FAB group ──────────────────────────────────────────────────────────────────────────────
+// Demotes a FAB to a secondary control. Used wherever a FAB is one of several rather than THE
+// action -- see prism_fab_button's note on why that distinction has to be made per call site.
+fn _prism_fab_secondary(btn: PrismNode) -> Result<PrismNode>
+    prism_node.prism_node_style(btn, {"role": "action_quiet"})
+
 fn prism_fab_group(names: list, glyphs: list) -> Result<PrismNode>
     if len(names) != len(glyphs)
         return err("prism_fab_group: names ({len(names)}) and glyphs ({len(glyphs)}) must be the same length")
@@ -96,8 +111,12 @@ fn prism_fab_group(names: list, glyphs: list) -> Result<PrismNode>
         return err("prism_fab_group: needs at least one FAB")
     _prism_fab_check_labels("prism_fab_group", "names", names)?
     _prism_fab_check_labels("prism_fab_group", "glyphs", glyphs)?
+    // A GROUP has no designated main button -- the caller stacked several peers -- so none of
+    // them may claim the primary role. They are all demoted to quiet; a caller that genuinely has
+    // a main FAB builds it with prism_fab_button and places it separately.
     let mk = fn(p) prism_fab_button(p[0], p[1])
-    let buttons = prism_ui_kit.prism_ui_collect(names.zip(glyphs), mk)?
+    let primary = prism_ui_kit.prism_ui_collect(names.zip(glyphs), mk)?
+    let buttons = prism_ui_kit.prism_ui_collect(primary, _prism_fab_secondary)?
     prism_arrange.prism_stack(buttons)
 
 // ── 3. Speed dial: main button, plus actions revealed when open ─────────────────────────────────
@@ -106,9 +125,14 @@ fn prism_fab_speed_dial(main_name: string, main_glyph: string, action_names: lis
         return err("prism_fab_speed_dial: action_names ({len(action_names)}) and action_glyphs ({len(action_glyphs)}) must be the same length")
     _prism_fab_check_labels("prism_fab_speed_dial", "action_names", action_names)?
     _prism_fab_check_labels("prism_fab_speed_dial", "action_glyphs", action_glyphs)?
+    // The MAIN button keeps `action_primary`; the mini-actions that fan out of it are subordinate
+    // to it and take the quiet role, which is Material's own speed-dial hierarchy. Leaving them
+    // primary would produce a column of identical filled buttons with no indication of which one
+    // is the trigger and which are the choices.
     let main_btn = prism_fab_button(main_name, main_glyph)?
     let mk = fn(p) prism_fab_button(p[0], p[1])
-    let actions = prism_ui_kit.prism_ui_collect(action_names.zip(action_glyphs), mk)?
+    let raw_actions = prism_ui_kit.prism_ui_collect(action_names.zip(action_glyphs), mk)?
+    let actions = prism_ui_kit.prism_ui_collect(raw_actions, _prism_fab_secondary)?
     let children = [...actions, main_btn] if open else [main_btn]
     prism_arrange.prism_stack(children)
 
@@ -117,8 +141,12 @@ fn prism_fab_positioned(accessible_name: string, glyph: string, corner: string) 
     if corner not in PRISM_FAB_CORNERS
         let allowed = join(PRISM_FAB_CORNERS, ", ")
         return err("prism_fab_positioned: corner must be one of {allowed}, got '{corner}'")
+    // A single positioned FAB IS the one action, so it keeps the primary role from
+    // prism_fab_button. The corner tag is placement METADATA carried as text (see the header note
+    // on why the horizontal half of the corner cannot be structural) -- muted caption, because it
+    // is a note about where the button goes, not part of the button.
     let btn = prism_fab_button(accessible_name, glyph)?
-    let tag = prism_content.prism_label(corner)?
+    let tag = prism_ui_kit.prism_ui_caption(corner)?
     let top = corner == "top-left" or corner == "top-right"
     let children = [tag, btn] if top else [btn, tag]
     prism_arrange.prism_stack(children)
@@ -130,6 +158,9 @@ fn prism_fab_badge_button(accessible_name: string, glyph: string, count: int) ->
     let btn = prism_fab_button(accessible_name, glyph)?
     if count == 0
         return prism_arrange.prism_band([btn])
+    // A count badge is the textbook pill: a tone for the colour and `shape: pill` for the
+    // capsule. Accent rather than warn -- an unread count is information, not a problem.
     let badge_text = "{count}" if count <= PRISM_FAB_BADGE_MAX else "99+"
-    let badge = prism_content.prism_label(badge_text)?
+    let badge0 = prism_content.prism_label(badge_text)?
+    let badge = prism_node.prism_node_style(badge0, {"tone": "accent", "shape": "pill"})?
     prism_arrange.prism_band([btn, badge])

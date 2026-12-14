@@ -1,0 +1,88 @@
+# Roadmap 0.3 correctness suite. Columns: name kind status note.
+# kind: out (stdout must equal name.out), err (must be rejected or stop with status 1..127),
+#       ir (LLVM IR must not match name.irbad). status: pass, or xfail for a known bug.
+# Fixing a bug flips its row to pass in the same commit (an xfail row that passes fails the suite).
+# Sources: "probe" = NOVA_VS_LANGUAGES_STUDY_2026_12_12.md correctness probes; "study" = its
+# "Bugs found while reading" table; the roadmap row says which phase fixes what.
+#
+# The 5 study probes (roadmap 3.4 settles overflow: checked by default; 1.6 module variables)
+probe_oob               err  xfail  xs[10] on a 3-item list prints 0; must stop with an error
+probe_match_miss        err  xfail  int match with no matching arm returns ""; must be rejected
+probe_module_global     out  xfail  module G = seed() read in a fn gives 0, not 42 (roadmap 1.6)
+probe_div_zero          err  xfail  10 / 0 prints 0; must stop with an error
+probe_overflow          err  xfail  2^62 * 2 wraps; checked arithmetic is the default (roadmap 3.4)
+# The study's generic add(): one float call makes the int calls print a heap address
+generic_add             out  xfail  run(1000) prints 70368744278104 instead of 499500
+# study: runtime HOFs called a closure as a bare function pointer and segfaulted. Fixed
+# 2026-12-13 (nova_clo1/nova_clo2): the study's 9 plus 5 more found by the same search.
+hof_partition           out  pass
+hof_flat_map            out  pass
+hof_reduce              out  pass
+hof_zip_with            out  pass
+hof_scan                out  pass
+hof_min_by              out  pass
+hof_max_by              out  pass
+hof_sum_by              out  pass
+hof_index_where         out  pass
+hof_map_indexed         out  pass
+hof_group_by            out  pass
+hof_dict_filter         out  pass
+hof_dict_map_values     out  pass
+hof_for_each            out  pass
+hof_named_fn            out  pass   a named fn passed where a closure is expected
+# study: runtime bugs
+dict_clear              out  pass   fixed: entries released and the hash index reset
+flatten_all             out  pass   fixed: tests the memory tag, not a pointer bit
+flatten_once            out  pass   fixed: same helper as flatten_all
+format_spec             out  pass   fixed: format() and format_one() share one formatter
+pmap_sum                out  pass   study: realloc on an arena pointer; this small case is correct
+regex_group_star        out  xfail  a quantifier applies to one instruction, so (ab)* is wrong
+regex_group_plus        out  xfail  same bug; (a+)+ accepts "aaa...ab"
+regex_backtrack         out  xfail  same bug; runner timeout guards catastrophic backtracking
+toml_long_section       out  pass   fixed: section and key buffers sized from the line buffer
+# An `any` int equal to the address of a runtime string table was read AS that string (the
+# small-int text cache lived in .bss). Linked -no-pie on Linux so the image sits at 0x400000 and
+# the loop walks through it; fixed 2026-12-13 by moving the table into the high object area.
+int_low_address         out  pass   x + 1 on an any int at a low address must stay arithmetic
+# study: compiler bugs
+nullish_once            out  pass   ?? evaluated its left side twice; now one match on it (3.7)
+optchain_once           out  pass   ?. evaluated its left side twice; now one match on it (3.7)
+comptime_unknown        err  pass   in @comptime an unknown name became 0 (silent miscompile); now E1323 (3.5)
+field_unknown_typed     err  pass   a typed unknown field is already a compile error (E1007)
+field_unknown_untyped   err  pass   through an untyped param, an unknown field read slot 0 (the type hash); now E1007 (3.6)
+field_other_type        err  pass   untyped read of a field only another type declares read past the object; now a panic (3.6)
+field_untyped_ok        out  pass   valid untyped field reads (generic, float, variant, null) are unchanged by the owner check (3.6)
+field_byname_missing    err  pass   by-name read of an ambiguous field on a type lacking it returned 0; now a panic (3.6)
+defer_loop_break        out  pass   defers ran at break and again at exit; now once per registration (3.7)
+defer_registration      out  pass   untaken-branch defer skipped, loop defers once each, defer kept past a lambda (3.7)
+pattern_lower_some      err  pass   `some(x) =>` named the function and never matched; now an error (3.7)
+pattern_lower_none      err  pass   `none =>` bound a variable that matched everything; now an error (3.7)
+import_parse_error      err  pass   a parse error in an imported module is reported (E0001)
+ir_list_get_not_readonly ir  pass   list_get writes the error flag, so it is not readonly (roadmap 3.8)
+ir_math_not_readnone    ir   pass   sqrt, sin... read boxed floats, so readonly at most (libm's errno is never read by NOVA code; 3.8)
+dict_keys_twice         out  pass   two d.keys() calls were merged into one list by a wrong readonly (3.8)
+comptime_tail           out  pass   @comptime folds a body ending in an expression or an if/else value (3.5)
+comptime_novalue        err  pass   @comptime body with no value on some path is E1323, not a stale value (3.5)
+comptime_strings        out  pass   @comptime string builtins fold to the runtime result (3.5)
+try_from_variable       out  pass   `r?` on a Result held in a variable unwraps it and propagates an Err (was: passed the Result through)
+pmap_race               out  xfail  pmap threads change counts without atomics; ThreadSanitizer reports races in nova_pmap_worker (roadmap 5.1)
+secure_random_fallback  err  pass   with the OS random source failing, random_bytes and uuid4 filled bytes from rand(); now a panic
+tls_verify              out  xfail  OpenSSL tls_connect accepts a self-signed server: no certificate check (stdlib gate: TLS verifies by default)
+escape_alias_swap       out  pass   string kept as dict key and list element, swapped, captured: clean under ASan (guards roadmap 4.4)
+dir_walk_tree           out  pass   dir_walk overflowed the task stack on every call, capped pending dirs at 256, followed links in loops; now a heap stack, links listed not entered
+drop_resurrect          out  xfail  a destructor that stores self: the pin equals the arena bit, so the object is freed while kept (roadmap 4.6)
+# The study's five tool-only bugs (roadmap 0.3, 2026-12-14) use sidecars, see run_correctness.py:
+# pmap_race (.sanitize thread), secure_random_fallback (.preload.c), tls_verify (.runtime OpenSSL,
+# .setup makes a throwaway certificate), escape_alias_swap (.sanitize address), drop_resurrect (plain output).
+
+# Found by the roadmap 0.8 fuzzer (tools/fuzz/), reduced and kept here (2026-12-14):
+dead_after_jump         out  pass   statements after break/continue/return ran on the path that did not jump; now dropped as unreachable
+dup_extern              err  pass   a repeated extern reached LLVM as two definitions (clang error); now a NOVA error naming it
+# Found while capping the fuzzer's children (2026-12-14):
+range_edges             out  pass   range()/a..b match Python at the int64 limits and past the old 1e8 cap (range returned [] above it)
+range_huge              err  pass   a range too big for memory stops with an error instead of looping zero times
+ctor_pattern_runaway    err  pass   a broken constructor pattern looped in the parser until memory ran out; now a syntax error
+match_no_arms           err  pass   a statement after `match s` at the same indent became its only arm and segfaulted; now "match has no arms"
+receive_no_arms         err  pass   the same for `receive`: the next statement became its only arm and the program hung; now an error
+match_ctor_on_int       err  pass   a constructor pattern against an int compiled and segfaulted; now a type error
+memcap_start            out  pass   under a 1 GiB address cap (.memlimit) a program must start; the fixed 16 GiB reservation made it crash

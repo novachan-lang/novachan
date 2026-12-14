@@ -1,0 +1,67 @@
+// Golden for two edges of NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.20: int dict keys, and raw int
+// arguments to builtins whose runtime reads the argument as a shared (`any`) value.
+//
+// With NOVA_EMIT_TAGS=1 an int in a shared slot is tagged, and a dict keeps its keys as values, so an
+// int key is tagged. Three places broke that, in the old build too:
+//  - dict_from_pairs, dict_from_list, list_to_dict and list_pairs_to_dict copied the key raw out of an
+//    all-int pair, so a lookup with the tagged key missed;
+//  - `t[5]` passed the key raw, and raw 5 is the tagged form of 2, so it read another key's count;
+//  - tarray_set, tarray_fill, tarray_push, the list_count_where_* family, find_all_indices,
+//    indices_where_gt, skip_while, split_when and zip_with_default's defaults got a literal or len()
+//    result raw while the runtime reads a tagged one (tarray_set(a, 0, 255) stored 127).
+// Every check passed with the gate off already; this golden pins both modes. Odd values on purpose,
+// since an odd raw int is the one that reads back wrong.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 19
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+fn main()
+    let s = "abc"
+    let t = list_tally([5, 5, 5, 2])
+    check("tally literal key", str(t[5]), "3")
+    check("tally compare", str(t[5] == 3), "true")
+    let n = 5
+    check("tally variable key", str(t[n]), "3")
+    t[7] = 9
+    check("int key write then read", str(t[7]) + " " + str(contains(t, 7)), "9 true")
+    let q = chr(34)
+    check("int keys print decoded", replace(str(t), q, ""), "\{5:3,2:1,7:9}")
+    let back = []
+    for k in keys(t)
+        push(back, str(k) + "=" + str(t[k]))
+    check("keys round trip", join(back, ","), "5=3,2=1,7=9")
+    check("frequencies keys", replace(str(list_frequencies([1, 1, 1, 2])), q, ""), "\{1:75,2:25}")
+    check("dict_from_pairs int key", str(keys(dict_from_pairs([[3, 30], [5, 50]]))), "[3, 5]")
+    check("list_pairs_to_dict int key", str(contains(list_pairs_to_dict([[3, 30], [5, 50]]), 3)), "true")
+    check("list_to_dict int key", str(contains(list_to_dict([[3, 4], [5, 6]]), 3)), "true")
+    check("dict_from_list int key", str(contains(dict_from_list([[3, 4], [5, 6]]), 3)), "true")
+    let a = tarray_new(5, 3)
+    tarray_set(a, 0, 255)
+    tarray_set(a, 1, len(s))
+    tarray_set(a, 2, 7)
+    check("tarray_set raw int", str(tarray_get(a, 0)) + " " + str(tarray_get(a, 1)) + " " + str(tarray_get(a, 2)), "255 3 7")
+    let xs = [1, 5, 9, 2, 7]
+    check("count_where_gt", str(list_count_where_gt(xs, 4)) + " " + str(list_count_where_gt(xs, len(s))), "3 3")
+    check("count_where_lt", str(list_count_where_lt(xs, 4)) + " " + str(list_count_where_lt(xs, len(s))), "2 2")
+    check("find_all_indices", str(list_find_all_indices([3, 1, 3], len(s))), "[0, 2]")
+    check("indices_where_gt", str(list_indices_where_gt(xs, len(s))), "[1, 2, 4]")
+    check("skip_while", str(list_skip_while(xs, 1)), "[5, 9, 2, 7]")
+    check("split_when", str(list_split_when(xs, 9)), "[[1, 5], [2, 7]]")
+    check("zip_with_default", str(list_zip_with_default([1, 2, 3], [4], 0, len(s))), "[[1, 4], [2, 3], [3, 3]]")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] != 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)
+    print("c01_dict_key_edge_golden PASS")

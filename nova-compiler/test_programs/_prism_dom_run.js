@@ -16,6 +16,10 @@
 //   round-trip is verified headlessly: mount, then fire the handler, then re-serialise.
 const fs = require("fs");
 
+function detach(c) {
+  const p = c.parentNode;
+  if (p) { const i = p.children.indexOf(c); if (i >= 0) p.children.splice(i, 1); c.parentNode = null; }
+}
 class FakeNode {
   constructor(type, name) {
     this.nodeType = type; this.name = name;
@@ -28,10 +32,14 @@ class FakeNode {
     if (c.nodeType === 11) {
       for (const k of c.children) { k.parentNode = this; this.children.push(k); }
       c.children = [];
-    } else { c.parentNode = this; this.children.push(c); }
+    } else { detach(c); c.parentNode = this; this.children.push(c); }
     return c;
   }
   insertBefore(c, before) {
+    // Like the real DOM: a node already in the tree is MOVED (detached first), and inserting a
+    // node before itself is a no-op. The keyed reconciler (prism_dom_patch, MD.10) relies on both.
+    if (c === before) return c;
+    if (c.nodeType !== 11) detach(c);
     if (before === null) return this.appendChild(c);
     const i = this.children.indexOf(before);
     if (i < 0) return this.appendChild(c);
@@ -103,6 +111,7 @@ const env = {
   prism_dom_text(t) { return keep(doc.createTextNode(readCStr(t))); },
   prism_dom_set_text(h, t) { const n = get(h); if (!n || n.nodeType !== 3) return 0n; n.textContent = readCStr(t); return 1n; },
   prism_dom_attr(h, k, v) { const n = el(h); if (!n) return 0n; n.setAttribute(readCStr(k), readCStr(v)); return 1n; },
+  prism_dom_set_own_text(h, t) { const n = el(h); if (!n || n.children.some((c) => c.nodeType !== 3)) return 0n; const s = readCStr(t); if (n.children.length === 1) n.children[0].text = s; else { for (const c of n.children) c.parentNode = null; n.children = []; if (s !== "") { const tn = new FakeNode(3, "#text"); tn.text = s; tn.parentNode = n; n.children.push(tn); } } return 1n; },
   prism_dom_remove_attr(h, k) { const n = el(h); if (!n) return 0n; n.removeAttribute(readCStr(k)); return 1n; },
   prism_dom_append(p, c) { const a = get(p), b = get(c); if (!a || !b) return 0n; a.appendChild(b); return 1n; },
   prism_dom_insert_before(p, c, bf) { const a = get(p), b = get(c); if (!a || !b) return 0n; a.insertBefore(b, Number(bf) === 0 ? null : get(bf)); return 1n; },

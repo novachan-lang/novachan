@@ -8,20 +8,22 @@
 // recover from in place (404, 500), a small inline correction you CAN recover from in place (a
 // bad form field), a positive terminal state, and "work is happening, please wait."
 //
-// ── WHY THIS FILE NEEDS NO `import prism_node` (UNLIKE prism_ui_notice.nova/prism_ui_calendar.nova) ──
-// Several sibling ui/ files (`prism_nt_item`, `_prism_cal_with_attrs`) import `prism_node`
-// directly to bolt an extra attr onto an already-built node via `dict_merge(node.attrs, extra)` +
-// `prism_node.prism_node_new(...)`. Nothing in THIS file needs that: every node here is either a
-// bare `prism_content`/`prism_arrange`/`prism_interact`/`prism_ui_kit` constructor call, or a
-// `stack`/`band` built directly over already-built children -- no node ever needs a bolt-on attr
-// after construction. Left out of the import list for exactly that reason.
+// ── `import prism_node` -- CORRECTED 2026-09-12, THIS NOTE USED TO SAY THE OPPOSITE ───────────
+// This header previously argued that the file needs no `prism_node` import, because no node here
+// required a bolt-on attr after construction. That was true of the STRUCTURE and false of the
+// PRESENTATION: a terminal result page is all hierarchy -- an error code, a title, a message and
+// a recovery action are four different ranks of text, and rendered at one size and one colour
+// (which is what this file did) a 500 page is an undifferentiated column of sentences. The
+// presentation channel (`prism_node_style`, prism/core/prism_node.nova) is how a node states that
+// rank, so the import is now required. The original note's reasoning is preserved here because it
+// is still the correct test -- it simply had one input wrong.
 //
 // ── WHY `rs_code` TOLERANT-DEGRADES A BLANK `Some("")`, BUT `rs_action_label` DOES NOT ─────────
 // Same split `prism_fb_alert`'s `detail: string?` and `prism_fb_toast`'s `dismiss_label: string?`
 // already draw (prism_ui_feedback.nova). A blank optional TEXT field (an error code string) has
 // an honest "nothing to show" reading -- rendering a stray blank label helps no one -- so
 // `rs_code` degrades a present-but-blank `Some("")` to "no code line", exactly like
-// `detail`/`nt_time` already do (`_prism_rs_opt_label`, mirroring `_prism_nt_opt_part`). An
+// `detail`/`nt_time` already do (`prism_ui_kit.prism_ui_opt_label`, shared with them). An
 // optional ACTION LABEL is different: it names an interactive control's accessible text, and a
 // present-but-blank name is a genuine authoring bug (an unlabelled, unclickable-by-screen-reader
 // button), not an intentional omission -- so `rs_action_label` is handed to `prism_press`
@@ -76,31 +78,27 @@
 //       -> band[glyph(Search), label(message)] (prism_ui_kit.prism_ui_icon_text) when rs_message
 //          is Some and non-empty; bare glyph(Search) when None or blank. Never fails.
 
+import prism_node
 import prism_arrange
 import prism_content
 import prism_interact
 import prism_ui_kit
 
 // ── Shared optional-field helpers ────────────────────────────────────────────────────────────
-// 0-or-1-element list, spliced into a parent's child list with `...` -- the same shape
-// `prism_nt_item`'s `_prism_nt_opt_part` (prism_ui_notice.nova) already established for the
-// identical "optional text line, blank degrades to absent" case.
-fn _prism_rs_opt_label(text: string?) -> Result<list>
-    match text
-        None => ok([])
-        Some(t) =>
-            if len(t) == 0
-                return ok([])
-            let node = prism_content.prism_label(t)?
-            ok([node])
-
+// 0-or-1-element list, spliced into a parent's child list with `...` -- the same shape as
+// `prism_ui_kit.prism_ui_opt_label` ("optional text line, blank degrades to absent").
 // Deliberately UNCHECKED for blank -- see header. `prism_press` itself rejects an empty label
 // with no children, which is exactly the behavior wanted for a present-but-blank action label.
+// The recovery action on a terminal state page -- "Go home", "Try again", "Back to orders". It is
+// the ONLY thing the reader can do from a 404/500/success page, with no competing controls on the
+// screen, which is exactly the narrow case where `action_primary` is justified rather than the
+// default quiet button. Shared by the error page and the success page so both agree.
 fn _prism_rs_opt_press(rs_action_label: string?) -> Result<list>
     match rs_action_label
         None => ok([])
         Some(label) =>
-            let btn = prism_interact.prism_press(label, [])?
+            let btn0 = prism_interact.prism_press(label, [])?
+            let btn = prism_node.prism_node_style(btn0, {"role": "action_primary"})?
             ok([btn])
 
 // ── Error page ────────────────────────────────────────────────────────────────────────────────
@@ -109,17 +107,31 @@ fn prism_rs_error_page(rs_title: string, rs_code: string?, rs_message: string, r
         return err("prism_rs_error_page: rs_title must not be empty")
     if len(rs_message) == 0
         return err("prism_rs_error_page: rs_message must not be empty")
-    let code_parts = _prism_rs_opt_label(rs_code)?
-    let title_node = prism_content.prism_label(rs_title)?
-    let message_node = prism_content.prism_label(rs_message)?
-    let action_parts = _prism_rs_opt_press(rs_action_label)?
-    prism_arrange.prism_stack([...code_parts, title_node, message_node, ...action_parts])
+    // Three ranks, three steps: the status code is the big faint numeral (display + muted -- it
+    // orients without being the message), the title is the heading the reader acts on, and the
+    // explanation below it is muted body text.
+    let code_parts = []
+    for c in prism_ui_kit.prism_ui_opt_label(rs_code)?
+        code_parts.push(prism_node.prism_node_style(c, {"text_step": "display", "weight": "bold", "tone": "muted"})?)
+    _prism_rs_terminal(code_parts, rs_title, rs_message, rs_action_label)
+
+// The layout both terminal pages share (error and success): what leads (a status code, a tick),
+// the heading the reader acts on, muted explanation, then the optional action.
+fn _prism_rs_terminal(lead: list, rs_title: string, rs_message: string, rs_action_label: string?) -> Result<PrismNode>
+    let title_node = prism_node.prism_node_style(prism_content.prism_label(rs_title)?, {"text_step": "heading", "weight": "bold"})?
+    let message_node = prism_node.prism_node_style(prism_content.prism_label(rs_message)?, {"tone": "muted"})?
+    prism_arrange.prism_stack([...lead, title_node, message_node, ..._prism_rs_opt_press(rs_action_label)?])
 
 // ── Inline error ──────────────────────────────────────────────────────────────────────────────
 fn prism_rs_inline_error(rs_message: string) -> Result<PrismNode>
     if len(rs_message) == 0
         return err("prism_rs_inline_error: rs_message must not be empty")
-    prism_ui_kit.prism_ui_icon_text(prism_content.prism_icon_close(), rs_message)
+    // An INLINE error sits under the field it is about, so it is deliberately NOT a callout: a
+    // padded bordered block under every invalid input turns a form into a wall of boxes. Warn tone
+    // at caption size is the standard field-level correction -- coloured enough to find, small
+    // enough to stay attached to its field.
+    let row = prism_ui_kit.prism_ui_icon_text(prism_content.prism_icon_close(), rs_message)?
+    prism_node.prism_node_style(row, {"tone": "warn", "text_step": "caption"})
 
 // ── Success ───────────────────────────────────────────────────────────────────────────────────
 fn prism_rs_success(rs_title: string, rs_message: string, rs_action_label: string?) -> Result<PrismNode>
@@ -127,11 +139,11 @@ fn prism_rs_success(rs_title: string, rs_message: string, rs_action_label: strin
         return err("prism_rs_success: rs_title must not be empty")
     if len(rs_message) == 0
         return err("prism_rs_success: rs_message must not be empty")
-    let check_glyph = prism_content.prism_glyph(prism_content.prism_icon_check())?
-    let title_node = prism_content.prism_label(rs_title)?
-    let message_node = prism_content.prism_label(rs_message)?
-    let action_parts = _prism_rs_opt_press(rs_action_label)?
-    prism_arrange.prism_stack([check_glyph, title_node, message_node, ...action_parts])
+    // The tick is the one coloured thing on a success page -- `ok` is the palette slot that
+    // exists for exactly this. Same title/message ranks as the error page, so the two terminal
+    // states are the same layout in different colours rather than two different components.
+    let check_glyph = prism_node.prism_node_style(prism_content.prism_glyph(prism_content.prism_icon_check())?, {"tone": "ok"})?
+    _prism_rs_terminal([check_glyph], rs_title, rs_message, rs_action_label)
 
 // ── Loading ───────────────────────────────────────────────────────────────────────────────────
 // See header for why the Search glyph carries no stored "spinning" attr. Never fails: a closed
@@ -143,4 +155,9 @@ fn prism_rs_loading(rs_message: string?) -> Result<PrismNode>
         Some(text) =>
             if len(text) == 0
                 return prism_content.prism_glyph(prism_content.prism_icon_search())
-            prism_ui_kit.prism_ui_icon_text(prism_content.prism_icon_search(), text)
+            // "Loading orders..." is a hint about content that has not arrived. Note that
+            // prism_ui_kit fuses the icon and the text into ONE band, so unlike prism_ui_spinner
+            // this cannot give the indicator an accent and the message a mute -- one node, one
+            // tone, and muted is the right one for a placeholder.
+            let row = prism_ui_kit.prism_ui_icon_text(prism_content.prism_icon_search(), text)?
+            prism_node.prism_node_style(row, {"tone": "muted", "text_step": "caption"})

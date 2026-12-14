@@ -12,17 +12,17 @@ $ErrorActionPreference = "Continue"
 . "$PSScriptRoot\_proc_util.ps1"
 Stop-StrayCompilers
 
-Write-Host "`n[forge_ci 1/2] forge-lib unit gate (NORMAL)..."
-Remove-Item Env:NOVA_T8_FULLRC -ErrorAction SilentlyContinue
+Write-Host "`n[forge_ci 1/2] forge-lib unit gate (FULLRC, the default)..."
+Remove-Item Env:NOVA_NO_FULLRC -ErrorAction SilentlyContinue
 & .\_run_final_regression.ps1 -ForgeOnly -NoServer
 if ($LASTEXITCODE -ne 0) { Write-Host "`n=== FORGE_CI FAILED (NORMAL) ==="; exit 1 }
 
-Write-Host "`n[forge_ci 2/2] forge-lib unit gate (NOVA_T8_FULLRC)..."
-$env:NOVA_T8_FULLRC = "1"
+Write-Host "`n[forge_ci 2/2] forge-lib unit gate (NOVA_NO_FULLRC=1; roadmap 0.4: NOVA_T8_FULLRC is read by nothing)..."
+$env:NOVA_NO_FULLRC = "1"
 & .\_run_final_regression.ps1 -ForgeOnly -NoServer
 $rc = $LASTEXITCODE
-Remove-Item Env:NOVA_T8_FULLRC -ErrorAction SilentlyContinue
-if ($rc -ne 0) { Write-Host "`n=== FORGE_CI FAILED (FULLRC) ==="; exit 1 }
+Remove-Item Env:NOVA_NO_FULLRC -ErrorAction SilentlyContinue
+if ($rc -ne 0) { Write-Host "`n=== FORGE_CI FAILED (NOVA_NO_FULLRC) ==="; exit 1 }
 
 Write-Host "`n=== FORGE CI: ALL GREEN (forge unit subset, both RC modes, no reconverge/no-server) ==="
 Write-Host "    (serial server-integration tests run at the milestone: nova_ci.ps1 -SkipReconverge)"

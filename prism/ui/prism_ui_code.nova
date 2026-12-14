@@ -39,7 +39,7 @@
 // `prism_node.prism_node_branch` directly (the task's own specified mechanism), which is simpler
 // here because there is no pre-existing "plain" node to reconstruct from -- `cd_lang` changes the
 // child list itself (whether the lang label is present at all), not just an attr on an
-// otherwise-identical tree. Because `_prism_cd_opt_part` (below) already degrades a blank
+// otherwise-identical tree. Because `prism_ui_kit.prism_ui_opt_label` already degrades a blank
 // `Some("")` to the exact same `""` an absent `None` produces, `lang_attr` and "was a label
 // rendered" are automatically consistent -- no separate branch was needed to keep them in sync.
 //
@@ -68,16 +68,11 @@
 // spirit here rather than re-derived from scratch, because it is the same shape of problem: an
 // optional part that, when present, sits ALONGSIDE a mandatory block, not appended after it.
 //
-// ── WHY `_prism_cd_opt_part` IS ONE SHARED HELPER, NOT THREE COPIES ──────────────────────────────
-// `cd_lang` (block), `cd_label` (diff), and `cd_lang` (snippet's header) are three different
-// parameters on three different functions, but all three need the exact same rule: "an absent or
-// blank optional string becomes zero children; a non-blank one becomes exactly one label, spliced
-// in with `...`." That rule is already this codebase's own established idiom for an optional part
-// (`prism_up_dropzone`'s `_prism_up_max_size_part`, `prism_ui_data`'s `_prism_data_timeline_node`
-// base pattern), returning `Result<list>` of 0 or 1 nodes precisely so the call site can splice it
-// with `...parts` into a children list without a separate branch for "was it included." Writing it
-// once here and reusing it three times is strictly better than three near-identical private
-// functions that could silently drift out of sync with each other.
+// ── OPTIONAL TEXT PARTS COME FROM THE KIT ──────────────────────────────────────────────────────
+// `cd_lang` (block), `cd_label` (diff) and `cd_lang` (snippet's header) all follow one rule: an
+// absent or blank optional string becomes zero children, a non-blank one exactly one node,
+// spliced in with `...`. That rule is `prism_ui_kit.prism_ui_opt_label` / `prism_ui_opt_caption`,
+// shared by every component with an optional text line, so it cannot drift between them.
 //
 // ── WHY `cd_line_start` IS `int?`, NOT A DEFAULTED `int` OR A SEPARATE BOOL FLAG ─────────────────
 // A defaulted `int` (e.g. `cd_line_start: int = 0`) cannot survive a cross-module call in this
@@ -128,31 +123,32 @@ import prism_ui_kit
 // this codebase's `ui/` layer already applies (prism_rt_review's `rt_date`,
 // prism_rt_score_badge's `rt_label`), so "no text" and "the empty string" are treated as the same
 // fact here, consistently, in exactly one place.
-fn _prism_cd_opt_part(text: string?) -> Result<list>
-    match text
-        None => ok([])
-        Some(t) =>
-            if len(t) == 0
-                return ok([])
-            let node = prism_content.prism_label(t)?
-            ok([node])
-
 // ── prism_cd_block: fenced code, optional lang label, cd_lang always recorded on the root ────────
 fn prism_cd_block(cd_code: string, cd_lang: string?) -> Result<PrismNode>
     if len(cd_code) == 0
         return err("prism_cd_block: cd_code must not be empty")
-    let lang_parts = _prism_cd_opt_part(cd_lang)?
+    // A code block is a SURFACE -- fill, edge, padding -- which is what separates code from the
+    // prose around it. The language tag above it is a caption about the block, not part of the
+    // code. The `cd_lang` attr is kept as-is: reading the language back is a different question
+    // from how the block renders.
+    let lang_parts = prism_ui_kit.prism_ui_opt_caption(cd_lang)?
     let code_node = prism_content.prism_label(cd_code)?
     let lang_attr = match cd_lang
         None => ""
         Some(l) => l
-    prism_node.prism_node_branch(prism_node.prism_kind_stack(), {"cd_lang": lang_attr}, [...lang_parts, code_node])
+    let block = prism_node.prism_node_branch(prism_node.prism_kind_stack(), {"cd_lang": lang_attr}, [...lang_parts, code_node])?
+    prism_node.prism_node_style(block, {"role": "surface"})
 
 // ── prism_cd_inline: a single label tagged as inline code ────────────────────────────────────────
 fn prism_cd_inline(cd_code: string) -> Result<PrismNode>
     if len(cd_code) == 0
         return err("prism_cd_inline: cd_code must not be empty")
-    prism_node.prism_node_branch(prism_node.prism_kind_label(), {"text": cd_code, "cd_inline": "true"}, [])
+    // `role: field` and not `surface`: inline code sits INSIDE a sentence, and surface carries an
+    // elevation shadow and a block-sized inset that would break the line it is embedded in. The
+    // field role is the theme's "boxed, tinted, bordered" treatment at control scale, which is
+    // exactly what an inline code span wants.
+    let node = prism_node.prism_node_branch(prism_node.prism_kind_label(), {"text": cd_code, "cd_inline": "true"}, [])?
+    prism_node.prism_node_style(node, {"role": "field"})
 
 // ── prism_cd_diff: before/after side by side, optional heading, wrapper omitted when absent ──────
 // Rejects only the BOTH-empty case: an empty `cd_before` alone is a legitimate pure addition, an
@@ -161,10 +157,17 @@ fn prism_cd_inline(cd_code: string) -> Result<PrismNode>
 fn prism_cd_diff(cd_before: string, cd_after: string, cd_label: string?) -> Result<PrismNode>
     if len(cd_before) == 0 and len(cd_after) == 0
         return err("prism_cd_diff: at least one of cd_before/cd_after must not be empty")
-    let before_node = prism_content.prism_label(cd_before)?
-    let after_node = prism_content.prism_label(cd_after)?
+    // A DIFF WITHOUT COLOUR IS NOT A DIFF. Removed and added text rendered in the same ink is
+    // just two copies of a string side by side, and the reader has to infer which is which from
+    // position alone. `warn` for the before side and `ok` for the after side is the same
+    // red-ish/green-ish convention every diff tool uses, drawn from the palette so it survives a
+    // theme swap. (One warning slot in the palette -- see prism_ui_alert's note.)
+    let before0 = prism_content.prism_label(cd_before)?
+    let before_node = prism_node.prism_node_style(before0, {"tone": "warn"})?
+    let after0 = prism_content.prism_label(cd_after)?
+    let after_node = prism_node.prism_node_style(after0, {"tone": "ok"})?
     let band_node = prism_arrange.prism_band([before_node, after_node])?
-    let label_parts = _prism_cd_opt_part(cd_label)?
+    let label_parts = prism_ui_kit.prism_ui_opt_caption(cd_label)?
     if len(label_parts) == 0
         return ok(band_node)
     prism_arrange.prism_stack([...label_parts, band_node])
@@ -180,7 +183,7 @@ fn prism_cd_diff(cd_before: string, cd_after: string, cd_label: string?) -> Resu
 // remaining statements otherwise" idiom applies cleanly: `len(lang_parts) == 0` returns the bare
 // title immediately, and the un-returned path falls through to the `band` construction below it.
 fn _prism_cd_header(title_node: PrismNode, cd_lang: string?) -> Result<PrismNode>
-    let lang_parts = _prism_cd_opt_part(cd_lang)?
+    let lang_parts = prism_ui_kit.prism_ui_opt_label(cd_lang)?
     if len(lang_parts) == 0
         return ok(title_node)
     prism_arrange.prism_band([title_node, ...lang_parts])
@@ -189,7 +192,10 @@ fn _prism_cd_header(title_node: PrismNode, cd_lang: string?) -> Result<PrismNode
 // `prism_rt_summary`'s distribution rows and `prism_st_comparison`'s current/previous row use for
 // "two short facts side by side").
 fn _prism_cd_line_row(line_num: int, text: string) -> Result<PrismNode>
-    let num_node = prism_content.prism_label(str(line_num))?
+    // The gutter is not code. Muted is what lets the eye run down the source instead of down the
+    // line numbers.
+    let num0 = prism_content.prism_label(str(line_num))?
+    let num_node = prism_node.prism_node_style(num0, {"tone": "muted"})?
     let text_node = prism_content.prism_label(text)?
     prism_arrange.prism_band([num_node, text_node])
 
@@ -216,7 +222,12 @@ fn prism_cd_snippet(cd_title: string, cd_code: string, cd_lang: string?, cd_line
         return err("prism_cd_snippet: cd_title must not be empty")
     if len(cd_code) == 0
         return err("prism_cd_snippet: cd_code must not be empty")
-    let title_node = prism_content.prism_label(cd_title)?
+    // A titled snippet is a small card around code: medium-weight filename, surface around the
+    // whole thing. `_prism_cd_numbered_code` builds plain labels/stacks (never `prism_cd_block`),
+    // so this surface can never nest inside another one.
+    let title0 = prism_content.prism_label(cd_title)?
+    let title_node = prism_node.prism_node_style(title0, {"weight": "medium"})?
     let header_node = _prism_cd_header(title_node, cd_lang)?
     let code_node = _prism_cd_numbered_code(cd_code, cd_line_start)?
-    prism_arrange.prism_stack([header_node, code_node])
+    let shell = prism_arrange.prism_stack([header_node, code_node])?
+    prism_node.prism_node_style(shell, {"role": "surface"})

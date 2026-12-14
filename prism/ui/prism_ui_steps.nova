@@ -1,6 +1,7 @@
 import prism_node
 import prism_arrange
 import prism_content
+import std/core/result
 
 // Step status: "done", "active", "pending"
 // represented as string since we can't use cross-module enums
@@ -12,40 +13,67 @@ fn prism_st_step(label: string, status: string) -> Result<PrismNode>
         return err("prism_st_step: label must not be empty")
     if status != "done" and status != "active" and status != "pending"
         return err("prism_st_step: status must be 'done', 'active', or 'pending' (got '" + status + "')")
+    // A step strip's ONLY job is to answer "where am I, and what is left". Three states, three
+    // tones, straight from the palette: done is `ok` (green -- completed), active is `accent` (the
+    // "you are here" colour, reinforced with bold on the label), pending is `muted` (not yet
+    // relevant, and dimmed so the eye skips it). Before this, all three states differed only by
+    // the character inside the brackets, which is unreadable at a glance and invisible to anyone
+    // scanning the strip rather than reading it.
     let marker = "[ ] "
+    let marker_tone = "muted"
     if status == "done"
         marker = "[x] "
+        marker_tone = "ok"
     if status == "active"
         marker = "[>] "
-    let m = prism_content.prism_label(marker)?
-    let l = prism_content.prism_label(label)?
+        marker_tone = "accent"
+    let m0 = prism_content.prism_label(marker)?
+    let m = prism_node.prism_node_style(m0, {"tone": marker_tone})?
+    let l0 = prism_content.prism_label(label)?
+    let l = l0
+    if status == "active"
+        l = prism_node.prism_node_style(l0, {"weight": "bold"})?
+    if status == "pending"
+        l = prism_node.prism_node_style(l0, {"tone": "muted"})?
     prism_arrange.prism_band([m, l])
 
 // 2. Connector between steps: label("---")
 fn prism_st_connector() -> Result<PrismNode>
-    prism_content.prism_label("---")
+    // The rail between steps is furniture; it must not compete with the steps it joins.
+    let lbl = prism_content.prism_label("---")?
+    prism_node.prism_node_style(lbl, {"tone": "muted"})
+
+// Validate parallel label/status lists and lay the steps out with `connector()` between them.
+// The public forms chain this with result_and_then rather than `?`, which would prefix the error
+// text with this helper's name and line.
+fn _prism_st_sequence(fn_name: string, labels: list, statuses: list, connector) -> Result<list>
+    if len(labels) == 0
+        return err(fn_name + ": labels must not be empty")
+    if len(labels) != len(statuses)
+        return err(fn_name + ": labels and statuses must have same length (got " + str(len(labels)) + " vs " + str(len(statuses)) + ")")
+    let children = []
+    for i, label in labels
+        if type_name(label) != "string"
+            return err(fn_name + ": label " + str(i) + " is not a string (got " + type_name(label) + ")")
+        if type_name(statuses[i]) != "string"
+            return err(fn_name + ": status " + str(i) + " is not a string (got " + type_name(statuses[i]) + ")")
+        if i > 0
+            children.push(connector()?)
+        children.push(prism_st_step(label, statuses[i])?)
+    ok(children)
 
 // 3. Steps bar: band[step, connector, step, connector, ..., step]
-//    Takes a list of [label, status] pairs as a flat list: [label1, status1, label2, status2, ...]
+//    Takes parallel lists: labels[i] has status statuses[i].
 fn prism_st_steps(labels: list, statuses: list) -> Result<PrismNode>
-    if len(labels) == 0
-        return err("prism_st_steps: labels must not be empty")
-    if len(labels) != len(statuses)
-        return err("prism_st_steps: labels and statuses must have same length (got " + str(len(labels)) + " vs " + str(len(statuses)) + ")")
-    let children = []
-    let mut idx = 0
-    for label in labels
-        if type_name(label) != "string"
-            return err("prism_st_steps: label " + str(idx) + " is not a string (got " + type_name(label) + ")")
-        if type_name(statuses[idx]) != "string"
-            return err("prism_st_steps: status " + str(idx) + " is not a string (got " + type_name(statuses[idx]) + ")")
-        if idx > 0
-            let conn = prism_st_connector()?
-            children.push(conn)
-        let step = prism_st_step(label, statuses[idx])?
-        children.push(step)
-        idx += 1
-    prism_arrange.prism_band(children)
+    let conn = fn() prism_st_connector()
+    result_and_then(_prism_st_sequence("prism_st_steps", labels, statuses, conn), (kids) => prism_arrange.prism_band(kids))
+
+fn _prism_st_auto_status(i: int, current: int) -> string
+    if i < current
+        return "done"
+    if i == current
+        return "active"
+    "pending"
 
 // 4. Auto steps: given step names and current index, auto-assign done/active/pending
 fn prism_st_auto(step_names: list, current: int) -> Result<PrismNode>
@@ -53,37 +81,16 @@ fn prism_st_auto(step_names: list, current: int) -> Result<PrismNode>
         return err("prism_st_auto: step_names must not be empty")
     if current < 0 or current >= len(step_names)
         return err("prism_st_auto: current " + str(current) + " out of bounds (0.." + str(len(step_names) - 1) + ")")
-    let statuses = []
-    let mut idx = 0
-    for name in step_names
+    for i, name in step_names
         if type_name(name) != "string"
-            return err("prism_st_auto: step " + str(idx) + " is not a string (got " + type_name(name) + ")")
-        if idx < current
-            statuses.push("done")
-        if idx == current
-            statuses.push("active")
-        if idx > current
-            statuses.push("pending")
-        idx += 1
-    prism_st_steps(step_names, statuses)
+            return err("prism_st_auto: step " + str(i) + " is not a string (got " + type_name(name) + ")")
+    prism_st_steps(step_names, [_prism_st_auto_status(i, current) for i in 0..len(step_names)])
+
+// The vertical form's connector: a muted rule character under the previous step.
+fn _prism_st_vconnector() -> Result<PrismNode>
+    prism_node.prism_node_style(prism_content.prism_label("  |")?, {"tone": "muted"})
 
 // 5. Vertical steps: stack[step, connector, step, ...] (vertical layout)
 fn prism_st_vertical(labels: list, statuses: list) -> Result<PrismNode>
-    if len(labels) == 0
-        return err("prism_st_vertical: labels must not be empty")
-    if len(labels) != len(statuses)
-        return err("prism_st_vertical: labels and statuses must have same length")
-    let children = []
-    let mut idx = 0
-    for label in labels
-        if type_name(label) != "string"
-            return err("prism_st_vertical: label " + str(idx) + " is not a string")
-        if type_name(statuses[idx]) != "string"
-            return err("prism_st_vertical: status " + str(idx) + " is not a string")
-        if idx > 0
-            let conn = prism_content.prism_label("  |")?
-            children.push(conn)
-        let step = prism_st_step(label, statuses[idx])?
-        children.push(step)
-        idx += 1
-    prism_arrange.prism_stack(children)
+    let conn = fn() _prism_st_vconnector()
+    result_and_then(_prism_st_sequence("prism_st_vertical", labels, statuses, conn), (kids) => prism_arrange.prism_stack(kids))

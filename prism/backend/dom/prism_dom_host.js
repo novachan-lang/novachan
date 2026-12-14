@@ -1,7 +1,7 @@
 // prism_dom_host -- the thin host shim for PRISM's DOM backend.
 //
 // This is THE ONLY JAVASCRIPT IN THE PROJECT (prism/backend/dom/README.md), so it stays small
-// enough to audit in one sitting. It implements fourteen operations and decides NOTHING: which
+// enough to audit in one sitting. It implements fifteen operations and decides NOTHING: which
 // element a primitive maps to, which attributes it carries, how children nest, what a sandbox
 // permits -- all of that lives in NOVA (prism_dom_emit, prism_dom_patch, prism_dom_a11y,
 // prism_embed). This file only executes.
@@ -70,17 +70,39 @@ export async function mountPrism(wasmUrl, { onError } = {}) {
       return 1n;
     },
 
+    // Replace the text of an element whose content is ONLY text (a label, a text-only button) --
+    // the in-place caption update prism_dom_patch uses so a focused button keeps focus. Refuses an
+    // element with element children: textContent would delete them.
+    prism_dom_set_own_text(h, txtPtr) {
+      const n = el(h);
+      if (!n) return 0n;
+      for (const c of n.childNodes) if (c.nodeType !== 3) return 0n;
+      const t = readCStr(txtPtr);
+      if (n.textContent !== t) n.textContent = t;
+      return 1n;
+    },
+
     // ── attributes ────────────────────────────────────────────────────────────────────────────
     prism_dom_attr(h, kPtr, vPtr) {
       const n = el(h);
       if (!n) return 0n;
-      n.setAttribute(readCStr(kPtr), readCStr(vPtr));
+      const k = readCStr(kPtr), v = readCStr(vPtr);
+      n.setAttribute(k, v);
+      // Once a user has typed or clicked, an <input>'s `value`/`checked` ATTRIBUTE no longer drives
+      // what it shows -- the property does. Mirror it, and only when it differs, so echoing the
+      // value the user just typed does not move their caret (prism_dom_patch MD.11).
+      if (k === "value" && "value" in n && n.value !== v) n.value = v;
+      if (k === "checked" && "checked" in n) n.checked = true;
+      if (k === "selected" && "selected" in n) n.selected = true;   // an <option>
       return 1n;
     },
     prism_dom_remove_attr(h, kPtr) {
       const n = el(h);
       if (!n) return 0n;
-      n.removeAttribute(readCStr(kPtr));
+      const k = readCStr(kPtr);
+      n.removeAttribute(k);
+      if (k === "checked" && "checked" in n) n.checked = false;
+      if (k === "selected" && "selected" in n) n.selected = false;
       return 1n;
     },
 

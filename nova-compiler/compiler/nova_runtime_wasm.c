@@ -104,6 +104,8 @@ struct dirent { unsigned long d_ino; char d_name[256]; };
 #define FD_ISSET(fd,s) (((s)->fds_bits[(fd)>>6]>>((fd)&63))&1UL)
 #define WIFEXITED(s)   (((s)&0x7f)==0)
 #define WEXITSTATUS(s) (((s)>>8)&0xff)
+#define WTERMSIG(s)    ((s)&0x7f)                                  /* glibc's encoding, as above */
+#define WIFSIGNALED(s) (((signed char)(((s)&0x7f)+1)>>1)>0)        /* nova_rt_system decodes both */
 extern int errno;
 int errno = 0;
 extern FILE* stdin;  FILE* stdin  = (FILE*)0;
@@ -224,6 +226,7 @@ int    pclose(FILE* f) { (void)f; return -1; }
 int    waitpid(pid_t p, int* st, int o) { (void)p;(void)st;(void)o; return -1; }
 int    mkdir(const char* p, unsigned int m) { (void)p;(void)m; return -1; }
 int    stat(const char* p, struct stat* st) { (void)p;(void)st; return -1; }
+int    lstat(const char* p, struct stat* st) { (void)p;(void)st; return -1; }
 int    execl(const char* p, const char* a, ...) { (void)p;(void)a; return -1; }
 pid_t  fork(void) { return -1; }
 /* signals: don't exist in wasm -> no-op registration */

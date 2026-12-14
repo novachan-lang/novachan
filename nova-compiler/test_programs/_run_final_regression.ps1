@@ -556,6 +556,23 @@ if ($NoServer) {
     $all_tests = @($all_tests | Where-Object { $parallel_tests -contains $_ })
 }
 
+# SHARDING (2026-12-13, roadmap 0.0): NOVA_SHARD_TOTAL=N and NOVA_SHARD_INDEX=i run every Nth test of
+# the run list, so CI can split this suite across machines. The run list is every test this script
+# would run (the parallel list, then any server test not already in it), so the shards together run
+# exactly the unsharded set, each test once. The SHARDLIST line gives the full count and this shard's
+# count; the CI aggregate job checks that the shard counts add up to the full count and that each
+# shard's RESULTS line accounts for every test it was given. Unset, nothing changes.
+if ($env:NOVA_SHARD_TOTAL) {
+    $shardN = [int]$env:NOVA_SHARD_TOTAL; $shardI = [int]$env:NOVA_SHARD_INDEX
+    if ($shardN -lt 1 -or $shardI -lt 0 -or $shardI -ge $shardN) { Write-Host "FATAL: bad shard $shardI/$shardN"; exit 1 }
+    $runList = @($parallel_tests + @($server_tests | Where-Object { $parallel_tests -notcontains $_ }))
+    $mine = @{}
+    for ($k = 0; $k -lt $runList.Count; $k++) { if ($k % $shardN -eq $shardI) { $mine[$runList[$k]] = $true } }
+    $parallel_tests = @($parallel_tests | Where-Object { $mine.ContainsKey($_) })
+    $server_tests   = @($server_tests   | Where-Object { $mine.ContainsKey($_) })
+    $all_tests      = @($all_tests      | Where-Object { $mine.ContainsKey($_) })
+    Write-Host "SHARDLIST shard=$shardI/$shardN full=$($runList.Count) mine=$($mine.Count)"
+}
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 Write-Host "=== NOVA Full Regression Suite ==="
 Write-Host "Compiler: $compiler ($((Get-Item $compiler).Length) bytes)"

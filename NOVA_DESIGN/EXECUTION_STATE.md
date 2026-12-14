@@ -7,6 +7,678 @@
 > **The gate (every change):** edit → precheck → build → **reconverge gen5==gen6 (compiler changes)** →
 > regression BOTH modes → ASAN on risk surface → commit. Kill-on-timeout always. No cracked foundations.
 
+## ▶ ROADMAP (2026-12-13): eight phases, in this order, each ending at a measured CI gate
+
+**Work order (owner, 2026-12-14):** finish Phase 0 completely (every item, including 0.8 fuzzing and the
+0.3 suite's missing harnesses, and its gate) before starting any other phase; then go strictly phase by
+phase in roadmap order, finishing each phase's gate before the next. One exception: a newly found bug
+that gives wrong answers is fixed right away, whatever phase it belongs to.
+
+The order of work is the roadmap Claude Doc "NOVA roadmap" (written 2026-12-13 from the study
+[`NOVA_VS_LANGUAGES_STUDY_2026_12_12.md`](NOVA_VS_LANGUAGES_STUDY_2026_12_12.md); the owner told us on
+2026-12-13 to work through it in order). It replaces the 2026-12-12 order below; the 7 standards are
+still what "compiler complete" means, and each phase gate measures part of them. **Both accounts take
+the next unblocked item from this list; claim it in COORDINATION.md first.** Target: within 1.2x of C
+on every measured benchmark without losing anything NOVA has today.
+
+Decisions taken (owner's go-ahead on the roadmap, 2026-12-13): **Phase 0 runs first**, beside the C-01
+work already in progress (scripts and CI only, no compiler code); **GPU kernels go through LLVM's own
+NVPTX/AMDGPU backends first, MLIR later** (C.2); **CPython 3.12 and newer** for in-process Python (B.3);
+**module-variable write rule = option 1** (owner, 2026-12-13: inside a function `x = 5` writes the
+top-level `x`, a local needs `let`; unblocks item 1.6). Still open: overflow model if checks cost over 3%
+(item 3.4).
+
+**Safety contract, every commit, every phase** (miss one and the push is `WIP:` naming it): 1 fixpoint
+gen5 == gen6; 2 gate-off IR byte-identical on every test program; 3 gate-on differential, 0 broken;
+4 both memory modes, **FULLRC (default) and `NOVA_NO_FULLRC=1`** (the scripts' `NOVA_T8_FULLRC` is read
+by nothing, so earlier "both modes" runs were one mode twice; item 0.4); 5 ASan/UBSan 0 reports;
+6 no benchmark over 3% slower or 10% more peak memory (rerun once for noise); 7 stdlib, Forge and
+PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 independent review;
+10 docs in the same commit.
+
+- **Phase 0, measure honestly** (scripts and CI only)
+  - [x] 0.0 Windows built from source in CI (owner, 2026-12-13): `.github/workflows/windows-source.yml`
+    runs on every push to `claude/**`. Linux builds from the seed and reconverges (gen5 == gen6), then
+    cross-emits the compiler's Windows IR; Windows builds `nova.exe` from it with the branch's runtime,
+    reconverges natively (w2 == w3), then runs the full regression with that compiler in both memory
+    modes (FULLRC and `NOVA_NO_FULLRC=1`), failing on any test FAIL, a failed link, or a test that
+    prints FAIL and exits 0. Until now every Windows CI job tested the committed `gen3_test.exe` of
+    2026-09-07, and only on master. Checked here: the seed builds this branch to the same fixpoint
+    (`fd3f22910c16e97c`) and the cross-emitted IR compiles to a valid Windows COFF object. Effect on
+    speed, memory, safety: none on the compiler (CI only). **First run (4c30c4af, run 49115905745):**
+    both reconverges pass and Linux-emitted Windows IR == Windows-emitted IR; regression default mode
+    3,592 PASS / 0 FAIL; `NOVA_NO_FULLRC=1` 3,586 / 6 FAIL, all six FULLRC-only leak tests (they fail
+    the same way on the old compiler; they now skip in that mode). Open: `_kat_perms` prints FAIL and
+    exits 0 on Windows (master too); the job now reruns failing tests and prints their output.
+    **Second run (61492ac7, run 49123493592):** both modes 3,592 PASS / 0 FAIL (the six leak tests
+    now skip in the second mode); the rerun showed `_kat_perms` printing `FAIL readlink tgt=`:
+    GitHub's Windows runners allow symlinks, and readlink was unsupported on Windows.
+    **Fixed 2026-12-13:** readlink on Windows reads the symlink's reparse point (bounds-checked,
+    heap buffer, UTF-16 to UTF-8); the Linux runtime object is byte-identical (checked at -O1), so
+    Linux is unaffected. `_kat_perms` now calls `exit(1)` when it fails; negative control (a planted
+    mismatch) exits 1. **Sharding (2026-12-13):** the Windows regression ran 33-38 min per mode on
+    one runner (2 test workers); it now runs 8 shards per mode, and a new `linux-regression` runs
+    the posix suite with the branch's own Linux compiler, 8 shards x 2 modes, failing on wrong
+    output too (`NOVA_STRICT_OUTFAIL=1`). A `shard-totals` job fails the run if any shard is
+    missing or the shard counts do not add up to the full list (tested with 4 negative controls).
+    **Sharded run (bc185e08, run 49127225408): all 35 jobs green.** Windows 3,592 of 3,592 and Linux
+    3,571 of 3,571 in both memory modes, shard counts verified; `_kat_perms` passes on Windows
+    (readlink fix confirmed). Wall time push to result 15.4 min, and it now covers Linux too; the
+    previous unsharded run took 46 min for Windows alone. Slowest shard 6.6 min (Linux).
+  - [x] **main's exit code (owner decision 2026-12-13, done):** `fn main() -> int` used to discard its
+    return value, so `return 1` from a failing test exited 0 and passed silently. Now an int main's
+    return value (explicit or the implicit last expression) is the exit code, as in C, Rust and Zig;
+    0..255 pass through, anything else exits 1 (fail closed: POSIX would keep only the low 8 bits).
+    A main with no return type still exits 0, and its IR is byte-identical to before. Mechanism: the
+    compiler calls `nova_rt_set_main_exit` after main returns and the C `main` returns
+    `nova_rt_main_exit_code()` after every carrier is joined (so the write is ordered before the read).
+    Cost: two calls once per run, only in programs with an int main; no effect on speed or memory.
+    Repo scan (84 int mains): `wasm_stackguard_test` returned `deep(100000)` and now prints it and
+    returns 0; 12 KATs return 1 on failure and now really fail (`_kat_azure`, `_kat_testing`,
+    `_kat_perms`, `_kat_http_redirect_resolve`, `_kat_str_paren_arg`, `_kat_fresh_generic`,
+    `_kat_l7_loop`, `_kat_l7_wrap`, `_kat_l7_var`, `_kat_sort_by_keys`, `_kat_query_import`,
+    `_kat_http_cookie_jar`); the `_wasm_exec_cases` return their answer to the wasm host, which is
+    unchanged (the native side of that gate compares printed output, not the exit code). No int main
+    in forge, prism, std or examples. Spec: docs/LANGUAGE_SPEC.md section 6.
+  - [ ] **Finding (2026-12-13):** the tracked `nova-compiler/lib/prism_ui_*.nova` copies (46 files)
+    differ from `prism/` sources; any posix suite run overwrites them (it flattens prism into lib).
+    The CI result is right (it always copies the newest), but the repo copies are stale.
+  - [x] Test loop (owner, 2026-12-13): `tools/nova_sweep.py` runs safety-contract checks 2-4 with a
+    quick tier (48 programs, after each change) and a full tier (once per push), all cores, a
+    cgroup-aware memory guard, and a cache that skips only steps whose inputs are byte-identical
+    (usage and limits in COORDINATION.md, "Test loop on Linux"). Proven: swapping base and candidate
+    turns it red; each cache input change re-did exactly the dependent steps. **Finding:** every
+    earlier Linux sweep (hand-run or tool) compiled without a forge/prism/std install, so about 1,150
+    programs failed to compile on both builds and were never checked; the tool now builds the install
+    the CI harnesses use. Times: hand sweep 32.7 min, tool 24.0 min (same coverage); with full
+    coverage 39.5 min from an empty cache; rerun times next.
+  - [ ] Gate-on problems found once forge tests compiled (4c30c4af vs pre-branch, tags on only; tags
+    off is identical on all 4,478 programs): `_forge_readiness` BROKEN; `_exf_forge`,
+    `forge_2sat_test`, `forge_omap_test` BOTHWRONG-WORSE. Must be fixed before the flip (1.8).
+  - [x] 0.1 bench gate fails on a wrong checksum or a 0 ms result (done 2026-12-13). Every bench
+    prints `check=<exact answer>` and `bench/expected.txt` holds the answers, worked out in Python.
+    `bench/bench_gate.py` (and `run_bench.ps1`, same rules) fails a compile/link/run failure, a
+    missing or wrong check, a bench without an answer or an answer without a bench, and a fastest
+    run of 0 ms; it reports attempted == total. CI: step "Bench gate" in `windows-source.yml`,
+    both memory modes. `matmul_64` now multiplies two non-uniform 64x64 matrices 200 times (one
+    product of all-ones matrices was 0 ms and could not see a wrong kernel); `fib_recursive` is
+    fib(34) (fib(30) took 1-2 ms); `float_array_sum` checks the exact sum instead of `> 1.0`.
+    Negative controls, each caught: wrong answer, 0 ms, no BENCH line, missing program, and a wrong
+    expected value in the CI step. Times on this machine, fastest of 3, both modes: 11-65 ms.
+    Older history.jsonl records of `fib_recursive` and `matmul_64` measured smaller work.
+    Slowdown half (2026-12-13): `bench/instr_gate.py` runs each bench once under valgrind
+    (cachegrind, no cache simulation) built by the commit before the push and by the push, and
+    fails above 1.10x the base's instructions (spread run to run ~0.1%; wall time on shared
+    runners varies more than 10%). The new answer must equal expected.txt; a base that answers
+    wrong under valgrind is reported, not compared, and at least one bench must be compared. CI
+    step "Slowdown gate", both memory modes; it warns and passes when the base cannot be built.
+    Negative control: a planted loop in `nova_rt_int_to_str` (dict_set_100k 1.14x) fails it. The
+    step was run locally against 74998c8e (passed, 5 compared); its first CI run is the check of
+    the wiring. Building it found Fix 3 under 0.3 below (ints read as text at low addresses).
+  - [x] 0.2 the 9 study benchmarks against C, Rust and Go as a CI job (first green run 2026-12-14,
+    run 49150597652 on 358a15dc; its job summary is the number to cite: fib 1.18x, list<float> 1.62x,
+    untyped float 342x and 11.5 GB, dict 1.38x, strcat 1418x, structs 57x, generic add wrong, chan
+    5.1x, spawn 8.4x of the fastest of C, Rust and Go)
+    Wired 2026-12-14: `NOVA_DESIGN/nova_vs_languages_bench/ci_bench.py` and CI job
+    `cross-language-bench` (needs linux-seed's compiler). Builds C (clang -O2), Rust (rustc -O),
+    Go and NOVA, runs each 3 times, records best wall time and that process's own peak RSS (pidfd
+    wait, so the time is exact), and writes the table to the job summary and a JSON artifact kept
+    30 days. Fails on any build/run error, C/Rust/Go disagreeing, NOVA printing another answer
+    (unless known_wrong: the generic add() row, C-23), a known_wrong row turning right, or a program
+    past 12 GB (killed, so a leak cannot take the runner down). Timing is recorded, not gated.
+    C/Rust/Go strcat now take the count as an argument so every language does the same 50k.
+    Local run with today's compiler (best of 3, NOVA / fastest): fib 1.04x; list<float> sum 1.58x;
+    untyped float sum 352x and 11.4 GB; dict 0.91x (NOVA fastest); string append 50k 687x and
+    1.77 GB; structs 46x and 919 MB; generic wrong answer; channel 4.5x; spawn 14x. Negative
+    controls: a 500 MB cap kills the untyped row; unmarking generic fails the run. Tick after the
+    first green CI run. Effect on the compiler, speed, memory: none (CI only).
+  - [x] 0.3 correctness suite (2026-12-13): `nova-compiler/test_programs/correctness/`, 33 cases
+    in `MANIFEST.txt` (name, kind, status, note), run by `run_correctness.py`. Kinds: `out` (stdout
+    equals name.out), `err` (rejected, or stops with status 1..127; a signal or timeout is a crash;
+    an optional name.errre must match the message, and a pass row must have one), `ir` (the LLVM
+    IR must not match name.irbad). An xfail row that starts passing fails the suite, so a fix flips
+    its row in the same commit. Today: 3 pass, 30 xfail, each failing for the reason in its note:
+    the 5 probes, generic add (prints a heap address), all 9 closure HOFs segfault, dict_clear,
+    flatten_all/once, format spec segfault, 3 regex group cases, the 256-byte TOML section,
+    `??` and `?.` evaluate twice, @comptime unknown name, unknown field via an untyped param,
+    defers run at break and again at exit, list_get declared readonly, math declared readnone.
+    Already fixed: unknown field on a typed value (E1007) and a parse error in an imported module
+    (E0001); pmap's small case is correct. Negative controls, each caught: a pass row that fails,
+    an xfail row that passes, a missing case file, a pass err row without .errre, a wrong .errre,
+    a wrong .out. CI: step "Correctness suite" in both memory modes. The 5 study bugs that needed a
+    harness have rows since 2026-12-14 (Harnesses, below); tick [x] with the first green CI run.
+    Fix 1 (2026-12-13): the closure builtins. 14 runtime functions cast the closure record to a
+    function pointer and jumped into the heap: the study's 9 (partition, flat_map, reduce,
+    zip_with, scan, min_by, max_by, sum_by, index_where) plus list_for_each, list_map_indexed,
+    list_group_by, dict_filter and dict_map_values, found by searching for the same cast. All now
+    call through `nova_clo1`/`nova_clo2` (slot 0 is the code, the record is the first argument),
+    test predicates with `nova_cb_truth`, read int keys with `nova_uniform_to_int` and pass a made
+    index as `nova_int_to_uniform`, so they are right with tags off and on. 15 rows pass (6 new,
+    one passes a named fn). Suite now 39 cases: 18 pass, 21 xfail. Checks: ASan+UBSan clean on all
+    15, tags-on run passes them too, nearest-programs sweep (145) SWEEP PASS, compiler rebuild
+    byte-identical (2d9fdc5e6248e77a). Speed and memory: one extra load per callback, as map does.
+    Fix 2 (2026-12-13), four runtime bugs: `dict_clear` now releases every key and value and
+    resets the hash index (it kept the index, so old keys were still found); `list_flatten_all`
+    and `list_flatten_once` share `nova_flatten_into`, which tests the memory tag (the old
+    `(val & 7) == 3` never held for a list, so nothing flattened) and stops with an error past
+    10,000 levels (a list that holds itself); `format()` and interpolation specs share one
+    formatter, `nova_format_value` (format() had its own copy that read an int as a string and
+    crashed on `{:>5}`, printed a float under `{}` as its box address and `{:.3}` as nothing;
+    `{:s}` of a non-string now prints str() of it); the TOML parser's section and key buffers
+    are sized from its line buffer (a 1000-char section overflowed 256 bytes of stack). Suite:
+    23 pass, 16 xfail. ASan+UBSan clean, nearest-programs sweeps pass (82 and 152 programs),
+    compiler rebuild byte-identical. Speed and memory: unchanged (dict_clear now frees memory it
+    used to leak). Still open: the TOML parser reads lines of up to 1023 bytes, so a longer line
+    is split in two; a missing format argument prints 0; neither is an error yet (Phase 3).
+    Fix 3 (2026-12-13), found by the 0.1 instruction gate: with tags off, an `any` int whose value
+    equals the address of a runtime string table was read AS that string. The small-int text cache
+    (`str(0)`..`str(9999)`) was a static table in .bss; a non-PIE build loads the image at
+    0x400000 and valgrind at 0x108000, so ordinary sums land on it (3000 dict values summed printed
+    587 for 4873056; dict_set_100k's bench total was 723 under valgrind instead of 9999900000).
+    The table now lives in the object area, which is reserved high on purpose, like every other
+    heap string; its fill runs once even when two threads get there together. The string pool next
+    to it was never allocated from (no caller of its allocator), so it is removed, with its
+    membership test on the find_tag, rc_inc and rc_dec paths. New row `int_low_address` (linked
+    `-no-pie` on Linux through the runner's new `name.link` file) fails on the old runtime and
+    passes now. Suite: 24 pass, 16 xfail, in all three modes. Checks: compiler rebuild
+    byte-identical (2d9fdc5e6248e77a), probes clean under ASan, 8 processes racing the first
+    `str()` on 8 carriers 20 times all right. Speed: find_tag, rc_inc and rc_dec drop one range
+    test each. Memory: the 400 KB of unused pool tables in .bss are gone; the 160 KB cache is
+    allocated on first `str()` of a small int instead of sitting in .bss. Still open: an image
+    literal handed back by NOVA_LIT when interning fails under OOM (documented there).
+    Harnesses (2026-12-14): `run_correctness.py` takes sidecars for bugs that only show under a
+    tool, Linux only (elsewhere SKIP, never a pass): `name.sanitize` (address or thread, plus a
+    regex a report must match, so another bug's report cannot decide the row), `name.runtime`
+    (extra C flags for that row's runtime build), `name.preload.c` (an LD_PRELOAD shim that makes
+    an OS service fail) and `name.setup` (one command run in the work dir first; tls_verify makes a
+    throwaway certificate with it, so no key is committed). A sidecar that cannot be built or run
+    is a FAIL even on an xfail row, so a missing tool never passes as the known bug. In
+    gate-on runs (NOVA_EMIT_TAGS=1) every runtime the script builds gets -DNOVA_TAGS_ACTIVE=1.
+    Rows: `pmap_race` xfail (ThreadSanitizer, 9 reports in nova_pmap_worker on 3 of 3 runs;
+    setting the multithreaded flag alone left 9, from the stats counters and find_tag, so 5.1 must
+    cover those); `drop_resurrect` xfail (stops with "not a struct" after the drop stored self;
+    4.6); `tls_verify` xfail (OpenSSL tls_connect connects to a self-signed NOVA server; the
+    Windows build verifies; Phase 6 gate); `escape_alias_swap` pass under ASan (guards 4.4: with
+    both uncounted inserts restored it prints `CCCCCC=6 D=1 D=1=0 =0`, so the row catches it);
+    `secure_random_fallback` (with /dev/urandom and getrandom failing, random_bytes and uuid4
+    filled bytes from rand() and exited 0). Fix 4, same day: `nova_secure_random_bytes` is now the
+    one OS random read, fails closed with a panic like os_random always did (os_random now calls
+    it, so the two copies are one), and checks CryptGenRandom's result on Windows; the row passes.
+    Fix 5, same day, found by sweeping the random builtins' callers: `dir_walk` kept 256 x 4 KB
+    pending paths in a stack array (1 MB), so every call overflowed a task's stack
+    (test_crypto_stdlib stopped there, in both modes, since before this branch); it also dropped
+    directories past the 256th pending one and cut paths at 4095 bytes, and stat() followed a
+    link to a parent forever. Now a heap stack that grows, lstat (Windows: reparse points) so
+    links are listed but not entered, and an allocation failure is an error, never a short list.
+    Row `dir_walk_tree` (300 wide, 40 deep, a link to the root: 644 entries) stops with "stack
+    overflow" on the old runtime and passes now; ASan clean. The wasm shim gained an `lstat` stub.
+    Fix 6, same day, from the red CI run on 149c4722 (windows-subgates `_wasm_exec_gate`: wx_heap
+    native 136, wasm 135): Fix 3 moved the small-int str cache into the object area, which wasm
+    places below 64 KB, and `nova_is_readable_str` rejects everything below 64 KB before its exact
+    cache test, so str(0..9999) was "" in every wasm program. The cache test now runs first (it
+    is exact: inside the table and the magic in front). All 6 wasm cases match native locally.
+    Native: unchanged (the cache is high there). Suite: 57 cases, 45 pass, 12 xfail (66, 54, 12 with the 0.8 fuzzer rows), in all three
+    modes. Speed: unchanged (same reads). Memory: dir_walk no longer puts 1 MB on the stack.
+    Safety: no token, key or UUID is ever built from rand().
+  - [x] 0.4 two-mode regression really runs two modes (`NOVA_NO_FULLRC=1`): `nova_ci.ps1` stage 3,
+    `_forge_ci.ps1`, and `cross-platform.yml`'s `windows-fullrc` and `posix-fullrc` now set
+    `NOVA_NO_FULLRC=1` (2026-12-13). Before, they set `NOVA_T8_FULLRC`, which no compiler reads (the
+    committed `gen3_test.exe` does not contain the string; it and the seed both read `NOVA_NO_FULLRC`),
+    so every "both modes" run was the default mode twice. `windows-source.yml` already runs the real
+    second mode on branches. Still open: (a) the compiler's own .ll cache (`nova_compiler.nova` around
+    line 32438, C-18) is not bypassed by `NOVA_NO_FULLRC` or `NOVA_EMIT_TAGS`, so outside the
+    regression (which sets `NOVA_NO_CACHE=1`) a cached .ll from the other mode can be served; a
+    compiler change, so it goes through the full gates; (b) done 2026-12-14: the 12 one-off `_iterNN_gate.ps1`, `_s1_rtti_gate.ps1` and `_s2_gate.ps1`
+    scripts start in `NOVA_NO_FULLRC=1` and clear it for their FULLRC pass; no script sets the dead
+    variable now, and `NOVA_COMMANDS.md` describes the fix instead of an open defect.
+    `master`'s CI has never run the second mode, so these jobs may turn red when this branch merges;
+    the branch run of `windows-source.yml` shows the Windows answer first.
+    (a) done 2026-12-14: `nova_compile_file` reuses a .ll only when its sidecar `<out>.key` matches
+    `nova_cache_key`: the compiler binary's path and mtime, the target, and the values of the 23
+    NOVA_* variables that can change the .ll (before, 4 of them bypassed the cache and the other 19,
+    NOVA_NO_FULLRC and NOVA_EMIT_TAGS among them, were ignored; a compiler upgrade was ignored too).
+    The key is cleared before the .ll is replaced and written after it. `tools/check_cache_key.py`
+    fails when the compiler reads a NOVA_* variable that is neither keyed nor listed as naming only
+    files or tools, and, given a compiler, checks that a tags-on or NOVA_NO_FULLRC rebuild after a
+    default build equals a cache-off build and that a repeat is served from the cache. CI step
+    "Build cache key". Negative controls: the previous compiler fails all 4 dynamic checks; a
+    dropped key name fails the static check. Effect: one small `.key` file beside each cached .ll;
+    no change to emitted IR, speed or memory.
+  - [x] 0.5 `NOVA_TAGS_ACTIVE` becomes `#ifndef` so `-D` works (2026-12-13): `-DNOVA_TAGS_ACTIVE=1`
+    now builds the gate-on runtime; the default stays 0. Proven: the runtime object is byte-identical
+    to the old one at -O1 and -O2, and the `-D` build is byte-identical to the hand-edited gate-on
+    copy used for every earlier sweep. Effect on speed, memory, safety: none (same machine code).
+  - [x] 0.6 PRISM KATs and the main nova_ci sub-gates in GitHub CI on Linux (waits on 0.4)
+    Prism half done 2026-12-14: `tools/run_kat_dir.py` discovers every `prism/kat/_kat_*.nova`
+    (134), builds each against a scratch NOVA_HOME with forge/ and prism/ flattened into lib/ and
+    std/ copied (as posix_full_suite.sh arranges), runs it with a 60 s timeout, and fails on a
+    non-zero exit, a line starting with FAIL, an empty KAT set, or attempted != found. 81 of the
+    134 have no copy in test_programs, so no Linux job ran them before. CI step "Prism KATs on
+    Linux", both memory modes. Locally: 134 of 134 pass in both modes. Negative controls: a KAT
+    printing FAIL, one exiting 3, and an empty directory each fail it.
+    Sub-gate half wired 2026-12-14: the sub-gates are PowerShell written for Windows, so they run in
+    a new Windows job `windows-subgates` (3 shards) with the from-source compiler, not on Linux.
+    `_ci_subgates.ps1` reads the gate list from nova_ci.ps1 itself (40 gates; the fixpoint and the
+    full suite are already their own jobs), runs one at a time as a child pwsh with a 20 min kill,
+    and fails on a non-zero exit, a timeout, a SKIP line not listed in `_ci_subgates_skip.txt` with
+    its reason, fewer than 30 gates found, or attempted != selected. Tick once its first run is green.
+    First run: 37 of 40 passed. It caught 3 real breaks nobody had seen: (1) the wasm runtime no
+    longer compiled (the 0.7 exit-code fix used WIFSIGNALED/WTERMSIG, which the wasm shim did not
+    define; both added to nova_runtime_wasm.c with glibc's encoding), which failed both wasm gates;
+    (2) `_neg_type_tests.ps1` read `_mtrue_repro.nova`, which was never committed (recreated; it
+    gives exactly the one expected error). Passing gates now print their output, folded, in the log.
+    Effect on the compiler, speed, memory: none (CI only).
+  - [x] 0.7 a failed link exits non-zero; `nova run` finds the runtime on Linux (2026-12-13). Two
+    bugs made `nova run` on Linux always exit 0: it launched the program as `".\x.exe"` (a Windows
+    path, so the shell could not find it), and POSIX `system()` returned the raw wait status (exit 3
+    came back as 768, which `exit()` truncated to 0). Fixed: one helper `nova_run_exe_cmd` builds the
+    launch command for each OS (quoted, `./` added only for a bare name) and replaces four copies of
+    the Windows-only code in `run`, coverage, `bench`, `debug` and `repl`, plus `nova test`; the
+    runtime's `system()` now decodes the wait status (exit code, or 128 + signal), so it means the same
+    on every OS. The runtime was already found on Linux (exe-relative). A failed link already exited 1
+    in `run` and `build`; now proven. New CI step "Toolchain exit codes on Linux" in
+    `windows-source.yml` (run returns 3 -> 3, failing test -> 1, failed link -> 1 for run and build);
+    negative control: the previous build fails it. New `_kat_system_exit` (in the orphan manifest).
+    Still Windows-only, left for 7.1: `watch`, and the `cmd /c set X=1` wrapper that `cov` and `debug`
+    use to compile. Speed, memory, safety: no effect on compiled programs; `system()` results on
+    Linux and macOS change from wait status to exit code (a test of `!= 0` is unaffected).
+  - [~] 0.8 compiler fuzzing, nightly (2026-12-14): design committed first,
+    [`FUZZ_0_8_DESIGN.md`](FUZZ_0_8_DESIGN.md). Csmith-style generated programs, but the generator is
+    also the oracle (it evaluates its own AST with NOVA's int rules), so a bug all builds share is
+    still caught; six builds (new/previous x tags off/on x -O0/-O2); AST-level shrinking; mutation of
+    real tests under ASan; nightly job that never blocks. Landed: `tools/fuzz/nova_gen.py`,
+    `nova_fuzz.py`, `known.txt`, `.github/workflows/fuzz-nightly.yml` (cron fires once on master;
+    on this branch a push to the fuzz files runs an 8-minute smoke pass). Local: 15 programs/s on 4
+    cores (two 150-minute shards a night is about 1.1M a week). Findings so far:
+    (a) WRONG ANSWER, fixed: statements after `break`/`continue`/`return` in a block were kept in
+    `ir_insts` and prepended to the next block (endif, loop exit), so they ran on the path that did
+    NOT jump (`ir_finish_block`/`ir_start_block` now drop them; `correctness/dead_after_jump`, fails
+    on the old build, passes on the new; a scratch build that logs every dropped instruction found 0 drops
+    over the compiler and all 4,543 test programs; rerun in both tag modes, it flagged only the new
+    golden `dead_after_jump`, so no other program's IR changes). (b) `extern` declared twice reaches LLVM twice: `correctness/dup_extern`
+    (fixed 2026-12-14, see (i)). (c) tags-on `list_reduce` ignores the closure: Phase 1 item 1.4, counted as gate-on.
+    (d) The first CI smoke run lost a shard: a mutated test ran away and the runner shut down. The
+    fuzzer now gives every child a 256 MiB output cap (RLIMIT_FSIZE, output read back from files,
+    1 MiB tail), a 3 GiB address cap, and under ASan hard_rss_limit_mb=2048 with
+    allocator_may_return_null (running out of memory is the program's own error, not a finding).
+    Capping showed (e) WRONG BEHAVIOUR, fixed: the runtime reserved a fixed 16 GiB of address
+    space, so under any `ulimit -v` below that every program segfaulted and the compiler printed its
+    usage and exited 0; `nova_oa_reserve` now halves down to 64 MiB (`correctness/memcap_start`,
+    1 GiB cap, crashes old, passes new). (f) WRONG ANSWER, fixed: `range(n)` and `a..b` returned an
+    empty list above n = 1e8 or on allocation failure, so `for i in range(400000000)` ran zero
+    times and printed 0; `range_step` used `i += step`, which overflows (C UB, an endless loop in
+    practice) near the int64 limits. All three now share `nova_range_count` (exact, unsigned) and
+    `nova_range_list`, which panics when the list cannot be held (`range_edges`, Python-exact at the
+    limits and 1e8+1 elements; `range_huge`, a clear error under a 2 GiB cap; both fail old, pass new
+    in default, NO_FULLRC and gate-on; ASan/UBSan clean). Speed, memory: unchanged for ranges that
+    fit; the list itself is roadmap 2.8 (counted loop, no allocation). Fixpoint unchanged
+    (c9664d576091a456, the compiler's IR does not depend on the runtime). CI for a54a5548
+    (49171388052) green on every job. (g) COMPILER RUNAWAY, fixed: the next smoke run (no runner
+    lost this time) found a line swap in `_enum_float_payload_test` that made the compiler eat all
+    memory: in a constructor pattern `Name(... "a" + n ...)` the field loop failed `expect(",")`,
+    resynced to a statement start, parsed nothing there and looped forever, pushing an error each
+    turn. The loop now stops when a turn makes no progress, and `syntax_error` stops reporting after
+    100 errors and returns the EOF position, so no other parse loop can run away the same way
+    (`correctness/ctor_pattern_runaway`: old segfaults under a 2 GiB cap, new rejects it with
+    "expected ','"). The correctness runner now compiles under a 4 GiB address cap on Linux.
+    Fixpoint 6b5317d5b22ae928. (h) TWO CRASHES IN `match`, fixed (found probing (g)): a statement on
+    the line after `match s` at the same indent became the match's only arm (`print("after")` parses
+    as a constructor pattern with a block body), so the program compiled and segfaulted; `receive`
+    had the same flaw and hung forever. Arms must now be indented past the start of the line holding the
+    keyword (one helper, `arms_end`, for both; a first try measured from the keyword itself rejected
+    `_ => match n % 3`, which the sweep caught), so these report "match/receive has no arms". And a constructor pattern
+    against an int, float, bool, string, range, list or dict is now a type error for ANY name: it was
+    checked only for enum variants the checker had registered, so `Foo(x)` on an int compiled and
+    segfaulted reading a tag from the int. Rows `match_no_arms`, `receive_no_arms`,
+    `match_ctor_on_int` (old crash or hang, new rejects). Fixpoint caca0032f1430c5c. Speed and
+    memory: no change (parse and type-check only). (i) `extern` declared twice in one file is now
+    the NOVA error "duplicate extern declaration: 'x' was already declared on line N" (type checker,
+    beside the duplicate-function check); `dup_extern` flips xfail to pass and its line leaves
+    `tools/fuzz/known.txt`, so a regression shows as new. The fuzzer also counts ASan's own
+    "failed to allocate" (shadow memory exhausted by a mutant spawning thousands of tasks) as a
+    tool error, like its out-of-memory cases. CI for a3529a4e green (windows-source 49177664329); the fuzz
+    run on it (49177664428) is the first clean one: 9,425 generated programs and 2,020 mutants, no
+    finding beyond the known gate-on class. Phase 0 now waits only on a week of nightly runs, which
+    start once the workflow is on master (the cron runs from the default branch).
+    CI for a027e93a (run 49162817034) green on all 30 jobs, so 0.3, 0.4 and 0.6 are ticked.
+  - Gate: a planted wrong checksum and a planted 10% slowdown each turn CI red. 2026-12-14:
+    `bench/gate_selftest.py` proves it on every push (CI step "Phase 0 gate self-test", linux-seed
+    job): it plants a checksum one off (bench gate must FAIL, the right value must PASS) and a
+    runtime whose constructor burns +15% of the bench's instructions (slowdown gate must FAIL at
+    ratio 1.10-1.25, base vs base must PASS). Local run PASSED (ratio 1.150). The non-FULLRC mode
+    is in every gate's log and the correctness suite runs on every push. [x] MET on CI run
+    49167969206 (1ca3f8d5, every job green; self-test: plant caught at ratio 1.150, controls pass).
+    Phase 0 now waits only on 0.8's week of nightly runs (cron fires from master, the owner's merge).
+- **Phase 1, finish C-01: exact tags everywhere** (branch `claude/c01-gap2-untag-pass`, decision T)
+  - [~] 1.1 true/false tagged values (C01 §8.21-8.22): pushed as WIP 2026-12-13 (every gate here green; `nova_ci.ps1` not run)
+  - [~] 1.2 land §8.15-8.21 with the null edge fixed: pushed with 1.1 as WIP 2026-12-13
+  - [ ] 1.3 container egress: int list items, struct fields, dict values read back typed
+  - [ ] 1.4 runtime higher-order egress: map, filter, reduce hand closures decoded values
+  - [ ] 1.5 remaining consumer edges (builtins taking a raw int position)
+  - [ ] 1.6 module variables phase B and C, real storage (write rule = option 1)
+  - [ ] 1.7 new runtime symbols added to the wasm runtime
+  - [ ] 1.8 flip `NOVA_EMIT_TAGS` and `NOVA_TAGS_ACTIVE` together (waits on 1.1-1.7)
+  - [ ] 1.9 address sniffers (`nova_mem_find_tag`, `nova_is_readable_str`) off every typed path
+  - Gate: gate-on output correct on all programs; every C-01 golden passes in both modes; 0 sniffer calls from typed code; no benchmark slower.
+- **Phase 2, one type system and monomorphization (C-23)**: structured HM types in the IR,
+  return type from every return, clone per call-site type set, specialised generic structs, inline
+  typed `/` and `%`, warning W-ANY. Gate: all 9 benchmarks within 1.2x of C with and without
+  annotations; generic `add()` prints 199999990000000.
+- **Phase 3, fail closed**: bounds, unmatched match, division by zero, overflow, unknown
+  `@comptime` name, unknown field, `??`/`?.` once, LLVM attributes, the crashing HOF builtins.
+  - [x] 3.8 LLVM attributes on runtime declarations (2026-12-14, pulled forward). A wrong
+    `readonly` is a miscompile: LLVM merged two `d.keys()` calls into one list, so pushing to one
+    grew the other (`a.push("z")` then `len(b)` printed 4, not 3; new case `dict_keys_twice`).
+    Found by compiling nova_runtime.c to IR at -O2 and comparing clang's inferred memory effects
+    with every `readonly`/`readnone` the compiler declares. 18 functions marked `readonly` reach
+    an allocator or the error flag (list_get, index_get, dict_get/has/keys/values/items, eq, neq,
+    hash, contains, index_of, set_has, any/all_truthy, path_name/parent; abs was `readnone`): the
+    attribute is gone. 41 marked `readnone` read a boxed float through nova_float_arg (sqrt, sin,
+    ..., to_int, round): now `readonly`, the honest bound (libm may set errno, which NOVA code never
+    reads). path_exists lost `readonly` (the file system changes under it). New check
+    `tools/check_ir_attrs.py` (CI step "Runtime declaration attributes", both tag modes): 106
+    declarations, 40 confirmed by clang, 66 that clang cannot confirm listed in
+    `tools/ir_attrs_debt.txt` with a reason each; the list may only shrink. 47 of those are blocked
+    only by nova_mem_find_tag's diagnostics counter and one volatile read; making find_tag provably
+    read-only is the follow-up. Proof: fixpoint e8f3fc967a81236a; correctness suite 41 of 41 in
+    all three modes (the 2 IR rows now pass, the old compiler fails all 3 new rows); negative
+    controls (a restored `readonly` on list_get, a stale debt line) fail the check. Speed:
+    instruction counts vs the previous compiler 0.976x to 1.003x on all six benches. Memory: none.
+  - [x] 3.7 `??`/`?.` evaluate their left side once; `defer` runs once per registration (2026-12-14).
+    `a ?? b` and `a?.f` were parser desugars that wrote `a` twice (`if is_some(a) ... unwrap(a)`),
+    so a call there ran twice; both now lower to ONE `match a { Some(t) => ..., None => ... }`
+    (`opt_match`). `defer` was a static list re-inlined at every exit, break/continue included:
+    loop defers ran at break and again at exit, a defer in an untaken `if` ran anyway, a loop
+    registered once, and a lambda lowered after a defer silently DROPPED it (lifting reset the
+    list). Now `defer EXPR` makes a zero-parameter closure (captures by value at the statement,
+    Go's rule) and pushes it on the task's defer stack; a function that registers defers takes a
+    mark on entry and every return path runs its closures LIFO down to the mark
+    (`nova_rt_defer_mark`/`run_to`). The panic drain runs the same closures, so normal and panic
+    exits agree; `nova_rt_defer_pop` and the 2-argument-only push are gone. Found on the way, also
+    silent wrong output: a match arm `some(x) =>` named the function and never matched, and
+    `none =>` bound a variable that matched everything; both are now compile errors. Not done here:
+    a general "no enum declares this variant" error needs imported enums registered in type
+    inference first (bare variants of `import m as x` are unknown there today). Proof: fixpoint
+    7888e929dc5d1d58; correctness 44 of 44 in default, NOVA_NO_FULLRC=1 and gate-on (5 rows
+    flipped or added, the old compiler fails all 6 3.7 rows); ASan clean in both modes on the defer
+    cases; `_kat_defer_panic` passes; sweep of 103 programs near the change: no change but one
+    timing line. Speed: instruction gate 0.999x to 1.000x; a defer now costs about 16 ns more per
+    run (1M defers: 36 ms vs 20 ms; closure allocation), the price of running it correctly; a
+    per-task record pool is the follow-up if a hot path needs it. Memory: the closure is freed after
+    it runs.
+  - [x] 3.5 `@comptime` fails closed (2026-12-14). `@comptime` had its own toy evaluator
+    (`_ct_eval_expr`) that turned anything it did not understand into 0: an unknown name, a
+    runtime variable, a body ending in a bare expression (`16 * 4` folded to 0). The function was
+    then deleted, so nothing at runtime could catch it. Now `@comptime` calls run on the 2.5
+    engine that `const X = f()` uses (kinds tracked, a 2,000,000 step budget, fails closed), and
+    a call it cannot fold stops the build with `error[E1323]` plus the engine's reason (unknown
+    name, runtime-only builtin, no value on some path, budget). The toy is deleted, so there is
+    one compile-time evaluator. Added to the engine: `upper`, `lower`, `slice`, `contains`
+    (each calls NOVA's own function, so compile time equals runtime), and a body may end in an
+    `if`/`else` whose branches all end in an expression (`ce_tail_ok`); an `if` with no `else`
+    is still refused, because a path with no value would read a stale one. This also lets more
+    `const X = f()` initializers fold. Proof (shared with 3.6): fixpoint 40a839e0d7e2bdbd;
+    correctness 50 of 50 in default, NOVA_NO_FULLRC=1 and gate-on; the previous compiler fails 7
+    of the 8 new rows (the 8th checks valid reads stay valid); the old evaluator also printed
+    `1`/`0` for a bool. Instruction gate 1.000x on all six benches. Speed: compile time only; no runtime change.
+    Memory: none.
+  - [x] 3.6 Unknown field through an untyped receiver is an error (2026-12-14). With the
+    receiver's type unknown (an untyped parameter), lowering read a flat name-to-slot map. Two
+    silent bugs: `p.zz` where NO type declares `zz` read slot 0 (the type hash), and `p.z` where
+    only ANOTHER type declares `z` read that type's slot on this object, past its end (a probe
+    printed a heap address). Now: (1) a name no struct or variant declares is
+    `error[E1007]: no type declares a field named 'zz' [line N]` at compile time, except inside a
+    `{...}` string part whose root is not a local (literal braces in JSON or template strings
+    keep compiling, the W1002 rule); (2) the read first compares the receiver's slot-0 type hash
+    with each type that declares the name (one compare when one type does), and on no match
+    `nova_rt_field_missing` panics naming the field and the receiver's type. A null receiver
+    still reads 0 (C-13c). (3) A name two types declare at different slots was read by name
+    (`nova_rt_field_get`) and a type lacking it gave a silent 0; that read is now
+    `nova_rt_field_get_strict`, which panics the same way. Typed receivers are unchanged.
+    Proof (fixpoint 40a839e0d7e2bdbd, ASan clean in both modes on the new rows): the compiler compiles itself with zero guards emitted (every read in it is typed);
+    correctness 50 of 50 (4 rows added or flipped for 3.6, 4 for 3.5); a compile of all 9,611 repo programs
+    found 3 programs that now fail with E1007, all outside CI and all already wrong: two legacy
+    tests read dict literals with `c.name` (the old compiler printed heap addresses) and a
+    syntax sketch reads `files.length`; the message now says a dict is read with `x["k"]`; probes cover generic structs, float fields, enum variant fields, a null
+    receiver and a spawned task (the panic is contained). Speed: one load and compare per
+    untyped field read, none for typed reads. Memory: none.
+    Sweep against the 3.7 build (1,673 programs matching comptime, field, struct, reflect, prism or
+    forge, gate off and on): 16 changed outputs, 15 of them timing, nonce or backtrace-address noise.
+    The one real change is `_branch_merge_test`: the open if-expression struct merge defect (a struct
+    chosen by `let r = if ... else ...` then passed through `ok(r?)` loses its fields) used to print a
+    silent 0 and now panics loudly; fixed by the next entry.
+  - [x] Wrong-answer fix (owner's exception to the phase order, 2026-12-14): `r?` on a Result held in a
+    variable, field or list slot did nothing. `nova_rt_try_unwrap_value` trusted a per-task flag that
+    only ok/err/some/none set, and the `?` lowering clears it before evaluating the operand, so for a
+    stored Result the flag was 0 and the Result passed through: `let r = f(); ok(r?)` returned
+    ok(<the Result>) (printed heap addresses) and an Err was swallowed. This was the real cause of the
+    `_branch_merge_test` defect logged on 2026-09-04 as an if-expression payload problem. The runtime now
+    decides by `nova_result_probe` on the value (the check `x else d` already uses); a non-Result stays
+    its own answer, and a stale flag can no longer cast a non-Result to a Result. Proof: fixpoint
+    unchanged (40a839e0d7e2bdbd, the compiler never hit the case); correctness 51 of 51 in default,
+    NO_FULLRC and gate-on, new row `try_from_variable` fails on the old runtime; `_branch_merge_test`
+    now passes; instruction gate 1.000x; a 5M-iteration `?` loop runs in the same time. Open finding
+    for Phase 4: that loop holds 0.23 GB, so each `step(i)?` Result wrapper appears to be kept.
+- **Phase 4, correct and lean memory**: refcount fixes, `field_set` release, string append reuse,
+  escape analysis, cycle collection, arena fixes. Gate: 0 LSan/ASan reports; peak memory within 1.5x of Rust.
+- **Phase 5, concurrency at Go's level**: work stealing, per-carrier locks, parking `select`,
+  ownership-moving channels. Gate: 0 TSan reports; spawn 100k within 2x of Go.
+- **Phase 6, fast compiles**: builtin hash lookup, dead backend removed, lexer quadratic fix,
+  only used declarations, LTO with the runtime, per-module compilation. Gate: self-compile under 10 s and 1 GB.
+  - Measured first (2026-12-13, callgrind, compiling `_kat_prism_ui_profile.nova`, 4.08 G
+    instructions): `resolve_runtime_fn`, the target of 6.1, is under 1% of compile time, so 6.1 as
+    written gains almost nothing. The real costs: `nova_mem_find_tag` 41% (the runtime's address
+    sniffer, removed from typed paths by 1.9), and type inference re-run in fixed rounds 38%.
+  - [x] 6.0 inference rounds stop once settled (pulled forward, 2026-12-13): `ir_collect_param_types`
+    ran 4 inference rounds per function on every pass, and `ir_analyze_return_type` and
+    `ir_returns_raw_double` ran 3, whether or not the types had settled. One helper,
+    `ir_infer_rounds`, now stops after the first round that leaves the slot types unchanged. Exact:
+    a round depends only on the slot types, the function-return table and the blocks, so a round
+    that changes nothing would repeat forever (`ir_infer_types` already stopped this way; the check
+    is now one shared `ir_st_same`). Proof: the previous compiler and this one produce byte-identical
+    IR for the compiler itself, the fixpoint holds, and the quick sweep shows identical IR (SAME) in
+    both memory modes. Self-compile, 3 runs each, same machine: 26.9 s to 21.0 s wall (-22%),
+    peak memory 9.78 GB to 7.09 GB (-27%). Compiled programs are unchanged, so their speed, memory and
+    safety are unchanged.
+    Second step (same day): the closing parameter-type pass is skipped when it would repeat the last
+    pass exactly (the loop converged and the map came back identical; `ir_fpt_same`). -4.7%
+    instructions compiling `_kat_prism_ui_profile.nova` (2.896 G to 2.759 G; the two steps together:
+    4.08 G to 2.76 G, -32%); no change on self-compile, whose pass loop stops at its 6-pass cap
+    instead of converging (worth a look: it means some parameter types are still moving at pass 6).
+    Output byte-identical for the compiler; quick sweep 138 programs IR SAME in both modes.
+    Still the largest cost: `nova_mem_find_tag`, 43% of instructions, called about 19 M times from
+    untyped runtime helpers; that goes with 1.9 (sniffers off typed paths), not a micro-tweak.
+    Third step (runtime, same day): a generic `s[i]` on a string looked the string's tag up four
+    times (`nova_rt_index_get`, `nova_is_readable_str`, `nova_str_safe`, the length helper); it now
+    reuses the tag it already has (`nova_str_char_at_known`), and a direct `nova_rt_str_char_at` on
+    a heap string looks it up once. -1.9% instructions on the same compile (2.759 G to 2.706 G).
+    Exact: 1,310 programs (quick tier plus every program that indexes), gate off, both memory
+    modes: identical output; gate on: no new failure. The only visible difference is the
+    `g_findtag_diag_on` diagnostic counter, which counts fewer lookups.
+    Fourth step (same day): the self-compile's type loop runs all 6 passes, 1.35 s each (8 of the
+    21 s), and every pass re-inferred every function. Each function's parameter observations and
+    return type are now cached with the exact inputs they came from (its parameter seeds and the
+    `frt` entry of every function it names; `ir_fn_sig`), and replayed while those are unchanged.
+    After pass 1 only the few functions next to a type that moved are inferred again; the merge
+    still runs for every function in the same order, so the result is the same by construction.
+    Self-compile, 3 runs each: 20.9 s to 15.9 s wall (-24%), peak memory 7.09 GB to 4.88 GB (-31%).
+    Proof: byte-identical IR for the compiler (old vs new compiler), fixpoint 2d9fdc5e6248e77a,
+    quick sweep plus every map/filter and float-returning program (237): IR SAME in both memory
+    modes, gate on SAMEOUT; NOVA_EXPLAIN_BOXING and NOVA_S5_HOF output identical on six probes.
+  - Open finding from the same measurement: the loop never converges on the compiler because ~36
+    parameter types flip every pass (for example `ti_solve` param 0 alternates TiState and any).
+    Cause: a call site whose argument is `any` is skipped rather than counted, so when a caller's
+    own parameter widens to `any`, its contribution disappears and the callee narrows again next
+    pass. Which state is kept depends on the parity of the 6-pass cap, so an unrelated edit can
+    flip codegen for these functions. Fix needs a design choice (count an untyped argument as
+    `any`, or keep `any` once reached): both change codegen, so they get their own differential.
+  - Found while measuring (recorded for Phase 4, not fixed here): a string built with `+` is a plain
+    NUL-terminated string with no length header, so `len(s)` and every `s[i]` run `strlen` over
+    the whole string. A loop `while i < len(s): ... s[i]` over an 88 KB string spent 70% of its
+    time in strlen (O(n^2); 740 ns per character). Fix: `nova_rt_str_concat` returns a
+    length-headered (FAT) string. Not a one-line change: several runtime paths test only for the
+    plain tag (`list` sum via atof at nova_runtime.c ~5375, json and term encoders ~8396, ~8556,
+    ~8718), and FAT strings from `str(x)` may already take the wrong branch there; audit those first.
+- **Phase 7, every platform and honest numbers**: portable launch, bootstraps, release pipeline,
+  ARM layout, docs audit. Gate: CI green on Linux, macOS and Windows; no uncited performance claim.
+- Workstreams beside the phases: A memory safety without lifetimes, B ecosystem (C headers,
+  CPython 3.12+, Rust crates), C AI and performance (SIMD, GPU via LLVM backends, tensors, autodiff;
+  waits on Phase 2), D developer experience, E supply-chain safety.
+
+## ▶ ROADMAP (owner, 2026-12-12, replaced by the block above): the compiler is the focus, and "compiler complete" means the 7 standards
+
+The definition of done for the compiler is the **7 standards** in
+[`NOVA_VS_LANGUAGES_STUDY_2026_12_12.md`](NOVA_VS_LANGUAGES_STUDY_2026_12_12.md) (Account A's study of
+master 91f1c3b, 2026-12-12), each with its CI gate. Order: finish C-01 gap 2 (this block) and gap 3,
+then **standard 1** (no silent `any`: C-01 finished, then C-23 monomorphization), then **standard 2**
+(fail closed), then **standard 3** (memory), then 4-7. Every unit keeps the Definition of Done.
+
+## ▶ CURRENT FOCUS (2026-12-13 05:15 IST, branch `claude/c01-gap2-untag-pass`) — C-01 gap 2 milestone 2
+
+- [x] item 1 design: container storage invariant K (`C01_GAP2_UNTAG_PASS.md` §7, `fbedb7eb`)
+- [x] §7.6 conflict resolved: **decision T, typed int writes** (§8, `f6da85da`), chosen on measured
+  numbers: tagging every element costs 1.5x-10x on compute-bound int loops; T keeps the raw path.
+- [~] item 1 code, T first commit (`b7611b84`, §8.6): typed append/set, deopt-on-entry in 254
+  runtime functions; fixes a gate-off float-list bug master still has.
+- [~] item 1 code, T second commit (WIP, §8.7): edge E9 (int args to 21 list builtins), int
+  aggregates, list equality across kinds, and a literal-mark leak between functions (gate on and
+  off). Golden 29 checks: gate off 29/29, gate on 28/29. 66-set gate on 58/66. Adversary probes
+  35 -> 11 differ. gen5 == gen6, ASan/UBSan clean. `nova_ci.ps1` not run.
+- [~] item 1 code, T third commit (WIP, §8.8): builtin int results typed from their registrations
+  (gate on only; gate-off IR identical on all 4,458). Socket handles added to the no-tag list.
+  Gate on, all programs: 35 fixed, 0 broken. Golden 29/29 both modes. gen5 == gen6.
+- [~] item 1 code, T fourth commit (WIP, §8.9): 17 list/dict builtins that return a stored int
+  read both storage kinds; `list_median` no longer sorts the caller's list (gate off too). Golden
+  32/32 both modes. U considered and T kept: §8.10.
+- [~] gap 3, ints of 2^62 and up (WIP, §8.11): every compiler tag site boxes an out-of-range int,
+  ported from Account A's `54a66141`; an inlined fast path keeps the cost at zero (closure loop
+  0.40 s -> 0.32 s, same as before). New golden `c01_bigint_tag_golden` 11/11 both modes (old
+  compiler fails 9). gen5 == gen6, gate-off IR identical on all programs, ASan/UBSan clean.
+  Gate on, all programs: 2 fixed, 0 broken. It exposes the consumer gap: an `any` arriving in a
+  param the compiler treats as int is not decoded (prints 2n+1, or a box address for big ints).
+- [~] negative module constants (WIP, §8.12, gate off): `let A = -5` and friends read as 0 in
+  every function; unary minus now folds. Golden `module_neg_const_golden` 10/10 both modes (old
+  compiler fails 8). gen5 == gen6. Measured the wider class: a top-level scalar the folder cannot
+  fold (`len(...)`, float math, strings) reads 0 in functions and in `main`, and a reassigned one
+  is stale in functions. A compile error would reject ordinary code, so the fix is real module
+  storage (design first).
+- [x] module variables, design draft 1 (`MODULE_STORAGE_2026_12_13.md`): REJECTED by the
+  adversarial review (3 blockers: imported top-level code never runs, a baked name beats a captured
+  local, function writes are locals). Split into phases A/B/C.
+- [~] module variables phase A (WIP, §9 of that doc): fail closed. A function that names a top-level
+  variable it cannot see is E1015 instead of a silent 0; a reassigned top-level name is no longer
+  pasted into functions with its first value. 0 programs changed or newly rejected across 4,458 test
+  programs and 9,499 files; 6 rejection tests (old compiler accepts all 6); scope golden 7/7 both
+  modes. gen5 == gen6.
+- [x] module variables, capture rule (§10 of that doc, finding 2): a closure's own local now beats a
+  same-named top-level list or dict. The old compiler fails all 8 checks of
+  `closure_local_shadow_golden` (and wrote through to the module list); new 8/8 in NORMAL and
+  FULLRC, gate off and on; ASan/UBSan 0 errors; 0 of 4,472 other programs' IR changed. gen5 == gen6.
+- [ ] **next:** module variables phase B design (§10 questions: write rule, asked of the owner;
+  representation, heap values, initialization), then phase C (imports)
+- [x] gate-on: a top-level int variable compared against a list element is wrong (C01 §8.13):
+  fixed by the DYNAMIC COMPARE edge (§8.17).
+- [x] gate-on consumer gap, INDEX EDGE (C01 §8.14): a proven-uniform index is decoded on reads
+  and writes (`"uidx"` / `"u:"` markers, runtime `nova_rt_index_key_u`). `[xs[i] for i in 0..3]`
+  now `[10, 20, 30]` with tags on. Golden `c01_index_edge_golden` 10/10 every mode (old gate on
+  fails 9). Gate on: 88 programs fixed, 0 made worse; gate-off IR identical on all 4,473.
+  gen5 == gen6. Lesson: a read-only fix broke 2 programs whose wrong write matched the wrong read.
+- [~] gate-on consumer gap, CALL EDGE to builtins (C01 §8.15, WIP): a uniform value reaching a
+  builtin's raw-int parameter is decoded; a proven-int argument at a position the runtime reads
+  uniform is tagged (§8.20); `kill` takes its handle raw (§8.18). Two more edges found on the way:
+  DYNAMIC COMPARE and INFERRED PARAM (§8.17). Goldens `c01_builtin_int_arg_golden` (20) and
+  `c01_compare_param_edge_golden` (10).
+- [~] PRODUCER RULE (C01 §8.19, WIP): every runtime builder that stores an int in a uniform slot
+  goes through `nova_int_to_uniform` (about 60 functions audited). Golden
+  `c01_runtime_producer_golden` (16; old build fails 14).
+- [~] DICT KEY EDGE (C01 §8.20, WIP): int dict keys are uniform whoever stores them (`d[k]`, the 4
+  dict builders, the JSON printer); a typed array's int element read through `any` is tagged. Golden
+  `c01_dict_key_edge_golden` (19; old build fails 19). `_kat_typedarray` gate on: 11 failures -> 3.
+  A +30% slowdown in my first version was measured and removed; 10 benchmarks equal in speed and
+  memory, both gate modes. gen5 == gen6, ASan/UBSan 52 runs clean. Gate-off machine code of every
+  existing runtime function unchanged.
+- [~] NULL EDGE (C01 §8.21, WIP): with tags on, `x == null` never matched a stored null (old build
+  too: `_avltree_test` printed a wrong tree). A `null` constant now stays raw and `== null` compares
+  raw bits. Also caught by the sweep and fixed: the §8.18 `none == 0` pairing made `true != false`
+  false (`_fgroupby_test`); it was removed. Golden `c01_null_edge_golden` (13; old build fails 2).
+- [~] TRUE/FALSE AS UNIFORM VALUES (C01 §8.22, WIP, pushed with §8.15–§8.21 as roadmap 1.1 + 1.2):
+  with tags on a bool in a shared slot is the tagged int 0/1, every function value crosses one
+  uniform boundary (its trampoline tags int/bool results and decodes declared int/bool arguments),
+  and the runtime tests callback results with `nova_cb_truth` (32 sites). Two independent reviews
+  plus a re-review found 7 more edges, all fixed. Goldens `c01_bool_callback_edge_golden` (30),
+  `c01_struct_iter_edge_golden` (18), `c01_review_edge_golden` (27; old build fails 8).
+  gen5 == gen6 `fd3f22910c16e97c`. Sweep: gate-off IR identical on all 3,200 compiling programs in both real memory modes; gate on 1,092 fixed, 0 broken. ASan 88 runs clean. Speed: gate off no change in work; gate on +3.6% instructions only on a bool-callback benchmark the old build got wrong.
+- [ ] SPEED FINDINGS (from the §8.22 speed check, for Phase 0.1 / 1.8): (a) the old timing script polled in 50 ms steps (Python `subprocess` timeout), so differences under 50 ms were invisible; use `timeout -k` plus a blocking wait. (b) code placement alone moves some benchmarks 20-30% (`zzperf_bool` gate off 164 vs 214 ms with identical machine code); 64-byte function alignment removed it in the cases tried; measure it across all benchmarks before adopting. (c) gate on: inline `bool_to_uniform` in trampolines and add a tagged fast path to `nova_rt_eq_int`.
+- [x] gate on: a bool stored in an `any` slot read back raw 0/1, so it could not be told from a
+  tagged int or `none`: closed by §8.22 (it is now the tagged int 0/1, as gate off prints it)
+- [x] gate on: a lambda's int return stayed raw, and int args / bool returns were wrong: closed by
+  §8.22 T1/T2 (lambdas go through the trampoline like named functions; `_kat_typedarray` now
+  prints the gate-off output)
+- [ ] open, gate on (old build too): a raw float with its low bit set is read as a tagged int
+  (`_orf_test`, `_f31_scalar` seed 3); blocks the gate flip (roadmap 1.8)
+- [ ] open, every build: a `-> bool` function returning a false bool BOX is truthy in `if` and
+  `filter` (`nova_rt_truthy` treats every non-float box as true); roadmap Phase 3
+- [ ] open, gate on: Option/Result payloads, float tarray / kind-2 raw bits, `tensor_flat_index`,
+  `group_by_mod`, `group_by_value_len`, `map_indexed`, builtins registered `any` that return raw ints
+  (§8.19 still-raw list)
+- [ ] open, gate on: `_bench_dispatch` panics ("no implementation of method 'kick'"), old build too;
+  `_sched_hrrn_test`, `_hof_bench` (about 14 GB each) and `_sched_rr_test` (about 12 GB) blow up in memory
+- [ ] open, both modes: integer `sum` overflow is C UB in the runtime (§8.19)
+- [ ] runtime HOFs that call a closure as a bare function pointer (`list_sum_by` segfaults; §8.9)
+- [ ] item 1 rest: E9 stragglers, the 11 functions §8.6 names
+- [ ] items 2-5: runtime HOF egress, `bool` into `any`, wasm symbols (incl. PRISM MD.4)
+- [~] alternative design U parked by Account A (WIP, not applied): `NOVA_DESIGN/c01_gap2_m2a_uniform/`,
+  code on `claude/c01-gap2-m2a-uniform`. Its gap 3 fix and builtin result-kind table can be ported under T.
+- Gate (`NOVA_EMIT_TAGS`) stays OFF.
+
+## ▶ FRAMEWORK TRACK (2026-12-12 evening, same branch, prism/ + forge/ only) — PRISM presentation channel
+
+- [x] 52 PRISM `ui/` edits from `1932b886` ported from `nova-compiler/lib/` into `prism/ui/`; the
+  never-committed `prism_node_style` written (`429d122d`). Linux PRISM KAT 131/131. Detail and gates:
+  [`PRISM_STATUS.md`](PRISM_STATUS.md) MD.1-MD.3.
+- [x] MD.3: renderers paint the channel (HTML + DOM classes; patch updates them). New runnable
+  DOM gate `_prism_dom_style_gate.sh` (wasm mount + patch must equal `render_html`): PASS.
+- [x] MD.5/MD.6: emit, patch, a11y and render_html now link into one program (duplicate host
+  externs and a duplicate `_wrap` had made that impossible).
+- [x] MD.7: `style/prism_stylesheet.nova` turns a theme into CSS for every presentation class
+  (new `_kat_prism_stylesheet`).
+- [x] MD.8: pages link the sheet (`prism_html_render_page_linked`, same-origin paths only) and
+  Forge serves it (`prism_forge_stylesheet_handler`). A styled PRISM app now works end to end:
+  `a.get("/prism.css", ...)` + `prism_forge_handler_styled(build, title, "/prism.css")`.
+- [x] MD.9: `_prism_build_web.sh` builds a servable PRISM web app on Linux/macOS and ships the
+  theme as a linked `prism.css`; `_prism_build_web_gate.sh` passes. The `.ps1` now has the same step
+  (MD.15) but it has not been run (no PowerShell on the Linux host).
+- [x] MD.10: `prism_dom_patch` can patch keyed lists (it could not: positional only, fragment rows
+  patched against the wrong parent). Keyed rows keep their element. New `_prism_dom_patch_gate.sh`: PASS.
+- [x] MD.11: text entries and checkboxes are patched in place, so an `<input>` keeps focus and caret
+  when its value re-renders.
+- [x] MD.12: label text and text-only button captions change in place (new host op
+  `prism_dom_set_own_text`). Buttons with children still rebuild.
+- [x] MD.13: sliders patch in place.
+- [x] MD.14: dropdowns patch in place when the selection moves (options tracked at mount).
+- [~] MD.16 (PAUSED 2026-12-12, owner moved work to the compiler): coding-standard pass on today's PRISM code. `prism_stylesheet.nova` done (same CSS
+  output, byte for byte). `prism_dom_patch.nova` done, and it found two real bugs: dropdown options
+  rendered EMPTY on both the DOM and the HTML path (MD.14's gate compared two wrong outputs), and a
+  root that had to be rebuilt was never rebuilt. Both fixed and gated. The same bug class made a
+  palette colour resolve to a wrong hex in `prism_look` (fixed, KAT added). `prism_node` style,
+  `prism_render_html`, `prism_dom_emit` and `prism_forge` done (duplicated class and response code
+  merged into one definition each). First six ui widgets done (steps, segment, error, result,
+  chip, anchor: one builder each instead of copied loops). 46 copied node-list checks in 27
+  widgets are one `prism_node_all_nodes`; five gap-between loops are one `prism_spaced`. Captions
+  and optional text parts come from the ui kit. Left for later: transfer, confirm, sort, carousel,
+  countdown, progress, skeleton; then the Forge test failures.
+- [!] For the compiler owner: a field read on an untyped value (`o.pick_label` on a list element)
+  is resolved by name through the global field table. When the defining type was not registered
+  yet, the read silently took slot 0 (native: empty strings; wasm: a trap). It should be a compile
+  error. PRISM works around it by importing the defining module (prism_interact).
+- [x] Forge (FORGE_STATUS §0a): new `_forge_orm_kat_gate.sh`, 11/11 ORM KATs pass on Linux. The
+  `_kat_orm_phase3` orm_ensure crash does not reproduce here (valgrind clean); `_kat_orm_stream`
+  had never compiled (a constructor used above its type; compiler limitation, not fixed here).
+- [!] MD.4 ⛔ **for the gap-2 owner:** under wasm32 every bool read back out of a dict or list is
+  true (the box pointer escapes `unbox_elem`, because `nova_unbox_cannot_be_box`'s region is never
+  reserved there). PRISM works around it in `prism_node_attr_bool`; the runtime fix is not made.
+- No compiler or runtime file touched; gap 2 state above is unchanged.
+
 ## ▶ CHECKPOINT (2026-12-12) — TWO-ACCOUNT HANDOFF + TRACKER CATCH-UP (no code change)
 
 **Read [`COORDINATION.md`](../COORDINATION.md) first.** Two accounts now take turns on this repo; that
@@ -54,7 +726,7 @@ changed, then restored, the public author name; `de3918bb` (11-16) fixed site Gi
 ---
 
 
-## ▶ CURRENT FOCUS (2026-09-27) — C-01 STAGE 2, GAP 1 OF 3 CLOSED (gate still OFF)
+## ▶ CURRENT FOCUS (2026-12-12) — C-01 STAGE 2, GAP 1 CLOSED, GAP 2 MILESTONE 1 LANDED (gate still OFF)
 
 The 2026-09-18 full-corpus tagged-gate trial (`ab9ae778`, diagnostic-only, no source touched)
 found Stage 2's "19 producer rows wired" was the wrong shape of done — three STRUCTURAL gaps,
@@ -72,9 +744,24 @@ not missing rows. Status:
    (gate off, zero behavior change); a `str_repeat("ab",3)` probe with `NOVA_EMIT_TAGS=1`
    reproduced the bug pre-fix (printed "ab" 7×, i.e. count 3 tagged to 7) and confirmed fixed
    post-fix (3×, correct).
-2. **No consumer/untag catalogue — OPEN.** Zero `ashr` (untag) instructions are emitted anywhere;
-   Stage 2 only ever built the "tag" half. Minimal repro: `fn show(got:int) print(str(got));
-   show(5)` prints 23 with the gate on. Exit 0, stderr empty. Silent.
+2. **No consumer/untag catalogue — MILESTONE 1 LANDED 2026-12-12 (branch
+   `claude/c01-gap2-untag-pass`); milestone 2 OPEN.** Full design + results:
+   [`C01_GAP2_UNTAG_PASS.md`](C01_GAP2_UNTAG_PASS.md). Core rule: int decode is NOT idempotent (a raw
+   odd int is bit-identical to a tagged one), so every fn param/return gets ONE ABI from the callee's
+   own view and each edge coerces to it; an untag only ever touches a register whose `rt` is
+   explicitly any/val. Eight gated edges: call args (declared kind beats the fpt union), returns,
+   trampoline int returns, dyn_call results, closure captures (audit row 19), f-string int->str,
+   typed-int `/` `%` (new raw `nova_rt_div_i64`/`mod_i64`), channel-send payload (row 2 was
+   unreachable). New runtime `nova_rt_untag_int`. `show(5)` now prints 5. Gate ON: core CI 54/64
+   match the gate-off reference (master gate-on 46), `value_model_ptr_golden` 127/145 (master 46;
+   all 18 left are gap 3). Gate OFF: self-compile fixpoint byte-identical; master vs new IR
+   byte-identical on the compiler source and on all 4,453 test programs (default RC mode, which is
+   now FULLRC; the `NOVA_NO_FULLRC=1` mode checked on the 64 core tests); runtime additions
+   ASAN+UBSAN clean. Adversarially reviewed (REJECT -> 3 findings fixed or attributed). **Milestone 2
+   (blocks the flip):** container egress contract (int lists / struct fields / dict values stored raw
+   but read as `any`), runtime HOF egress (raw elements into trampolines, which is why trampoline-arg
+   untag was tried and reverted), `bool` into `any`, wasm runtime symbols. Not yet run: full
+   `nova_ci.ps1` both modes (no PowerShell on the Linux host used).
 3. **`ir_tag_int_reg` emits raw `shl`/`bitor` instead of calling the exported overflow-safe
    `nova_rt_tag_int` — OPEN.** Why `nova_rt_tag_int` (C-01-P1) is called from zero sites today:
    nothing on the compiler side calls out to it. Tracked, not fixed (`ir_tag_int_reg`'s own doc
@@ -83,7 +770,8 @@ not missing rows. Status:
 
 `NOVA_EMIT_TAGS` stays unset (gate off) until all three close — see
 `NOVA_DESIGN/C01_TAGGED_VALUES_MIGRATION_PLAN.md` / `C01_COMPILER_PRODUCER_AUDIT.md` /
-`C01_FFI_NO_TAG_LIST.md` for full derivation detail. Next: gap 2 (consumer-pass design).
+`C01_FFI_NO_TAG_LIST.md` for full derivation detail. Next: gap 2 milestone 2 (container egress
+contract), then gap 3.
 
 ⚠️ **This file was last updated 2026-08-30, a month before this entry** — the deep-audit campaign
 (2026-09-11 to 2026-09-19, 50+ findings across `nova_compiler.nova`/`nova_runtime.c`, commits
