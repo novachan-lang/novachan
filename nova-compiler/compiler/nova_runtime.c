@@ -7383,7 +7383,13 @@ int64_t nova_rt_uge(int64_t a, int64_t b) { return ((uint64_t)a >= (uint64_t)b) 
 /* ── Process control ─────────────────────────────────────────────────────── */
 
 void nova_rt_cleanup(void);  /* forward declaration */
-void nova_rt_exit(int64_t code) {
+/* C-01 §8.48: every builtin (a name resolve_runtime_fn maps to) returns int64_t, even one whose
+   NOVA result is unit, because the compiler's generic call site is `call i64 @nova_rt_X(...)`.
+   Defined `void`, the unit result was whatever the C body left in the return register (str() of
+   buf_append(...) printed 1 natively) and wasm-ld turned every call into a signature-mismatch
+   trap. The 48 that were void (exit, assert, buffer_append*, log_*, tcp_close, deprecated_warn,
+   ...) now return 0, the unit value. tools/check_wasm_symbols.py fails on a builtin declared void. */
+int64_t nova_rt_exit(int64_t code) {
     nova_rt_cleanup();
     exit((int)code);
 }
@@ -7733,9 +7739,9 @@ int64_t nova_rt_stdin_read_n(int64_t n) {
    `\n` -> `\r\n`. For LSP/JSON-RPC framing where Content-Length must match
    actual bytes, we put stdout in binary mode on first use. */
 static int nova_stdout_binary_inited = 0;
-void nova_rt_stdout_write(int64_t s_ptr) {
+int64_t nova_rt_stdout_write(int64_t s_ptr) {
     const char* s = (const char*)(uintptr_t)s_ptr;
-    if (!s) return;
+    if (!s) return 0;
 #ifdef _WIN32
     if (!nova_stdout_binary_inited) {
         _setmode(_fileno(stdout), 0x8000 /* _O_BINARY */);
@@ -7745,6 +7751,7 @@ void nova_rt_stdout_write(int64_t s_ptr) {
     size_t len = strlen(s);
     fwrite(s, 1, len, stdout);
     fflush(stdout);
+    return 0;
 }
 
 /* Write raw bytes to stderr. Used by `write_raw` builtin so LSP servers and
@@ -8584,7 +8591,7 @@ int64_t nova_rt_json_stringify_pretty(int64_t val) {
 /* forward decls — these are defined later in the file but used by the term codec */
 int64_t nova_rt_bytes_create(int64_t size_val);
 int64_t nova_rt_bytes_get(int64_t handle, int64_t index);
-void    nova_rt_bytes_set(int64_t handle, int64_t index, int64_t value);
+int64_t nova_rt_bytes_set(int64_t handle, int64_t index, int64_t value);
 int64_t nova_rt_bytes_len(int64_t handle);
 int64_t nova_rt_create_string(void* cstr_ptr);
 
@@ -11036,9 +11043,9 @@ static void nova_ensure_carrier(void) {
    fiber trampoline and the pool worker both CALL it, so the runtime did not LINK on Linux
    at all (undefined reference). Moved out of the guard -- it only touches nova_cur() and
    nova_rt_arena_free, neither of which is Windows-specific. */
-void nova_rt_arena_free(int64_t);   /* defined later in the arena section */
+int64_t nova_rt_arena_free(int64_t);   /* defined later in the arena section */
 int64_t nova_rt_try_send(int64_t handle, int64_t value);
-void nova_rt_tcp_close(int64_t sock_val);   /* fwd: CLOSE_FD cleanup, defined in the socket section */
+int64_t nova_rt_tcp_close(int64_t sock_val);   /* fwd: CLOSE_FD cleanup, defined in the socket section */
 
 /* Register a cleanup on the CURRENT task; returns a cancellation token (0 on failure, which
    callers treat as "not registered" rather than an error -- a failed registration must never
@@ -15107,11 +15114,12 @@ static int64_t nova_rc_dec_count = 0;
 int64_t nova_rt_rc_stats_inc(void) { return ++nova_rc_inc_count; }
 int64_t nova_rt_rc_stats_dec(void) { return ++nova_rc_dec_count; }
 
-void nova_rt_rc_stats_dump(void) {
+int64_t nova_rt_rc_stats_dump(void) {
     fprintf(stderr, "\n=== NOVA RC stats ===\n");
     fprintf(stderr, "  rc_inc calls: %lld\n", (long long)nova_rc_inc_count);
     fprintf(stderr, "  rc_dec calls: %lld\n", (long long)nova_rc_dec_count);
     fprintf(stderr, "  total RC ops: %lld\n", (long long)(nova_rc_inc_count + nova_rc_dec_count));
+    return 0;
 }
 
 /* ── cstr_to_string(ptr) — convert C string pointer to NOVA string ────────
@@ -17082,7 +17090,7 @@ static int nova_debug_was_freed(void* p) {
    definition internal linkage too (C11 6.2.2p4-5), so the compiler's `declare void
    @nova_rt_weak_invalidate(i64)` for the `weak_invalidate` builtin named nothing: a native link
    failed with an undefined reference, and a wasm link under --allow-undefined made it a host import. */
-void nova_rt_weak_invalidate(int64_t obj_handle);  /* forward */
+int64_t nova_rt_weak_invalidate(int64_t obj_handle);  /* forward */
 static void nova_rc_free(void* ptr) {
     NovaMemTag tag = NOVA_RC_TAG(ptr);
     NOVA_MEM_LIVE_ADD(-1);
@@ -18699,12 +18707,13 @@ int64_t nova_rt_sleep_ms(int64_t ms) {
     return 0;
 }
 
-void nova_rt_assert(int64_t cond, int64_t msg) {
+int64_t nova_rt_assert(int64_t cond, int64_t msg) {
     if (!cond) {
         const char* s = (const char*)(uintptr_t)msg;
         fprintf(stderr, "Assertion failed: %s\n", s ? s : "(no message)");
         nova_panic(s ? s : "assertion failed");
     }
+    return 0;
 }
 
 /* ── Regex Engine (compact NFA, cross-platform) ───────────────────────────── */
@@ -20068,7 +20077,7 @@ int64_t nova_rt_tcp_wait_readable(int64_t fd_val, int64_t timeout_ms) {
     return (k > 0) ? 1 : 0;
 }
 
-void nova_rt_tcp_close(int64_t sock_val) {
+int64_t nova_rt_tcp_close(int64_t sock_val) {
     NOVA_SOCKET sock = (NOVA_SOCKET)sock_val;
     /* N1-exit / graceful shutdown (adversary Finding #1): WAKE any green task PARKED on this fd BEFORE we
        close it. A parked accept/recv whose fd is then closed would otherwise never wake -- select() reports
@@ -20108,6 +20117,7 @@ void nova_rt_tcp_close(int64_t sock_val) {
     }
     nova_sched_unlock();
     NOVA_CLOSE_SOCKET(sock);
+    return 0;
 }
 
 /* ── Distributed channels (remote_*) ──────────────────────────────────────────
@@ -20737,10 +20747,10 @@ int64_t nova_rt_http_accept_raw(int64_t server_val) {
 
 /* Send raw response bytes and close the connection.
    The NOVA-side framework constructs the full response string. */
-void nova_rt_http_send_raw(int64_t client_val, int64_t response_ptr) {
+int64_t nova_rt_http_send_raw(int64_t client_val, int64_t response_ptr) {
     NOVA_SOCKET client = (NOVA_SOCKET)client_val;
     const char* response = (const char*)(uintptr_t)response_ptr;
-    if (!response) { NOVA_CLOSE_SOCKET(client); return; }
+    if (!response) { NOVA_CLOSE_SOCKET(client); return 0; }
     size_t len = strlen(response);
     size_t sent = 0;
     while (sent < len) {
@@ -20749,6 +20759,7 @@ void nova_rt_http_send_raw(int64_t client_val, int64_t response_ptr) {
         sent += (size_t)n;
     }
     NOVA_CLOSE_SOCKET(client);
+    return 0;
 }
 
 void nova_rt_http_respond(int64_t client_val, int64_t status_val, int64_t body_ptr) {
@@ -21724,13 +21735,14 @@ int64_t nova_rt_tensor_get(int64_t t_handle, int64_t indices_handle) {
     return bits;
 }
 
-void nova_rt_tensor_set(int64_t t_handle, int64_t indices_handle, int64_t val_bits) {
+int64_t nova_rt_tensor_set(int64_t t_handle, int64_t indices_handle, int64_t val_bits) {
     nova_list_deopt(indices_handle);  /* C-01 gap 2 M2 §8.6: uniform storage on entry (kind 1 and kind 2) */
     NovaTensor* t = (NovaTensor*)(uintptr_t)t_handle;
     NovaList* indices = (NovaList*)(uintptr_t)indices_handle;
     int64_t flat = nova_tensor_flat_index(t, indices);
-    if (flat < 0) return;
+    if (flat < 0) return 0;
     t->data[flat] = nova_elem_to_double(val_bits);
+    return 0;
 }
 
 static int nova_tensor_shapes_equal(NovaTensor* a, NovaTensor* b) {
@@ -22182,13 +22194,14 @@ int64_t nova_rt_bytes_get(int64_t handle, int64_t index) {
     return (int64_t)b->data[index];
 }
 
-void nova_rt_bytes_set(int64_t handle, int64_t index, int64_t value) {
+int64_t nova_rt_bytes_set(int64_t handle, int64_t index, int64_t value) {
     void* p0 = (void*)(uintptr_t)handle;
-    if (!p0 || nova_mem_find_tag(p0) != NOVA_MEM_BYTES) return;  /* R-08: don't deref a non-bytes handle */
+    if (!p0 || nova_mem_find_tag(p0) != NOVA_MEM_BYTES) return 0;  /* R-08: don't deref a non-bytes handle */
     NovaBytes* b = (NovaBytes*)(uintptr_t)handle;
     if (NOVA_BYTES_IS_VIEW(b)) nova_panic("bytes_set: cannot write through a read-only bytes_view");
-    if (!b || index < 0 || index >= b->size) return;
+    if (!b || index < 0 || index >= b->size) return 0;
     b->data[index] = (uint8_t)(value & 0xFF);
+    return 0;
 }
 
 int64_t nova_rt_bytes_len(int64_t handle) {
@@ -26235,8 +26248,9 @@ int64_t nova_rt_dir_walk(int64_t path_val) {
    Programs that call spawn() disable arena mode at that point.
    ═════════════════════════════════════════════════════════════════════════ */
 
-void nova_rt_set_arena_mode(int64_t flag) {
+int64_t nova_rt_set_arena_mode(int64_t flag) {
     nova_arena_mode = (flag != 0) ? 1 : 0;
+    return 0;
 }
 
 int64_t nova_rt_is_arena_mode(void) {
@@ -26266,8 +26280,13 @@ typedef struct {
 } NovaBuffer;
 
 static void nova_buffer_grow(NovaBuffer* buf, int64_t needed) {
-    int64_t new_cap = buf->cap;
-    while (new_cap < needed) new_cap = new_cap * 2;
+    /* C-01 §8.48: buf_to_str consumes the buffer (cap 0), and doubling 0 looped forever on the next
+       append. Start a consumed buffer from 64, and stop doubling before the signed overflow. */
+    int64_t new_cap = buf->cap > 0 ? buf->cap : 64;
+    while (new_cap < needed) {
+        if (new_cap > INT64_MAX / 2) { new_cap = needed; break; }
+        new_cap = new_cap * 2;
+    }
     char* new_data = (char*)realloc(buf->data, (size_t)new_cap);
     if (!new_data) return;
     buf->data = new_data;
@@ -26297,58 +26316,62 @@ int64_t nova_rt_buffer_create_cap(int64_t cap) {
     return (int64_t)(uintptr_t)buf;
 }
 
-void nova_rt_buffer_append(int64_t handle, int64_t str_val) {
-    if (!handle) return;
+int64_t nova_rt_buffer_append(int64_t handle, int64_t str_val) {
+    if (!handle) return 0;
     NovaBuffer* buf = (NovaBuffer*)(uintptr_t)handle;
     const char* s = (const char*)(uintptr_t)str_val;
-    if (!s) return;
+    if (!s) return 0;
     size_t slen = strlen(s);
-    if (slen == 0) return;
+    if (slen == 0) return 0;
     int64_t needed = buf->len + (int64_t)slen + 1;
     if (needed > buf->cap) nova_buffer_grow(buf, needed);
-    if (buf->len + (int64_t)slen >= buf->cap) return;
+    if (buf->len + (int64_t)slen >= buf->cap) return 0;
     memcpy(buf->data + buf->len, s, slen);
     buf->len += (int64_t)slen;
     buf->data[buf->len] = '\0';
+    return 0;
 }
 
-void nova_rt_buffer_append_char(int64_t handle, int64_t ch) {
-    if (!handle) return;
+int64_t nova_rt_buffer_append_char(int64_t handle, int64_t ch) {
+    if (!handle) return 0;
     NovaBuffer* buf = (NovaBuffer*)(uintptr_t)handle;
     if (buf->len + 2 > buf->cap) nova_buffer_grow(buf, buf->len + 2);
-    if (buf->len + 1 >= buf->cap) return;
+    if (buf->len + 1 >= buf->cap) return 0;
     buf->data[buf->len] = (char)ch;
     buf->len++;
     buf->data[buf->len] = '\0';
+    return 0;
 }
 
-void nova_rt_buffer_append_int(int64_t handle, int64_t val) {
-    if (!handle) return;
+int64_t nova_rt_buffer_append_int(int64_t handle, int64_t val) {
+    if (!handle) return 0;
     NovaBuffer* buf = (NovaBuffer*)(uintptr_t)handle;
     char tmp[32];
     int n = snprintf(tmp, sizeof(tmp), "%lld", (long long)val);
-    if (n <= 0) return;
+    if (n <= 0) return 0;
     int64_t needed = buf->len + n + 1;
     if (needed > buf->cap) nova_buffer_grow(buf, needed);
-    if (buf->len + n >= buf->cap) return;
+    if (buf->len + n >= buf->cap) return 0;
     memcpy(buf->data + buf->len, tmp, (size_t)n);
     buf->len += n;
     buf->data[buf->len] = '\0';
+    return 0;
 }
 
-void nova_rt_buffer_append_float(int64_t handle, int64_t val) {
-    if (!handle) return;
+int64_t nova_rt_buffer_append_float(int64_t handle, int64_t val) {
+    if (!handle) return 0;
     NovaBuffer* buf = (NovaBuffer*)(uintptr_t)handle;
     double d = nova_float_arg(val);
     char tmp[64];
     int n = snprintf(tmp, sizeof(tmp), "%.15g", d);
-    if (n <= 0) return;
+    if (n <= 0) return 0;
     int64_t needed = buf->len + n + 1;
     if (needed > buf->cap) nova_buffer_grow(buf, needed);
-    if (buf->len + n >= buf->cap) return;
+    if (buf->len + n >= buf->cap) return 0;
     memcpy(buf->data + buf->len, tmp, (size_t)n);
     buf->len += n;
     buf->data[buf->len] = '\0';
+    return 0;
 }
 
 int64_t nova_rt_buffer_to_str(int64_t handle) {
@@ -26375,11 +26398,12 @@ int64_t nova_rt_buffer_len(int64_t handle) {
     return buf->len;
 }
 
-void nova_rt_buffer_clear(int64_t handle) {
-    if (!handle) return;
+int64_t nova_rt_buffer_clear(int64_t handle) {
+    if (!handle) return 0;
     NovaBuffer* buf = (NovaBuffer*)(uintptr_t)handle;
     buf->len = 0;
     if (buf->data) buf->data[0] = '\0';
+    return 0;
 }
 
 int64_t nova_rt_buffer_str(int64_t handle) {
@@ -26628,13 +26652,13 @@ int64_t nova_rt_pq_create(void) {
     return (int64_t)(uintptr_t)pq;
 }
 
-void nova_rt_pq_push(int64_t handle, int64_t priority, int64_t value) {
+int64_t nova_rt_pq_push(int64_t handle, int64_t priority, int64_t value) {
     NovaPQ* pq = (NovaPQ*)(uintptr_t)handle;
-    if (!pq) return;
+    if (!pq) return 0;
     if (pq->size >= pq->cap) {
         int64_t new_cap = pq->cap * 2;
         int64_t* nd = (int64_t*)realloc(pq->data, (size_t)new_cap * 2 * sizeof(int64_t));
-        if (!nd) return;
+        if (!nd) return 0;
         pq->data = nd;
         pq->cap  = new_cap;
     }
@@ -26650,6 +26674,7 @@ void nova_rt_pq_push(int64_t handle, int64_t priority, int64_t value) {
             idx = parent;
         } else break;
     }
+    return 0;
 }
 
 int64_t nova_rt_pq_pop(int64_t handle) {
@@ -26729,21 +26754,23 @@ static void nova_deque_grow(NovaDeque* dq) {
     dq->cap  = new_cap;
 }
 
-void nova_rt_deque_push_back(int64_t handle, int64_t value) {
+int64_t nova_rt_deque_push_back(int64_t handle, int64_t value) {
     NovaDeque* dq = (NovaDeque*)(uintptr_t)handle;
-    if (!dq) return;
+    if (!dq) return 0;
     if (dq->size == dq->cap) nova_deque_grow(dq);
     dq->data[(dq->head + dq->size) % dq->cap] = value;
     dq->size++;
+    return 0;
 }
 
-void nova_rt_deque_push_front(int64_t handle, int64_t value) {
+int64_t nova_rt_deque_push_front(int64_t handle, int64_t value) {
     NovaDeque* dq = (NovaDeque*)(uintptr_t)handle;
-    if (!dq) return;
+    if (!dq) return 0;
     if (dq->size == dq->cap) nova_deque_grow(dq);
     dq->head = (dq->head - 1 + dq->cap) % dq->cap;
     dq->data[dq->head] = value;
     dq->size++;
+    return 0;
 }
 
 int64_t nova_rt_deque_pop_front(int64_t handle) {
@@ -26834,19 +26861,19 @@ static int64_t nova_smap_find(NovaSortedMap* m, const char* key) {
     return -(lo + 1); /* not found, encode insertion point */
 }
 
-void nova_rt_smap_set(int64_t handle, int64_t key_val, int64_t value) {
+int64_t nova_rt_smap_set(int64_t handle, int64_t key_val, int64_t value) {
     NovaSortedMap* m = (NovaSortedMap*)(uintptr_t)handle;
-    if (!m || !m->keys) return;
+    if (!m || !m->keys) return 0;
     const char* key = (const char*)(uintptr_t)key_val;
-    if (!key) return;
+    if (!key) return 0;
     int64_t pos = nova_smap_find(m, key);
-    if (pos >= 0) { m->vals[pos] = value; return; } /* update existing */
+    if (pos >= 0) { m->vals[pos] = value; return 0; } /* update existing */
     int64_t ins = -(pos + 1);
     if (m->size >= m->cap) {
         int64_t nc = m->cap * 2;
         const char** nk = (const char**)realloc(m->keys, (size_t)nc * sizeof(const char*));
         int64_t*     nv = (int64_t*)realloc(m->vals,    (size_t)nc * sizeof(int64_t));
-        if (!nk || !nv) return;
+        if (!nk || !nv) return 0;
         m->keys = nk; m->vals = nv; m->cap = nc;
     }
     memmove(m->keys + ins + 1, m->keys + ins, (size_t)(m->size - ins) * sizeof(const char*));
@@ -26854,6 +26881,7 @@ void nova_rt_smap_set(int64_t handle, int64_t key_val, int64_t value) {
     m->keys[ins] = key;
     m->vals[ins] = value;
     m->size++;
+    return 0;
 }
 
 int64_t nova_rt_smap_get(int64_t handle, int64_t key_val) {
@@ -26873,16 +26901,17 @@ int64_t nova_rt_smap_has(int64_t handle, int64_t key_val) {
     return nova_smap_find(m, key) >= 0 ? 1 : 0;
 }
 
-void nova_rt_smap_del(int64_t handle, int64_t key_val) {
+int64_t nova_rt_smap_del(int64_t handle, int64_t key_val) {
     NovaSortedMap* m = (NovaSortedMap*)(uintptr_t)handle;
-    if (!m || !m->keys) return;
+    if (!m || !m->keys) return 0;
     const char* key = (const char*)(uintptr_t)key_val;
-    if (!key) return;
+    if (!key) return 0;
     int64_t pos = nova_smap_find(m, key);
-    if (pos < 0) return;
+    if (pos < 0) return 0;
     memmove(m->keys + pos, m->keys + pos + 1, (size_t)(m->size - pos - 1) * sizeof(const char*));
     memmove(m->vals + pos, m->vals + pos + 1, (size_t)(m->size - pos - 1) * sizeof(int64_t));
     m->size--;
+    return 0;
 }
 
 int64_t nova_rt_smap_len(int64_t handle) {
@@ -26988,16 +27017,16 @@ int64_t nova_rt_lru_has(int64_t handle, int64_t key) {
     return nova_rt_dict_has(lru->dict, key) ? 1 : 0;
 }
 
-void nova_rt_lru_put(int64_t handle, int64_t key, int64_t value) {
+int64_t nova_rt_lru_put(int64_t handle, int64_t key, int64_t value) {
     NovaLRU* lru = (NovaLRU*)(uintptr_t)handle;
-    if (!lru) return;
+    if (!lru) return 0;
     int64_t existing = nova_rt_dict_get(lru->dict, key);
     if (existing) {
         NovaLRUNode* n = (NovaLRUNode*)(uintptr_t)existing;
         n->val = value;
         nova_lru_detach(lru, n);
         nova_lru_prepend(lru, n);
-        return;
+        return 0;
     }
     if (lru->size >= lru->cap) {
         /* Evict LRU (tail) */
@@ -27013,14 +27042,15 @@ void nova_rt_lru_put(int64_t handle, int64_t key, int64_t value) {
             nova_rt_dict_set(lru->dict, key, (int64_t)(uintptr_t)evict);
             lru->size++;
         }
-        return;
+        return 0;
     }
     NovaLRUNode* n = (NovaLRUNode*)nova_heap_alloc(sizeof(NovaLRUNode), NOVA_MEM_RAW);
-    if (!n) return;
+    if (!n) return 0;
     n->key = key; n->val = value; n->prev = n->next = NULL;
     nova_lru_prepend(lru, n);
     nova_rt_dict_set(lru->dict, key, (int64_t)(uintptr_t)n);
     lru->size++;
+    return 0;
 }
 
 int64_t nova_rt_lru_len(int64_t handle)   { NovaLRU* l = (NovaLRU*)(uintptr_t)handle; return l ? l->size : 0; }
@@ -27034,11 +27064,12 @@ int64_t nova_rt_counter_create(void)          { return nova_rt_dict_create(); }
 /* C-01 gap 2 §8.18: a counter is a dict of uniform values with a raw-int ABI (`n` in, the count
    out, both registered nt_int()). Decode the stored count, add raw, store it uniform again; the
    getters decode. Gate off both helpers are the identity, so nothing changes there. */
-void    nova_rt_counter_add(int64_t h, int64_t key, int64_t n) {
+int64_t nova_rt_counter_add(int64_t h, int64_t key, int64_t n) {
     int64_t cur = nova_uniform_to_int(nova_rt_dict_get(h, key));
     nova_rt_dict_set(h, key, nova_int_to_uniform(cur + n));
+    return 0;
 }
-void    nova_rt_counter_inc(int64_t h, int64_t key)           { nova_rt_counter_add(h, key, 1); }
+int64_t nova_rt_counter_inc(int64_t h, int64_t key)           { nova_rt_counter_add(h, key, 1); return 0; }
 int64_t nova_rt_counter_get(int64_t h, int64_t key)           { return nova_uniform_to_int(nova_rt_dict_get(h, key)); }
 int64_t nova_rt_counter_total(int64_t h) {
     nova_list_deopt(h);  /* C-01 gap 2 M2 §8.6: uniform storage on entry (kind 1 and kind 2) */
@@ -27155,28 +27186,34 @@ static void nova_log_emit(int level, const char* msg, int64_t fields_dict) {
     fflush(out);
 }
 
-void nova_rt_log_set_level(int64_t level) { nova_log_level = (int)level; }
+int64_t nova_rt_log_set_level(int64_t level) { nova_log_level = (int)level; return 0; }
 int64_t nova_rt_log_get_level(void)       { return (int64_t)nova_log_level; }
-void nova_rt_log_set_json(int64_t json)   { nova_log_json = json ? 1 : 0; }
+int64_t nova_rt_log_set_json(int64_t json)   { nova_log_json = json ? 1 : 0; return 0; }
 
-void nova_rt_log_trace(int64_t msg, int64_t fields) {
+int64_t nova_rt_log_trace(int64_t msg, int64_t fields) {
     nova_log_emit(NOVA_LOG_TRACE, (const char*)(uintptr_t)msg, fields);
+    return 0;
 }
-void nova_rt_log_debug(int64_t msg, int64_t fields) {
+int64_t nova_rt_log_debug(int64_t msg, int64_t fields) {
     nova_log_emit(NOVA_LOG_DEBUG, (const char*)(uintptr_t)msg, fields);
+    return 0;
 }
-void nova_rt_log_info(int64_t msg, int64_t fields) {
+int64_t nova_rt_log_info(int64_t msg, int64_t fields) {
     nova_log_emit(NOVA_LOG_INFO, (const char*)(uintptr_t)msg, fields);
+    return 0;
 }
-void nova_rt_log_warn(int64_t msg, int64_t fields) {
+int64_t nova_rt_log_warn(int64_t msg, int64_t fields) {
     nova_log_emit(NOVA_LOG_WARN, (const char*)(uintptr_t)msg, fields);
+    return 0;
 }
-void nova_rt_log_error(int64_t msg, int64_t fields) {
+int64_t nova_rt_log_error(int64_t msg, int64_t fields) {
     nova_log_emit(NOVA_LOG_ERROR, (const char*)(uintptr_t)msg, fields);
+    return 0;
 }
-void nova_rt_log_fatal(int64_t msg, int64_t fields) {
+int64_t nova_rt_log_fatal(int64_t msg, int64_t fields) {
     nova_log_emit(NOVA_LOG_FATAL, (const char*)(uintptr_t)msg, fields);
     nova_panic((const char*)(uintptr_t)msg);
+    return 0;
 }
 
 /* ── Test Framework Extensions ────────────────────────────────────────────── */
@@ -27269,9 +27306,9 @@ int64_t nova_rt_ringbuf_create(int64_t cap) {
     return (int64_t)(uintptr_t)rb;
 }
 
-void nova_rt_ringbuf_push(int64_t handle, int64_t value) {
+int64_t nova_rt_ringbuf_push(int64_t handle, int64_t value) {
     NovaRingBuf* rb = (NovaRingBuf*)(uintptr_t)handle;
-    if (!rb || !rb->data) return;
+    if (!rb || !rb->data) return 0;
     if (rb->size < rb->cap) {
         rb->data[(rb->head + rb->size) % rb->cap] = value;
         rb->size++;
@@ -27279,6 +27316,7 @@ void nova_rt_ringbuf_push(int64_t handle, int64_t value) {
         rb->data[rb->head] = value;
         rb->head = (rb->head + 1) % rb->cap;
     }
+    return 0;
 }
 
 int64_t nova_rt_ringbuf_pop(int64_t handle) {
@@ -27444,21 +27482,23 @@ int64_t nova_rt_arena_alloc(int64_t handle, int64_t size) {
     return (int64_t)(uintptr_t)ptr;
 }
 
-void nova_rt_arena_reset(int64_t handle) {
+int64_t nova_rt_arena_reset(int64_t handle) {
     NovaArena* a = (NovaArena*)(uintptr_t)handle;
-    if (!a) return;
+    if (!a) return 0;
     NovaArenaChunk* c = a->all;
     while (c) { c->used = 0; c = c->next; }
     a->current = a->all;
     a->total   = 0;
+    return 0;
 }
 
-void nova_rt_arena_free(int64_t handle) {
+int64_t nova_rt_arena_free(int64_t handle) {
     NovaArena* a = (NovaArena*)(uintptr_t)handle;
-    if (!a) return;
+    if (!a) return 0;
     NovaArenaChunk* c = a->all;
     while (c) { NovaArenaChunk* nx = c->next; nova_oa_free(c); c = nx; }
     free(a);
+    return 0;
 }
 
 int64_t nova_rt_arena_used(int64_t handle) {
@@ -27495,10 +27535,11 @@ int64_t nova_rt_arena_scope_exit(int64_t prev_handle) {
 
 /* ── Track 8: F015 Integer Overflow Panic ─────────────────────────────────── */
 
-void nova_rt_overflow_panic(void) {
+int64_t nova_rt_overflow_panic(void) {
     fprintf(stderr, "NOVA panic: integer overflow detected\n");
     fflush(stderr);
     nova_panic("integer overflow");
+    return 0;
 }
 
 int64_t nova_rt_checked_add(int64_t a, int64_t b) {
@@ -27603,12 +27644,13 @@ int64_t nova_rt_weak_alive(int64_t weak_handle) {
     return wr->alive ? 1 : 0;
 }
 
-void nova_rt_weak_invalidate(int64_t obj_handle) {
+int64_t nova_rt_weak_invalidate(int64_t obj_handle) {
     NovaWeakNode* n = g_weak_list;
     while (n) {
         if (n->ref && n->ref->obj_handle == obj_handle) n->ref->alive = 0;
         n = n->next;
     }
+    return 0;
 }
 
 /* ── Track 8: F030 Process Monitoring ────────────────────────────────────── */
@@ -27643,10 +27685,11 @@ static void ensure_proc_init(void) {
     }
 }
 
-void nova_rt_process_link(int64_t pid_a, int64_t pid_b) {
+int64_t nova_rt_process_link(int64_t pid_a, int64_t pid_b) {
     ensure_proc_init();
     NovaLink* l = (NovaLink*)malloc(sizeof(NovaLink));
     if (l) { l->pid_a = pid_a; l->pid_b = pid_b; l->next = g_links; g_links = l; }
+    return 0;
 }
 
 int64_t nova_rt_process_monitor(int64_t watcher, int64_t target) {
@@ -27657,12 +27700,13 @@ int64_t nova_rt_process_monitor(int64_t watcher, int64_t target) {
     return ref;
 }
 
-void nova_rt_process_demonitor(int64_t ref) {
+int64_t nova_rt_process_demonitor(int64_t ref) {
     NovaMonitor* m = g_monitors;
     while (m) { if (m->ref == ref) { m->active = 0; break; } m = m->next; }
+    return 0;
 }
 
-void nova_rt_process_exit_notify(int64_t pid, int64_t reason) {
+int64_t nova_rt_process_exit_notify(int64_t pid, int64_t reason) {
     NovaMonitor* m = g_monitors;
     while (m) {
         if (m->active && m->target == pid) {
@@ -27671,6 +27715,7 @@ void nova_rt_process_exit_notify(int64_t pid, int64_t reason) {
         }
         m = m->next;
     }
+    return 0;
 }
 
 /* ── Track 8: F027 Stack Overflow Guard (Stage 1.5: per-task, not global) ──── */
@@ -27687,7 +27732,7 @@ static void nova_reset_call_depth(void) { nova_cur()->stack_depth = 0; }
 int64_t nova_rt_stack_overflowed = 0;
 #endif
 
-void nova_rt_stack_enter(void) {
+int64_t nova_rt_stack_enter(void) {
     NovaTaskState* t = nova_cur();
     int64_t max = t->stack_max > 0 ? t->stack_max : NOVA_DEFAULT_STACK_MAX;
     if (++t->stack_depth > max) {
@@ -27711,15 +27756,18 @@ void nova_rt_stack_enter(void) {
         nova_panic("stack overflow");
 #endif
     }
+    return 0;
 }
 
-void nova_rt_stack_exit(void) {
+int64_t nova_rt_stack_exit(void) {
     NovaTaskState* t = nova_cur();
     if (t->stack_depth > 0) --t->stack_depth;
+    return 0;
 }
 
-void nova_rt_stack_set_max(int64_t max) {
+int64_t nova_rt_stack_set_max(int64_t max) {
     if (max > 0 && max <= 10000000) nova_cur()->stack_max = max;
+    return 0;
 }
 
 /* A fiber gets its own (lower) limit on its own 32KB stack, in its OWN
@@ -27736,25 +27784,28 @@ static void nova_fiber_limit_stack(void) {
 
 /* ── Track 8: @deprecated warning ────────────────────────────────────────── */
 
-void nova_rt_deprecated_warn(int64_t fn_name_val, int64_t msg_val) {
+int64_t nova_rt_deprecated_warn(int64_t fn_name_val, int64_t msg_val) {
     const char* fn  = fn_name_val ? (const char*)(uintptr_t)fn_name_val  : "(unknown)";
     const char* msg = msg_val     ? (const char*)(uintptr_t)msg_val : "use an alternative";
     fprintf(stderr, "[NOVA WARNING] deprecated '%s': %s\n", fn, msg);
     fflush(stderr);
+    return 0;
 }
 
 /* ── @log annotation: function entry/exit tracing ─────────────────────────── */
 
-void nova_rt_log_fn_entry(int64_t fn_name_val) {
+int64_t nova_rt_log_fn_entry(int64_t fn_name_val) {
     const char* fn = fn_name_val ? (const char*)(uintptr_t)fn_name_val : "(unknown)";
     fprintf(stderr, "[NOVA LOG] ENTER %s\n", fn);
     fflush(stderr);
+    return 0;
 }
 
-void nova_rt_log_fn_exit(int64_t fn_name_val) {
+int64_t nova_rt_log_fn_exit(int64_t fn_name_val) {
     const char* fn = fn_name_val ? (const char*)(uintptr_t)fn_name_val : "(unknown)";
     fprintf(stderr, "[NOVA LOG] EXIT  %s\n", fn);
     fflush(stderr);
+    return 0;
 }
 
 /* ── str_repeat: repeat a string N times ─────────────────────────────────── */
@@ -28031,9 +28082,10 @@ int64_t nova_rt_ptr_read(int64_t ptr_val) {
 }
 
 /* nova_rt_ptr_write: Write i64 to arbitrary pointer */
-void nova_rt_ptr_write(int64_t ptr_val, int64_t value) {
-    if (!ptr_val) return;
+int64_t nova_rt_ptr_write(int64_t ptr_val, int64_t value) {
+    if (!ptr_val) return 0;
     *(int64_t*)(uintptr_t)ptr_val = value;
+    return 0;
 }
 
 /* Typed-width raw reads/writes. The bare ptr_read/write above are i64-only (8 bytes), so reading
@@ -28094,8 +28146,9 @@ int64_t nova_rt_alloc_raw(int64_t size) {
 }
 
 /* nova_rt_free_raw: Free memory allocated by nova_rt_alloc_raw */
-void nova_rt_free_raw(int64_t ptr_val) {
+int64_t nova_rt_free_raw(int64_t ptr_val) {
     if (ptr_val) free((void*)(uintptr_t)ptr_val);
+    return 0;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -31732,9 +31785,9 @@ static NovaProfEntry* nova_prof_find(const char* name) {
     return e;
 }
 
-void nova_rt_prof_dump(void) {
+int64_t nova_rt_prof_dump(void) {
     int n = nova_prof_count;
-    if (n == 0) return;
+    if (n == 0) return 0;
     int idx[NOVA_PROF_MAX];
     for (int i = 0; i < n; ++i) idx[i] = i;
     for (int i = 1; i < n; ++i) {
@@ -31756,11 +31809,15 @@ void nova_rt_prof_dump(void) {
                 e->name ? e->name : "(null)",
                 (long long)e->calls, total_ms, per_us);
     }
+    return 0;
 }
+
+/* atexit takes void(void); nova_rt_prof_dump returns int64_t (a builtin, C-01 §8.48). */
+static void nova_prof_dump_atexit(void) { (void)nova_rt_prof_dump(); }
 
 int64_t nova_rt_prof_enter(int64_t name_ptr) {
     if (!nova_prof_registered) {
-        atexit(nova_rt_prof_dump);
+        atexit(nova_prof_dump_atexit);
         nova_prof_registered = 1;
     }
     const char* name = (const char*)(uintptr_t)name_ptr;
@@ -31816,8 +31873,8 @@ static NovaCovEntry* nova_cov_find(const char* file, int32_t line) {
     return e;
 }
 
-void nova_rt_cov_dump(void) {
-    if (nova_cov_count == 0) return;
+int64_t nova_rt_cov_dump(void) {
+    if (nova_cov_count == 0) return 0;
     /* Group by file: emit hit/total/percent + list of unhit lines.
        In one pass collect distinct files; second pass per file. */
     const char* files[256]; int files_n = 0;
@@ -31850,11 +31907,15 @@ void nova_rt_cov_dump(void) {
         }
         if (!first) fprintf(stderr, "\n");
     }
+    return 0;
 }
+
+/* atexit takes void(void); nova_rt_cov_dump returns int64_t (a builtin, C-01 §8.48). */
+static void nova_cov_dump_atexit(void) { (void)nova_rt_cov_dump(); }
 
 int64_t nova_rt_cov_hit(int64_t file_ptr, int64_t line) {
     if (!nova_cov_registered) {
-        atexit(nova_rt_cov_dump);
+        atexit(nova_cov_dump_atexit);
         nova_cov_registered = 1;
     }
     const char* file = (const char*)(uintptr_t)file_ptr;
@@ -31865,7 +31926,7 @@ int64_t nova_rt_cov_hit(int64_t file_ptr, int64_t line) {
 
 int64_t nova_rt_cov_register(int64_t file_ptr, int64_t line) {
     if (!nova_cov_registered) {
-        atexit(nova_rt_cov_dump);
+        atexit(nova_cov_dump_atexit);
         nova_cov_registered = 1;
     }
     /* Same as cov_hit but doesn't increment — registers the line as

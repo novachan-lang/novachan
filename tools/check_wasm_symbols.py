@@ -19,6 +19,11 @@ What this check does, in both tag modes (NOVA_TAGS_ACTIVE off and on):
      differs from the definition; any symbol the runtime itself leaves undefined (a host import,
      e.g. a libm function); a TRAPPING entry whose wasm body is not a trap, or that is no longer
      defined (the list may only shrink).
+  4. (C-01 §8.48) Fails on a BUILTIN declared `void`: every name resolve_runtime_fn maps a builtin
+     to is called through the generic `call i64 @nova_rt_X(...)` site, so a void runtime function
+     hands back whatever its body left in the return register (natively) or traps (wasm). A unit
+     builtin returns int64_t 0. This step runs on the source alone, so it also catches the
+     mismatch natively.
 Negative controls, so the check cannot pass by matching nothing: the probe also calls one symbol
 that exists nowhere and calls memset with a wrong signature; both must be reported, or the run fails.
 
@@ -31,6 +36,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TRIPLE = "wasm32-unknown-wasip1"          # the triple _wasm_exec_gate.ps1 builds and links with
 RT_FLAGS = ["-ffreestanding", "-nostdlib", "-fno-builtin", "-O2", "-w"]
 MIN_DECLS = 1000                          # the emitter declares ~1,450; far fewer means the parser broke
+MIN_BUILTINS = 1000                       # resolve_runtime_fn maps ~1,300 runtime names; same reasoning
 
 # Defined on wasm as a trap on purpose, with the reason. A program that calls one stops loudly
 # instead of computing with a 0. The check proves each body is a trap. Remove an entry when its
@@ -59,6 +65,19 @@ def declared(src):
             bad.append(f"{name} is declared with two signatures: {out[name][2]!r} and {text!r}")
         out.setdefault(name, (sig[0], sig[1], text))
     return out, bad
+
+
+def builtin_targets(src):
+    """The runtime names resolve_runtime_fn maps builtins to (each one's own line in that function)."""
+    m = re.search(r"^fn resolve_runtime_fn\(.*?(?=^fn )", src, re.M | re.S)
+    return set(re.findall(r'^\s+"(nova_rt_\w+)"\s*$', m.group(0), re.M)) if m else set()
+
+
+def void_builtins(decls, builtins):
+    """Problems for builtins declared void: the generic builtin call site is `call i64` (C-01 §8.48)."""
+    return [f"VOIDCALL {n}: a builtin (resolve_runtime_fn maps a name to it), so every call is `call i64`, "
+            f"but it is declared void ({decls[n][2]!r}); define it int64_t returning 0 and declare it i64"
+            for n in sorted(builtins) if n in decls and decls[n][0] == "void"]
 
 
 def call_line(i, name, ret, ptypes):
@@ -171,6 +190,18 @@ def main():
               "the parser no longer matches the emitter")
         return 1
     problems = list(bad)
+    builtins = builtin_targets(open(a.compiler_src).read())
+    if len(builtins) < MIN_BUILTINS:
+        print(f"FAIL: only {len(builtins)} builtin runtime names found in resolve_runtime_fn (expected at "
+              f"least {MIN_BUILTINS}); the parser no longer matches the compiler")
+        return 1
+    # Negative control: a builtin planted as void must be reported, or the void check matches nothing.
+    canary = sorted(builtins)[0]
+    if not void_builtins({canary: ("void", [], "declare void @" + canary + "()")}, {canary}):
+        problems.append("negative control: a builtin declared void was not reported")
+    voids = void_builtins(decls, builtins)
+    print(f"builtins={len(builtins)} declared void={len(voids)}")
+    problems += voids
     with tempfile.TemporaryDirectory() as work:
         probe_ll, canary_ll = os.path.join(work, "probe.ll"), os.path.join(work, "canary.ll")
         probe_o, canary_o = os.path.join(work, "probe.o"), os.path.join(work, "canary.o")
@@ -191,7 +222,8 @@ def main():
         print(f"FAIL: {len(problems)} problem(s)")
         return 1
     print(f"PASS: all {len(decls)} declared runtime functions link on wasm with matching signatures in both "
-          f"tag modes; the wasm runtime imports nothing; {len(TRAPPING)} trapping libm bodies verified")
+          f"tag modes; the wasm runtime imports nothing; {len(TRAPPING)} trapping libm bodies verified; "
+          f"no builtin of {len(builtins)} is declared void")
     return 0
 
 
