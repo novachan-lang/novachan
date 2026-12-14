@@ -322,14 +322,36 @@ Write rule: option 1 (owner's decision, EXECUTION_STATE line 27). How §10's que
   process). The check is a load and a branch on every read; no reachability analysis elides it yet,
   so §10's "real call-graph reachability before eliding any check" holds trivially (nothing is
   elided). `let`s inside top-level blocks are not module variables.
-- **Imports.** Still fail-closed: E1015 for any function of an imported module that names one of the
+- **Imports.** (Phase B; phase C below replaced this.) Fail-closed: E1015 for any function of an imported module that names one of the
   module's computed top-level variables, now for writes and bare top-level declarations too. The
   initialization rule for imports is an open language decision (question 1 below).
 - **Verification.** `c01_modvar_storage_golden` (23 checks, old build rejects it with 10 E1015),
   correctness rows `probe_module_global` (xfail to pass), `modvar_before_let`, `modvar_import_write`.
 
-Open for the owner (recommendations in C01 §8.45):
-1. Imported modules: lazy per-variable initialization with a once-lock and a cycle error
-   (recommended), or constants only.
-2. Heap module variables across processes: shared with reference-taking reads (recommended now),
-   write-once, or a per-process copy at `spawn`.
+Owner's answers (2026-12-14) and phase C (C01 §8.50):
+1. **Imports: first-use setup** (owner's choice). Each computed top-level variable of an imported
+   module gets its own initializer function, run by the runtime the first time any process reads
+   or writes the variable. A per-cell state (unset, running, ready, failed) with a compare-and-swap
+   lets exactly one task run it; others wait without blocking a carrier. A variable needed by its
+   own initializer, directly or through another, stops with the chain named; a failing initializer
+   marks the cell failed so later users stop instead of hanging. Only each variable's own
+   initializer runs; the module's other top-level statements never run (as for baked lists).
+   E1015 is gone.
+2. **Heap values: retire, not a lock** (decided by Account B under the owner's standing
+   preference). A read hands the value out without a reference, so a lock cannot protect a reader
+   that keeps the pointer; the §8.45 cell freed the replaced value (one process: `let f = G` then
+   two writes printed a reused box). The cell now keeps replaced values alive (reference cap 2^30
+   per object, shared bool boxes). Reads and writes take no lock.
+
+**Effect.** Speed: 10M int read+write 311/167 ms (tags off/on) vs 353/177 ms before. Memory: every
+replaced heap value stays alive for the run, so a program that rewrites a module string or list in
+a loop grows; ints, bools and the 5M-float probe are unchanged (the base never freed those boxes).
+Safety: no use-after-free; a cycle or failed initializer is a clear error, not a hang.
+
+**Feeds and limits later phases.** Phase 4 (memory) must replace retiring with reference-taking
+reads, so replaced values are freed at their last use (Perceus can then drop most of the counts).
+Phase 5 (N>1 concurrency) owns the races that stay: `x += 1` from two processes can lose an update
+(each read and write is atomic, the pair is not), and two processes mutating one shared module list
+is unsafe until share-or-copy is decided. A hardware stack overflow inside an initializer on a fiber
+leaves its cell running, so a later user waits; the software stack guard is handled. Typed getters
+(item 1.6 follow-up) remain open.

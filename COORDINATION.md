@@ -183,6 +183,13 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-14 21:12 IST — Account B — 1.6 phase C and batch 6 merged (C01 §8.50-8.52)
+- Imported module variables set up at first use (owner's choice); cells retire replaced values.
+- Builtin result kinds from the registration (bool builtins print true/false; new CI check
+  tools/check_builtin_kinds.py); int(float) saturates; ints into float params; `**` by both kinds.
+- Combined: fixpoint 79536d0d26e5e64f; 52 c01 goldens pass tags off and on; Prism 134/134 both
+  modes; check_ir_attrs, check_wasm_symbols, check_builtin_kinds clean. Waits on CI.
+
 ### 2026-12-14 20:57 IST — Account B — 1.5 done locally (C01 §8.47-8.49); batch 6 helpers back
 - Batch 5 combined: fixpoint 6fd824c1dd8c242c; 48 c01 goldens pass tags off and on; Prism 134/134;
   check_ir_attrs 0 problems; check_wasm_symbols PASS (now also flags void builtins).

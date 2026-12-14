@@ -442,13 +442,17 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     params decoded and declared (§8.49, golden c01_consumer_edges 370 checks); float maths builtins
     take float args and floor/ceil saturate inline (§8.47, golden 27); signed float exponents lex as
     one number, 48 void builtins return int64_t 0, weak_alive is bool (§8.48, goldens 14/17/5).
+    Batch 6 also: builtin result kinds come from the type registration (§8.51; 85 bool builtins
+    print true/false instead of 1/0, tools/check_builtin_kinds.py in CI; int(float) saturates like
+    Rust) and ints reach float params as floats, `**` by both operands' kinds (§8.52).
   - [ ] 1.6 module variables phase B and C, real storage (write rule = option 1)
     2026-12-14 (C01 §8.45, MODULE_STORAGE §11): phase B (main file) done locally, waits on CI: one
     runtime cell per computed top-level variable a function names; read-before-let stops with a
-    message; probe_module_global passes. Phase C (imported modules' variables) waits on an owner
-    decision: lazy per-variable initialisation (recommended) vs constant-only top-level lets in
-    imports. Also open: heap module variables shared across processes (recommend a per-cell lock,
-    decided with Tier 4). Cells hold the uniform form for now (typed getters are a follow-up).
+    message; probe_module_global passes. Phase C (C01 §8.50, MODULE_STORAGE §11) done
+    locally, waits on CI: imported modules' variables are set up at first use as the owner chose
+    (once per variable, cycle error naming the chain, a failed initializer does not hang later
+    users); E1015 removed. Heap values: cells retire replaced values (fixes a §8.45 reuse-after-free
+    in one process); Phase 4 must free them with reference-taking reads. Typed getters: follow-up.
   - [ ] 1.7 new runtime symbols added to the wasm runtime
     2026-12-14 (C01 §8.46): done locally, waits on CI. The wasm runtime #includes the native one, so
     no Phase 1 symbol was missing; tools/check_wasm_symbols.py (in CI now) found 51 other problems

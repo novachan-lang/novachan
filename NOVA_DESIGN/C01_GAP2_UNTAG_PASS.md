@@ -2964,3 +2964,357 @@ Decoded at the call (`@bpint@`): alloc_raw(0), arena_alloc(1), arena_scope_exit(
 Read as a shared value (`ir_builtin_int_param_read_uniform`, tagged at the call): bench_run(2), ecs_set(3), list_chunk_by_sum(1), list_count_where_gt(1), list_count_where_lt(1), list_find_all_indices(1), list_indices_where_gt(1), list_skip_while(1), list_span_indices(1), list_split_when(1), list_zip_with_default(2,3), tarray_fill(1), tarray_push(1), tarray_set(2)
 
 Passed raw (`ir_builtin_int_param_pass_raw`): kill(0)
+
+### 8.50 Imported modules' top-level variables are set up at first use, and a module cell no longer frees a value a reader still holds (Phase 1, 2026-12-14)
+
+**Found by** roadmap 1.6 phase C (MODULE_STORAGE §11, open question 1 of §8.45). The owner chose
+"first-use setup": an imported module's top-level variable is initialized lazily, per variable, the
+first time it is read or written, under a once-lock, and an initializer that needs itself is a
+cycle error naming the variable. Main-file module variables keep their eager order. Open question 2
+(heap values across processes) was left to this unit to decide.
+
+**Cause.** An imported module's top-level statements never run (an import contributes declarations
+only), so a computed top-level variable of that module had no value its functions could see. Phase A
+turned every such use into a compile error, E1015 (`parse_module_program` ran
+`check_module_var_reads`); before that, a read gave 0 or "" and a write was lost. Ordinary library
+state (a computed table, a counter, a cached config) could not be written in a module at all.
+A second cause, found while deciding question 2: the §8.45 cell dropped its reference to the value it
+replaced. A read hands the value out borrowed (compiled code takes no reference for a value it only
+reads or keeps in a local), so the replaced value could be freed while a reader still used it. Measured
+on the base build, one process, tags off and on, both memory modes: `let f = G` (a float module
+variable), then a function sets `G` twice, and `print(f)` printed `1.0` (a reused box) instead of
+`3.5`. Another process reading while one writes is the same race.
+
+**Fix.**
+- Which variables (compiler, `import_var_table`). An imported module's computed top-level variables
+  (same selection as the main file's, `_module_computed_vars`, now also returning each initializer)
+  that one of its functions names, and transitively every one such an initializer names, since the
+  initializer runs as a function of its own. Each gets a cell numbered after the cells already
+  declared (`b.ir_mvar_cells`: id, display name `module.X`, line, initializer); the main file's cells
+  are numbered after all imports' (`module_var_table(stmts, first_id)`). While a module's functions
+  are lowered, `b.ir_mvars` is that module's table and is restored after, so a module never resolves
+  a name to another module's or the main file's cell. A name used only by an initializer (a baked
+  list, a constant) is added to the module's referenced names so it is baked as for a function.
+- Initializer. For each variable, `compile_module_ir` makes `fn __nova_mvinit_<id>()` whose body is
+  the bare assignment `X = <its declaration's value>`. `ir_lower_function` sets `b.ir_mvar_init` to X
+  for that function only (a lambda inside it gets ""), and `ir_mvar_store` then emits
+  `nova_rt_mvar_init` instead of `nova_rt_mvar_set`; `ir_infer_one` gives it the same `_fbox`/`_bbox`/
+  `_itag` forms as a write. `nova_rt_mvar_declare` takes a fourth argument, the initializer's address
+  (`fn_ptr_of`), 0 for a main-file variable.
+- E1015 removed: `parse_module_program` and `check_module_var_reads` are gone (one `parse_program`
+  for main files and modules). `NOVA_CHECK_IMPORTS=1` binds each module variable before checking the
+  module's bodies, as the main file does.
+- Runtime state machine (per cell): UNSET -> RUNNING (one task wins a compare-and-swap and records its
+  token) -> READY, or FAILED. `nova_rt_mvar_get` and a write take the slow path only when the state is
+  not READY; for an imported cell (`init_fn != 0`) `nova_mvar_force` runs the initializer or waits.
+  A write sets the variable up first, then replaces its value (Java's rule for a static field put).
+  Other tasks wait without blocking a carrier (a green task re-queues itself, a thread yields, then
+  sleeps 0.5 ms, as `select` does).
+- Cycles. Same task: the cell is RUNNING and owned by this task's token; the message walks this
+  task's chain (`mvar_init_top`, then each cell's `parent`): "module variable 'm.CY_A' is used while
+  its own initializer is running (initialization cycle: m.CY_A -> m.CY_B -> m.CY_A)". Across tasks
+  (A sets up X and waits for Y while B sets up Y and waits for X): every waiter records
+  {token, cell} under a short spin lock and first walks the owners' waits; the second waiter finds
+  itself and stops ("... through another process (initialization cycle across processes)"). A write
+  during the variable's own setup is the same cycle. All errors go through `nova_panic`: fatal on the
+  main thread (exit 1), contained in a spawned process.
+- Faults inside an initializer. A nested fault boundary (the `nova_rt_defer_drain` pattern: save the
+  task's `jmp_buf`, `switch (setjmp(...))`, restore) marks the cell FAILED and passes the fault (1)
+  or kill (2) on to the task's own boundary, so a waiter or a later reader stops with "module variable
+  'm.FA' has no value: its initializer failed" instead of waiting forever.
+- Heap values (question 2, decided: retire, no lock on the data path). A per-cell lock cannot make a
+  borrowed read safe, because the reader keeps the pointer after the runtime call returns and the
+  runtime cannot see it. So the cell *retires* a replaced value: it keeps its reference instead of
+  dropping it. `x = x` gives back the reference it just took. A reference the cell takes is capped at
+  2^30 per object (`nova_mvar_retain`), so storing one object over and over cannot overflow its 32-bit
+  count. Bools use two shared boxes (`nova_mvar_bool_box`), so a toggled flag allocates nothing.
+  Values are published with release and read with acquire, so a process that sees a value sees the
+  object its writer built. Single-process code pays nothing extra: a read is one acquire load of the
+  state, a compare and the value load; a write adds one load of `init_fn` and skips the old
+  `rc_dec`.
+- Two new task fields (`NovaTaskState.mvar_token`, `mvar_init_top`), appended at the end.
+
+**Evidence.**
+- Golden `c01_modvar_init_golden.nova` with fixture `c01_modvar_init_fixture.nova` (the fixture logs
+  each initializer that runs), 20 checks: main-file variables set up eagerly in order; no initializer
+  before first use; first read runs it, second does not; an initializer reading a variable already set
+  up; an initializer setting up the variable it reads (log `A,B,X,Y`); a write before the first read
+  runs the initializer first, then the write is kept; float, string and bool read and written; a
+  spawned process sets up and writes a variable and the main process reads the value; four processes
+  racing to set up one variable see one value and its initializer ran once; an untouched variable and
+  the module's own top-level statements (`mi_note("TOP")`, `MI_A = 999`) never ran. Old build
+  (rc_e87 + rt62): rejected at compile time with E1015 (16 messages), tags off and on, so 0 of 20 run.
+  New: 20/20 tags off and on, at link -O0, -O1 and -O2, default memory mode and `NOVA_NO_FULLRC=1`
+  (tags off and on); 20 more runs each tags on (green) and tags off with `NOVA_GREEN=0` (OS threads),
+  all pass.
+- Negative: correctness row `modvar_import_cycle` (err, with `.errre` matching the full cycle
+  message): prints `before`, then stops with exit 1 and the message, never `unreachable`. Ad hoc
+  (not committed): the same cycle first used in a spawned process is contained (main continues); a
+  panicking initializer in a spawned process makes the main thread's later read stop with "its
+  initializer failed"; a two-process cycle (each initializer sleeps, then reads the other's
+  variable) stops with the across-processes message instead of hanging.
+- Correctness row `modvar_import_write` flips from err (E1015) to out (prints `2` then `5`: the
+  initializer runs at first use, the write is kept). `_modvar_import_neg.nova` and its fixture, the
+  E1015 negative of `_neg_type_tests.ps1`, are removed: that case now compiles and is a positive check
+  in the golden.
+- The borrowed-read probe above prints `3.5` / `5.5` with the new runtime, tags off and on, both
+  memory modes (was `1.0`). A probe that copies a module bool, string and float into locals and
+  reassigns the locals leaves the module values intact.
+- Every `c01_*` golden and `module_var_scope_golden`: 50 programs x tags off/on = 100/100 pass with
+  the final compiler.
+- Sweep (quick tier plus `--grep '(?m)^[A-Za-z_]\w* = |modvar|module_var'`, `--gate-off-run`): 174
+  attempted of 174. Tags off, both memory modes: 170 OFF-SAMEOUT, 2 FAILSAME (`http_test`, and the
+  golden's fixture under its first name, renamed during the run), 1 OFF-CHANGED (`_f31_scalar_det`,
+  its elapsed-ms line, timing noise, as in §8.45), 1 EXIT (the new golden: the old build rejects it
+  with E1015, by design). Tags on: 170 SAMEOUT, 1 FIXED (`_f31_scalar_det`, the same timing line),
+  3 SKIP (the golden, its fixture, `http_test`). The tool prints SWEEP FAIL only because of the
+  expected EXIT.
+- Prism KAT directory, tags off: 134 of 134 passed in the default memory mode and 134 of 134 with
+  `NOVA_NO_FULLRC=1`.
+- `check_ir_attrs.py`: 0 problems. `check_wasm_symbols.py`: PASS (1460 declared functions, the four
+  new `nova_rt_mvar_init*` and the 4-argument `nova_rt_mvar_declare` included). Fixpoint:
+  `RECONVERGED 08195de11f276ffe`.
+
+**Effect on speed, memory and safety.** Programs with no module variable: IR unchanged. Main-file
+module variables: the declare call gains an argument, reads and writes cost the same (10M int
+read-plus-write iterations at -O2: 311 ms tags off, 167 ms tags on, base 353 / 177 ms; 5M float
+writes: 504 / 572 ms, base 580 / 564 ms). An imported module's variable costs one initializer run
+per program, then the same fast path. Memory: a replaced value that nothing else references is no
+longer freed; measured on 5M float writes, peak memory is the same as the base (about 450 MB, both),
+because the base already never freed those boxes (each `FV + 1.0` result keeps its producer's
+reference). Safety: a read can no longer see a freed value through the cell (single process or
+several); a cycle stops with its chain instead of reading 0 or hanging; a failed initializer stops
+later users instead of hanging them.
+
+**Feeds and limits later phases.**
+- Semantics of an imported module, now stated: only each variable's own initializer runs, at first
+  use. Other top-level statements of the module never run, including ones that write a variable
+  (`MI_A = 999` in the fixture is ignored), as was already true for baked lists and dicts.
+- Concurrent mutation of one shared heap value (two processes pushing into one module list) is not
+  made safe: that is the share-or-copy question of the N>1 work (roadmap Tier 4), shared with baked
+  lists. `x += 1` from two processes can lose an update: each read and each write is atomic, the
+  pair is not.
+- A hardware stack overflow inside an initializer on a fiber is caught by the fiber entry, not by
+  the initializer's boundary, so that cell stays RUNNING and a later user waits (the software stack
+  guard, the usual path, goes through `nova_panic` and is handled).
+- Typed cells (the §8.45 follow-up) would remove the float boxes, and with them most retired values.
+- Found, not fixed: a `-> bool` function that returns a dynamic bool box (a module variable, a dict
+  value, a generic field) hands the box to its caller, which reads any box as true (`str(f())` prints
+  `true` for a false box, tags off; tags on the return edge's `nova_rt_uniform_to_bool` passes boxes
+  through by design). Reproduced on the base build with a main-file module variable. The golden reads
+  its bool through `str()` inside the module to stay on this unit's cause. Likely fix: decode a bool
+  box at the `-> bool` return edge in both modes.
+
+### 8.51 Builtin result kinds come from the type registration; int(float) saturates (Phase 1, 2026-12-14)
+
+**Found by** the lead's C-01 census of builtin results (the "kinds" helper task): ir_infer_one decided a builtin's
+result register kind ("int", "bool", ...) from three hand lists that had drifted from the type registration in
+ti_build_stdlib / ti_build_stdlib_ext. Separately, `int(x)` on a float did a raw C cast, which is UB for NaN,
+±inf and anything outside the i64 range.
+
+**Cause.** Two sources of truth for one fact. The checker typed about 85 builtins as `bool`, but
+ir_seed_builtin_int_abi mapped a `bool` registration to the "int" kind, and only the builtins on a hand bool list
+(starts_with and similar) got the "bool" kind. Effects:
+- In both tag modes, every unlisted bool builtin (ult, math_is_prime, str_is_digit, list_any, list_all,
+  dict_has_value, and the rest) printed as 1/0 under `str()`, in f-strings, and inside lists and dicts.
+- With tags on, the hand-listed bools were wrong in dynamic arithmetic, as dict keys and list indexes, and in
+  the dynamic abs/min/max: a raw 0/1 reached a slot that expects a tagged int, so `n + starts_with(..)` gave 5
+  and `{starts_with(..): x}` gave the key 0.
+- Seven builtins that really are predicates were registered `int`: path_exists, is_ok, is_err, is_some,
+  is_none, iter_any and iter_all. nova_rt_set_add always returned 0, though STDLIB_API.md says it returns true
+  when the item is newly added.
+- nova_rt_float_to_int, nova_rt_to_int (float box and magnitude paths) and the format `d` spec cast a double
+  to int64_t directly.
+
+**Fix.**
+- `ir_seed_builtin_abi(frt, tags)` replaces ir_seed_builtin_int_abi. It walks ti_build_stdlib() and seeds
+  `@bret@<sym>`: "int" for a plain int result and "bool" for a plain bool result. Symbols reached from surface
+  names with conflicting results get no entry. The entries are seeded in both tag modes; the `@bpint@` param ABI
+  is still seeded with tags on only.
+- ir_infer_one's call branch asks `ir_builtin_result_kind(frt, sym)`. That function first checks
+  `ir_builtin_kind_exception`, which covers the 14 symbols the registry cannot type: lowering targets with no
+  surface name (len, str_len, dict_len, abs_i, type_hash, dict_has, type_pred, is_null_u), polymorphic
+  registrations that are already specialised to int at this point (max, min, sum, list_min, list_max), and
+  nova_rt_bool, which returns a bool box and so gets "val". The int and bool hand lists are deleted. The
+  str/list/dict lists are kept: pointer results describe themselves, so those lists affect speed, not
+  correctness.
+- The seven predicates are re-registered `bool`. nova_rt_set_add returns 1 when the item is new.
+- Bool-register consumers with tags on use one new helper, ir_bool_raw_call. It feeds the dynamic arithmetic
+  operand (then tags it), the index_get/index_set index, the dict_set key, and the existing eq/neq path, which
+  now calls the helper instead of an inline copy. nova_rt_abs joins min and max on the dynamic tag-arg path.
+- Lists can now hold bool boxes, so the runtime sum/min/max count them as 0/1 (`nova_list_count_at`):
+  `sum([true, false, true])` is 2, not 2.0. The now-unused nova_is_nonint_box is removed.
+- Float to int now goes through nova_f2i_sat at every site (nova_rt_float_to_int, both nova_rt_to_int float
+  paths, and format `d`). This is Rust `as i64`: NaN gives 0, +inf or too large gives INT64_MAX, -inf or too
+  small gives INT64_MIN, and everything else truncates toward zero. It is the same in both tag modes.
+- New tool `tools/check_builtin_kinds.py`, run in CI, makes the rule mechanical. It fails on:
+  - HANDLIST: any int or bool rtype literal left in the call-result block.
+  - REDUNDANT: an exception the registry already covers.
+  - BOOLRET: a bool-registered runtime body that returns something other than a 0/1 form.
+  - INTRET: an int-registered body that returns a float conversion or a box.
+  - NOBODY: a registered runtime symbol with no definition.
+
+**Evidence.**
+- New goldens:
+  - c01_builtin_kinds_golden (38 checks). The old build (rc_e87 + rt62) fails 17 checks tags off and 19
+    tags on.
+  - c01_int_saturate_golden (18 checks). The old build fails 11 checks in both modes.
+  - Both pass in full on the new build tags off and on, at -O0, -O1 and -O2, and with NOVA_NO_FULLRC=1.
+- All 50 c01 goldens pass tags off and on (100/100) and with NOVA_NO_FULLRC=1 (100/100).
+- Four existing goldens encoded the old 1/0 printing in both modes and are corrected to true/false:
+  c01_consumer_edges (ult/ugt/ule/uge, math_is_prime), c01_hof_egress (list_any/list_all/list_none and the
+  struct, float and dict any/all results), c01_review_edge (str_is_digit in a list) and c01_tvar_param
+  (dict_has_value).
+- Census: all 85 previously unlisted bool builtins now print true/false identically tags off and on, and the
+  hand-listed bools now match between tag modes in arithmetic, keys, indexes and abs.
+- check_builtin_kinds: PASS (1311 registrations, 505 int/bool runtime symbols, 14 exceptions). Negative
+  control: on the pre-change source it FAILs with 7 problems (3 HANDLIST, 1 empty exceptions, 3 BOOLRET).
+- Narrow sweep (quick tier plus programs that print or store a bool builtin result; attempted 117 = expected 117):
+  - Tags on: 101 SAMEOUT, 7 FIXED, 8 SKIP, 1 timing-noise bench (_f31_scalar_det, elapsed_ms only).
+  - Tags off: 108 same, 1 FAILSAME (_probe_hof_result, fails the same on the base), 8 OFF-CHANGED, all
+    intended: the 2 new goldens, the 4 corrected goldens, _kat_kill (`kill_pending()` now prints false) and
+    _f31_scalar_det (timing). The tool reports SWEEP FAIL because any tags-off change counts; each change
+    above was checked by hand.
+- Runtime gates: Prism KATs 134/134 in both memory modes; check_ir_attrs 0 problems; check_wasm_symbols PASS.
+- check_builtin_kinds negative controls: a bool body mutated to `return 7` gives BOOLRET, and a reinserted
+  `rtype = "int"` gives HANDLIST. The check now runs in CI (windows-source.yml, beside check_wasm_symbols).
+- Fixpoint: RECONVERGED 259ebeab93604198.
+
+**Effect on speed, memory and safety.**
+- Speed: one frt lookup per builtin call at compile time. Runtime code is unchanged except for one extra
+  `nova_rt_bool_raw` call where a bool feeds a dynamic edge with tags on; before, those edges were wrong.
+- Memory: no change.
+- Safety: float-to-int UB is removed at every site, and a registered kind can no longer disagree with codegen
+  without check_builtin_kinds failing.
+- User-visible change, in both tag modes: bool builtins print `true`/`false` instead of `1`/`0`.
+
+**Feeds and limits later phases.**
+- Float results still come from ir_builtin_returns_raw_double, because a registration cannot say whether a float
+  result is raw or boxed. Moving that into the registry is a follow-up.
+- Unit results stay "val".
+- Found but not fixed:
+  - `bool(x)` compiles as a call through a slot named "bool" and segfaults in both modes.
+  - sorted() of bool boxes does not sort.
+  - deque_is_empty, pq_is_empty, ringbuf_is_full, smap_has, lru_has, weak_alive and bytes_equal dereference a
+    non-handle int argument.
+  - A bool passed through an untyped param or a channel still prints 1/0, by the §8.21 design.
+
+### 8.52 Ints into float parameters, `pow` and `**` by their operands' kinds, chunk_by keys (Phase 1, 2026-12-14)
+
+**Found by** the batch 6 numeric-edge probe (lead's list): `print(sqrt(16))` printed 8.89e-162.
+Probing near it turned up more wrong answers, almost all wrong in BOTH tag modes:
+- `floor(7)` gave 0 and `log(1)` gave -744.4.
+- `pow(2, 10)` printed 5.06e-321 and `pow(2.0, 3)` gave 1.0.
+- `2.0 ** 3` gave 1.0, and `2 ** 0.5` gave 0 or a huge int.
+- `xs[0] ** xs[1]` (3 and 4 from a mixed list) printed 1.2e-320 with tags off and 2.0e-316 with tags on.
+- `sqrt` of a list element, dict value, json int or untyped parameter holding an int gave a
+  different denormal in each mode.
+
+**Cause.** Three edges.
+1. *Int into a float parameter.* The type checker accepts an int where a builtin's parameter is
+   registered `nt_float()` (`sqrt(16)`, `hypot(3, 4)`, `math_round_to(n, 0)`). The call edge only
+   converted an int for a user function's declared float parameter (`pm["d<i>"]`). A builtin got the
+   int's bits, and `nova_float_arg` read them as a denormal double. A uniform int (a list or dict
+   element, a json value, an untyped parameter) went in as its own bits too: raw with tags off,
+   `2n+1` with tags on.
+2. *`pow` guessed kinds from bits.* `nova_rt_pow` treated any pattern below 2^52 as an int. For two
+   such operands it answered `nova_rt_int_pow`'s raw int, and its float-typed result printed that int
+   as a double. A float beside an int had the int's bits read as a double: `pow(2.0, 3)` is
+   `pow(2.0, 1.5e-323)`, which is 1.0.
+3. *`**` chose its form from the left operand alone.* A left operand of static type int went to
+   `nova_rt_int_pow` whatever the right was. `2 ** 0.5` raised 2 to the address of a float box.
+   Everything else went to `nova_rt_pow`, typed float. So a power of two `any` ints printed a float
+   of an int, and with tags on it raised tagged patterns.
+4. `list_chunk_by` compared callback keys without `nova_cb_key`, the §8.44 open item. Every int,
+   string and bool key case tried here gave the same, right answer on the old build, because
+   `nova_rt_eq` already compares a bool box against a tagged 0/1. The change makes its keys the
+   same form as group_by's.
+5. `math_round_to(3.14159, 3)` is already right after §8.47 (3.142). Only `math_round_to(int, k)`
+   was wrong, which is case 1.
+
+**Fix.**
+- *Compiler: float parameter edge.* `ir_seed_builtin_int_abi` now also seeds
+  `@bpflt@<sym>#<i>` = arity for every parameter registered plain `nt_float()`, under the same
+  agreement rule (every surface name lowering to `<sym>` must agree). This runs in BOTH modes, so it
+  takes a `gated` flag that keeps the int facts gated as before.
+- *Compiler: call edge (`ir_infer_block`).* For such a parameter (not a declared extern, §8.49):
+  - a typed int register goes through `nova_rt_int_to_float` (the existing `do_itof`);
+  - a uniform (`any`/`val`) register goes through the new `nova_rt_uniform_to_float`.
+  - The new `ir_float_arg_call` helper boxes the double for a builtin outside
+    `ir_builtin_raw_float_safe`, as the float row already does.
+  - A builtin with a float parameter is visited even when fpt has no entry for it
+    (`ir_builtin_has_float_param`).
+- *Compiler: `**`.* `**` and `**=` lower to one call, `nova_rt_pow_any`, and `ir_infer_one` picks
+  the form from both operands' register kinds:
+  - int and int: `nova_rt_int_pow`, typed int;
+  - int or float on each side, at least one float: `nova_rt_pow`, typed float (the edge converts the
+    int operand);
+  - anything else: `nova_rt_pow_any`, typed `any`. Its operands are tagged or boxed through
+    `ir_builtin_any_param`, with positions 0 and 1 added.
+- *Runtime:*
+  - `nova_rt_pow` is plain `pow(nova_float_arg(x), nova_float_arg(y))` (the bit-pattern guess is
+    gone).
+  - The new `nova_rt_uniform_to_float` is `nova_to_double`: a float box gives its value, and a
+    tagged, raw or boxed int gives its number. This reads a non-box uniform value as an int, the rule
+    `nova_is_likely_float` already states.
+  - The new `nova_rt_pow_any` answers by the values' kinds. Two non-floats give
+    `nova_int_to_uniform(nova_rt_int_pow(...))` (a tagged int with tags on, an overflow box past
+    2^62). Anything with a float gives a float box.
+  - `list_chunk_by` keys go through `nova_cb_key`.
+
+**Decision (pow vs `**`).** I chose this myself, per the standing owner preference. Today neither
+mode gives a usable answer for an int operand, so nothing correct can change.
+- `pow(b, e)` always answers a float. It is registered `float, float -> float`,
+  docs/STDLIB_API.md says "Float exponentiation", and its result is typed float everywhere.
+  `pow(2, 10)` is 1024.0.
+- `**` answers an exact, wrapping int when both operands are ints, statically or at run time.
+  Anything with a float gives a float. A negative int exponent keeps `nova_rt_int_pow`'s 0.
+- `int_pow` is unchanged.
+
+**Evidence.**
+- *Golden:* new `c01_num_edges_golden`, 38 checks:
+  - int literal, int variable, list, dict, json and untyped-parameter ints into sqrt, floor, round,
+    log, exp, hypot, clamp and math_round_to;
+  - pow variants;
+  - `**` with typed, mixed, any/any, untyped-parameter operands, `**=`, and 2 ** 62 through `any`;
+  - chunk_by with int, string, bool-field and mod keys;
+  - two negative controls.
+- *Golden on the old build* (rc_e87 + rt62): 25 of 38 fail tags off, 25 tags on, and 25 tags on
+  with NOVA_NO_FULLRC=1.
+- *Golden on the new build:* 38/38 (`attempted=38 expected=38`) tags off and on, at -O0 and -O2,
+  both memory modes.
+- *Other goldens:* all 49 `c01_` goldens pass tags off and on.
+- *Sweep 1* (quick tier plus `--grep '(?m)[^\w.](pow|sqrt|math_round_to|list_chunk_by)\(|[\w\])] \*\*=? '`):
+  174 attempted = 174 expected.
+  - Gate off: OFF-SAMEOUT 173 in both memory modes, plus OFF-CHANGED 1 (the golden itself).
+  - Tags on: SAMEOUT 171, FIXED 1 (the golden), BOTHWRONG 1 (`_f31_scalar_det`, elapsed_ms),
+    SKIP 1 (`ffi_full_test`, as before).
+- *Sweep 2* (quick tier plus the 114 programs that import a std/lib module using pow, sqrt,
+  round_to, chunk_by or `**`): 200 attempted = 200 expected.
+  - Gate off: OFF-SAMEOUT 198/199, OFF-CHANGED the golden and `_f31_scalar_det` (elapsed_ms only;
+    output identical with digits masked).
+  - Tags on: SAMEOUT 199, FIXED 1.
+  - The tool says SWEEP FAIL only for these explained lines.
+- *Prism KATs:* 134/134 in both memory modes.
+- *Checks:* check_ir_attrs 0 problems; check_wasm_symbols PASS (1458 declared, both modes).
+- *Fixpoint:* RECONVERGED 69fcc20a7e1b70e0.
+
+**Effect on speed, memory and safety.**
+- *Speed:* an int argument to a float builtin costs one `nova_rt_int_to_float` call (readnone), and
+  a uniform one costs one `nova_rt_uniform_to_float`. Float-typed arguments are unchanged.
+- Typed int ** int is the same `nova_rt_int_pow` call as before. float ** int adds the int
+  conversion. A uniform `**` now allocates a float box for a float result, as every float entering
+  an `any` slot does.
+- *Safety:* no new UB. `nova_rt_pow_any` uses the unsigned-wrapping `nova_rt_int_pow`.
+
+**Feeds and limits later phases.**
+- *Assumption:* the uniform conversion relies on decision T (a float in a uniform register is a
+  box). A raw double that still leaks into an `any` register would now read as an int where it
+  used to read right. Neither sweep found one.
+- *Found, not fixed:*
+  - `nova_rt_math_pow_int` (the `math_pow_int` builtin) multiplies signed int64s and overflows
+    (UB). It should call `nova_rt_int_pow`.
+  - `let f: float = 4` keeps 4 an int (`print(f)` prints 4).
+  - `let a: any = 9` is held as a typed int register (the annotation is not a widening), so it is
+    not a real uniform value. The golden uses list, dict, json and untyped-parameter values instead.
+  - A bool register into a float parameter is not converted (none seen).
