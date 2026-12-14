@@ -1,0 +1,64 @@
+// Golden for a bool carried in a Result or Option payload, or an interpolation value
+// (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.40b). ok/err/some and format_one store their argument
+// as a shared value. A typed int argument was tagged on the way in and a float boxed, but a
+// typed bool (`ok(true)`, `ok(score >= t)`) went in as the raw 0/1 that gate off stores, and with
+// tags on unwrap read a raw 1 as the tag of 0: `unwrap(r) == 1` and `if unwrap(r)` were false
+// (forge_anomaly_scorer's as_is_anomaly, std/net/aws_sqs's delete reply), and "{b:>5}" printed
+// 0. A bool register can also hold a bool box (a `-> bool` function reading a field
+// dynamically); that box must pass through unchanged, so two checks guard it.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 10
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+type Task
+    name: string
+    done: bool
+
+fn score(v: int) -> Result
+    if v < 0
+        return err("negative")
+    ok(v * 2)
+
+// forge_anomaly_scorer's shape: a compare of a `?` result is the payload.
+fn flag(v: int, t: int) -> Result
+    ok(score(v)? >= t)
+
+// The aws_sqs KAT's shape: the payload read back through an `any` return.
+fn payload(r: Result) -> any
+    let v = null
+    if is_ok(r)
+        v = unwrap(r)
+    return v
+
+// A bool register that holds a bool box, not a raw 0/1.
+fn done_of(t) -> bool
+    return field_get(t, "done")
+
+fn main()
+    check("unwrap ok(true)", str(unwrap(ok(true))), "1")
+    check("ok(compare) == 1", str(unwrap(flag(70, 80)) == 1), "true")
+    check("ok(compare) == 0", str(unwrap(flag(30, 80)) == 0), "true")
+    check("not of ok(true) via any", str(not payload(ok(true))), "false")
+    check("not of ok(false) via any", str(not payload(ok(false))), "true")
+    check("some(compare) == true", str(unwrap(some(5 > 3)) == true), "true")
+    check("err(false) == false", str(unwrap_err(err(false)) == false), "true")
+    let b = 2 > 1
+    check("format a bool", "[{b:>5}]", "[    1]")
+    check("ok(bool box false)", str(unwrap(ok(done_of(Task("x", false))))), "false")
+    check("ok(bool box true)", str(unwrap(ok(done_of(Task("y", true))))), "true")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)
