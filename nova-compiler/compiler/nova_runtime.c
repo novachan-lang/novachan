@@ -8221,6 +8221,31 @@ static void json_stringify_str(JsonBuf* b, const char* s) {
 
 /* nova_mem_find_tag is defined above in the memory registry section */
 
+/* A struct field declared int, float or bool is stored RAW (C01 decision T: typed slots stay
+   unboxed). Generic serializers that reach the struct through `any` must therefore read those
+   slots by their declared type, not as uniform values: with tags on, a raw odd int such as 7
+   reads as the tagged int 3 (C01 §8.24). Returns 1 when it wrote the field. A slot that holds
+   a box (a value that reached the field through `any`) is left to the uniform path. */
+static int json_write_raw_field(JsonBuf* b, const char* ft, int64_t fv) {
+    if (!ft) return 0;
+    if (strcmp(ft, "bool") == 0) {
+        if (nova_cb_truth(fv)) jbuf_append(b, "true", 4); else jbuf_append(b, "false", 5);
+        return 1;
+    }
+    int is_float = strcmp(ft, "float") == 0;
+    if (!is_float && strcmp(ft, "int") != 0) return 0;
+    if (nova_mem_find_tag((void*)(uintptr_t)fv) == NOVA_MEM_BOX) return 0;
+    char nb[40];
+    if (is_float) {
+        double dv; memcpy(&dv, &fv, sizeof(dv));
+        snprintf(nb, sizeof(nb), "%.15g", dv);
+    } else {
+        snprintf(nb, sizeof(nb), "%lld", (long long)fv);
+    }
+    jbuf_append(b, nb, (int64_t)strlen(nb));
+    return 1;
+}
+
 static void json_stringify_value(JsonBuf* b, int64_t val, int depth) {
     if (depth > 32) { jbuf_append(b, "null", 4); return; }
     /* NOTE: integer 0 renders as "0". We do NOT guess null/false from a bare 0 —
@@ -8358,16 +8383,8 @@ static void json_stringify_value(JsonBuf* b, int64_t val, int depth) {
                    nova_cb_truth, which is the plain != 0 test with the gate off) --
                    matching the compile-time <T>__to_json. int/string/struct/list/dict and
                    boxed values recurse through json_stringify_value as before. */
-                if (_ft && strcmp(_ft, "bool") == 0) {
-                    if (nova_cb_truth(_fv)) jbuf_append(b, "true", 4); else jbuf_append(b, "false", 5);
-                } else if (_ft && strcmp(_ft, "float") == 0 &&
-                           nova_mem_find_tag((void*)(uintptr_t)_fv) != NOVA_MEM_BOX) {
-                    double _dv; memcpy(&_dv, &_fv, sizeof(_dv));
-                    char _fb[40]; snprintf(_fb, sizeof(_fb), "%.15g", _dv);
-                    jbuf_append(b, _fb, (int64_t)strlen(_fb));
-                } else {
+                if (!json_write_raw_field(b, _ft, _fv))
                     json_stringify_value(b, _fv, depth + 1);
-                }
             }
             jbuf_char(b, '}');
             return;
@@ -8507,16 +8524,8 @@ static void json_pretty_value(JsonBuf* b, int64_t val, int depth, int indent) {
                     json_stringify_str(b, "***");
                     continue;
                 }
-                if (_ft && strcmp(_ft, "bool") == 0) {
-                    if (nova_cb_truth(_fv)) jbuf_append(b, "true", 4); else jbuf_append(b, "false", 5);
-                } else if (_ft && strcmp(_ft, "float") == 0 &&
-                           nova_mem_find_tag((void*)(uintptr_t)_fv) != NOVA_MEM_BOX) {
-                    double _dv; memcpy(&_dv, &_fv, sizeof(_dv));
-                    char _fb[40]; snprintf(_fb, sizeof(_fb), "%.15g", _dv);
-                    jbuf_append(b, _fb, (int64_t)strlen(_fb));
-                } else {
+                if (!json_write_raw_field(b, _ft, _fv))
                     json_pretty_value(b, _fv, depth + 1, indent + 1);
-                }
             }
             jbuf_newline_indent(b, indent);
             jbuf_char(b, '}');
@@ -23209,28 +23218,42 @@ int64_t nova_rt_decode_utf8_lossy(int64_t handle) {
     return r;
 }
 
+/* Every Result/Option accessor below goes through this. A handle of 0 is not a Result:
+   it is what a function that ended without returning a value hands back (fuzz finding
+   2026-12-14: `unwrap` of such a value read r->tag through NULL). Reading through it is
+   undefined behaviour, so it becomes a named panic instead. One predictable branch on the
+   hot path; the full tag probe (nova_result_probe) stays reserved for the totality
+   operators that must accept non-Result values. */
+static NovaResult* nova_result_need(int64_t handle, const char* op) {
+    if (handle == 0) {
+        fprintf(stderr, "nova: %s called on a missing value (a function ended without returning one)\n", op);
+        nova_panic("Result accessor called on a missing value");
+    }
+    return (NovaResult*)(uintptr_t)handle;
+}
+
 int64_t nova_rt_is_ok(int64_t handle) {
-    NovaResult* r = (NovaResult*)(uintptr_t)handle;
+    NovaResult* r = nova_result_need(handle, "is_ok");
     return r->tag == 0 ? 1 : 0;
 }
 
 int64_t nova_rt_is_err(int64_t handle) {
-    NovaResult* r = (NovaResult*)(uintptr_t)handle;
+    NovaResult* r = nova_result_need(handle, "is_err");
     return r->tag == 1 ? 1 : 0;
 }
 
 int64_t nova_rt_is_some(int64_t handle) {
-    NovaResult* r = (NovaResult*)(uintptr_t)handle;
+    NovaResult* r = nova_result_need(handle, "is_some");
     return r->tag == 0 ? 1 : 0;
 }
 
 int64_t nova_rt_is_none(int64_t handle) {
-    NovaResult* r = (NovaResult*)(uintptr_t)handle;
+    NovaResult* r = nova_result_need(handle, "is_none");
     return r->tag == 1 ? 1 : 0;
 }
 
 int64_t nova_rt_unwrap(int64_t handle) {
-    NovaResult* r = (NovaResult*)(uintptr_t)handle;
+    NovaResult* r = nova_result_need(handle, "unwrap");
     if (r->tag != 0) {
         if (r->value != 0) {
             void* vp = (void*)(uintptr_t)r->value;
@@ -23248,7 +23271,7 @@ int64_t nova_rt_unwrap(int64_t handle) {
 }
 
 int64_t nova_rt_unwrap_err(int64_t handle) {
-    NovaResult* r = (NovaResult*)(uintptr_t)handle;
+    NovaResult* r = nova_result_need(handle, "unwrap_err");
     if (r->tag != 1) {
         fprintf(stderr, "nova: unwrap_err called on Ok/Some\n");
         nova_panic("unwrap_err called on Ok/Some");
@@ -23298,7 +23321,7 @@ int64_t nova_rt_unwrap_or(int64_t handle, int64_t default_val) {
 }
 
 int64_t nova_rt_result_tag(int64_t handle) {
-    NovaResult* r = (NovaResult*)(uintptr_t)handle;
+    NovaResult* r = nova_result_need(handle, "result_tag");
     return r->tag;
 }
 
@@ -23361,7 +23384,7 @@ int64_t nova_rt_wrap_error_context(int64_t result_handle, int64_t fn_name, int64
 }
 
 int64_t nova_rt_result_map(int64_t handle, int64_t closure) {
-    NovaResult* r = (NovaResult*)(uintptr_t)handle;
+    NovaResult* r = nova_result_need(handle, "result_map");
     if (r->tag != 0) return handle;
     int64_t* rec = (int64_t*)(uintptr_t)closure;
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
@@ -23369,7 +23392,7 @@ int64_t nova_rt_result_map(int64_t handle, int64_t closure) {
 }
 
 int64_t nova_rt_result_map_err(int64_t handle, int64_t closure) {
-    NovaResult* r = (NovaResult*)(uintptr_t)handle;
+    NovaResult* r = nova_result_need(handle, "result_map_err");
     if (r->tag == 0) return handle;
     int64_t* rec = (int64_t*)(uintptr_t)closure;
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
@@ -23377,7 +23400,7 @@ int64_t nova_rt_result_map_err(int64_t handle, int64_t closure) {
 }
 
 int64_t nova_rt_result_and_then(int64_t handle, int64_t closure) {
-    NovaResult* r = (NovaResult*)(uintptr_t)handle;
+    NovaResult* r = nova_result_need(handle, "result_and_then");
     if (r->tag != 0) return handle;
     int64_t* rec = (int64_t*)(uintptr_t)closure;
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
@@ -23385,7 +23408,7 @@ int64_t nova_rt_result_and_then(int64_t handle, int64_t closure) {
 }
 
 int64_t nova_rt_result_or_else(int64_t handle, int64_t closure) {
-    NovaResult* r = (NovaResult*)(uintptr_t)handle;
+    NovaResult* r = nova_result_need(handle, "result_or_else");
     if (r->tag == 0) return handle;
     int64_t* rec = (int64_t*)(uintptr_t)closure;
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];

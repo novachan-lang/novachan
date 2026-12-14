@@ -183,6 +183,18 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-14 11:45 IST — Account B — fuzz finding fixed; 1.3 struct int fields in JSON (C01 §8.24)
+- Nightly fuzz (run 49220300820) mutation finding: a function that fell off its end returned 0, and
+  `unwrap` read through NULL. Runtime: the 11 Result/Option accessors now panic by name on a 0
+  handle (`nova_result_need`). The language gap itself (no all-paths-return check) is new roadmap
+  row 3.10, for Phase 3.
+- 1.3: with tags on `to_json` printed an int field 7 as 3. Four bare type-variable builtin positions
+  were missing from the tagged-argument list (`json_stringify`, `json_stringify_pretty`, `copy`,
+  `get` default), and the runtime JSON writer read raw int fields through `any` as uniform. Fixed;
+  golden `c01_tvar_param_golden` 27 -> 35 checks. Fixpoint d1b1817d0d45a1c7.
+- `tools/nova_sweep.py` now records `on_vs_off` (MATCH/DIFF) per program, so a full-tier run with
+  base = cand is a real tags-on census (SAMEOUT alone cannot say when both builds are wrong).
+
 ### 2026-12-14 11:27 IST — Account B — bootstrap seeds regenerated (master cross-platform CI fix)
 - Master's Cross-Platform CI went red after the 246a4f3f merge: defer_test, _kat_defer_panic,
   _kat_orm_phase0 and forge_db_test failed to LINK on every OS (forge_db uses `defer`).

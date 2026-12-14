@@ -340,6 +340,15 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     run on it (49177664428) is the first clean one: 9,425 generated programs and 2,020 mutants, no
     finding beyond the known gate-on class. Phase 0 now waits only on a week of nightly runs, which
     start once the workflow is on master (the cron runs from the default branch).
+    (j) Mutation finding, nightly run 49220300820 (2026-12-14): `safemathx.nova` with its `ok(result)`
+    line deleted made `safe_add` fall off its end, which returns 0; `unwrap` then read `r->tag` through
+    NULL (UBSan "member access within null pointer of type 'struct NovaResult'"). Runtime fixed now:
+    the 11 Result/Option accessors (`is_ok/is_err/is_some/is_none/unwrap/unwrap_err/result_tag/
+    result_map/map_err/and_then/or_else`) go through `nova_result_need`, which turns handle 0 into
+    a named panic ("unwrap called on a missing value"); one predictable branch, no lookup. Root
+    cause is a language gap and is tracked as roadmap 3.10: a function that returns a value on
+    some paths can end without one, and the caller silently gets 0 (`fn f(a: int) -> int` with
+    only `if a > 0: return 1` prints 0 for f(-1)).
     CI for a027e93a (run 49162817034) green on all 30 jobs, so 0.3, 0.4 and 0.6 are ticked.
   - Gate: a planted wrong checksum and a planted 10% slowdown each turn CI red. 2026-12-14:
     `bench/gate_selftest.py` proves it on every push (CI step "Phase 0 gate self-test", linux-seed
@@ -354,6 +363,11 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
   - [x] 1.1 true/false tagged values (C01 §8.21-8.22): pushed 2026-12-13; two independent reviews and a re-review; the missing `nova_ci.ps1` run is now CI's full regression in both memory modes plus the nova_ci sub-gates, green on a3529a4e (run 49177664329), 2026-12-14
   - [x] 1.2 land §8.15-8.21 with the null edge fixed: same evidence as 1.1
   - [ ] 1.3 container egress: int list items, struct fields, dict values read back typed
+    2026-12-14 (C01 §8.24): with tags on, `to_json` printed a struct's int field 7 as 3. Four builtin
+    positions with a bare type variable were missing from the tagged-argument list (`json_stringify`,
+    `json_stringify_pretty`, `copy`, `get`'s default; found by calling all 28 with an odd int in both
+    modes), and the runtime JSON writer read a raw int field through `any` as a uniform value. Both
+    fixed; golden `c01_tvar_param_golden` 27 -> 35 checks.
     2026-12-14 (wrong answers fixed on the way, C01 §8.23): 21 builtin parameters registered as a
     bare type variable (fold seeds of `list_reduce`/`list_scan`/`reduce` and friends, fill values,
     dict value needles, `dict_get_or`'s default, set members, `hash`) now get a tagged int with

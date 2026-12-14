@@ -1237,3 +1237,53 @@ passes in both memory modes at -O0 and -O2 and is clean under ASan and UBSan wit
 **Effect on speed, memory and safety (runtime part).** These are linear searches; each comparison
 now costs a call to `nova_rt_eq` (a few compares for ints, a string compare for strings) instead of
 one instruction. Memory: none. Safety: equal values are found in every build.
+
+### 8.24 Struct int fields read through JSON, and four missed type-variable positions (Phase 1, 2026-12-14)
+
+**Found by** the 1.3 census probe: with tags on, `to_json(Item(7, 2.5))` printed `{"id":3,...}`.
+`str(p)`, `p.id`, `field_get` and a dict or list read of the same 7 were all right.
+
+**Two causes, both fixed.**
+
+1. *Call edge.* The derived `<Type>__to_json` renders an int field as `json_stringify(self.id)`.
+   `json_stringify` is registered with a bare type variable (`T`), and §8.23's reading of the 90
+   bare type-variable positions had wrongly counted it as specialized per call site. So the raw
+   field value reached a runtime function that serializes uniform values, and 7 read as 3. Rather
+   than read bodies again, every bare type-variable builtin was then called with a proven odd int
+   (and a 2^62+1 big int) in both tag modes: 28 positions, four wrong. `json_stringify`,
+   `json_stringify_pretty`, `copy` (`nova_rt_deep_copy` gave its operand back decoded: `copy(7) + 1`
+   was 4) and the default of `get(dict, key, default)` (`nova_rt_dict_get_default`). All four join
+   `ir_builtin_tvar_param`. The results come back through the existing generic egress, so
+   `copy(7) + 1` is 8.
+2. *Runtime struct reader.* A struct that reaches the JSON writer through `any` is rendered from
+   its registered field metadata. Bool and float fields were already read by their declared type;
+   an int field went through the uniform path, so the pretty writer printed 3 for a raw 7 (the
+   compact writer reaches the derived method first). Both writers now share
+   `json_write_raw_field`, which writes a declared `int`, `float` or `bool` slot by its type and
+   leaves a slot that holds a box to the uniform path. It replaces two copies of the bool and float
+   code.
+
+**Evidence.** The golden `c01_tvar_param_golden.nova` grew from 27 to 35 checks. Old compiler and
+old runtime with tags on: 7 of the 8 new checks fail. New compiler, old runtime: only the pretty
+writer through `any` fails. New compiler and runtime: all 35 pass in both modes at -O0 and -O2, and
+the tags-on build is clean under ASan and UBSan. With tags off the IR of the derived methods and
+every call site is unchanged (the new list is consulted only inside the gated row). Sweep of the 592
+nearby programs (quick tier plus every program using JSON, `copy`, `get` with a default or a Result
+accessor), old build vs new, programs run with tags off too: tags off same output everywhere except
+four that print something different on every run (a random CSRF nonce, a clock seed, and the stack
+addresses of two orphan KATs that fail in both builds, `_kat_ip_filter` and `_kat_ring_buffer`,
+bugs in their Forge modules); tags on SAMEOUT 560, FIXED 9 (`auto_json_test`, `auto_reflect_test`,
+`rtti_json_test`, `structser_test`, `json_list_test`, `_kat_redact`, `forge_coerce_test`,
+`forge_typed_dispatch_test` and the golden), none worse. Fixpoint d1b1817d0d45a1c7.
+
+**Effect on speed, memory and safety.** Gate off: same IR; the JSON writer does one string compare
+more per int field when a struct is serialized through `any` (it already compared for bool and
+float). Gate on: one inlined tag per int argument at the four new positions. Memory: none. Safety:
+removes silent wrong numbers from JSON output, which is what web and API code hands to other
+systems.
+
+**Feeds and limits later phases.** Phase 2 (monomorphization) can delete most of these lists: once
+`json_stringify` and `copy` are specialized per type, an int argument never meets a uniform reader.
+Until then the empirical probe (every bare type-variable position, odd int, both modes) is the check
+to rerun whenever a builtin with a type-variable parameter is added. Phase 3.4 (overflow) and
+Phase 4 (exact RC) are not affected: no arithmetic or ownership changes here.
