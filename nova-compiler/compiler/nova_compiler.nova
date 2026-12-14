@@ -24891,6 +24891,36 @@ fn ir_tag_int_call(rt: dict, new_insts: list, a: string, line: int) -> string
     rt[tcr] = "any"
     tcr
 
+// C-01 §8.62: an extern's out<T> param, T a C integer or an @opaque handle (@pout@), is the address
+// of a NOVA variable's slot, and C writes the raw value through it. A slot that inference made
+// uniform (`let end = d["x"]`, a slot that also holds a shared value) must hold that value tagged,
+// so after the call the raw value is read back, tagged and stored. A typed int slot needs nothing.
+// Gate on only: with tags off the raw int is the uniform form.
+fn ir_out_slot_retag(rt: dict, st: dict, frt: dict, new_insts: list, ti: IrInst)
+    if not nova_emit_tags_active()
+        return
+    match ti
+        IrInst(op, dest, typ, args, value, num, effect, line) =>
+            if op != "call"
+                return
+            let defop = rt["@defop@"]
+            let defval = rt["@defval@"]
+            let i = 0
+            for a in args
+                if contains(frt, "@pout@" + value + "#" + str(i)) and contains(defop, a) and defop[a] == "slot_addr"
+                    let slot = defval[a]
+                    if contains(st, slot) and (st[slot] == "any" or st[slot] == "val")
+                        let oc = 0
+                        if contains(rt, "@wbox@")
+                            oc = rt["@wbox@"]
+                        let raw = "%wout" + str(oc)
+                        rt["@wbox@"] = oc + 1
+                        push(new_insts, IrInst("slot_load", raw, ir_type_int(), [], slot, 0, "pure", line))
+                        rt[raw] = "int"
+                        let tagged = ir_tag_int_call(rt, new_insts, raw, line)
+                        push(new_insts, IrInst("slot_store", "", ir_type_void(), [tagged], slot, 0, "pure", line))
+                i = i + 1
+
 // C-01 Phase 1 (C01_GAP2_UNTAG_PASS.md §8.35): the KEY of a dict-literal entry. `{303: "x"}`
 // lowers to nova_rt_dict_set(d, key, val). A dict stores keys as uniform values, exactly as
 // `d[k] = v` does (§8.20's DICT KEY EDGE tags a proven-int key there), so a proven-int literal key
@@ -25811,6 +25841,7 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 handled = true
                 if not handled
                     push(new_insts, ti)
+                ir_out_slot_retag(rt, st, frt, new_insts, ti)
             // C-01 Stage 2 producer row 10 (C01_COMPILER_PRODUCER_AUDIT.md §2): re-verified
             // NOT a producer, same reasoning as row 9 -- this only reads the branch's existing
             // condition operand via nova_rt_truthy (Stage-1 tag-decode-correct) and never
@@ -30125,6 +30156,15 @@ fn ir_builtin_int_param_pass_raw(pkey: string) -> bool
 fn ir_ffi_int_type(t: string) -> bool
     t == "int" or t == "bool" or _is_sized_int_name(t) or t == "int32"
 
+// C-01 §8.62: the declared extern types that hold a NOVA int: the C integers above, and an @opaque
+// handle, which the type checker gives the plain `int` type (an extern's opaque param and return are
+// nt_int(), and an out<Handle> target is an int variable). So a handle follows the int rule: tagged
+// where it enters a uniform slot (a channel, a list, a Result payload), decoded where it reaches C.
+// Before this an opaque param took any argument as it was: forge_db's pool hands its sqlite
+// connection through a channel, and sqlite3_prepare_v2 got the tagged pointer (p<<1)|1.
+fn ir_ffi_int_like(b: IrBuilder, t: string) -> bool
+    ir_ffi_int_type(t) or contains(b.ir_opaque_types, t)
+
 fn ir_ntype_plain_int(t: NType) -> bool
     match t
         NType(k, n, ps, id) =>
@@ -32656,10 +32696,11 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
             let _xk = ""
             if _xr == "float"
                 _xk = "float"
-            else if ir_ffi_int_type(_xr)
+            else if ir_ffi_int_like(b, _xr)
                 // C-01 §8.36: a sized C int (`-> i32`) is the same raw i64 the wrapper sign-extends
                 // (ffi_llvm_type). Untyped, the caller read it as uniform and, with tags on, decoded
-                // strcmp's 1 to 0 and compared its 0 against a tagged 0.
+                // strcmp's 1 to 0 and compared its 0 against a tagged 0. §8.62: an @opaque handle
+                // too (ir_ffi_int_like), so it is tagged where it widens, like the int it is typed as.
                 _xk = "int"
             else if _xr == "string"
                 _xk = "str"
@@ -32787,8 +32828,8 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                                         frt["@pdecl@" + _g2_fn + "#" + str(_g2_pi)] = _g2_tk
                     _g2_pi = _g2_pi + 1
     // C-01 §8.49: an extern's declared params are its C ABI: one declared as a C integer
-    // (ir_ffi_int_type) is read raw, so the call edge decodes a uniform argument into it; any
-    // other declared type ("ffi") is passed as it is. Keyed under the wrapper's name as well,
+    // (ir_ffi_int_type), or an @opaque handle (§8.62, ir_ffi_int_like), is read raw, so the call
+    // edge decodes a uniform argument into it; any other declared type ("ffi") is passed as it is. Keyed under the wrapper's name as well,
     // since a wrapped extern is called by that name. `unsafe labs(d["a"])` read the tag of -7.
     for _g2_x in b.ir_externs
         match _g2_x
@@ -32798,10 +32839,15 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                     match _g2_xp
                         Param(_g2xpn, _g2xpt, _g2xpd) =>
                             let _g2_xk = "ffi"
-                            if ir_ffi_int_type(_g2xpt)
+                            if ir_ffi_int_like(b, _g2xpt)
                                 _g2_xk = "int"
                             frt["@pdecl@" + _g2xn + "#" + str(_g2_xi)] = _g2_xk
                             frt["@pdecl@nova_ffi_" + _g2xn + "#" + str(_g2_xi)] = _g2_xk
+                            // §8.62: an out<> param C writes a C integer or a handle through
+                            // (ir_out_slot_retag).
+                            if starts_with(_g2xpt, "out:") and ir_ffi_int_like(b, _g2xpt[4:len(_g2xpt)])
+                                frt["@pout@" + _g2xn + "#" + str(_g2_xi)] = 1
+                                frt["@pout@nova_ffi_" + _g2xn + "#" + str(_g2_xi)] = 1
                     _g2_xi = _g2_xi + 1
     if nova_emit_tags_active()
         for _g2_s in stmts

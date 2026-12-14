@@ -1,0 +1,98 @@
+// Golden for C pointers and handles crossing the extern boundary (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md
+// §8.62). An @opaque handle is typed `int` (an extern's opaque param and return, and the variable an
+// out<Handle> param writes), so with tags on it is tagged where it enters a uniform slot: a channel,
+// a list, a dict, a Result or Option payload, an untyped parameter with a shared caller. An opaque
+// PARAM took its argument as it was, so C got the tagged pointer (p<<1)|1: forge_db's pool hands its
+// sqlite connection through a channel and every forge_orm program crashed in sqlite3_prepare_v2.
+// libc only (no sqlite): strchr returns a pointer one byte into an aligned buffer, an ODD address, so
+// a pointer stored raw in a uniform slot and then decoded would be halved; strtol writes such a
+// pointer through an out<CStr>, into a typed slot and into a shared one; qsort calls back a @cdecl
+// function whose address went through a list.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+@opaque
+type CStr
+
+extern fn strdup(s: string) -> CStr
+extern fn strchr(s: CStr, c: int) -> CStr
+extern fn strlen(s: CStr) -> int
+extern fn strtol(s: string, end: out<CStr>, base: int) -> int
+extern fn qsort(base: CStr, n: int, size: int, cmp: int)
+extern fn free(p: CStr)
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 15
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+// Untyped on purpose: each returns or forwards the handle through a shared slot.
+fn via_list(p)
+    let xs = [p]
+    xs[0]
+
+fn plen(p)
+    unsafe strlen(p)
+
+// The forge_db pool shape: a handle written through out<>, returned, queued in a channel.
+fn end_of_number(text: string)
+    let end = 0
+    unsafe strtol(text, end, 10)
+    return end
+
+// The out<> target is a shared slot (it also holds a dict value), so the raw pointer C writes into it
+// has to be tagged there. Two numbers of different lengths: one of the two end pointers is odd.
+fn end_in_shared_slot(d, text: string)
+    let end = d["x"]
+    unsafe strtol(text, end, 10)
+    return end
+
+// C calls this back with the addresses of two bytes of the buffer.
+@cdecl
+fn byte_cmp(a: int, b: int) -> i32
+    unsafe ptr_read_u8(a) - unsafe ptr_read_u8(b)
+
+fn main()
+    let s = unsafe strdup("hello world")
+    let t = unsafe strchr(s, 101)
+    check("typed handle", str(unsafe strlen(t)), "10")
+    check("through a list", str(unsafe strlen(via_list(t))), "10")
+    let d = {"p": t}
+    check("through a dict", str(unsafe strlen(d["p"])), "10")
+    let ch = channel()
+    send(ch, t)
+    check("through a channel", str(unsafe strlen(recv(ch))), "10")
+    let r = ok(t)
+    check("through a Result", str(unsafe strlen(unwrap(r))), "10")
+    let o = some(t)
+    check("through an Option", str(unsafe strlen(unwrap(o))), "10")
+    check("untyped param, typed caller", str(plen(t)), "10")
+    check("untyped param, shared caller", str(plen(d["p"])), "10")
+    check("same handle back", str(via_list(t) == t), "true")
+    let e = end_of_number("12345xyz")
+    check("out param", str(unsafe strlen(e)), "3")
+    let pool = channel()
+    send(pool, end_of_number("7ab"))
+    check("out param through a channel", str(plen(recv(pool))), "2")
+    let zd = {"x": 0}
+    check("out param into a shared slot, 1 digit", str(plen(end_in_shared_slot(zd, "1abcd"))), "4")
+    check("out param into a shared slot, 2 digits", str(plen(end_in_shared_slot(zd, "12abcd"))), "4")
+    let buf = unsafe strdup("dcba")
+    let cbs = [fn_ptr("byte_cmp")]
+    let bufs = [buf]
+    unsafe qsort(bufs[0], 4, 1, cbs[0])
+    check("callback through a list", cstr_to_string(buf), "abcd")
+    check("buffer length", str(plen(bufs[0])), "4")
+    unsafe free(buf)
+    unsafe free(s)
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)
