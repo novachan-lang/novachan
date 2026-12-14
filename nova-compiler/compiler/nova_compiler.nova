@@ -22779,6 +22779,15 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                 // (Mirrors the sub/mul/div/mod `any` fallback above.)
                 rt[dest] = "any"
                 return IrInst(op, dest, ir_type_any(), args, value, num, effect, line)
+            else if op == "bitnot"
+                // C-01 §8.29: `~x` had no rule here at all, so its result stayed untyped and every
+                // op after it degraded the same way the bitwise family below used to. `~int` is int
+                // by the same proof (`xor -1` is total on an i64). A sized operand is excluded, as
+                // below, and an untyped one falls through unchanged.
+                if ir_reg_type(rt, args[0]) == "int" and ir_reg_width(rt, args[0]) == ""
+                    rt[dest] = "int"
+                    return IrInst(op, dest, ir_type_int(), args, value, num, effect, line)
+                return inst
             else if op == "shl" or op == "shr" or op == "bitand" or op == "bitor" or op == "bitxor"
                 // THE BITWISE FAMILY NEVER HAD THE `int x int -> int` RULE the arithmetic family
                 // above has -- all five ops were absent from this dispatch entirely. So a bitwise
@@ -23903,6 +23912,17 @@ fn ir_bool_uniform_call(rt: dict, new_insts: list, a: string, line: int) -> stri
     rt[bur] = "any"
     bur
 
+// §8.28: box a float register for a uniform consumer (a dynamic compare).
+fn ir_box_float_call(rt: dict, new_insts: list, a: string, line: int) -> string
+    let bfc = 0
+    if contains(rt, "@wbox@")
+        bfc = rt["@wbox@"]
+    let bfr = "%wbf" + str(bfc)
+    rt["@wbox@"] = bfc + 1
+    push(new_insts, IrInst("call", bfr, ir_type_any(), [a], "nova_rt_box_float", 0, "pure", line))
+    rt[bfr] = "any"
+    bfr
+
 // ── C-01 PRODUCER helper: tag a statically-proven `int` register for an `any` slot ─────────────
 // `call @nova_rt_tag_int(a)` encodes (n<<1)|1 when |a| < 2^62 and boxes (NOVA_BOX_INT)
 // otherwise (NOVA_DESIGN/C01_TAGGED_VALUES_MIGRATION_PLAN.md §3). Every IR-level producer row
@@ -24015,6 +24035,13 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                     let akey3 = str(ai)
                                     if starts_with(value, "nova_rt_")
                                         if (ir_builtin_any_param(value, ai) == 1 or ir_builtin_elem_param(value, ai) == 1 or ir_builtin_tvar_param(value, ai) == 1 or ir_builtin_int_param_read_uniform(value + "#" + akey3)) and ir_tag_addr_param_unsafe(value, ai) == 0
+                                            do_tag = true
+                                        else if (value == "nova_rt_min" or value == "nova_rt_max") and ir_reg_type(rt, dest) == "any"
+                                            // §8.28: the dynamic min/max (an operand is not a plain int)
+                                            // compares two uniform values and returns the winner, so a
+                                            // raw int beside a tagged one is read wrong: `min(i * n + n,
+                                            // len(xs))` in std chunk gave empty chunks. Both-int min/max
+                                            // stays typed int and raw.
                                             do_tag = true
                                     else if contains(frt, "@pdecl@" + value + "#" + akey3)
                                         // C-01 GAP 2: a DECLARED concrete param is the callee's ABI (its
@@ -24223,11 +24250,13 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 mci = mci + 1
                             push(new_insts, IrInst(op, dest, typ, mc_args, value, num, effect, line))
                             handled = true
-                        else if (op == "bitand" or op == "bitor" or op == "bitxor" or op == "shl" or op == "shr") and len(args) == 2 and nova_emit_tags_active()
+                        else if (((op == "bitand" or op == "bitor" or op == "bitxor" or op == "shl" or op == "shr") and len(args) == 2) or (op == "bitnot" and len(args) == 1)) and nova_emit_tags_active()
                             // C-01 §8.22 hole 3: a bitwise op is a raw i64 op, so a UNIFORM operand (a
                             // list element, a dict value, a dyn_call result) is decoded first. `bits[i] & 1`
                             // on a tagged element was always 1. Decode is not idempotent: only an
                             // explicit any/val register is decoded.
+                            // §8.29: `~` is the same raw op. `xor -1` on a tagged int clears the tag bit,
+                            // so `~v` of a uniform 5 read as an even raw -12, not -6.
                             // The decoded result is a raw int, so it is typed "int" (as `int op int`
                             // is in ir_infer_one), else a later store reads it as uniform.
                             let bw_args = []
@@ -24578,6 +24607,15 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                         let other = ir_reg_type(rt, args[1 - ci])
                                         if cmp_dyn and ir_reg_type(rt, ca) == "int" and (other == "any" or other == "val")
                                             push(c_args, ir_tag_int_call(rt, new_insts, ca, line))
+                                        else if cmp_dyn and ir_reg_type(rt, ca) == "float" and (other == "any" or other == "val")
+                                            // §8.28: a float register against a uniform value. The runtime
+                                            // compare reads an odd raw operand as a tagged int, and a
+                                            // computed double is odd about half the time
+                                            // (`got > want + 0.001` with `got` uniform). Boxed, it is
+                                            // read as the float it is; a register that already holds a
+                                            // float box is unchanged by nova_rt_box_float. Same rule as a
+                                            // float argument widening into an `any` parameter above.
+                                            push(c_args, ir_box_float_call(rt, new_insts, ca, line))
                                         else if cmp_dyn and ir_reg_type(rt, ca) == "bool" and (other == "any" or other == "val") and nova_emit_tags_active()
                                             // §8.22: a bool register is its raw 0/1 (`t = len(s) > 1`),
                                             // or a bool box a `-> bool` function read dynamically

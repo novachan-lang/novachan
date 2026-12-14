@@ -1416,3 +1416,78 @@ are exact again with tags on; before, about half of computed floats were silentl
 correct meanwhile, and every site that can prove its source is a raw double still skips the call
 entirely (`ir_reg_is_raw_double`). Remaining tags-on differences after this are ints read back from
 containers (1.3), method dispatch (`no implementation of method`) and a Forge 401, tracked under 1.3.
+
+### 8.28 A plain number beside a shared value in a compare or min/max (Phase 1, 2026-12-14)
+
+**Found by** the 1.3 census rerun after §8.27: the next largest group of tags-on differences was
+in numeric tests that compare a computed value against a bound (`_circle_test`, the `_poly*`,
+`_mat*` and `_stat_*` tests, Forge's Kalman filter and the tensor tests), and in std chunk and
+partition helpers whose second and later chunks came back empty (`_it_chunk_test`, `_kat_collect`).
+
+**Cause.** Two edges where a typed number meets a shared (`any`) value were not covered.
+1. A dynamic compare (`got >= lo`, `got` shared, `lo` a typed float) goes to `nova_rt_cmp`, which
+   with tags on reads an odd raw operand as a tagged int. A computed float bound has its low bit
+   set about half the time, so the compare used a wrong number. The int side was already tagged
+   (§8.22); the float side was passed raw.
+2. `min`/`max` of a shared value and a typed int (`min(i * n + n, len(xs))` in std chunk) return
+   whichever argument wins, so the result is uniform. The raw int argument was not tagged, so the
+   runtime compared a tagged 13 against a raw 7 and the "smaller" value was wrong.
+
+**Fix.** In the compare, a float register beside a shared operand is boxed with
+`nova_rt_box_float` (new helper `ir_box_float_call`), the same rule a float argument follows when
+it widens into an `any` parameter. In the call edge, an int argument to `nova_rt_min`/`nova_rt_max`
+whose result register is `any` is tagged. Both-int min/max stays typed int and raw, and a float box
+passed to `nova_rt_box_float` comes back unchanged, so neither change touches code that was already
+right. Both edges are gated on `nova_emit_tags_active()`.
+
+**Evidence.** New `c01_uniform_compare_golden` (9 checks). Old compiler, tags on: 5 fail. New: 9/9
+tags off and on, at -O0 and -O2, in the second memory mode, and under ASan+UBSan (only the 264 bytes
+of process-lifetime runtime allocations). Census rerun: the compare box makes 35 more programs print
+the same with tags on as off, the min/max tag 14 more, none worse. Regression sweep (quick tier plus
+every program using min/max or a float literal, 1,359 programs) against the §8.27 build: tags off
+identical in both memory modes, tags on 33 fixed and none worse. Fixpoint a678a1340147d71c for this
+fix alone, de22cd3ef5687ffa together with §8.29 (one commit).
+
+**Effect on speed, memory and safety.** Gate off: unchanged. Tags on: one box per dynamic compare
+that mixes a typed float with a shared value, and one tag per int argument of a dynamic min/max;
+typed compares and typed min/max are untouched. Memory: a short-lived float box per such compare.
+Safety: these compares and min/max results are exact again with tags on.
+
+**Feeds and limits later phases.** Clears two more blockers for 1.8. Phase 2 (typed float arrays)
+removes most shared floats at the source, which makes the box here rarer; until then it is the
+correct path. The remaining census groups are listed under 1.3 in EXECUTION_STATE.
+
+### 8.29 `~x` had no type rule, so an imported checksum came back halved (Phase 1, 2026-12-14)
+
+**Found by** the census rerun after §8.28: `_inetchecksum_test`, `_ipv4hdr_test` and
+`_pseudohdr_test` printed half the right checksum with tags on (32767 for 65535), and
+`_unaryfold_test` printed a wrong `~` of a list element.
+
+**Cause.** The `bitnot` instruction had no rule in the IR type inference, so `(~acc) & 0xFFFF`
+stayed untyped, and the `&` after it as well. Inside one file this was hidden: the type checker's
+return type for the function (int) seeds the IR. An IMPORTED function's return type comes from the
+IR alone, so `inet_checksum`'s came out untyped. The caller then read the call as a shared value and
+decoded it as a tagged int (`>> 1`), while the callee returned it raw. Separately, `~` on a shared
+value (a list element) ran `xor -1` on the tagged bits, which clears the tag: `~5` came out -12.
+
+**Fix.** `~int` is int (a sized operand is excluded, as for the other bitwise ops), so the result
+and everything after it are typed again in both modes. With tags on, `~` joins the bitwise ops that
+decode a shared operand before the raw `xor -1`.
+
+**Evidence.** New `c01_bitnot_golden` (6 checks: two imported std checksum calls, `~` of a shared
+element and a shared parameter, a masked `~` of a typed int, and that result stored in a dict). Old
+compiler, tags on: 3 fail. New: 6/6 tags off and on, at -O0, -O1 and -O2, in the second memory mode,
+and under ASan+UBSan (baseline only). Census rerun of the 138 programs still differing after §8.28:
+13 now match (the three checksum tests, `_unaryfold_test`, `_kat_crypto_ext`, `_kat_inetproto`,
+Forge's sha512, ed25519, x509, chain and TLS tests, `kat_png_encode`, `demo_edge_test`), none worse;
+every gate-off difference in that rerun is a timing, address or random value. Fixpoint
+de22cd3ef5687ffa.
+
+**Effect on speed, memory and safety.** Gate off: `~` results are now typed int, so code after them
+uses plain integer ops instead of the generic runtime helpers (faster, and it removes an
+address-range guess on an int). Tags on: one decode per `~` of a shared value. Memory: none. Safety:
+checksums, hashes and crypto that use `~` are exact with tags on.
+
+**Feeds and limits later phases.** One more 1.8 blocker cleared. A sized `~` (u8, u16) still uses a
+full-width `xor -1`; whether it wraps at the width is checked with the u8/u16 conversion group
+(`_kat_l7_annwidth`, `_l7_conv_test`) under 1.3.

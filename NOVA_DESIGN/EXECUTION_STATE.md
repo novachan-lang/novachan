@@ -366,6 +366,11 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
   - [x] 1.1 true/false tagged values (C01 §8.21-8.22): pushed 2026-12-13; two independent reviews and a re-review; the missing `nova_ci.ps1` run is now CI's full regression in both memory modes plus the nova_ci sub-gates, green on a3529a4e (run 49177664329), 2026-12-14
   - [x] 1.2 land §8.15-8.21 with the null edge fixed: same evidence as 1.1
   - [ ] 1.3 container egress: int list items, struct fields, dict values read back typed
+    2026-12-14 (C01 §8.28, §8.29): a typed float beside a shared value in a dynamic compare is
+    boxed, and a typed int argument of a dynamic min/max is tagged (49 more census programs match);
+    `~x` now has a type rule (int) and decodes a shared operand, which fixes imported functions
+    such as `inet_checksum` coming back halved and the Forge crypto tests (13 more match).
+    Remaining census list: `/tmp/work/cen/still4.txt` minus `fixed5.txt` (local only).
     2026-12-14 (C01 §8.27): with tags on, a computed float whose low bit is 1 (about half of them)
     was read as a tagged int on its way into a float parameter, field or slot (3.0 printed as
     1.86e-154). Those places now use `nova_rt_unbox_float`, which never decodes a tag. 141 of the

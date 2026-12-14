@@ -183,6 +183,14 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-14 13:20 IST — Account B — 1.3: compares, min/max and `~` exact with tags on (C01 §8.28-8.29)
+- A typed float beside a shared value in a dynamic compare is boxed; a typed int argument of a
+  dynamic min/max is tagged. New `c01_uniform_compare_golden` (9 checks; old build fails 5).
+- `~x` had no IR type rule, so an imported `-> int` function using it (std `inet_checksum`) came
+  back halved with tags on, and `~` of a list element lost its tag. Now typed int, and a shared
+  operand is decoded first. New `c01_bitnot_golden` (6 checks; old build fails 3).
+- Census: 35 + 14 + 13 more programs match tags on vs off, none worse.
+
 ### 2026-12-14 12:47 IST — Account B — 1.3: computed floats stay floats with tags on (C01 §8.27)
 - With tags on, a float whose low bit is 1 (about half of computed floats) was decoded as a tagged
   int on its way into a float parameter, field or slot (`_harmonic_test`: 3.0 printed 1.86e-154).
