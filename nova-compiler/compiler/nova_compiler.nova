@@ -5097,17 +5097,9 @@ fn expand_derives(stmts: list) -> list
         push(out, g)
     out
 
-// A program's main file (or a file checked or served on its own). Its module variables get real
-// storage (module_var_table), so E1015 does not apply to it.
+// A program's main file or an imported module (C01 §8.50: an imported module's computed top-level
+// variables are set up at first use, import_var_table, so E1015 no longer rejects them).
 fn parse_program(tokens: list, pe: list) -> list
-    _parse_program_as(tokens, pe, 1)
-
-// An IMPORTED module: its top-level statements never run, so a function naming one of its
-// computed top-level variables is rejected (E1015, check_module_var_reads).
-fn parse_module_program(tokens: list, pe: list) -> list
-    _parse_program_as(tokens, pe, 0)
-
-fn _parse_program_as(tokens: list, pe: list, is_main: int) -> list
     let stmts = []
     let pos = skip_nl(tokens, 0)
     while tk(tokens, pos) != "EOF"
@@ -5134,10 +5126,7 @@ fn _parse_program_as(tokens: list, pe: list, is_main: int) -> list
     let _p2 = inject_entity(inject_service(inject_middleware(inject_inject(inject_deprecated(inject_comptime(_p1, pe))))))
     let _p3 = inject_builder(inject_validate(inject_log(inject_retry(inject_timeout(inject_singleton(_p2))))))
     let _p4 = inject_observable(inject_async(inject_cache(inject_event(_p3))))
-    let _p5 = inline_module_consts(expand_derives(_p4))
-    if is_main == 0
-        check_module_var_reads(_p5, pe)
-    _p5
+    inline_module_consts(expand_derives(_p4))
 
 fn _to_lower_char(ch: string) -> string
     let lc = {}
@@ -6121,12 +6110,14 @@ fn _module_fn_writes(stmts: list) -> dict
     out
 
 // The top-level variables of a module that are neither propagated constants nor baked shared
-// storage, with their first declaration line: a top-level `let`, or the first top-level bare
-// `x = e` of a name no `let` declared (that assignment declares it, as at the top of a script).
+// storage: [name -> first declaration line, name -> initializer]. A variable is declared by a
+// top-level `let`, or by the first top-level bare `x = e` of a name no `let` declared (that
+// assignment declares it, as at the top of a script); its initializer is that statement's value.
 // A name bound only inside a top-level block (an `if`, a loop) is not one: it is block-scoped.
-fn _module_computed_vars(stmts: list) -> dict
+fn _module_computed_vars(stmts: list) -> list
     let consts = _module_const_map(stmts)[0]
     let decl = {}
+    let inits = {}
     let baked = {}
     for s in stmts
         match s
@@ -6137,26 +6128,27 @@ fn _module_computed_vars(stmts: list) -> dict
                         baked[name] = 1
                     else if not contains(consts, name)
                         decl[name] = sl
+                        inits[name] = expr
                 else if tag == "assign" and name == "" and len(ann) > 0
                     let _mcv_t = expr_ident_name(ann[0])
                     if _mcv_t != "" and not contains(decl, _mcv_t) and not contains(baked, _mcv_t) and not contains(consts, _mcv_t)
                         decl[_mcv_t] = sl
-    decl
+                        inits[_mcv_t] = expr
+    [decl, inits]
 
-// The main file's MODULE VARIABLES (§8.45, MODULE_STORAGE §11): its computed top-level variables that a
-// function names (reads, writes or calls), in first-declaration order, numbered from 0. Each gets
-// one storage cell shared by top-level code, every function, every closure and every process
-// (nova_rt_mvar_get/set). A top-level variable no function names stays a local of the top-level
-// frame, so script loops keep their speed. Returns [name -> id, name -> declaration line].
-fn module_var_table(stmts: list) -> list
-    let decl = _module_computed_vars(stmts)
+// The computed top-level variables (`decl`) that a function or trait default method of the module
+// names: reads, writes or calls.
+fn _module_fn_used(stmts: list, decl: dict) -> dict
     let used = {}
     for f in _module_fn_stmts(stmts)
         for u in _fn_module_names(f)
             if contains(decl, u)
                 used[u] = 1
+    used
+
+// The names of `used`, numbered first_id, first_id + 1, ... in first-declaration order.
+fn _module_var_ids(stmts: list, decl: dict, used: dict, first_id: int) -> dict
     let ids = {}
-    let lines = {}
     for s in stmts
         match s
             Stmt(tag, name, expr, body, params, eb, ann, sl) =>
@@ -6165,28 +6157,43 @@ fn module_var_table(stmts: list) -> list
                     if _mvt_n == "" and len(ann) > 0
                         _mvt_n = expr_ident_name(ann[0])
                     if _mvt_n != "" and contains(used, _mvt_n) and not contains(ids, _mvt_n) and decl[_mvt_n] == sl
-                        ids[_mvt_n] = len(keys(ids))
-                        lines[_mvt_n] = sl
-    [ids, lines]
+                        ids[_mvt_n] = first_id + len(keys(ids))
+    ids
 
-// E1015, fail closed, for an IMPORTED module. Its top-level statements never run (an import only
-// contributes its declarations; MODULE_STORAGE §8 finding 1), so a top-level variable that is
-// neither a propagated constant nor baked shared storage has no value a function could see: naming
-// it from a function (reading it, or writing it with a bare `x = e` under write rule option 1) read
-// back as 0 or "" or wrote a function-local copy, with no error. The main file's module variables
-// have real storage (module_var_table) and are not checked here. Runs on the post-substitution
-// AST, so a propagated constant is already a literal and is never reported.
-fn check_module_var_reads(stmts: list, pe: list)
-    let mvars = _module_computed_vars(stmts)
-    if len(mvars) == 0
-        return 0
-    for f in _module_fn_stmts(stmts)
-        match f
-            Stmt(tag, name, expr, body, params, eb, ann, sl) =>
-                for fv in _fn_module_names(f)
-                    if contains(mvars, fv)
-                        push(pe, "error[E1015]: function '" + name + "' (line " + str(sl) + ") uses top-level variable '" + fv + "' (line " + str(mvars[fv]) + "), which the functions of an imported module cannot see yet: a read would give 0 or empty and a write would be lost\n  = help: pass it to the function as a parameter, compute it inside the function, or make it a literal constant")
-    return 0
+// The main file's MODULE VARIABLES (§8.45, MODULE_STORAGE §11): its computed top-level variables that a
+// function names (reads, writes or calls), in first-declaration order, numbered from first_id. Each
+// gets one storage cell shared by top-level code, every function, every closure and every process
+// (nova_rt_mvar_get/set). A top-level variable no function names stays a local of the top-level
+// frame, so script loops keep their speed. Returns [name -> id, name -> declaration line].
+fn module_var_table(stmts: list, first_id: int) -> list
+    let decl = _module_computed_vars(stmts)[0]
+    [_module_var_ids(stmts, decl, _module_fn_used(stmts, decl), first_id), decl]
+
+// §8.50 (roadmap 1.6 phase C): an IMPORTED module's module variables. Its top-level statements never
+// run (an import contributes declarations; MODULE_STORAGE §8 finding 1), so each variable is set up
+// at first use instead: the runtime runs that variable's initializer alone, once, the first time any
+// process reads or writes it. The variables are the computed top-level ones a function names and,
+// transitively, those an included initializer names (it runs as a function of its own, so a variable
+// it reads needs a cell too). Returns [names in declaration order, name -> declaration line,
+// name -> initializer].
+fn import_var_table(stmts: list) -> list
+    let cv = _module_computed_vars(stmts)
+    let decl = cv[0]
+    let inits = cv[1]
+    let used = {}
+    let work = keys(_module_fn_used(stmts, decl))
+    let wi = 0
+    while wi < len(work)
+        let n = work[wi]
+        wi = wi + 1
+        if not contains(used, n)
+            used[n] = 1
+            let fv = []
+            collect_free_vars_inner(inits[n], [], fv)
+            for v in fv
+                if contains(decl, v) and not contains(used, v)
+                    push(work, v)
+    [keys(_module_var_ids(stmts, decl, used, 0)), decl, inits]
 
 fn inline_module_consts(stmts: list) -> list
     let _imc_cm = _module_const_map(stmts)
@@ -12024,16 +12031,24 @@ type IrBuilder
     // bool param to an int (source_type_to_ir), so this is the only record that one reads a raw 0/1;
     // the trampoline emitter decodes them.
     ir_bool_params: dict
-    // §8.45 (MODULE_STORAGE §11): the main file's module variables (name -> cell id, name -> declaration
-    // line; module_var_table) and whether the statements being lowered are top-level code (1) or a
+    // §8.45 (MODULE_STORAGE §11): the module variables of the code being lowered (name -> cell id: the
+    // main file's from module_var_table, an imported module's from import_var_table while its
+    // functions are lowered) and whether the statements being lowered are top-level code (1) or a
     // function or lambda body (0). At the top level a `let` of a module variable writes its cell; in
     // a function it declares a local.
     ir_mvars: dict
-    ir_mvar_lines: dict
+    // §8.50: every cell of the program, [id, display name, declaration line, initializer function
+    // name or ""], declared in @nova_const_init. An imported module's variable has an initializer,
+    // run by the runtime at first use; a main-file variable has none (its `let` runs in order).
+    ir_mvar_cells: list
     ir_top: int
+    // §8.50: initializer function name -> the variable it initializes, and that variable while its
+    // initializer is being lowered: the initializer's own store is nova_rt_mvar_init, not a write.
+    ir_mvar_inits: dict
+    ir_mvar_init: string
 
 fn new_ir_builder() -> IrBuilder
-    IrBuilder([], 0, [], "entry", {}, [], {}, 0, [], {}, {}, {}, {}, "", "", [], 0, {}, {}, [], {}, {}, {}, {}, [], {}, {}, 0, {}, {}, {}, {}, {}, {}, [], {}, {}, "", "", {}, {}, {}, [], {}, {}, {}, {}, {}, {}, {}, {}, {}, 0, {}, {}, {}, 0)
+    IrBuilder([], 0, [], "entry", {}, [], {}, 0, [], {}, {}, {}, {}, "", "", [], 0, {}, {}, [], {}, {}, {}, {}, [], {}, {}, 0, {}, {}, {}, {}, {}, {}, [], {}, {}, "", "", {}, {}, {}, [], {}, {}, {}, {}, {}, {}, {}, {}, {}, 0, {}, {}, [], 0, {}, "")
 
 // §8.45: is `name`, read or written here, the module variable's cell? Yes when it is
 // one and nothing in the current function has bound it yet: a parameter, a `let`, a `for` or match
@@ -12053,11 +12068,16 @@ fn ir_mvar_load(b: IrBuilder, name: string) -> string
     dest
 
 // Store `val` into a module variable's cell. ir_infer_one picks the _itag/_fbox/_bbox form from the
-// value's type, as it does for a dict value.
+// value's type, as it does for a dict value. In the variable's own initializer (§8.50) the store is
+// nova_rt_mvar_init, which fills the cell the runtime is setting up; any other store is a write,
+// which first runs the initializer of a variable not set up yet (a cycle if that one is running).
 fn ir_mvar_store(b: IrBuilder, name: string, val: string)
     let idr = ir_fresh_reg(b)
     ir_emit_inst(b, "const_int", idr, ir_type_int(), [], "", b.ir_mvars[name])
-    ir_emit_side(b, "call", ir_fresh_reg(b), ir_type_any(), [idr, val], "nova_rt_mvar_set", 0)
+    let setter = "nova_rt_mvar_set"
+    if name == b.ir_mvar_init
+        setter = "nova_rt_mvar_init"
+    ir_emit_side(b, "call", ir_fresh_reg(b), ir_type_any(), [idr, val], setter, 0)
 
 // A value named in the source: the module variable's cell, or the slot of a local.
 fn ir_load_name(b: IrBuilder, name: string) -> string
@@ -15893,12 +15913,21 @@ fn s4_versioning(body: list, pnames: list) -> list
     return out
 
 // A function or lambda body is not top-level code (b.ir_top, §8.45). A lambda is lowered
-// while its enclosing code is, so the flag is restored afterwards.
+// while its enclosing code is, so the flag is restored afterwards. b.ir_mvar_init (§8.50) names the
+// variable whose initializer this function is, and is "" in any other function, a lambda inside an
+// initializer included.
 fn ir_lower_function(b: IrBuilder, stmt: Stmt) -> IrFunction
     let saved_top = b.ir_top
+    let saved_init = b.ir_mvar_init
     b.ir_top = 0
+    b.ir_mvar_init = ""
+    match stmt
+        Stmt(tag, name, expr, body, params, else_body, annotations, sline) =>
+            if contains(b.ir_mvar_inits, name)
+                b.ir_mvar_init = b.ir_mvar_inits[name]
     let f = _ir_lower_function_body(b, stmt)
     b.ir_top = saved_top
+    b.ir_mvar_init = saved_init
     f
 
 fn _ir_lower_function_body(b: IrBuilder, stmt: Stmt) -> IrFunction
@@ -20964,7 +20993,7 @@ fn ti_infer_program_named(stmts: list, source_lines: list, filename: string, mod
     // read at run time, after its `let` ran (nova_rt_mvar_get fails loudly before that). Bind each
     // one in the top-level frame first, to a fresh type that its top-level `let` then constrains,
     // so every function body and the top level share that one binding.
-    let _mvt_ids = module_var_table(stmts)[0]
+    let _mvt_ids = module_var_table(stmts, 0)[0]
     for _mvt_n in keys(_mvt_ids)
         ti_define(st, _mvt_n, ti_mono(ti_fresh(st)))
     let si = 0
@@ -20999,7 +21028,7 @@ fn ti_infer_program_named(stmts: list, source_lines: list, filename: string, mod
                                 // module reports its REAL file + a correct source snippet instead of
                                 // "<source>". Filename only affects diagnostic text, never tokenization.
                                 let mod_tokens = tokenize_file(mod_source, mod_path)
-                                mod_stmts = parse_module_program(mod_tokens, mod_pe)
+                                mod_stmts = parse_program(mod_tokens, mod_pe)
                                 // C-06(a): mod_pe was collected here and NEVER READ -- a syntax error in
                                 // an imported module made its exported functions silently vanish from the
                                 // compile (you'd get an unrelated E1002/link error far from the true
@@ -21477,6 +21506,10 @@ fn ti_check_imported_bodies(st: TiState, pending: list)
         st.ti_source_lines = split(_ic_source, "\n")
         let _ic_err_before = len(st.ti_errors)
         ti_push_scope(st)
+        // §8.50: the module's variables, set up at first use, are names its functions may use
+        // (as ti_infer_program_named binds the main file's).
+        for _ic_mv in import_var_table(_ic_stmts)[0]
+            ti_define(st, _ic_mv, ti_mono(ti_fresh(st)))
         // Pass 1: fresh-var pre-scan of EVERY top-level fn in this module (public and private
         // alike, "main" excluded) -- mirrors the main-file pre-scan in ti_infer_program_named so
         // forward / mutually-recursive intra-module calls resolve before pass 2 walks bodies.
@@ -21535,7 +21568,7 @@ fn _ic_register_module(st: TiState, mod_path: string, visited: dict)
         return
     let _icr_tokens = tokenize_file(_icr_source, mod_path)
     let _icr_pe = []
-    let _icr_stmts = parse_module_program(_icr_tokens, _icr_pe)
+    let _icr_stmts = parse_program(_icr_tokens, _icr_pe)
     if len(_icr_pe) > 0
         // A broken transitive import: nothing usable to register. Left unresolved rather than
         // registered from a partial/garbage AST -- see caveat 4 above.
@@ -23535,13 +23568,14 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                 // §8.45: a module variable's cell holds a uniform value, exactly as a dict
                 // value does (the rows above): a float is boxed, a bool boxed, an int tagged with tags on.
                 // Its read is therefore uniform, labelled `any` so every consumer edge decodes it.
-                if value == "nova_rt_mvar_set" and len(args) == 2
+                // §8.50: an initializer's own store (nova_rt_mvar_init) takes the same forms.
+                if (value == "nova_rt_mvar_set" or value == "nova_rt_mvar_init") and len(args) == 2
                     if ir_reg_type(rt, args[1]) == "float"
-                        return IrInst(op, dest, typ, args, "nova_rt_mvar_set_fbox", num, effect, line)
+                        return IrInst(op, dest, typ, args, value + "_fbox", num, effect, line)
                     if ir_reg_type(rt, args[1]) == "bool"
-                        return IrInst(op, dest, typ, args, "nova_rt_mvar_set_bbox", num, effect, line)
+                        return IrInst(op, dest, typ, args, value + "_bbox", num, effect, line)
                     if ir_reg_type(rt, args[1]) == "int" and nova_emit_tags_active()
-                        return IrInst(op, dest, typ, args, "nova_rt_mvar_set_itag", num, effect, line)
+                        return IrInst(op, dest, typ, args, value + "_itag", num, effect, line)
                 if value == "nova_rt_mvar_get" and len(args) == 1
                     if dest != ""
                         rt[dest] = "any"
@@ -29676,10 +29710,12 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     // C-21: mod_parse_cache carries forward whatever ti_infer_program_named already parsed above.
     let import_ir_fns = resolve_and_compile_imports(b, stmts, base_dir, mod_parse_cache)
     // §8.45: the main file's module variables. Set after the imports are lowered, so an
-    // imported function never resolves a name to the main file's cell.
-    let _mvt = module_var_table(stmts)
+    // imported function never resolves a name to the main file's cell; numbered after the
+    // imported modules' cells (§8.50).
+    let _mvt = module_var_table(stmts, len(b.ir_mvar_cells))
     b.ir_mvars = _mvt[0]
-    b.ir_mvar_lines = _mvt[1]
+    for _mvt_n in keys(b.ir_mvars)
+        push(b.ir_mvar_cells, [b.ir_mvars[_mvt_n], _mvt_n, _mvt[1][_mvt_n], ""])
 
     // Separate functions, types, and top-level statements
     let functions = []
@@ -30893,13 +30929,17 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     ire_line(e, "declare i64 @nova_rt_const_get(i64) nounwind readonly")
     // §8.45: module variable cells, declared only when the program has one (every other
     // program's IR is unchanged). Not readonly: a read must not move across a write in a callee.
-    if len(b.ir_mvars) > 0
-        ire_line(e, "declare i64 @nova_rt_mvar_declare(i64, i64, i64) nounwind")
+    if len(b.ir_mvar_cells) > 0
+        ire_line(e, "declare i64 @nova_rt_mvar_declare(i64, i64, i64, i64) nounwind")
         ire_line(e, "declare i64 @nova_rt_mvar_get(i64) nounwind")
         ire_line(e, "declare i64 @nova_rt_mvar_set(i64, i64) nounwind")
         ire_line(e, "declare i64 @nova_rt_mvar_set_fbox(i64, i64) nounwind")
         ire_line(e, "declare i64 @nova_rt_mvar_set_bbox(i64, i64) nounwind")
         ire_line(e, "declare i64 @nova_rt_mvar_set_itag(i64, i64) nounwind")
+        ire_line(e, "declare i64 @nova_rt_mvar_init(i64, i64) nounwind")
+        ire_line(e, "declare i64 @nova_rt_mvar_init_fbox(i64, i64) nounwind")
+        ire_line(e, "declare i64 @nova_rt_mvar_init_bbox(i64, i64) nounwind")
+        ire_line(e, "declare i64 @nova_rt_mvar_init_itag(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_bytes_create(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_bytes_get(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_bytes_set(i64, i64, i64) nounwind")
@@ -31798,15 +31838,21 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     b.ir_locals = {}
     b.ir_list_elem_stype = {}
     // §8.45: name each module variable's cell (for the message a read before its `let`
-    // gives). Runs in @nova_prog_init, before any top-level statement or process.
-    for _mvd in keys(b.ir_mvars)
+    // gives). Runs in @nova_prog_init, before any top-level statement or process. §8.50: an
+    // imported module's cell also gets its initializer, which the runtime runs at first use.
+    for _mvd in b.ir_mvar_cells
         let _mvd_id = ir_fresh_reg(b)
-        ir_emit_inst(b, "const_int", _mvd_id, ir_type_int(), [], "", b.ir_mvars[_mvd])
+        ir_emit_inst(b, "const_int", _mvd_id, ir_type_int(), [], "", _mvd[0])
         let _mvd_name = ir_fresh_reg(b)
-        ir_emit_inst(b, "const_str", _mvd_name, ir_type_str(), [], _mvd, 0)
+        ir_emit_inst(b, "const_str", _mvd_name, ir_type_str(), [], _mvd[1], 0)
         let _mvd_line = ir_fresh_reg(b)
-        ir_emit_inst(b, "const_int", _mvd_line, ir_type_int(), [], "", b.ir_mvar_lines[_mvd])
-        ir_emit_side(b, "call", ir_fresh_reg(b), ir_type_int(), [_mvd_id, _mvd_name, _mvd_line], "nova_rt_mvar_declare", 0)
+        ir_emit_inst(b, "const_int", _mvd_line, ir_type_int(), [], "", _mvd[2])
+        let _mvd_init = ir_fresh_reg(b)
+        if _mvd[3] == ""
+            ir_emit_inst(b, "const_int", _mvd_init, ir_type_int(), [], "", 0)
+        else
+            ir_emit_inst(b, "fn_ptr_of", _mvd_init, ir_type_int(), [], _mvd[3], 0)
+        ir_emit_side(b, "call", ir_fresh_reg(b), ir_type_int(), [_mvd_id, _mvd_name, _mvd_line, _mvd_init], "nova_rt_mvar_declare", 0)
     for _cb in b.ir_const_build_order
         let _cb_name = _cb[0]
         let _cb_expr = _cb[1]
@@ -33119,7 +33165,7 @@ fn compile_module_ir(b: IrBuilder, mod_source: string, mod_name: string, visited
     else
         let tokens = tokenize_file(mod_source, mod_name)
         let _mpe = []
-        stmts = parse_module_program(tokens, _mpe)
+        stmts = parse_program(tokens, _mpe)
         // C-06(a): _mpe was collected here and NEVER READ -- a syntax error in an imported module's
         // OWN source silently dropped its functions from codegen, surfacing later as an unrelated
         // link error. Mirror the top-level parse-error idiom (resolve_and_compile_imports / the
@@ -33176,6 +33222,22 @@ fn compile_module_ir(b: IrBuilder, mod_source: string, mod_name: string, visited
             Stmt(_ftag, _fname, _fexpr, _fbody, _fparams, _feb, _fann, _fsl) =>
                 if _ftag == "fn"
                     collect_free_vars_stmt(_mfs, [], _mod_fn_refs)
+    // §8.50: this module's variables, each set up at first use by an initializer function of its
+    // own (`X = <its initializer>`, whose store ir_mvar_store makes nova_rt_mvar_init). An
+    // initializer is module code too, so a constant or baked list it names is baked as for a function.
+    let _ivt = import_var_table(stmts)
+    let _mod_mvars = {}
+    let _mod_inits = []
+    for _iv_n in _ivt[0]
+        let _iv_id = len(b.ir_mvar_cells)
+        let _iv_fn = "__nova_mvinit_" + str(_iv_id)
+        let _iv_line = _ivt[1][_iv_n]
+        _mod_mvars[_iv_n] = _iv_id
+        push(b.ir_mvar_cells, [_iv_id, mod_name + "." + _iv_n, _iv_line, _iv_fn])
+        b.ir_mvar_inits[_iv_fn] = _iv_n
+        let _iv_store = Stmt("assign", "", _ivt[2][_iv_n], [], [], [], [Expr("ident", _iv_n, 0, [], [], _iv_line)], _iv_line)
+        push(_mod_inits, Stmt("fn", _iv_fn, null_expr(), [_iv_store], [], [], [], _iv_line))
+        collect_free_vars_inner(_ivt[2][_iv_n], [], _mod_fn_refs)
     let mod_fns = []
     let exported = []
     for s in stmts
@@ -33336,9 +33398,14 @@ fn compile_module_ir(b: IrBuilder, mod_source: string, mod_name: string, visited
                             b.ir_const_baked[name] = len(b.ir_const_build_order)
                             push(b.ir_const_build_order, [name, expr])
     let ir_fns = []
+    let _saved_mvars = b.ir_mvars
+    b.ir_mvars = _mod_mvars
     for fn_stmt in mod_fns
         let ir_fn = ir_lower_function(b, fn_stmt)
         push(ir_fns, ir_fn)
+    for _iv_s in _mod_inits
+        push(ir_fns, ir_lower_function(b, _iv_s))
+    b.ir_mvars = _saved_mvars
     for lam_fn in b.ir_lambdas
         push(ir_fns, lam_fn)
     b.ir_lambdas = []

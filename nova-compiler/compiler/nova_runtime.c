@@ -195,6 +195,11 @@ typedef struct {
     struct NovaDeferEntry* defer_stack;
     int64_t defer_count;
     int64_t defer_cap;
+    /* C-01 §8.50: module variables set up at first use. mvar_token names this task to the cells
+       whose initializer it runs (0 until it first runs or waits for one); mvar_init_top is 1 + the
+       id of the innermost cell whose initializer it is running, 0 when none (the cycle chain). */
+    int64_t mvar_token;
+    int64_t mvar_init_top;
 } NovaTaskState;
 
 /* Recursion-depth limit for the software stack guard.
@@ -25985,33 +25990,68 @@ int64_t nova_rt_const_get(int64_t id) {
     return g_const_cache[id];
 }
 
-/* ── Module variables (NOVA_DESIGN/MODULE_STORAGE_2026_12_13.md §11, C-01 §8.45) ──────────────
-   A module variable is a top-level variable of the main file that a function names. It has ONE
-   cell, read and written by top-level code, every function, every closure and every process, so a
-   function sees the value the top level assigned and the top level sees a function's write (write
-   rule option 1). Before, such a name was a local of @nova_main that no function could see: it read
-   0 or "" there, with no error.
+/* ── Module variables (NOVA_DESIGN/MODULE_STORAGE_2026_12_13.md §11, C-01 §8.45, §8.50) ──────────
+   A module variable is a top-level variable that a function names. It has ONE cell, read and
+   written by top-level code, every function, every closure and every process, so a function sees
+   the value the top level assigned and the top level sees a function's write (write rule option 1).
    The cell holds a UNIFORM value, exactly as a dict value does: the compiler stores a float through
-   nova_rt_mvar_set_fbox, a bool through _bbox and (tags on) an int through _itag, and types every
-   read `any`. nova_rt_mvar_declare runs in @nova_prog_init, before any top-level statement and
-   before any process exists, so the table is grown single-threaded and only read afterwards.
-   A read before the variable's top-level `let` ran is an error, not a silent 0 (the JavaScript
-   temporal-dead-zone rule): a panic, contained in a spawned process and fatal on the main thread.
-   Ordering: the value is published with release and read with acquire, so a reader that sees the
-   flag sees the value, and a reader of a heap value sees the object its writer built.
-   Ownership: the cell owns one reference, as nova_rt_const_set's slot does for a module list. Known
-   limit, shared with module lists and dicts: a process that reads a heap value while ANOTHER process
-   replaces it can see the old value released before it takes a reference of its own (§11.6). */
+   the _fbox form, a bool through _bbox and (tags on) an int through _itag, and types every read
+   `any`. nova_rt_mvar_declare runs in @nova_const_init, before any top-level statement and before
+   any process exists, so the table is grown single-threaded and only read afterwards.
+
+   Setting up a cell (§8.50, roadmap 1.6 phase C, the owner's "first-use setup").
+   - Main file: the variable's top-level `let` runs in program order and fills the cell. A read
+     before that is an error, not a silent 0 (the JavaScript temporal-dead-zone rule).
+   - Imported module: its top-level code never runs. The cell carries an initializer (a function
+     the compiler made from the variable's declaration), and the first read or write of the
+     variable, by any process, runs it: per variable, once (Java class initialization, Rust
+     LazyLock). The state goes UNSET -> RUNNING (one task wins a compare-and-swap) -> READY, or
+     FAILED if the initializer stops with a fault. Others wait (a green task yields its carrier)
+     until READY. A write runs the initializer first, then replaces its value.
+   - Cycle: the initializer needs, directly or through other module variables, the variable it is
+     setting up. In one task: the cell is RUNNING and this task owns it. Across tasks: task A waits
+     for a cell that B is setting up while B, through a chain of waits, waits for one A is setting
+     up; each waiter records its wait under a lock and walks the chain first, so the second of
+     the two sees the loop. Either way the program stops with the chain named (a panic: fatal on
+     the main thread, contained in a spawned process), never a hang or a garbage read.
+   - A fault inside an initializer (a panic, a failed assert, a kill) passes through a fault
+     boundary that marks the cell FAILED before the fault goes on, so a waiter or a later reader
+     stops with "its initializer failed" instead of waiting forever. (A HARDWARE stack overflow on
+     a fiber is caught by the fiber entry, not here: such a cell stays RUNNING, and a later user
+     waits. Known limit.)
+   Fast path, the cost single-process code pays: a read is one acquire load of the state, a
+   compare and one acquire load of the value; a write adds one exchange. No lock is taken unless a
+   cell is being set up.
+
+   Heap values (the §8.45 open question 2, decided here). A read hands out the cell's value
+   BORROWED: compiled code takes no reference of its own for a value it only reads or keeps in a
+   local. So when a write replaced a value and dropped the cell's reference, the old value could be
+   freed while a reader still used it. Measured, single-process: `let f = G` (a float), then a
+   function sets G twice, printed a reused box's 1.0 instead of 3.5; another process reading the
+   value while one replaces it is the same race. A per-cell lock cannot fix this: the read leaves
+   the runtime holding a pointer the runtime cannot see. So the cell RETIRES a replaced value: it
+   keeps its reference instead of dropping it, and the value lives on. Cost: a replaced value that
+   nothing else references is not freed (in practice a float box per write of a float variable;
+   bools use two shared boxes, ints are tags or raw). A reference the cell takes is capped
+   (NOVA_MVAR_PIN_RC), so storing the same object over and over cannot overflow its count.
+   Concurrent mutation of one shared list by two processes is not made safe here: that is the
+   share-or-copy question of the N>1 work (roadmap Tier 4). A read-modify-write such as `x += 1`
+   is two operations; only each read and each write is atomic. */
+enum { NOVA_MVAR_UNSET = 0, NOVA_MVAR_RUNNING = 1, NOVA_MVAR_READY = 2, NOVA_MVAR_FAILED = 3 };
+typedef int64_t (*nova_mvar_init_fn)(void);
 typedef struct NovaMvar {
     int64_t val;
-    int64_t init;            /* 0 until the variable's `let` ran */
-    const char* name;
+    int64_t state;           /* NOVA_MVAR_*; the value is published before READY (release) */
+    const char* name;        /* main file: X; imported module: mod.X */
     int64_t line;
+    int64_t init_fn;         /* imported module: its initializer; 0 for the main file */
+    int64_t owner;           /* RUNNING: mvar_token of the task running the initializer */
+    int64_t parent;          /* RUNNING: that task's mvar_init_top when it started this one */
 } NovaMvar;
 static NovaMvar* g_mvars = NULL;
 static int64_t g_mvar_cap = 0;
 
-int64_t nova_rt_mvar_declare(int64_t id, int64_t name, int64_t line) {
+int64_t nova_rt_mvar_declare(int64_t id, int64_t name, int64_t line, int64_t init_fn) {
     if (id < 0 || id >= (int64_t)1 << 30) {
         fprintf(stderr, "error: module variable id %lld out of range\n", (long long)id);
         exit(1);
@@ -26030,53 +26070,291 @@ int64_t nova_rt_mvar_declare(int64_t id, int64_t name, int64_t line) {
     }
     g_mvars[id].name = (const char*)(uintptr_t)name;
     g_mvars[id].line = line;
+    g_mvars[id].init_fn = init_fn;
     return 0;
 }
 
-static void nova_mvar_unset(int64_t id) {
-    char msg[256];
-    if (id >= 0 && id < g_mvar_cap && g_mvars[id].name)
-        snprintf(msg, sizeof msg, "module variable '%s' was read before its 'let' ran (declared on line %lld)",
-                 g_mvars[id].name, (long long)g_mvars[id].line);
-    else
-        snprintf(msg, sizeof msg, "module variable %lld was read before it was declared", (long long)id);
+static const char* nova_mvar_name(int64_t id) {
+    return (id >= 0 && id < g_mvar_cap && g_mvars[id].name) ? g_mvars[id].name : "?";
+}
+
+/* Every module-variable error: the message on stderr, then a panic (fatal on the main thread,
+   contained in a spawned process). Never called with a runtime lock held. */
+static void nova_mvar_fault(const char* msg) {
     fflush(stdout);
     fprintf(stderr, "error: %s\n", msg);
     nova_panic(msg);
 }
 
+static void nova_mvar_unset(int64_t id) {
+    char msg[256];
+    if (id >= 0 && id < g_mvar_cap && g_mvars[id].name)
+        snprintf(msg, sizeof msg, "module variable '%.100s' was read before its 'let' ran (declared on line %lld)",
+                 g_mvars[id].name, (long long)g_mvars[id].line);
+    else
+        snprintf(msg, sizeof msg, "module variable %lld was read before it was declared", (long long)id);
+    nova_mvar_fault(msg);
+}
+
+static int64_t g_mvar_next_token = 0;
+static int64_t nova_mvar_token(NovaTaskState* t) {
+    if (!t->mvar_token) t->mvar_token = __atomic_add_fetch(&g_mvar_next_token, 1, __ATOMIC_RELAXED);
+    return t->mvar_token;
+}
+
+/* The tasks waiting for a cell another task is setting up: {task token, cell id}. Guarded by a
+   spin lock held only for a short walk or an append, never while user code runs. */
+typedef struct { int64_t token; int64_t cell; } NovaMvarWait;
+static NovaMvarWait* g_mvar_waits = NULL;
+static int64_t g_mvar_nwait = 0, g_mvar_wait_cap = 0;
+static int g_mvar_wait_lock = 0;
+static void nova_mvar_wait_lock(void) {
+    while (__atomic_exchange_n(&g_mvar_wait_lock, 1, __ATOMIC_ACQUIRE)) NOVA_CPU_PAUSE();
+}
+static void nova_mvar_wait_unlock(void) { __atomic_store_n(&g_mvar_wait_lock, 0, __ATOMIC_RELEASE); }
+
+/* Record that task `me` waits for cell `id`, unless the chain of waits from id's owner leads back
+   to `me` (a cycle across tasks): then record nothing and return 1. Each hop moves to the cell
+   the current owner waits for; the chain has at most g_mvar_nwait hops. */
+static int nova_mvar_wait_begin(int64_t me, int64_t id) {
+    nova_mvar_wait_lock();
+    int64_t cur = id;
+    for (int64_t hop = 0; hop <= g_mvar_nwait; hop++) {
+        int64_t o = __atomic_load_n(&g_mvars[cur].owner, __ATOMIC_ACQUIRE);
+        if (o == me) { nova_mvar_wait_unlock(); return 1; }
+        int64_t k = 0;
+        while (k < g_mvar_nwait && g_mvar_waits[k].token != o) k++;
+        if (k == g_mvar_nwait) break;                /* the owner is running, not waiting */
+        cur = g_mvar_waits[k].cell;
+    }
+    if (g_mvar_nwait == g_mvar_wait_cap) {
+        int64_t ncap = g_mvar_wait_cap > 0 ? g_mvar_wait_cap * 2 : 8;
+        NovaMvarWait* w = (ncap <= (int64_t)(SIZE_MAX / sizeof(NovaMvarWait)))
+            ? (NovaMvarWait*)realloc(g_mvar_waits, (size_t)ncap * sizeof(NovaMvarWait)) : NULL;
+        if (!w) {
+            nova_mvar_wait_unlock();
+            fprintf(stderr, "error: out of memory waiting for module variable '%.100s'\n", nova_mvar_name(id));
+            exit(1);
+        }
+        g_mvar_waits = w;
+        g_mvar_wait_cap = ncap;
+    }
+    g_mvar_waits[g_mvar_nwait].token = me;
+    g_mvar_waits[g_mvar_nwait].cell = id;
+    g_mvar_nwait++;
+    nova_mvar_wait_unlock();
+    return 0;
+}
+
+static void nova_mvar_wait_end(int64_t me) {
+    nova_mvar_wait_lock();
+    for (int64_t k = 0; k < g_mvar_nwait; k++) {
+        if (g_mvar_waits[k].token == me) {
+            g_mvar_waits[k] = g_mvar_waits[--g_mvar_nwait];
+            break;
+        }
+    }
+    nova_mvar_wait_unlock();
+}
+
+/* Let the task setting up a cell run: a green task yields its carrier (an OS spin there could
+   starve the owner on the same carrier); a thread yields, then sleeps briefly (as select does). */
+static void nova_mvar_pause(int* spins) {
+    if (nova_sched_in_task()) { nova_sched_yield_runnable(); return; }
+    if (++*spins < 64) {
+#ifdef _WIN32
+        SwitchToThread();
+#else
+        sched_yield();
+#endif
+    } else {
+#ifdef _WIN32
+        Sleep(1);
+#else
+        usleep(500);
+#endif
+    }
+}
+
+/* Cell `id` is needed while this task is running its initializer. The chain is read from this
+   task's own frames (mvar_init_top, then each cell's parent), innermost last in the message. */
+static void nova_mvar_cycle(int64_t id, NovaTaskState* t) {
+    int64_t chain[16];
+    int n = 0;
+    int64_t cur = t->mvar_init_top;
+    while (cur > 0 && cur <= g_mvar_cap && n < 16) {
+        chain[n++] = cur - 1;
+        if (cur - 1 == id) break;
+        cur = g_mvars[cur - 1].parent;
+    }
+    char msg[640];
+    size_t off = (size_t)snprintf(msg, sizeof msg, "module variable '%.100s' is used while its own initializer is running (initialization cycle: %s",
+                                  nova_mvar_name(id), (n > 0 && chain[n - 1] == id) ? "" : "... -> ");
+    for (int i = n - 1; i >= 0 && off < sizeof msg; i--)
+        off += (size_t)snprintf(msg + off, sizeof msg - off, "%.100s -> ", nova_mvar_name(chain[i]));
+    if (off < sizeof msg) snprintf(msg + off, sizeof msg - off, "%.100s)", nova_mvar_name(id));
+    nova_mvar_fault(msg);
+}
+
+/* Run cell `id`'s initializer in task t, which has just moved it UNSET -> RUNNING. The initializer
+   fills the cell through nova_rt_mvar_init. A fault inside it lands in a nested fault boundary (the
+   nova_rt_defer_drain pattern), marks the cell FAILED and goes on to the task's own boundary. */
+static void nova_mvar_run_init(NovaMvar* c, int64_t id, NovaTaskState* t, int64_t me) {
+    __atomic_store_n(&c->owner, me, __ATOMIC_RELEASE);
+    c->parent = t->mvar_init_top;
+    t->mvar_init_top = id + 1;
+    nova_mvar_init_fn fn = (nova_mvar_init_fn)(uintptr_t)c->init_fn;
+    int code = 0;
+    if (t->fault_active) {
+        jmp_buf outer;
+        memcpy(outer, t->fault_buf, sizeof(jmp_buf));
+        switch (setjmp(t->fault_buf)) {
+        case 0: fn(); break;
+        case 1: code = 1; break;                     /* a fault (nova_panic) */
+        default: code = 2; break;                    /* a kill at a safepoint */
+        }
+        memcpy(t->fault_buf, outer, sizeof(jmp_buf));
+    } else {
+        fn();                                        /* no boundary: a fault ends the program */
+    }
+    t->mvar_init_top = c->parent;
+    __atomic_store_n(&c->owner, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&c->state, code ? NOVA_MVAR_FAILED : NOVA_MVAR_READY, __ATOMIC_RELEASE);
+    if (code) longjmp(t->fault_buf, code);
+}
+
+/* Slow path: cell `id` (an imported module's) is not READY. Set it up, or wait for the task that is. */
+static void nova_mvar_force(int64_t id) {
+    NovaMvar* c = &g_mvars[id];
+    NovaTaskState* t = nova_cur();
+    int64_t me = nova_mvar_token(t);
+    int waiting = 0, spins = 0;
+    char msg[320];
+    for (;;) {
+        int64_t s = __atomic_load_n(&c->state, __ATOMIC_ACQUIRE);
+        if (s == NOVA_MVAR_READY) break;
+        if (s == NOVA_MVAR_UNSET) {
+            int64_t expect = NOVA_MVAR_UNSET;
+            if (__atomic_compare_exchange_n(&c->state, &expect, NOVA_MVAR_RUNNING, 0,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                nova_mvar_run_init(c, id, t, me);
+                return;
+            }
+            continue;
+        }
+        if (s == NOVA_MVAR_FAILED) {
+            if (waiting) nova_mvar_wait_end(me);
+            snprintf(msg, sizeof msg, "module variable '%.100s' has no value: its initializer failed", nova_mvar_name(id));
+            nova_mvar_fault(msg);
+            return;
+        }
+        if (__atomic_load_n(&c->owner, __ATOMIC_ACQUIRE) == me) {
+            nova_mvar_cycle(id, t);                  /* RUNNING in this task: never waiting here */
+            return;
+        }
+        if (!waiting) {
+            if (nova_mvar_wait_begin(me, id)) {
+                snprintf(msg, sizeof msg, "module variable '%.100s' is used while its own initializer is running, through another process (initialization cycle across processes)",
+                         nova_mvar_name(id));
+                nova_mvar_fault(msg);
+                return;
+            }
+            waiting = 1;
+        }
+        nova_mvar_pause(&spins);
+    }
+    if (waiting) nova_mvar_wait_end(me);
+}
+
 int64_t nova_rt_mvar_get(int64_t id) {
-    if (id < 0 || id >= g_mvar_cap || !__atomic_load_n(&g_mvars[id].init, __ATOMIC_ACQUIRE)) {
+    if (id < 0 || id >= g_mvar_cap) {
         nova_mvar_unset(id);
         return 0;                                    /* reached only by a contained process fault */
+    }
+    if (__atomic_load_n(&g_mvars[id].state, __ATOMIC_ACQUIRE) != NOVA_MVAR_READY) {
+        if (!g_mvars[id].init_fn) {
+            nova_mvar_unset(id);
+            return 0;
+        }
+        nova_mvar_force(id);
     }
     return __atomic_load_n(&g_mvars[id].val, __ATOMIC_ACQUIRE);
 }
 
-/* retain = 1: the caller keeps its reference, so the cell takes one of its own. retain = 0: the value
-   is a box made here for the cell, which already owns its only reference. The replaced value's
-   reference is dropped after the increment, so `x = x` leaves the count unchanged. */
+/* The cell's own reference to a value it stores. Past NOVA_MVAR_PIN_RC references the object is
+   treated as permanent and gets no more, so repeated stores cannot overflow its 32-bit count (the
+   cell never gives a reference back, see the heap-values note above). Returns 1 if it took one. */
+#define NOVA_MVAR_PIN_RC (1 << 30)
+static int nova_mvar_retain(int64_t v) {
+    if ((uint64_t)v >= 0x10000ULL) {
+        void* ptr = (void*)(uintptr_t)v;
+        if (nova_rc_is_managed(ptr) && __atomic_load_n(&NOVA_RC_COUNT(ptr), __ATOMIC_RELAXED) >= NOVA_MVAR_PIN_RC)
+            return 0;
+    }
+    nova_rc_inc(v);
+    return 1;
+}
+
+/* retain = 1: the caller keeps its reference, so the cell takes one of its own. retain = 0: the
+   value is a box made here for the cell, which already owns its only reference. The replaced value
+   is retired, not released (see above); `x = x` gives back the reference it just took, so the
+   count does not grow. A write to an imported module's variable sets it up first. */
 static int64_t nova_mvar_store(int64_t id, int64_t v, int retain) {
     if (id < 0 || id >= g_mvar_cap) {
         fprintf(stderr, "error: module variable %lld written before it was declared\n", (long long)id);
         exit(1);
     }
-    if (retain) nova_rc_inc(v);
-    int64_t old = __atomic_exchange_n(&g_mvars[id].val, v, __ATOMIC_ACQ_REL);
-    __atomic_store_n(&g_mvars[id].init, 1, __ATOMIC_RELEASE);
-    nova_rc_dec(old);                                /* 0 on the first write: a no-op */
+    NovaMvar* c = &g_mvars[id];
+    if (c->init_fn && __atomic_load_n(&c->state, __ATOMIC_ACQUIRE) != NOVA_MVAR_READY) nova_mvar_force(id);
+    int took = retain && nova_mvar_retain(v);
+    int64_t old = __atomic_exchange_n(&c->val, v, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&c->state, NOVA_MVAR_READY, __ATOMIC_RELEASE);
+    if (took && old == v) nova_rc_dec(old);
     return 0;
 }
-int64_t nova_rt_mvar_set(int64_t id, int64_t v) { return nova_mvar_store(id, v, 1); }
-int64_t nova_rt_mvar_set_fbox(int64_t id, int64_t bits) {
-    /* A float register may already hold a box (nova_rt_box_float returns it as is): then the
-       caller's reference is not ours, so retain it. */
-    int64_t bx = nova_rt_box_float(bits);
-    return nova_mvar_store(id, bx, bx == bits);
+
+/* An initializer's own store: fills the cell nova_mvar_run_init is setting up for this task;
+   nova_mvar_run_init publishes READY when the initializer returns. */
+static int64_t nova_mvar_init_store(int64_t id, int64_t v, int retain) {
+    if (id < 0 || id >= g_mvar_cap || __atomic_load_n(&g_mvars[id].state, __ATOMIC_ACQUIRE) != NOVA_MVAR_RUNNING ||
+        g_mvars[id].owner != nova_mvar_token(nova_cur())) {
+        fprintf(stderr, "error: module variable %lld initialized outside its initializer\n", (long long)id);
+        exit(1);
+    }
+    if (retain) nova_mvar_retain(v);
+    __atomic_store_n(&g_mvars[id].val, v, __ATOMIC_RELEASE);
+    return 0;
 }
-int64_t nova_rt_mvar_set_bbox(int64_t id, int64_t v) { return nova_mvar_store(id, nova_rt_box_bool(v), 0); }
-/* A tag owns nothing; an int past the tag range comes back as a fresh box, which the cell owns. */
-int64_t nova_rt_mvar_set_itag(int64_t id, int64_t n) { return nova_mvar_store(id, nova_rt_tag_int(n), 0); }
+
+/* The forms of a stored value, shared by a write and an initializer's store. A float register may
+   already hold a box (nova_rt_box_float returns it as is): then the caller's reference is not
+   ours, so retain it. A bool is one of two shared boxes (never freed: the cell keeps them). A tag
+   owns nothing; an int past the tag range comes back as a fresh box, which the cell owns. */
+static int64_t nova_mvar_bool_box(int64_t v) {
+    static int64_t boxes[2] = {0, 0};
+    int i = v ? 1 : 0;
+    int64_t bx = __atomic_load_n(&boxes[i], __ATOMIC_ACQUIRE);
+    if (bx) return bx;
+    int64_t fresh = nova_rt_box_bool(i);
+    int64_t expect = 0;
+    if (!fresh || __atomic_compare_exchange_n(&boxes[i], &expect, fresh, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return fresh;
+    return expect;                                   /* another thread published one first: its box */
+}
+typedef int64_t (*nova_mvar_store_fn)(int64_t, int64_t, int);
+static int64_t nova_mvar_store_fbox(nova_mvar_store_fn store, int64_t id, int64_t bits) {
+    int64_t bx = nova_rt_box_float(bits);
+    return store(id, bx, bx == bits);
+}
+
+int64_t nova_rt_mvar_set(int64_t id, int64_t v)       { return nova_mvar_store(id, v, 1); }
+int64_t nova_rt_mvar_set_fbox(int64_t id, int64_t b)  { return nova_mvar_store_fbox(nova_mvar_store, id, b); }
+int64_t nova_rt_mvar_set_bbox(int64_t id, int64_t v)  { return nova_mvar_store(id, nova_mvar_bool_box(v), 0); }
+int64_t nova_rt_mvar_set_itag(int64_t id, int64_t n)  { return nova_mvar_store(id, nova_rt_tag_int(n), 0); }
+int64_t nova_rt_mvar_init(int64_t id, int64_t v)      { return nova_mvar_init_store(id, v, 1); }
+int64_t nova_rt_mvar_init_fbox(int64_t id, int64_t b) { return nova_mvar_store_fbox(nova_mvar_init_store, id, b); }
+int64_t nova_rt_mvar_init_bbox(int64_t id, int64_t v) { return nova_mvar_init_store(id, nova_mvar_bool_box(v), 0); }
+int64_t nova_rt_mvar_init_itag(int64_t id, int64_t n) { return nova_mvar_init_store(id, nova_rt_tag_int(n), 0); }
 
 /* ── Runtime type identity (RTTI) ─────────────────────────────────────────────
    type_name(v) reports the runtime kind of an Any-typed value as a string, for
