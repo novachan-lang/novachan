@@ -13168,13 +13168,7 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                         print("  --> <source>")
                         print("compilation failed: 1 error(s)")
                         exit(1)
-                    let ft = b.ir_field_types[ftkey]
-                    if ft == "float"
-                        fld_type = ir_type_float()
-                    else if ft == "int"
-                        fld_type = ir_type_int()
-                    else if ft == "string"
-                        fld_type = ir_type_str()
+                    fld_type = ir_type_of_field_decl(b.ir_field_types[ftkey])
                 let obj = ir_lower_expr(b, children[0])
                 // 1.4: AMBIGUOUS FIELD NAME + UN-INFERRABLE RECEIVER -> resolve BY NAME at runtime.
                 // ir_fmap is a flat field_name -> slot map (last writer wins), so when recv_stype is
@@ -13223,6 +13217,22 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                 // first: a compare per declaring type (usually one), no call on the success path.
                 if recv_stype == "" or not contains(b.ir_sdefs, recv_stype)
                     ir_guard_field_owner(b, obj, value)
+                    // C01 §8.25: past the guard the receiver IS one of the declaring types, so when
+                    // they all declare the field with one scalar type the read has that type. Typed
+                    // `any`, a raw int field (`find_user(1)?.age`) reached uniform consumers untagged
+                    // and decoded wrong with tags on (31 -> 15).
+                    fld_type = ir_type_of_field_decl(ir_field_owners_type(b, value))
+                    // C-01 §8.35c: when the declaring types disagree on the field's type the read
+                    // stays `any`, but a raw scalar slot (int, float, bool) is not a uniform value:
+                    // with tags on a raw int read as a tag (forge's `next(req).status`, 201 -> 100),
+                    // and in both modes a float slot gave its raw bits. Read the slot through the
+                    // runtime, which converts it by the receiver's own declared field type.
+                    if fld_type.kind == "any" and ir_field_owner_has_raw_scalar(b, value)
+                        let fir = ir_fresh_reg(b)
+                        ir_emit_inst(b, "const_int", fir, ir_type_int(), [], str(fi), fi)
+                        let udest = ir_fresh_reg(b)
+                        ir_emit_side(b, "call", udest, ir_type_any(), [obj, fir], "nova_rt_field_read_uniform", 0)
+                        return udest
                 let dest = ir_fresh_reg(b)
                 ir_emit_inst(b, "field_get", dest, fld_type, [obj], value, fi)
                 return dest
@@ -13583,6 +13593,54 @@ fn ir_field_owners(b: IrBuilder, name: string) -> list
                         if spn == name
                             push(owners, sname)
     owners
+
+// C01 §8.25: the declared type every owner of field `name` gives it, or "" when the owners
+// disagree (or there are none). Same owner set the 3.6 guard checks the receiver against.
+fn ir_field_owners_type(b: IrBuilder, name: string) -> string
+    let owners = ir_field_owners(b, name)
+    if len(owners) == 0
+        return ""
+    let ft = b.ir_field_types[owners[0] + "." + name]
+    for o in owners
+        if b.ir_field_types[o + "." + name] != ft
+            return ""
+    ft
+
+// C-01 §8.35c: does some type that declares field `name` declare it as a raw scalar (int, float,
+// bool), whose slot holds raw bits rather than a uniform value?
+fn ir_field_owner_has_raw_scalar(b: IrBuilder, name: string) -> bool
+    for o in ir_field_owners(b, name)
+        let ft = b.ir_field_types[o + "." + name]
+        if ft == "int" or ft == "float" or ft == "bool"
+            return true
+    false
+
+// C-01 §8.37: the capitalised scalar spellings a field may be declared with (`x: Float`) as the
+// lower-case name the field-kind readers test. The type checker and the variant-payload binder
+// (ir_bind_variant_payload_type) already read `Float` as float, so a match on `Circle(r)` used
+// the slot raw while `c.radius` and the field-kind map read it as a shared value. ir_sdefs keeps
+// the source spelling (ire_field_is_managed and the FFI layout read it); ir_field_types and the
+// @sfkinds@ map hold this form.
+fn ir_field_decl_norm(t: string) -> string
+    if t == "Float"
+        return "float"
+    if t == "Int"
+        return "int"
+    if t == "String"
+        return "string"
+    if t == "Bool"
+        return "bool"
+    t
+
+// The IR type of a field whose declared type string is `ft`: the scalars, else `any`.
+fn ir_type_of_field_decl(ft: string) -> IrType
+    if ft == "float"
+        return ir_type_float()
+    if ft == "int"
+        return ir_type_int()
+    if ft == "string"
+        return ir_type_str()
+    ir_type_any()
 
 // 3.6: before reading field `name` from `obj` at its flat-map slot, check that obj's type hash
 // is one of the types declaring `name`; otherwise stop with a message naming the field and the
@@ -15383,6 +15441,60 @@ fn s4_s_escapes(s: Stmt, var: string) -> int
                 return 1
     return 0
 
+// C-01 §8.37: does Expr e name any variable in `names`?
+fn s4_e_mentions(e: Expr, names: list) -> int
+    if e.tag == "ident" and contains(names, e.value)
+        return 1
+    for c in e.children
+        if s4_e_mentions(c, names) == 1
+            return 1
+    for f in e.fields
+        if s4_e_mentions(f, names) == 1
+            return 1
+    return 0
+
+// Adds to `taint` every variable s assigns (or binds as a loop variable) from a value that names a
+// tainted variable. Returns 1 when `taint` grew.
+fn s4_taint_step(s: Stmt, taint: list) -> int
+    let grew = 0
+    if (s.tag == "assign" or s.tag == "for") and s.name != "" and not contains(taint, s.name)
+        if s4_e_mentions(s.expr, taint) == 1
+            push(taint, s.name)
+            grew = 1
+    for bs in s.body
+        if s4_taint_step(bs, taint) == 1
+            grew = 1
+    if s4_stmt_is_block(s.tag) == 1
+        for es in s.else_body
+            if s4_taint_step(es, taint) == 1
+                grew = 1
+    return grew
+
+fn s4_s_returns_mention(s: Stmt, names: list) -> int
+    if s.tag == "return" and s4_e_mentions(s.expr, names) == 1
+        return 1
+    for bs in s.body
+        if s4_s_returns_mention(bs, names) == 1
+            return 1
+    if s4_stmt_is_block(s.tag) == 1
+        for es in s.else_body
+            if s4_s_returns_mention(es, names) == 1
+                return 1
+    return 0
+
+// C-01 §8.37: does a `return` inside loop s return a value computed from xs's elements? In the fast
+// clone xs is a typed float list, so such a return is a raw float there while the original returns
+// whatever xs really holds. The return-type analysis takes the first return it meets, the clone's,
+// so `fn counter_count(c, item) -> int` (c a dict, `return c[item]` in the loop) got return kind
+// float and every caller read the int as a double (3 printed as 1.48e-323, in both modes). Values
+// flow from xs only through assignments, so the taint set is xs plus everything assigned from it.
+fn s4_returns_from(s: Stmt, xs: string) -> int
+    let taint = [xs]
+    let grew = 1
+    while grew == 1
+        grew = s4_taint_step(s, taint)
+    return s4_s_returns_mention(s, taint)
+
 // does Stmt s mutate `var` in place? push(var,..) OR var[i]=.. (index-set). Over-detect -> safer bail.
 fn s4_s_mutates(s: Stmt, var: string) -> int
     // indexed-assign: Stmt("assign", "", rhs, .., else_body=[LHS index Expr])
@@ -15578,7 +15690,8 @@ fn s4_versioning(body: list, pnames: list) -> list
                 // fast read would unbox a non-float = corruption; s4_s_mutates only catches builtin
                 // mutators, so this escape-in-loop guard closes the user-function case). `f(xs[j])` passes
                 // an element (an index node), not xs, so it does NOT trip this.
-                if chosen == "" and s4_s_mutates(s, xs) == 0 and s4_s_escapes(s, xs) == 0
+                // A loop that returns a value computed from xs is not versioned (s4_returns_from).
+                if chosen == "" and s4_s_mutates(s, xs) == 0 and s4_s_escapes(s, xs) == 0 and s4_returns_from(s, xs) == 0
                     let esc = 0
                     let j = 0
                     while j < k
@@ -17077,7 +17190,7 @@ fn ti_build_stdlib_ext(reg: dict)
     reg["list_count_val"] = NTypeScheme([-1], nt_fn([nt_list(T), T], nt_int()))
     reg["list_replace_at"] = NTypeScheme([-1], nt_fn([nt_list(T), nt_int(), T], nt_list(T)))
     reg["list_swap"] = NTypeScheme([-1], nt_fn([nt_list(T), nt_int(), nt_int()], nt_list(T)))
-    reg["list_remove"] = NTypeScheme([-1], nt_fn([nt_list(T), T], nt_list(T)))
+    reg["list_remove"] = NTypeScheme([-1], nt_fn([nt_list(T), T], nt_int()))       // C01 §8.40: lowers to nova_rt_list_remove like `remove`; returns 1 removed / 0 absent, not a list
     reg["list_remove_at"] = NTypeScheme([-1], nt_fn([nt_list(T), nt_int()], nt_int()))  // C01 §8.18: returns 1 removed / 0 out of range, not the element
     reg["to_float"] = NTypeScheme([], nt_fn([nt_any()], nt_float()))
     reg["result_and_then"] = NTypeScheme([-1, -2], nt_fn([nt_any(), nt_fn([T], U)], nt_any()))
@@ -17897,7 +18010,10 @@ fn ti_build_stdlib_ext(reg: dict)
     // Returns i64; use constraint "=r" to take a result, or "" for a pure side effect.
     // Gated by `unsafe` (see _is_unsafe_builtin) -- this is the least safe thing NOVA can do.
     reg["asm"] = NTypeScheme([], nt_fn([nt_string(), nt_string()], nt_int()))
-    reg["ptr_read"] = NTypeScheme([], nt_fn([nt_any()], nt_any()))
+    // C-01 §8.42: ptr_read hands back the 8 raw bytes at the address as a C int64 (nova_rt_ptr_read),
+    // exactly like its sized siblings below, so it is registered nt_int(). Registered nt_any(), its
+    // result was typed uniform and with tags on read as a tag: 12345 written came back 6172.
+    reg["ptr_read"] = NTypeScheme([], nt_fn([nt_any()], nt_int()))
     reg["ptr_write"] = NTypeScheme([], nt_fn([nt_any(), nt_any()], nt_unit()))
     reg["ptr_read_u8"] = NTypeScheme([], nt_fn([nt_any()], nt_int()))               // typed-width raw reads (native byte width, no 8-byte over-read)
     reg["ptr_read_i8"] = NTypeScheme([], nt_fn([nt_any()], nt_int()))
@@ -22758,6 +22874,15 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                 // (Mirrors the sub/mul/div/mod `any` fallback above.)
                 rt[dest] = "any"
                 return IrInst(op, dest, ir_type_any(), args, value, num, effect, line)
+            else if op == "bitnot"
+                // C-01 §8.29: `~x` had no rule here at all, so its result stayed untyped and every
+                // op after it degraded the same way the bitwise family below used to. `~int` is int
+                // by the same proof (`xor -1` is total on an i64). A sized operand is excluded, as
+                // below, and an untyped one falls through unchanged.
+                if ir_reg_type(rt, args[0]) == "int" and ir_reg_width(rt, args[0]) == ""
+                    rt[dest] = "int"
+                    return IrInst(op, dest, ir_type_int(), args, value, num, effect, line)
+                return inst
             else if op == "shl" or op == "shr" or op == "bitand" or op == "bitor" or op == "bitxor"
                 // THE BITWISE FAMILY NEVER HAD THE `int x int -> int` RULE the arithmetic family
                 // above has -- all five ops were absent from this dispatch entirely. So a bitwise
@@ -22914,7 +23039,7 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                 // LOCK-4 inc3c-part2 — record the stored value's width on the SLOT, as a
                 // MONOTONIC lattice: absent (unknown) -> "<width>" -> "" (conflicted, absorbing).
                 // Monotonicity is what makes this terminate. ir_infer_types iterates to a fixpoint
-                // (capped at 3 passes), and a slot written with two different widths would
+                // (capped by ir_slot_rounds_cap), and a slot written with two different widths would
                 // otherwise flip-flop forever; sinking to "" on ANY disagreement means each slot
                 // changes state at most twice and the fixpoint is always reached. "" also means
                 // "unsized" downstream, i.e. plain i64 — the safe direction to fail.
@@ -23300,6 +23425,14 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                         if dest != ""
                             rt[dest] = "any"
                         return inst
+                    else
+                        // C-01 §8.30: a typed int goes to the raw-int entry. nova_rt_abs is the
+                        // generic `T -> T` one: with tags on it reads an odd raw int as a tag and
+                        // returns a tagged result, so abs(0 - 5) gave 7. The raw entry skips the
+                        // tag, box and float checks in both modes.
+                        if dest != ""
+                            rt[dest] = "int"
+                        return IrInst(op, dest, ir_type_int(), args, "nova_rt_abs_i", num, effect, line)
                 // range produces an all-int list; type it intlist so sum/min/max stay
                 // exact integer (not routed to the double-accumulating float path).
                 // Propagate intlist through reverse/slice/concat (bit-preserving).
@@ -23320,7 +23453,13 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                     let _rawfloat = 0
                     if value == "nova_rt_len" or value == "nova_rt_len_any" or value == "nova_rt_ord" or value == "nova_rt_parse_int" or value == "nova_rt_system"
                         rtype = "int"
-                    else if value == "nova_rt_find" or value == "nova_rt_index_of" or value == "nova_rt_str_count" or value == "nova_rt_time_ms" or value == "nova_rt_clock_ns" or value == "nova_rt_random_int" or value == "nova_rt_hash" or value == "nova_rt_bytes_get" or value == "nova_rt_bytes_len" or value == "nova_rt_float_to_int" or value == "nova_rt_to_int" or value == "nova_rt_int_pow" or value == "nova_rt_abs" or value == "nova_rt_max" or value == "nova_rt_min" or value == "nova_rt_floor" or value == "nova_rt_ceil" or value == "nova_rt_str_len" or value == "nova_rt_dict_len" or value == "nova_rt_cpu_count" or value == "nova_rt_cycle_collect" or value == "nova_rt_sum" or value == "nova_rt_tensor_size" or value == "nova_rt_tensor_rank" or value == "nova_rt_alloc_count" or value == "nova_rt_live_count" or value == "nova_rt_arena_scope_enter" or value == "nova_rt_arena_scope_exit" or value == "nova_rt_result_tag" or value == "nova_rt_iter_count" or value == "nova_rt_iter_sum" or value == "nova_rt_list_min" or value == "nova_rt_list_max" or value == "nova_rt_set_len" or value == "nova_rt_buffer_len" or value == "nova_rt_semver_compare" or value == "nova_rt_remove_file" or value == "nova_rt_remove_dir" or value == "nova_rt_rename_path" or value == "nova_rt_copy_file" or value == "nova_rt_file_size" or value == "nova_rt_file_mtime" or value == "nova_rt_write_bytes" or value == "nova_rt_char_count" or value == "nova_rt_gcd" or value == "nova_rt_lcm" or value == "nova_rt_set_env" or value == "nova_rt_chdir" or value == "nova_rt_getpid" or value == "nova_rt_popcount" or value == "nova_rt_clz" or value == "nova_rt_ctz" or value == "nova_rt_rotl" or value == "nova_rt_rotr" or value == "nova_rt_htons" or value == "nova_rt_ntohs" or value == "nova_rt_htonl" or value == "nova_rt_ntohl" or value == "nova_rt_file_open" or value == "nova_rt_file_write" or value == "nova_rt_file_seek" or value == "nova_rt_file_tell" or value == "nova_rt_file_flush" or value == "nova_rt_file_close" or value == "nova_rt_chmod" or value == "nova_rt_umask" or value == "nova_rt_symlink"
+                    // C-01 §8.34: nova_rt_type_hash returns the receiver's RAW djb2 type hash (the
+                    // dyn-dispatch key; struct slot 0 holds it raw too). Typed "val" it went to the
+                    // tags-on dynamic compare nova_rt_eq_int(hash, const), which read the raw hash as
+                    // a uniform value (an odd one as a tag, so halved), so no impl ever matched and
+                    // every dyn method call panicked "no implementation of method". As "int" the
+                    // compare is a plain raw `eq` (and the >= 8-impl tree's `lt` a raw one).
+                    else if value == "nova_rt_type_hash" or value == "nova_rt_find" or value == "nova_rt_index_of" or value == "nova_rt_str_count" or value == "nova_rt_time_ms" or value == "nova_rt_clock_ns" or value == "nova_rt_random_int" or value == "nova_rt_hash" or value == "nova_rt_bytes_get" or value == "nova_rt_bytes_len" or value == "nova_rt_float_to_int" or value == "nova_rt_to_int" or value == "nova_rt_int_pow" or value == "nova_rt_abs" or value == "nova_rt_abs_i" or value == "nova_rt_max" or value == "nova_rt_min" or value == "nova_rt_floor" or value == "nova_rt_ceil" or value == "nova_rt_str_len" or value == "nova_rt_dict_len" or value == "nova_rt_cpu_count" or value == "nova_rt_cycle_collect" or value == "nova_rt_sum" or value == "nova_rt_tensor_size" or value == "nova_rt_tensor_rank" or value == "nova_rt_alloc_count" or value == "nova_rt_live_count" or value == "nova_rt_arena_scope_enter" or value == "nova_rt_arena_scope_exit" or value == "nova_rt_result_tag" or value == "nova_rt_iter_count" or value == "nova_rt_iter_sum" or value == "nova_rt_list_min" or value == "nova_rt_list_max" or value == "nova_rt_set_len" or value == "nova_rt_buffer_len" or value == "nova_rt_semver_compare" or value == "nova_rt_remove_file" or value == "nova_rt_remove_dir" or value == "nova_rt_rename_path" or value == "nova_rt_copy_file" or value == "nova_rt_file_size" or value == "nova_rt_file_mtime" or value == "nova_rt_write_bytes" or value == "nova_rt_char_count" or value == "nova_rt_gcd" or value == "nova_rt_lcm" or value == "nova_rt_set_env" or value == "nova_rt_chdir" or value == "nova_rt_getpid" or value == "nova_rt_popcount" or value == "nova_rt_clz" or value == "nova_rt_ctz" or value == "nova_rt_rotl" or value == "nova_rt_rotr" or value == "nova_rt_htons" or value == "nova_rt_ntohs" or value == "nova_rt_htonl" or value == "nova_rt_ntohl" or value == "nova_rt_file_open" or value == "nova_rt_file_write" or value == "nova_rt_file_seek" or value == "nova_rt_file_tell" or value == "nova_rt_file_flush" or value == "nova_rt_file_close" or value == "nova_rt_chmod" or value == "nova_rt_umask" or value == "nova_rt_symlink"
                         rtype = "int"
                     else if value == "nova_rt_contains" or value == "nova_rt_starts_with" or value == "nova_rt_ends_with" or value == "nova_rt_regex_match" or value == "nova_rt_dict_has" or value == "nova_rt_path_exists" or value == "nova_rt_file_exists" or value == "nova_rt_is_ok" or value == "nova_rt_is_err" or value == "nova_rt_is_some" or value == "nova_rt_is_none" or value == "nova_rt_type_pred" or value == "nova_rt_any_match" or value == "nova_rt_all_match" or value == "nova_rt_iter_any" or value == "nova_rt_iter_all" or value == "nova_rt_any_truthy" or value == "nova_rt_all_truthy" or value == "nova_rt_set_has" or value == "nova_rt_semver_satisfies" or value == "nova_rt_is_arena_mode" or value == "nova_rt_is_dir" or value == "nova_rt_make_dir" or value == "nova_rt_file_chmod" or value == "nova_rt_socket_option" or value == "nova_rt_is_file" or value == "nova_rt_is_valid_utf8" or value == "nova_rt_file_eof"
                         rtype = "bool"
@@ -23340,7 +23479,7 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                         if dest != ""
                             rt[dest] = "float"
                         return IrInst(op, dest, ir_type_float(), args, value, num, effect, line)
-                    else if value == "nova_rt_sin" or value == "nova_rt_cos" or value == "nova_rt_tan" or value == "nova_rt_asin" or value == "nova_rt_acos" or value == "nova_rt_atan" or value == "nova_rt_atan2" or value == "nova_rt_log" or value == "nova_rt_log2" or value == "nova_rt_log10" or value == "nova_rt_exp" or value == "nova_rt_fabs" or value == "nova_rt_fmod" or value == "nova_rt_sqrt" or value == "nova_rt_pow" or value == "nova_rt_fmax" or value == "nova_rt_fmin" or value == "nova_rt_fmax_ri" or value == "nova_rt_fmax_li" or value == "nova_rt_fmin_ri" or value == "nova_rt_fmin_li" or value == "nova_rt_random_float" or value == "nova_rt_int_to_float" or value == "nova_rt_to_float" or value == "nova_rt_parse_float" or value == "nova_rt_float_from_bits" or value == "nova_rt_f32_from_bits" or value == "nova_rt_sinh" or value == "nova_rt_cosh" or value == "nova_rt_tanh" or value == "nova_rt_cbrt" or value == "nova_rt_hypot" or value == "nova_rt_clamp" or value == "nova_rt_copysign" or value == "nova_rt_fma" or value == "nova_rt_nextafter" or value == "nova_rt_lgamma" or value == "nova_rt_erf" or value == "nova_rt_rng_float" or value == "nova_rt_pi" or value == "nova_rt_e" or value == "nova_rt_simd_dot" or value == "nova_rt_simd_sum"
+                    else if ir_builtin_returns_raw_double(value)
                         rtype = "float"
                         _rawfloat = 1
                     else if contains(frt, "@bret@" + value)
@@ -23674,6 +23813,15 @@ fn ir_tag_addr_param_unsafe(name: string, idx: int) -> int
     let a0s = "|nova_rt_remote_accept|nova_rt_remote_send|nova_rt_remote_recv|nova_rt_remote_close|nova_rt_remote_spawn|"
     if idx == 0 and find(a0s, "|" + name + "|") != -1
         return 1
+    // Tier A.4 (single-handle opaque ADTs, C-01 §8.39b): param 0 is the address of a runtime object
+    // (NovaFiber*, NovaTypedArray*, NovaArena*, NovaWeakRef*, the rng state) that the body casts
+    // straight to its struct. A handle reaches a typed int register only through a slot the author
+    // typed `int` (std/util/coro's `Gen.fib: int`), where it is held raw, so tagging it there gave
+    // fiber_resume (p<<1)|1 and it crashed. Not gen_yield (a yielded VALUE, §8.36) or
+    // fiber_create/weak_create/weak_invalidate (a closure, a referent object).
+    let a0h = "|nova_rt_tarray_get|nova_rt_tarray_getf|nova_rt_tarray_setf|nova_rt_tarray_pushf|nova_rt_tarray_set|nova_rt_tarray_push|nova_rt_tarray_len|nova_rt_tarray_kind|nova_rt_tarray_fill|nova_rt_tarray_bytes|nova_rt_rng_next|nova_rt_rng_int|nova_rt_rng_float|nova_rt_fiber_resume|nova_rt_fiber_is_done|nova_rt_gen_next|nova_rt_gen_value|nova_rt_gen_collect|nova_rt_weak_upgrade|nova_rt_weak_alive|nova_rt_arena_alloc|nova_rt_arena_reset|nova_rt_arena_free|nova_rt_arena_used|"
+    if idx == 0 and find(a0h, "|" + name + "|") != -1
+        return 1
     // param 1 is ALSO a raw address/payload for exactly these four. ptr_write's value
     // arg (M3 in the FFI doc) is a genuine arithmetic int, but it is written as a raw
     // byte payload into foreign memory -- tag(42)=85 written where 42 was asked for --
@@ -23737,8 +23885,10 @@ fn ir_builtin_any_param(name: string, idx: int) -> int
     // a0 exactly; genuinely `any` per the registration, excluded downstream by that
     // function, not by this one).
     let p0a = "|nova_rt_ptr_read|nova_rt_ptr_write|nova_rt_ptr_read_u8|nova_rt_ptr_read_i8|nova_rt_ptr_read_u16|nova_rt_ptr_read_i16|nova_rt_ptr_read_u32|nova_rt_ptr_read_i32|nova_rt_ptr_read_u64|nova_rt_ptr_read_f32|nova_rt_ptr_read_f64|nova_rt_ptr_write_u8|nova_rt_ptr_write_u16|nova_rt_ptr_write_u32|nova_rt_ptr_write_u64|nova_rt_ptr_write_f32|nova_rt_ptr_write_f64|nova_rt_ptr_add|nova_rt_ptr_diff|nova_rt_memcpy_unsafe|nova_rt_memset_unsafe|nova_rt_free_raw|nova_rt_str_from_cstr|nova_rt_is_null|nova_rt_tls_send_bytes|nova_rt_tls_recv_bytes|nova_rt_tls_upgrade|"
-    // idx 0 -- single-handle opaque-ADT accessors (tarray/rng/fiber/gen/weak/arena).
-    let p0b = "|nova_rt_tarray_get|nova_rt_tarray_getf|nova_rt_tarray_setf|nova_rt_tarray_pushf|nova_rt_tarray_set|nova_rt_tarray_push|nova_rt_tarray_len|nova_rt_tarray_kind|nova_rt_tarray_fill|nova_rt_tarray_bytes|nova_rt_rng_next|nova_rt_rng_int|nova_rt_rng_float|nova_rt_fiber_create|nova_rt_fiber_resume|nova_rt_fiber_is_done|nova_rt_gen_next|nova_rt_gen_value|nova_rt_gen_collect|nova_rt_weak_create|nova_rt_weak_upgrade|nova_rt_weak_alive|nova_rt_weak_invalidate|nova_rt_arena_alloc|nova_rt_arena_reset|nova_rt_arena_free|nova_rt_arena_used|"
+    // idx 0 -- single-handle opaque-ADT accessors (tarray/rng/fiber/gen/weak/arena). gen_yield is
+    // not a handle: its param is the YIELDED value, which gen_value hands to a `for` variable or
+    // gen_collect's list as a uniform value, so a typed int is tagged here (C-01 §8.36).
+    let p0b = "|nova_rt_tarray_get|nova_rt_tarray_getf|nova_rt_tarray_setf|nova_rt_tarray_pushf|nova_rt_tarray_set|nova_rt_tarray_push|nova_rt_tarray_len|nova_rt_tarray_kind|nova_rt_tarray_fill|nova_rt_tarray_bytes|nova_rt_rng_next|nova_rt_rng_int|nova_rt_rng_float|nova_rt_fiber_create|nova_rt_fiber_resume|nova_rt_fiber_is_done|nova_rt_gen_next|nova_rt_gen_value|nova_rt_gen_collect|nova_rt_gen_yield|nova_rt_weak_create|nova_rt_weak_upgrade|nova_rt_weak_alive|nova_rt_arena_alloc|nova_rt_arena_reset|nova_rt_arena_free|nova_rt_arena_used|"
     // idx 0 -- collection-ADT handles (pq/deque/smap/lru/counter/ringbuf).
     let p0c = "|nova_rt_pq_push|nova_rt_pq_pop|nova_rt_pq_peek|nova_rt_pq_peek_priority|nova_rt_pq_len|nova_rt_pq_is_empty|nova_rt_deque_push_back|nova_rt_deque_push_front|nova_rt_deque_pop_front|nova_rt_deque_pop_back|nova_rt_deque_front|nova_rt_deque_back|nova_rt_deque_get|nova_rt_deque_len|nova_rt_deque_is_empty|nova_rt_deque_to_list|nova_rt_smap_set|nova_rt_smap_get|nova_rt_smap_has|nova_rt_smap_del|nova_rt_smap_len|nova_rt_smap_keys|nova_rt_smap_values|nova_rt_smap_range|nova_rt_lru_get|nova_rt_lru_has|nova_rt_lru_put|nova_rt_lru_len|nova_rt_lru_hits|nova_rt_lru_misses|nova_rt_lru_cap|nova_rt_counter_inc|nova_rt_counter_add|nova_rt_counter_get|nova_rt_counter_total|nova_rt_counter_most_common|nova_rt_ringbuf_push|nova_rt_ringbuf_pop|nova_rt_ringbuf_len|nova_rt_ringbuf_cap|nova_rt_ringbuf_is_full|"
     // idx 0 -- mmap/offheap/atomic/remote/set/process handles.
@@ -23749,7 +23899,10 @@ fn ir_builtin_any_param(name: string, idx: int) -> int
     let p0f = "|nova_rt_dict_count_if|nova_rt_dict_invert_multi|nova_rt_dict_for_each|nova_rt_dict_reduce|nova_rt_dict_map_entries|nova_rt_dict_min_by|nova_rt_dict_max_by|nova_rt_dict_to_sorted_list|nova_rt_dict_keys_where|nova_rt_dict_values_where|nova_rt_dict_merge_with|nova_rt_dict_copy|nova_rt_iter_map|nova_rt_iter_filter|nova_rt_iter_take|nova_rt_iter_skip|nova_rt_iter_zip|nova_rt_iter_chain|nova_rt_iter_enumerate|nova_rt_iter_flat_map|nova_rt_iter_next|nova_rt_iter_collect|nova_rt_iter_reduce|nova_rt_iter_for_each|nova_rt_iter_count|nova_rt_iter_sum|nova_rt_iter_any|nova_rt_iter_all|nova_rt_iter_find|nova_rt_async|nova_rt_await|nova_rt_assert_eq|nova_rt_assert_ne|nova_rt_assert_true|nova_rt_assert_false|nova_rt_assert_contains|nova_rt_assert_throws|nova_rt_result_map|nova_rt_result_map_err|nova_rt_result_and_then|nova_rt_result_or_else|nova_rt_buffer_append|nova_rt_buffer_append_char|nova_rt_buffer_append_int|nova_rt_buffer_append_float|nova_rt_buffer_to_str|nova_rt_buffer_str|nova_rt_buffer_len|nova_rt_buffer_clear|"
     // idx 0 -- everything else: type/mailbox/hash/serialization/scheduling/toolchain/
     // web/numeric-conversion singletons. `from_json`/`form_as` UNVERIFIED, see doc above.
-    let p0g = "|nova_rt_type_name|nova_rt_exit_reason|nova_rt_pid_send|nova_rt_mailbox_of|nova_rt_mailbox_len|nova_rt_sha256_of_bytes|nova_rt_sha256_bytes|nova_rt_term_encode|nova_rt_term_decode|nova_rt_sched_spawn|nova_rt_at_exit|nova_rt_build_toml_format|nova_rt_build_changed_sources|nova_rt_doc_to_markdown|nova_rt_doc_to_html|nova_rt_doc_entry_count|nova_rt_ws_spawn|nova_rt_json_encode|nova_rt_deploy_validate|nova_rt_float_to_bits|nova_rt_to_float|nova_rt_to_f32|nova_rt_to_f64|nova_rt_pkg_resolve|nova_rt_from_json|nova_rt_form_as|"
+    // The sized conversions u8()..i64() run their argument through nova_rt_to_int, the any-ABI
+    // int(x) (a string parses, a box unboxes, an odd value decodes as a tag), so a typed int is
+    // tagged on the way in (C-01 §8.38c): raw, u8(255) read the odd 255 as the tag of 127.
+    let p0g = "|nova_rt_type_name|nova_rt_exit_reason|nova_rt_pid_send|nova_rt_mailbox_of|nova_rt_mailbox_len|nova_rt_sha256_of_bytes|nova_rt_sha256_bytes|nova_rt_term_encode|nova_rt_term_decode|nova_rt_sched_spawn|nova_rt_at_exit|nova_rt_build_toml_format|nova_rt_build_changed_sources|nova_rt_doc_to_markdown|nova_rt_doc_to_html|nova_rt_doc_entry_count|nova_rt_ws_spawn|nova_rt_json_encode|nova_rt_deploy_validate|nova_rt_float_to_bits|nova_rt_to_float|nova_rt_to_f32|nova_rt_to_f64|nova_rt_to_u8|nova_rt_to_u16|nova_rt_to_u32|nova_rt_to_u64|nova_rt_to_i8|nova_rt_to_i16|nova_rt_to_i32|nova_rt_to_i64|nova_rt_pkg_resolve|nova_rt_from_json|nova_rt_form_as|"
     if idx == 0 and (find(p0a, "|" + name + "|") != -1 or find(p0b, "|" + name + "|") != -1 or find(p0c, "|" + name + "|") != -1 or find(p0d, "|" + name + "|") != -1 or find(p0e, "|" + name + "|") != -1 or find(p0f, "|" + name + "|") != -1 or find(p0g, "|" + name + "|") != -1)
         return 1
     // idx 1 -- second-position `any` params (a genuine mix: some of these ALSO have
@@ -23797,14 +23950,21 @@ fn ir_builtin_elem_param(name: string, idx: int) -> int
 // keeping the positions whose runtime body stores, compares, returns or hashes it uniform; the
 // rest are specialized per call site (print, len, str, abs, max, min, the conversions) or already
 // listed in ir_builtin_any_param / ir_builtin_elem_param.
+// §8.24: that reading missed four positions, found by calling every bare type-variable builtin
+// with a proven odd int in both tag modes: json_stringify and json_stringify_pretty (the value is
+// serialized as a uniform value, so 7 printed as 3), copy (deep_copy returns its operand, which
+// came back decoded) and get(dict, key, default)'s default (nova_rt_dict_get_default).
+// §8.25: and unwrap_or's default (what `x else d` lowers to), read only on the error path.
+// §8.42b: and try_send's value, queued on the channel like send's (every channel carries uniform
+// values, §8.26); raw, try_recv's [1, 42] compared its 42 as a shared value and missed.
 fn ir_builtin_tvar_param(name: string, idx: int) -> int
-    let t0 = "|nova_rt_list_repeat_val|nova_rt_list_filled|nova_rt_hash|"
+    let t0 = "|nova_rt_list_repeat_val|nova_rt_list_filled|nova_rt_hash|nova_rt_json_stringify|nova_rt_json_stringify_pretty|nova_rt_deep_copy|"
     if idx == 0 and find(t0, "|" + name + "|") != -1
         return 1
-    let t1 = "|nova_rt_list_reduce|nova_rt_list_reduce_right|nova_rt_list_scan|nova_rt_list_scan_left|nova_rt_list_create_filled|nova_rt_dict_count_values|nova_rt_dict_key_of_value|nova_rt_dict_has_value|nova_rt_dict_filter_values|nova_rt_dict_keys_with_value|nova_rt_set_add|nova_rt_set_has|nova_rt_set_remove|nova_rt_task_on_exit_send|nova_rt_task_cancel_exit_val|nova_rt_remote_send|"
+    let t1 = "|nova_rt_unwrap_or|nova_rt_list_reduce|nova_rt_list_reduce_right|nova_rt_list_scan|nova_rt_list_scan_left|nova_rt_list_create_filled|nova_rt_dict_count_values|nova_rt_dict_key_of_value|nova_rt_dict_has_value|nova_rt_dict_filter_values|nova_rt_dict_keys_with_value|nova_rt_set_add|nova_rt_set_has|nova_rt_set_remove|nova_rt_task_on_exit_send|nova_rt_try_send|nova_rt_task_cancel_exit_val|nova_rt_remote_send|"
     if idx == 1 and find(t1, "|" + name + "|") != -1
         return 1
-    let t2 = "|nova_rt_reduce|nova_rt_dict_get_or|"
+    let t2 = "|nova_rt_reduce|nova_rt_dict_get_or|nova_rt_dict_get_default|"
     if idx == 2 and find(t2, "|" + name + "|") != -1
         return 1
     0
@@ -23854,6 +24014,47 @@ fn ir_tramp_param_raw(frt: dict, fpt: dict, fname: string, idx: int) -> bool
         return pk == "int" or pk == "bool"
     false
 
+// C-01 §8.31: how call_by_name hands argument `idx` to `fname` (registered by name, called
+// straight from the runtime). 1: the body reads it as a raw int, so the runtime decodes the
+// uniform element. 2: the body reads it uniform, so the element goes as it is. 0: anything else
+// (a float, string or container param), which keeps the runtime's old unbox.
+fn ir_byname_param_code(frt: dict, fpt: dict, fname: string, idx: int, declared: string) -> int
+    if ir_tramp_param_raw(frt, fpt, fname, idx)
+        return 1
+    if declared != "any" and declared != ""
+        return 0
+    if contains(fpt, fname) and contains(fpt[fname], str(idx))
+        let pk = fpt[fname][str(idx)]
+        if pk != "any" and pk != "val"
+            return 0
+    2
+
+// C-01 §8.31: the packed call_by_name ABI of one function: two bits per parameter (the codes
+// above, at most 16 parameters; tags on only), and at bit 32 how its result leaves: 1 a raw int
+// to tag (tags on only), 2 a raw 0/1 bool to box, 3 a raw double to box. The last two hold in
+// both modes: the caller reads the result as a shared value, where a bool or a float is a box.
+fn ir_byname_abi(frt: dict, fpt: dict, fname: string, params: list) -> int
+    let tags = nova_emit_tags_active()
+    let abi = 0
+    let idx = 0
+    for p in params
+        match p
+            IrParam(pn, pt) =>
+                match pt
+                    IrType(tk, tn, tp, tid) =>
+                        if tags and idx < 16
+                            abi = abi | (ir_byname_param_code(frt, fpt, fname, idx, tk) << (2 * idx))
+        idx = idx + 1
+    if contains(frt, fname)
+        let rk = frt[fname]
+        if rk == "int" and tags
+            abi = abi | (1 << 32)
+        else if rk == "bool"
+            abi = abi | (2 << 32)
+        else if rk == "float"
+            abi = abi | (3 << 32)
+    abi
+
 fn ir_untag_int_reg(rt: dict, new_insts: list, a: string, line: int) -> string
     let utc = 0
     if contains(rt, "@wbox@")
@@ -23877,6 +24078,17 @@ fn ir_bool_uniform_call(rt: dict, new_insts: list, a: string, line: int) -> stri
     rt[bur] = "any"
     bur
 
+// §8.28: box a float register for a uniform consumer (a dynamic compare).
+fn ir_box_float_call(rt: dict, new_insts: list, a: string, line: int) -> string
+    let bfc = 0
+    if contains(rt, "@wbox@")
+        bfc = rt["@wbox@"]
+    let bfr = "%wbf" + str(bfc)
+    rt["@wbox@"] = bfc + 1
+    push(new_insts, IrInst("call", bfr, ir_type_any(), [a], "nova_rt_box_float", 0, "pure", line))
+    rt[bfr] = "any"
+    bfr
+
 // ── C-01 PRODUCER helper: tag a statically-proven `int` register for an `any` slot ─────────────
 // `call @nova_rt_tag_int(a)` encodes (n<<1)|1 when |a| < 2^62 and boxes (NOVA_BOX_INT)
 // otherwise (NOVA_DESIGN/C01_TAGGED_VALUES_MIGRATION_PLAN.md §3). Every IR-level producer row
@@ -23893,6 +24105,23 @@ fn ir_tag_int_call(rt: dict, new_insts: list, a: string, line: int) -> string
     push(new_insts, IrInst("call", tcr, ir_type_any(), [a], "nova_rt_tag_int", 0, "pure", line))
     rt[tcr] = "any"
     tcr
+
+// C-01 Phase 1 (C01_GAP2_UNTAG_PASS.md §8.35): the KEY of a dict-literal entry. `{303: "x"}`
+// lowers to nova_rt_dict_set(d, key, val). A dict stores keys as uniform values, exactly as
+// `d[k] = v` does (§8.20's DICT KEY EDGE tags a proven-int key there), so a proven-int literal key
+// is tagged too. Before this the literal stored raw 303, so `303 in d` and `d[303]` (both tag the
+// key) missed and keys(d) read raw 303 as the tag of 151: Forge's status table printed "303" for
+// "303 See Other". Done before ir_infer_one, which renames the call for the VALUE's kind
+// (_itag/_fbox/_bbox), so every form gets it. Gated callers only.
+fn ir_tag_dict_literal_key(rt: dict, new_insts: list, inst: IrInst) -> IrInst
+    if not nova_emit_tags_active()
+        return inst
+    match inst
+        IrInst(op, dest, typ, args, value, num, effect, line) =>
+            if op == "call" and value == "nova_rt_dict_set" and len(args) == 3 and ir_reg_type(rt, args[1]) == "int"
+                let key_t = ir_tag_int_call(rt, new_insts, args[1], line)
+                return IrInst(op, dest, typ, [args[0], key_t, args[2]], value, num, effect, line)
+    inst
 
 fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> IrBlock
     match block
@@ -23913,7 +24142,7 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
             // NB: "@fslot@" is set by the caller (ir_infer_types) and must survive here.
             let new_insts = []
             for inst in insts
-                let ti = ir_infer_one(rt, st, frt, inst)
+                let ti = ir_infer_one(rt, st, frt, ir_tag_dict_literal_key(rt, new_insts, inst))
                 // Value-model widen-boxing: a float-typed argument flowing into an
                 // `any` parameter must be boxed (NovaBox float), else its raw double
                 // bits are misread as an int / pointer by nova_to_double et al.
@@ -23928,10 +24157,23 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                 let handled = false
                 match ti
                     IrInst(op, dest, typ, args, value, num, effect, line) =>
-                        if op == "call" and contains(fpt, value) and len(args) > 0 and value != "nova_rt_format_one" and value != "nova_rt_ok" and value != "nova_rt_err" and value != "nova_rt_some"
+                        if op == "call" and value == "nova_rt_is_null" and len(args) == 1 and nova_emit_tags_active() and contains(rt, args[0]) and (rt[args[0]] == "any" or rt[args[0]] == "val")
+                            // C-01 §8.41c: is_null of a UNIFORM value. Gate off null is the int 0, so
+                            // is_null(0) is true; a uniform 0 is the tag pattern 1, which the raw-address
+                            // test in nova_rt_is_null reports as not null (std validate's v_required(0) and
+                            // v_required(null): a null argument is tagged at the call edge). The _u form
+                            // also matches the tag of 0, as `x == null` (nova_rt_eq_null) already does.
+                            // A typed int, bool or pointer argument keeps nova_rt_is_null: it is raw (the
+                            // FFI no-tag list keeps is_null's parameter untagged), so a raw 1 is not null.
+                            push(new_insts, IrInst(op, dest, typ, args, "nova_rt_is_null_u", num, effect, line))
+                            handled = true
+                        else if op == "call" and contains(fpt, value) and len(args) > 0 and value != "nova_rt_format_one" and value != "nova_rt_ok" and value != "nova_rt_err" and value != "nova_rt_some"
                             let pm = fpt[value]
                             let new_args = []
                             let ai = 0
+                            // §8.36: which of the first two arguments were typed int/bool registers
+                            // tagged here (bit 0: arg 0, bit 1: arg 1); read by the assert_eq rewrite below.
+                            let eq_known = 0
                             for a in args
                                 let do_box = false
                                 let do_itof = false
@@ -23989,6 +24231,13 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                     let akey3 = str(ai)
                                     if starts_with(value, "nova_rt_")
                                         if (ir_builtin_any_param(value, ai) == 1 or ir_builtin_elem_param(value, ai) == 1 or ir_builtin_tvar_param(value, ai) == 1 or ir_builtin_int_param_read_uniform(value + "#" + akey3)) and ir_tag_addr_param_unsafe(value, ai) == 0
+                                            do_tag = true
+                                        else if (value == "nova_rt_min" or value == "nova_rt_max") and ir_reg_type(rt, dest) == "any"
+                                            // §8.28: the dynamic min/max (an operand is not a plain int)
+                                            // compares two uniform values and returns the winner, so a
+                                            // raw int beside a tagged one is read wrong: `min(i * n + n,
+                                            // len(xs))` in std chunk gave empty chunks. Both-int min/max
+                                            // stays typed int and raw.
                                             do_tag = true
                                     else if contains(frt, "@pdecl@" + value + "#" + akey3)
                                         // C-01 GAP 2: a DECLARED concrete param is the callee's ABI (its
@@ -24085,20 +24334,39 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                         nmc = rt["@wbox@"]
                                     let nmr = "%wnorm" + str(nmc)
                                     rt["@wbox@"] = nmc + 1
-                                    push(new_insts, IrInst("call", nmr, ir_type_float(), [a], "nova_rt_unbox", 0, "pure", line))
+                                    push(new_insts, IrInst("call", nmr, ir_type_float(), [a], "nova_rt_unbox_float", 0, "pure", line))
                                     if env("NOVA_EXP_NOMARK") != "1"
                                         rt[nmr] = "float"
                                     push(new_args, nmr)
                                 else if do_tag
                                     let tag_r = ir_tag_int_call(rt, new_insts, a, line)
                                     push(new_args, tag_r)
+                                    if ai < 2
+                                        eq_known = eq_known + ai + 1
                                 else if do_untag
                                     let untag_r = ir_untag_int_reg(rt, new_insts, a, line)
                                     push(new_args, untag_r)
                                 else
                                     push(new_args, a)
                                 ai = ai + 1
-                            push(new_insts, IrInst(op, dest, typ, new_args, value, num, effect, line))
+                            if eq_known > 0 and len(new_args) == 2 and (value == "nova_rt_assert_eq" or value == "nova_rt_assert_ne")
+                                // C-01 §8.36: assert_eq(u, n) must decide as `u == n` does (§8.21's
+                                // nova_rt_eq_int). A typed int or bool tagged here beside a raw 0 on the
+                                // other side (none, a missing key, a unit result, a `null` the runtime
+                                // returned) is the int 0 with the gate off, but nova_rt_eq cannot tell a raw
+                                // 0 from a raw `false` beside a tagged 0 from a raw `true`, so it answers
+                                // unequal and the failure prints "expected 0 but got 0". The _k form is told
+                                // which side is a known int and applies the eq_int rule to it.
+                                let akc = 0
+                                if contains(rt, "@wbox@")
+                                    akc = rt["@wbox@"]
+                                let akr = "%wassk" + str(akc)
+                                rt["@wbox@"] = akc + 1
+                                push(new_insts, IrInst("const_int", akr, ir_type_int(), [], str(eq_known), eq_known, "pure", line))
+                                rt[akr] = "int"
+                                push(new_insts, IrInst(op, dest, typ, [new_args[0], new_args[1], akr], value + "_k", num, effect, line))
+                            else
+                                push(new_insts, IrInst(op, dest, typ, new_args, value, num, effect, line))
                             handled = true
                         else if op == "call" and (value == "nova_rt_channel_send" or value == "nova_rt_channel_send_move" or value == "nova_rt_pid_send") and len(args) >= 2
                             // Channel/mailbox payloads are `any`; box a float payload so recv()/recv_msg()
@@ -24151,7 +24419,7 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                     nbi = nbi + 1
                                 push(new_insts, IrInst(op, dest, typ, nb_args, value, num, effect, line))
                                 handled = true
-                            else if ir_reg_type(rt, args[0]) == "int" and nova_emit_tags_active()
+                            else if (ir_reg_type(rt, args[0]) == "int" or ir_reg_type(rt, args[0]) == "bool") and nova_emit_tags_active()
                                 // C-01 Stage 2 producer row 3 (C01_COMPILER_PRODUCER_AUDIT.md §2):
                                 // format_one/ok/err/some store arg0 as `any` (interpolation format
                                 // spec / Result-Option payload via nova_result_pack). A statically-
@@ -24160,7 +24428,16 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 // int rather than an ambiguous raw one. Same arg0-only, arg1-passthrough
                                 // shape as the float branch (format_one keeps its arg1 spec; ok/err/some
                                 // have no arg1). Gated -- inert while NOVA_EMIT_TAGS is unset.
-                                let r3_tag = ir_tag_int_call(rt, new_insts, args[0], line)
+                                // C-01 §8.40b: a `bool` arg0 too (`ok(true)`, `ok(score >= t)`). It is
+                                // the raw 0/1 gate off stores, so unwrap read it as a tag (1 -> 0) and
+                                // `unwrap(r) == 1` / `if unwrap(r)` were false. Made uniform the way
+                                // every other bool edge does it (§8.22): the 0/1 tagged, a bool box
+                                // (a `-> bool` function's dynamic read) kept.
+                                let r3_tag = ""
+                                if ir_reg_type(rt, args[0]) == "bool"
+                                    r3_tag = ir_bool_uniform_call(rt, new_insts, args[0], line)
+                                else
+                                    r3_tag = ir_tag_int_call(rt, new_insts, args[0], line)
                                 let nb_args2 = [r3_tag]
                                 let nbi2 = 1
                                 while nbi2 < len(args)
@@ -24197,11 +24474,13 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 mci = mci + 1
                             push(new_insts, IrInst(op, dest, typ, mc_args, value, num, effect, line))
                             handled = true
-                        else if (op == "bitand" or op == "bitor" or op == "bitxor" or op == "shl" or op == "shr") and len(args) == 2 and nova_emit_tags_active()
+                        else if (((op == "bitand" or op == "bitor" or op == "bitxor" or op == "shl" or op == "shr") and len(args) == 2) or (op == "bitnot" and len(args) == 1)) and nova_emit_tags_active()
                             // C-01 §8.22 hole 3: a bitwise op is a raw i64 op, so a UNIFORM operand (a
                             // list element, a dict value, a dyn_call result) is decoded first. `bits[i] & 1`
                             // on a tagged element was always 1. Decode is not idempotent: only an
                             // explicit any/val register is decoded.
+                            // §8.29: `~` is the same raw op. `xor -1` on a tagged int clears the tag bit,
+                            // so `~v` of a uniform 5 read as an even raw -12, not -6.
                             // The decoded result is a raw int, so it is typed "int" (as `int op int`
                             // is in ir_infer_one), else a later store reads it as uniform.
                             let bw_args = []
@@ -24365,6 +24644,8 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                         mk_need = true
                                     else if (mk_kinds[mk_ck] == "a" or mk_kinds[mk_ck] == ".") and (ir_reg_type(rt, mk_ca) == "int" or ir_reg_type(rt, mk_ca) == "bool") and nova_emit_tags_active()
                                         mk_need = true
+                                    else if (mk_kinds[mk_ck] == "a" or mk_kinds[mk_ck] == ".") and ir_reg_type(rt, mk_ca) == "float"
+                                        mk_need = true
                                     else if mk_kinds[mk_ck] == "i" and (ir_reg_type(rt, mk_ca) == "any" or ir_reg_type(rt, mk_ca) == "val") and nova_emit_tags_active()
                                         mk_need = true
                                 mk_ck = mk_ck + 1
@@ -24375,9 +24656,16 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                     let mk_do = false
                                     let mk_do_tag = false
                                     let mk_do_untag = false
+                                    let mk_do_box = false
                                     if mk_i < len(mk_kinds)
                                         if mk_kinds[mk_i] == "f" and (ir_reg_type(rt, mk_a) == "any" or ir_reg_type(rt, mk_a) == "val")
                                             mk_do = true
+                                        else if (mk_kinds[mk_i] == "a" or mk_kinds[mk_i] == ".") and ir_reg_type(rt, mk_a) == "float"
+                                            // C-01 §8.37: an `any` field, a type-parameter field or an
+                                            // unknown type name is read UNIFORM by field_get, so a raw
+                                            // float goes in boxed, in both modes (raw, `Box { v: 2.5 }`
+                                            // printed 2.5's bits as an int).
+                                            mk_do_box = true
                                         else if (mk_kinds[mk_i] == "a" or mk_kinds[mk_i] == ".") and (ir_reg_type(rt, mk_a) == "int" or ir_reg_type(rt, mk_a) == "bool") and nova_emit_tags_active()
                                             // §8.22: a "." field (bool, an unknown type name such as
                                             // `Int`, a container) is read UNIFORM by field_get, so an
@@ -24394,13 +24682,15 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                             nbc = rt["@wbox@"]
                                         let nbr = "%wbox" + str(nbc)
                                         rt["@wbox@"] = nbc + 1
-                                        push(new_insts, IrInst("call", nbr, ir_type_float(), [mk_a], "nova_rt_unbox", 0, "pure", line))
+                                        push(new_insts, IrInst("call", nbr, ir_type_float(), [mk_a], "nova_rt_unbox_float", 0, "pure", line))
                                         push(mk_new, nbr)
                                     else if mk_do_tag
                                         let mk_tagged = ir_tag_int_call(rt, new_insts, mk_a, line)
                                         push(mk_new, mk_tagged)
                                     else if mk_do_untag
                                         push(mk_new, ir_untag_int_reg(rt, new_insts, mk_a, line))
+                                    else if mk_do_box
+                                        push(mk_new, ir_box_float_call(rt, new_insts, mk_a, line))
                                     else
                                         push(mk_new, mk_a)
                                     mk_i = mk_i + 1
@@ -24421,8 +24711,13 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                     fbc = rt["@wbox@"]
                                 let fbr = "%wbox" + str(fbc)
                                 rt["@wbox@"] = fbc + 1
-                                push(new_insts, IrInst("call", fbr, ir_type_float(), [args[1]], "nova_rt_unbox", 0, "pure", line))
+                                push(new_insts, IrInst("call", fbr, ir_type_float(), [args[1]], "nova_rt_unbox_float", 0, "pure", line))
                                 push(new_insts, IrInst(op, dest, typ, [args[0], fbr], value, num, effect, line))
+                                handled = true
+                            else if fs_ft != "" and fs_ft != "float" and fs_ft != "int" and fs_ft != "string" and fs_ft != "str" and ir_reg_type(rt, args[1]) == "float"
+                                // C-01 §8.37: the field_set twin of the make_struct box above, both modes.
+                                let fs_box = ir_box_float_call(rt, new_insts, args[1], line)
+                                push(new_insts, IrInst(op, dest, typ, [args[0], fs_box], value, num, effect, line))
                                 handled = true
                             else if fs_ft != "" and fs_ft != "float" and fs_ft != "int" and fs_ft != "string" and fs_ft != "str" and (ir_reg_type(rt, args[1]) == "int" or ir_reg_type(rt, args[1]) == "bool") and nova_emit_tags_active()
                                 // §8.22: every field field_get reads UNIFORM (any, bool, an unknown
@@ -24552,6 +24847,15 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                         let other = ir_reg_type(rt, args[1 - ci])
                                         if cmp_dyn and ir_reg_type(rt, ca) == "int" and (other == "any" or other == "val")
                                             push(c_args, ir_tag_int_call(rt, new_insts, ca, line))
+                                        else if cmp_dyn and ir_reg_type(rt, ca) == "float" and (other == "any" or other == "val")
+                                            // §8.28: a float register against a uniform value. The runtime
+                                            // compare reads an odd raw operand as a tagged int, and a
+                                            // computed double is odd about half the time
+                                            // (`got > want + 0.001` with `got` uniform). Boxed, it is
+                                            // read as the float it is; a register that already holds a
+                                            // float box is unchanged by nova_rt_box_float. Same rule as a
+                                            // float argument widening into an `any` parameter above.
+                                            push(c_args, ir_box_float_call(rt, new_insts, ca, line))
                                         else if cmp_dyn and ir_reg_type(rt, ca) == "bool" and (other == "any" or other == "val") and nova_emit_tags_active()
                                             // §8.22: a bool register is its raw 0/1 (`t = len(s) > 1`),
                                             // or a bool box a `-> bool` function read dynamically
@@ -24649,6 +24953,7 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                     //                                     would decode a raw int.
                     //   frt any/val, register bool     -> tagged as the int 0/1 it is gate off (§8.22 B2).
                     //   frt bool,    register any/val  -> a tagged 0/1 decoded via nova_rt_uniform_to_bool (§8.22 R).
+                    //   frt any/val/none, register float -> boxed, in both modes (§8.37).
                     // Skipped for @export/@cdecl fns (a C host reads raw). Lambdas are NOT skipped
                     // (§8.22 T2): every callback result now leaves its trampoline uniform, and the
                     // runtime HOFs test it with nova_cb_truth, so a tagged 0 is false there. Address-
@@ -24664,11 +24969,19 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 rkind = frt[rfn]
                             let rregk = rt[rarg]
                             let rnew = ""
-                            if rkind == "int" and (rregk == "any" or rregk == "val")
+                            let rtags = nova_emit_tags_active()
+                            if rregk == "float" and (rkind == "" or rkind == "any" or rkind == "val")
+                                // C-01 §8.37: a raw float leaving a function its callers read as a
+                                // uniform value (`-> any`, a mixed-kind return, no frt entry) is boxed,
+                                // in both modes. Raw, str() printed its bits as an int (3.14 ->
+                                // 4614253070214989087) and, with tags on, an odd pattern read as a
+                                // tagged int. nova_rt_box_float leaves a box unchanged.
+                                rnew = ir_box_float_call(rt, new_insts, rarg, btline)
+                            else if rtags and rkind == "int" and (rregk == "any" or rregk == "val")
                                 rnew = ir_untag_int_reg(rt, new_insts, rarg, btline)
-                            else if (rkind == "any" or rkind == "val") and (rregk == "int" or rregk == "bool")
+                            else if rtags and (rkind == "any" or rkind == "val") and (rregk == "int" or rregk == "bool")
                                 rnew = ir_tag_int_call(rt, new_insts, rarg, btline)
-                            else if rkind == "bool" and (rregk == "any" or rregk == "val")
+                            else if rtags and rkind == "bool" and (rregk == "any" or rregk == "val")
                                 // §8.22 R: frt bool means the raw 0/1, but a dynamic read (a generic
                                 // field, a dict value) can hand back a tagged 0/1, and a tagged false
                                 // is the bit pattern 1, which a caller or the trampoline reads as a
@@ -24771,6 +25084,17 @@ fn ir_st_same(st: dict, old_keys: list, old_vals: list) -> bool
         i = i + 1
     return true
 
+// C-01 §8.38b: how many rounds ir_infer_types may run before its slot types must have settled.
+// The code it emits is typed by the LAST round, so stopping before `st` stops moving emits a
+// stale slot type: in std punycode's decoder `bias` (an imported result) made `t`, then `w`, then
+// `i` uniform one round apart, and at the old cap of 3 `i += digit * w` stored the uniform sum into
+// a slot still typed raw int (tags on: ü decoded as ż). Every round that changes something moves
+// one `st` entry up a short lattice (absent, a kind, list, any; a width, then ""; a flag set), so
+// three moves per entry bound the rounds. A function that settles stops as soon as it does; the
+// bound only stops a pathological one.
+fn ir_slot_rounds_cap(st: dict) -> int
+    3 * (len(keys(st)) + 1)
+
 // Runs ir_infer_block over `blocks` for at most `max_rounds` rounds and returns the register
 // types of the last round run. It stops after the first round that leaves `st` unchanged.
 // That is exact, not a heuristic: a round's effects depend only on `st`, `frt` and the blocks
@@ -24823,7 +25147,7 @@ fn ir_infer_types(func: IrFunction, frt: dict, fpt: dict) -> IrFunction
             let pass_n = 0
             let new_blocks = []
             let converged = false
-            while not converged and pass_n < 3
+            while not converged and pass_n < ir_slot_rounds_cap(st)
                 pass_n = pass_n + 1
                 let old_keys = keys(st)
                 let old_vals = []
@@ -24837,9 +25161,9 @@ fn ir_infer_types(func: IrFunction, frt: dict, fpt: dict) -> IrFunction
                 // C-01 GAP 2: name the function being typed so ir_infer_block can apply the
                 // return-edge coercion. Set ONLY here, never in ir_analyze_return_type (which
                 // also drives ir_infer_block): coercing returns while frt is still being solved
-                // would feed the coercion's own result type back into the solve. Gated.
-                if nova_emit_tags_active()
-                    rt["@cur_fn@"] = name
+                // would feed the coercion's own result type back into the solve. The int and bool
+                // coercions there are gated; the float box (§8.37) applies in both modes.
+                rt["@cur_fn@"] = name
                 if env("NOVA_EXP_DBG") == "1"
                     let _dbgs = ""
                     for _dk in keys(rt["@fslot@"])
@@ -24944,7 +25268,22 @@ fn ir_return_type_of(blocks: list, st: dict, frt: dict) -> string
     // int); typed as the pointer kind, a caller dereferenced the null (`str(f())` crashed).
     // Uniform, the null leaves tagged at the return edge, the int 0 it is gate off. A later
     // int, float or bool keeps the old answer, int, so gate on prints what gate off prints.
+    // C-01 §8.33: the same holds for a FIRST plain `return 0` (typed int) with tags on. When any
+    // later return is a pointer kind, the function is uniform: typed int, a caller tagged the
+    // string, list or dict the other paths return (std defaultdict's `_dd_default` gave a
+    // corrupted "" to `dd_get`). A later float return keeps the old int answer, so the S4 float
+    // fixpoint the note above warns about is untouched; a later dynamic return widens (§8.41b).
+    // A FIRST dynamic return (a uniform parameter or element) left frt unset, and with it the
+    // return edge, so a later typed-int return left raw while every caller read the call as a
+    // uniform value (std siphash's `_sip_rotl64`: `return x` then `return (x << r) | ...`). A later
+    // int return makes it "@uniform@", which sets frt to "any" and tags that int on the way out.
+    // A FIRST typed list (`return [0, 0]`, an int list) beside a later uniform list (`return
+    // [nd["eq"], nd["end"]]`) is a plain list: typed intlist, a caller read the dict in slot 0
+    // with the raw int reader and tagged it (std ternarytree's `_tst_prefix_node`).
     let null_first = false
+    let int_first = false
+    let dyn_first = false
+    let tlist_first = ""
     for block in blocks
         match block
             IrBlock(label, insts, terminator) =>
@@ -24953,19 +25292,54 @@ fn ir_return_type_of(blocks: list, st: dict, frt: dict) -> string
                         if top == "return" and len(targs) > 0
                             let rv = targs[0]
                             if rv != "0" and contains(rt, rv)
-                                if not null_first
+                                if not null_first and not int_first and not dyn_first and tlist_first == ""
                                     if contains(rt, "@null@" + rv) and nova_emit_tags_active()
                                         null_first = true
+                                    else if rt[rv] == "int" and nova_emit_tags_active()
+                                        int_first = true
+                                    else if (rt[rv] == "any" or rt[rv] == "val") and nova_emit_tags_active()
+                                        dyn_first = true
+                                    else if (rt[rv] == "intlist" or rt[rv] == "floatlist") and nova_emit_tags_active()
+                                        tlist_first = rt[rv]
                                     else
                                         return rt[rv]
+                                else if tlist_first != ""
+                                    if rt[rv] != tlist_first and not contains(rt, "@null@" + rv)
+                                        return "list"
+                                else if int_first
+                                    // C-01 §8.41b: a later DYNAMIC return (a uniform parameter, a
+                                    // dict value or list element) is uniform too, as it is after a
+                                    // first null. Typed int, its return edge decoded the dict a trie
+                                    // walk returned (`return 0` ... `node`) and every caller re-tagged
+                                    // that pointer into a uniform slot, so a prefix search lost its
+                                    // words (triex). A later float keeps the old int answer.
+                                    if ir_ret_kind_pointer(rt[rv], frt) or ((rt[rv] == "any" or rt[rv] == "val") and not contains(rt, "@null@" + rv))
+                                        return "@uniform@"
+                                else if dyn_first
+                                    if rt[rv] == "int" and not contains(rt, "@null@" + rv)
+                                        return "@uniform@"
                                 else if not contains(rt, "@null@" + rv)
                                     let rk = rt[rv]
-                                    if rk == "str" or rk == "list" or rk == "dict" or rk == "intlist" or rk == "floatlist" or rk == "any" or rk == "val" or contains(frt, "@sfkinds@" + rk)
+                                    if ir_ret_kind_pointer(rk, frt) or rk == "any" or rk == "val"
                                         return "@uniform@"
                                     return "int"
-    if null_first
+    if null_first or int_first
         return "int"
+    if tlist_first != ""
+        return tlist_first
     "any"
+
+// A return kind that is a heap pointer: tagging it as an int corrupts it.
+fn ir_ret_kind_pointer(rk: string, frt: dict) -> bool
+    rk == "str" or rk == "list" or rk == "dict" or rk == "intlist" or rk == "floatlist" or contains(frt, "@sfkinds@" + rk)
+
+// The runtime builtins whose result is always raw double bits (each ends in memcpy/f2i of a C
+// double), so a call's result register is typed float and needs no unbox. One list for the typing
+// rule in ir_infer_one and the proof in ir_reg_is_raw_double. C-01 §8.37 added the tensor, list
+// float and ptr_read float builtins: untyped, str() printed tensor_get's 4.0 as 4616189618054758400
+// and, with tags on, an odd pattern read as a tagged int.
+fn ir_builtin_returns_raw_double(name: string) -> bool
+    find("|nova_rt_sin|nova_rt_cos|nova_rt_tan|nova_rt_asin|nova_rt_acos|nova_rt_atan|nova_rt_atan2|nova_rt_log|nova_rt_log2|nova_rt_log10|nova_rt_exp|nova_rt_fabs|nova_rt_fmod|nova_rt_sqrt|nova_rt_pow|nova_rt_fmax|nova_rt_fmin|nova_rt_fmax_ri|nova_rt_fmax_li|nova_rt_fmin_ri|nova_rt_fmin_li|nova_rt_random_float|nova_rt_int_to_float|nova_rt_to_float|nova_rt_parse_float|nova_rt_float_from_bits|nova_rt_f32_from_bits|nova_rt_sinh|nova_rt_cosh|nova_rt_tanh|nova_rt_cbrt|nova_rt_hypot|nova_rt_clamp|nova_rt_copysign|nova_rt_fma|nova_rt_nextafter|nova_rt_lgamma|nova_rt_erf|nova_rt_rng_float|nova_rt_pi|nova_rt_e|nova_rt_simd_dot|nova_rt_simd_sum|nova_rt_tensor_get|nova_rt_tensor_sum|nova_rt_list_sum_float|nova_rt_list_average|nova_rt_list_product_float|nova_rt_math_round_to|nova_rt_ptr_read_f64|nova_rt_ptr_read_f32|", "|" + name + "|") != -1
 
 // PERF P1 (beat-C struct math): is register `rv` PROVEN to hold raw double bits?
 // Mirrors the emitter's ire_proven_float exactly: a value is raw double iff it is float-
@@ -25009,7 +25383,7 @@ fn ir_reg_is_raw_double(rv: string, rt: dict, defop: dict, defval: dict, frt: di
         return 0
     if op == "call"
         let cv = defval[rv]
-        if cv == "nova_rt_sin" or cv == "nova_rt_cos" or cv == "nova_rt_tan" or cv == "nova_rt_asin" or cv == "nova_rt_acos" or cv == "nova_rt_atan" or cv == "nova_rt_atan2" or cv == "nova_rt_log" or cv == "nova_rt_log2" or cv == "nova_rt_log10" or cv == "nova_rt_exp" or cv == "nova_rt_fabs" or cv == "nova_rt_fmod" or cv == "nova_rt_sqrt" or cv == "nova_rt_pow" or cv == "nova_rt_fmax" or cv == "nova_rt_fmin" or cv == "nova_rt_fmax_ri" or cv == "nova_rt_fmax_li" or cv == "nova_rt_fmin_ri" or cv == "nova_rt_fmin_li" or cv == "nova_rt_random_float" or cv == "nova_rt_int_to_float" or cv == "nova_rt_to_float" or cv == "nova_rt_parse_float" or cv == "nova_rt_float_from_bits" or cv == "nova_rt_f32_from_bits" or cv == "nova_rt_sinh" or cv == "nova_rt_cosh" or cv == "nova_rt_tanh" or cv == "nova_rt_cbrt" or cv == "nova_rt_hypot" or cv == "nova_rt_clamp" or cv == "nova_rt_copysign" or cv == "nova_rt_fma" or cv == "nova_rt_nextafter" or cv == "nova_rt_lgamma" or cv == "nova_rt_erf" or cv == "nova_rt_rng_float" or cv == "nova_rt_pi" or cv == "nova_rt_e" or cv == "nova_rt_simd_dot" or cv == "nova_rt_simd_sum"
+        if ir_builtin_returns_raw_double(cv)
             return 1
         if contains(frt, "@raw@" + cv)
             return 1
@@ -25164,11 +25538,33 @@ fn ir_pt_kinds_seen(h: dict, noun: string) -> string
 //   ["call", callee]                      a call: callee gets an fpt entry even with no typed argument
 //   ["arg", callee, param, kind, line]    a typed argument at that call
 //   ["lambda", lambda, slot, kind, line]  #14: an inline map/filter lambda's element kind
+// C-01 §8.39: the registers of one function that hold a function value: a make_closure result, or
+// a load of a local slot that some path stores one into (`let g = fn(x) ...` then `put(k, g, 0)`).
+// rt gives these no kind. Two rounds so a load placed before its store (a loop) is found too.
+fn ir_pt_fn_values(blocks: list) -> dict
+    let fnv = {}
+    let fslots = {}
+    for _round in 0..2
+        for block in blocks
+            match block
+                IrBlock(label, insts, terminator) =>
+                    for inst in insts
+                        match inst
+                            IrInst(iop, idest, ityp, iargs, ival, inum, ieff, iline) =>
+                                if iop == "make_closure"
+                                    fnv[idest] = 1
+                                else if iop == "slot_store" and len(iargs) == 1 and contains(fnv, iargs[0])
+                                    fslots[ival] = 1
+                                else if iop == "slot_load" and contains(fslots, ival)
+                                    fnv[idest] = 1
+    fnv
+
 fn ir_pt_harvest(rt: dict, blocks: list, frt: dict, tramp_map: dict) -> list
     let ev = []
     // #14 (S5 HOF mono): closure_reg -> trampoline name, so a map/filter call site can route the
     // list's element type to the lambda body. Empty tramp_map (NOVA_S5_HOF off) => no HOF harvest.
     let mc_def = {}
+    let fnv = ir_pt_fn_values(blocks)
     for block in blocks
         match block
             IrBlock(label, insts, terminator) =>
@@ -25185,6 +25581,16 @@ fn ir_pt_harvest(rt: dict, blocks: list, frt: dict, tramp_map: dict) -> list
                                     let atype = "any"
                                     if contains(rt, iargs[ai])
                                         atype = rt[iargs[ai]]
+                                    if atype == "any" and contains(fnv, iargs[ai])
+                                        // C-01 §8.39: a function value is a pointer, never an int, but
+                                        // rt has no kind for it, so it was skipped like an unknown
+                                        // register. `_sp_with_op(s, "take", 0, n)` then made `fnval` a
+                                        // raw int while `sp_filter` passed a closure through it: the call
+                                        // edge decoded the closure (no change) and `{"fn": fnval}` tagged
+                                        // it, so the stored closure was (p<<1)|1 and calling it crashed.
+                                        // Observed as a generic value ("val"), it collapses an int
+                                        // beside it to `any` (ir_pt_merge).
+                                        atype = "val"
                                     let akey = str(ai)
                                     // A parameter the author WROTE as `any` is never
                                     // narrowed from call sites. Doing so is unsound in
@@ -25417,6 +25823,18 @@ fn ir_collect_param_types(all_fns: list, frt: dict, tramp_map: dict, prev_fpt: d
                                             let _sk = str(_spi)
                                             if contains(prev_fpt[fname], _sk)
                                                 st[pname] = prev_fpt[fname][_sk]
+                                                // C-01 §8.39: a param that is `any` because its callers
+                                                // disagree (or pass a function value) holds shared values
+                                                // at run time. Seeded "any" it looked like an unknown
+                                                // register and was skipped when forwarded, so the next
+                                                // callee was still typed by its other callers alone: with
+                                                // tags on an int param re-tagged a forwarded pointer, and in
+                                                // both modes an int list stored a forwarded float box as
+                                                // its address. "val" (a generic value) is observed, so the
+                                                // next callee becomes `any` too. Local to this harvest:
+                                                // codegen seeds params from fpt itself.
+                                                if st[pname] == "any"
+                                                    st[pname] = "val"
                                             else
                                                 st[pname] = "any"
                                         else
@@ -26163,7 +26581,7 @@ fn ire_float_load(e: IrEmitter, dst: string, src: string)
     if contains(e.ire_reg_types, src) and e.ire_reg_types[src] == "float"
         ire_indent(e, dst + " = bitcast i64 " + src + " to double")
     else
-        ire_indent(e, dst + ".ub = call i64 @nova_rt_unbox(i64 " + src + ")")
+        ire_indent(e, dst + ".ub = call i64 @nova_rt_unbox_float(i64 " + src + ")")
         ire_indent(e, dst + " = bitcast i64 " + dst + ".ub to double")
 
 fn ire_intern_string(e: IrEmitter, s: string) -> string
@@ -27340,7 +27758,16 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                     ire_indent(e, _pf_p + " = " + strlit_gep_name(_pf_g, _pf_len))
                     let _pf_i = ire_fresh_tmp(e, "_pf.ni")
                     ire_indent(e, _pf_i + " = ptrtoint ptr " + _pf_p + " to i64")
-                    ire_indent(e, dest + " = call i64 @nova_rt_field_get(i64 " + args[0] + ", i64 " + _pf_i + ")")
+                    // C-01 §8.35c: nova_rt_field_get returns a uniform value (an int field tagged under
+                    // the gate), but this read's register is typed by the compile-time guess, so an
+                    // int-typed one is decoded back to the raw int its users read.
+                    let _pf_dec = nova_emit_tags_active() and typ.kind == "int"
+                    let _pf_out = dest
+                    if _pf_dec
+                        _pf_out = ire_fresh_tmp(e, "_pf.u")
+                    ire_indent(e, _pf_out + " = call i64 @nova_rt_field_get(i64 " + args[0] + ", i64 " + _pf_i + ")")
+                    if _pf_dec
+                        ire_indent(e, dest + " = call i64 @nova_rt_untag_int(i64 " + _pf_out + ")")
                     return
                 // C-13c: NULL-handle guard on the INLINED field read (same class as the
                 // farray read and list_len). A 0 receiver -- NOVA's `null` IS 0, and a
@@ -28668,6 +29095,8 @@ fn ir_seed_builtin_int_abi(frt: dict)
         let psym = split(pkey, "#")[0]
         if pverdict[pkey] == "int" and arity[psym] >= 0 and not ir_builtin_int_param_read_uniform(pkey) and not ir_builtin_int_param_pass_raw(pkey)
             frt["@bpint@" + pkey] = str(arity[psym])
+    // §8.41c: is_null's uniform form (ir_infer_block's rewrite), a raw C 0/1 like is_null's bool.
+    frt["@bret@nova_rt_is_null_u"] = "int"
     frt["@bpint@nova_rt_slice_any#1"] = "3"
     frt["@bpint@nova_rt_slice_any#2"] = "3"
     // `a..b` lowers straight to nova_rt_range_from_to, which the stdlib registry does not name, and
@@ -28722,6 +29151,78 @@ fn ir_ntype_plain_bool(t: NType) -> bool
         NType(k, n, ps, id) =>
             return k == "bool" and n == ""
     false
+
+// Registers one `extern fn` declaration in the builder: the name and arity, the declared return
+// type, which params are `out:T`, and whether the call needs a marshaling wrapper. Shared by the
+// main module and every imported module. C-01 §8.35b: the imported copy of this code had lost the
+// return-type record, so a module's `extern fn f(..) -> int` came back untyped at its call and with
+// tags on its raw result was read as a uniform value: forge's `path_within` (`nova_rt_path_within(
+// root, path) == 1`) compared the raw 1 as tagged 0 and returned false, so every static file 404'd.
+fn ir_register_extern(b: IrBuilder, s: Stmt, name: string, params: list, expr: Expr)
+    push(b.ir_externs, s)
+    push(b.ir_fnames, name)
+    b.ir_fn_arity[name] = len(params)
+    match expr
+        Expr(_ert, _erv, _ern, _erc, _erf, _erl) =>
+            if _ert == "rettype" and _erv != ""
+                let _erb = _erv
+                // `byval:T` is a CALLING CONVENTION marker, not part of the type:
+                // at NOVA level this extern returns a T. Externs record their
+                // return type HERE, in their own block -- the generic function
+                // path is a different one -- so the prefix has to come off in both
+                // places or field access on the result silently uses the HASHED
+                // struct layout (slot j+1) against a @repr(C) object that has no
+                // hash slot, reading every field one position too high.
+                if len(_erb) > 6 and _erb[0:6] == "byval:"
+                    _erb = slice(_erb, 6, len(_erb))
+                let _erlt = find(_erb, "<")
+                if _erlt > 0
+                    _erb = slice(_erb, 0, _erlt)
+                b.ir_fn_returns[name] = _erb
+    // Record which params are 'out:T' (encoded by the extern
+    // parser as type_ann="out:...") so the call site can emit
+    // slot_addr for them instead of slot_load.
+    let out_idxs = []
+    let opi = 0
+    for ep0 in params
+        match ep0
+            Param(epn0, ept0, epd0) =>
+                if len(ept0) > 4 and ept0[0:4] == "out:"
+                    push(out_idxs, opi)
+        opi = opi + 1
+    if len(out_idxs) > 0
+        b.ir_extern_out_idx[name] = out_idxs
+    // Decide if we need a marshaling wrapper based on declared
+    // types — including @opaque types, which are "ptr" in C
+    // but "i64" in NOVA's calling convention.
+    let ext_ret_ll = "i64"
+    match expr
+        Expr(rxt, rxv, rxn, rxc, rxf, rxl) =>
+            if rxt == "rettype"
+                ext_ret_ll = ffi_llvm_type(rxv)
+                if contains(b.ir_opaque_types, rxv) or contains(b.ir_repr_c_types, rxv)
+                    ext_ret_ll = "ptr"
+                // A by-value RETURN needs the wrapper on its own: the wrapper is
+                // what allocates the NOVA struct the result is materialised into.
+                // Without this an extern with no struct PARAMS (abi_r_i1(int)) was
+                // called directly and the call site's nova_ffi_ name had no
+                // definition.
+                if _abi_byval_type(rxv) != ""
+                    ext_ret_ll = "byval"
+    let ext_needs = ext_ret_ll != "i64"
+    if not ext_needs
+        for ep in params
+            match ep
+                Param(epn, ept, epd) =>
+                    let ep_ll = ffi_llvm_type(ept)
+                    if contains(b.ir_opaque_types, ept) or contains(b.ir_repr_c_types, ept)
+                        ep_ll = "ptr"
+                    if _abi_byval_type(ept) != ""
+                        ep_ll = "byval"
+                    if ep_ll != "i64"
+                        ext_needs = true
+    if ext_needs
+        b.ir_ffi_wrapped[name] = 1
 
 fn compile_ir_core_named(source: string, base_dir: string, filename: string, target: string) -> string
     let tokens = tokenize_file(source, filename)
@@ -28859,70 +29360,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                         if not contains(b.ir_methods_ambig, method_suffix)
                             b.ir_methods[method_suffix] = fn_name
                 else if tag == "extern_fn"
-                    push(b.ir_externs, s)
-                    push(b.ir_fnames, name)
-                    b.ir_fn_arity[name] = len(params)
-                    match expr
-                        Expr(_ert, _erv, _ern, _erc, _erf, _erl) =>
-                            if _ert == "rettype" and _erv != ""
-                                let _erb = _erv
-                                // `byval:T` is a CALLING CONVENTION marker, not part of the type:
-                                // at NOVA level this extern returns a T. Externs record their
-                                // return type HERE, in their own block -- the generic function
-                                // path is a different one -- so the prefix has to come off in both
-                                // places or field access on the result silently uses the HASHED
-                                // struct layout (slot j+1) against a @repr(C) object that has no
-                                // hash slot, reading every field one position too high.
-                                if len(_erb) > 6 and _erb[0:6] == "byval:"
-                                    _erb = slice(_erb, 6, len(_erb))
-                                let _erlt = find(_erb, "<")
-                                if _erlt > 0
-                                    _erb = slice(_erb, 0, _erlt)
-                                b.ir_fn_returns[name] = _erb
-                    // Record which params are 'out:T' (encoded by the extern
-                    // parser as type_ann="out:...") so the call site can emit
-                    // slot_addr for them instead of slot_load.
-                    let out_idxs = []
-                    let opi = 0
-                    for ep0 in params
-                        match ep0
-                            Param(epn0, ept0, epd0) =>
-                                if len(ept0) > 4 and ept0[0:4] == "out:"
-                                    push(out_idxs, opi)
-                        opi = opi + 1
-                    if len(out_idxs) > 0
-                        b.ir_extern_out_idx[name] = out_idxs
-                    // Decide if we need a marshaling wrapper based on declared
-                    // types — including @opaque types, which are "ptr" in C
-                    // but "i64" in NOVA's calling convention.
-                    let ext_ret_ll = "i64"
-                    match expr
-                        Expr(rxt, rxv, rxn, rxc, rxf, rxl) =>
-                            if rxt == "rettype"
-                                ext_ret_ll = ffi_llvm_type(rxv)
-                                if contains(b.ir_opaque_types, rxv) or contains(b.ir_repr_c_types, rxv)
-                                    ext_ret_ll = "ptr"
-                                // A by-value RETURN needs the wrapper on its own: the wrapper is
-                                // what allocates the NOVA struct the result is materialised into.
-                                // Without this an extern with no struct PARAMS (abi_r_i1(int)) was
-                                // called directly and the call site's nova_ffi_ name had no
-                                // definition.
-                                if _abi_byval_type(rxv) != ""
-                                    ext_ret_ll = "byval"
-                    let ext_needs = ext_ret_ll != "i64"
-                    if not ext_needs
-                        for ep in params
-                            match ep
-                                Param(epn, ept, epd) =>
-                                    let ep_ll = ffi_llvm_type(ept)
-                                    if contains(b.ir_opaque_types, ept) or contains(b.ir_repr_c_types, ept)
-                                        ep_ll = "ptr"
-                                    if _abi_byval_type(ept) != ""
-                                        ep_ll = "byval"
-                                    if ep_ll != "i64"
-                                        ext_needs = true
-                    if ext_needs
-                        b.ir_ffi_wrapped[name] = 1
+                    ir_register_extern(b, s, name, params, expr)
                 else if tag == "type"
                     // @opaque marks a type as an FFI handle (held as int in
                     // NOVA, passed as ptr to C). @repr(C) marks a NOVA struct
@@ -28968,7 +29406,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                                 if contains(b.ir_fmap, pname) and b.ir_fmap[pname] != fi
                                     b.ir_fmap_collision[pname] = 1
                                 b.ir_fmap[pname] = fi
-                                b.ir_field_types[name + "." + pname] = ptype
+                                b.ir_field_types[name + "." + pname] = ir_field_decl_norm(ptype)
                         fi = fi + 1
                 else if tag == "enum"
                     for variant in body
@@ -28984,7 +29422,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                                                 if contains(b.ir_fmap, vpname) and b.ir_fmap[vpname] != vfi
                                                     b.ir_fmap_collision[vpname] = 1
                                                 b.ir_fmap[vpname] = vfi
-                                                b.ir_field_types[vname + "." + vpname] = vptype
+                                                b.ir_field_types[vname + "." + vpname] = ir_field_decl_norm(vptype)
                                         vfi = vfi + 1
                 else if tag == "const"
                     // #35 const-fn-eval: fold a pure call-rooted initializer (e.g.
@@ -29141,6 +29579,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     ire_line(e, "declare i64 @nova_rt_dict_get_default(i64, i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_box_bool(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_unbox(i64) nounwind readonly")
+    ire_line(e, "declare i64 @nova_rt_unbox_float(i64) nounwind readonly")
     ire_line(e, "declare i64 @nova_rt_unbox_elem(i64) nounwind readonly")
     ire_line(e, "declare i64 @nova_rt_lt(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_le(i64, i64) nounwind")
@@ -29168,9 +29607,12 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
         ire_line(e, "declare i64 @nova_rt_index_get_r_abs(i64, i64) nounwind")
         ire_line(e, "declare i64 @nova_rt_index_set_r(i64, i64, i64) nounwind")
         ire_line(e, "declare i64 @nova_rt_eq_null(i64) nounwind")
+        ire_line(e, "declare i64 @nova_rt_is_null_u(i64) nounwind")
         ire_line(e, "declare i64 @nova_rt_neq_null(i64) nounwind")
         ire_line(e, "declare i64 @nova_rt_eq_int(i64, i64) nounwind")
         ire_line(e, "declare i64 @nova_rt_neq_int(i64, i64) nounwind")
+        ire_line(e, "declare i64 @nova_rt_assert_eq_k(i64, i64, i64) nounwind")
+        ire_line(e, "declare i64 @nova_rt_assert_ne_k(i64, i64, i64) nounwind")
         ire_line(e, "declare i64 @nova_rt_bool_to_uniform(i64) nounwind readnone")
         ire_line(e, "declare i64 @nova_rt_uniform_to_bool(i64) nounwind readnone")
         ire_line(e, "declare i64 @nova_rt_bool_raw(i64) nounwind readonly")
@@ -29920,6 +30362,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     ire_line(e, "declare void @nova_rt_cov_dump() nounwind")
     ire_line(e, "declare i64 @nova_rt_write_raw(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_abs(i64) nounwind")
+    ire_line(e, "declare i64 @nova_rt_abs_i(i64) nounwind readnone")
     // readONLY, not readNONE. These are box-aware now: on a boxed-float operand they read the
     // box to compare numerically instead of comparing POINTERS. `readnone` promises the function
     // touches no memory, and clang compiles nova_runtime.c together with this IR -- so with the
@@ -30062,7 +30505,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     ire_line(e, "declare i64 @nova_rt_remote_close(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_remote_spawn(i64, i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_call_by_name(i64, i64) nounwind")
-    ire_line(e, "declare void @nova_rt_register_fn(i64, i64, i64) nounwind")
+    ire_line(e, "declare void @nova_rt_register_fn(i64, i64, i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_const_set(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_const_get(i64) nounwind readonly")
     ire_line(e, "declare i64 @nova_rt_bytes_create(i64) nounwind")
@@ -30165,6 +30608,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     ire_line(e, "declare i64 @nova_rt_match_fail(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_field_missing(i64, i64) nounwind")   // 3.6: panics
     ire_line(e, "declare i64 @nova_rt_field_get_strict(i64, i64) nounwind")   // 3.6: panics on a missing field
+    ire_line(e, "declare i64 @nova_rt_field_read_uniform(i64, i64) nounwind")   // C-01 §8.35c: can box
     ire_line(e, "declare i64 @nova_rt_fiber_create(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_fiber_resume(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_fiber_yield() nounwind")
@@ -30831,7 +31275,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                             else if rt == "i64"
                                 call_args = call_args + "i64 %a" + str(am)
                             else if rt == "double"
-                                ire_line(e, "  %f" + str(am) + ".ub = call i64 @nova_rt_unbox(i64 %a" + str(am) + ")")
+                                ire_line(e, "  %f" + str(am) + ".ub = call i64 @nova_rt_unbox_float(i64 %a" + str(am) + ")")
                                 ire_line(e, "  %f" + str(am) + " = bitcast i64 %f" + str(am) + ".ub to double")
                                 call_args = call_args + "double %f" + str(am)
                             else if rt == "ptr"
@@ -31057,9 +31501,16 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     // catch an inferred `any`; it is exactly the author's declaration. The cost is that a
     // genuinely-int-returning function declared `-> any` loses specialisation, which is the
     // author's choice by writing `any`.
+    // With tags on it is also SEEDED as "any" when nothing else typed it (an imported function:
+    // ti_fn_types covers only the module being inferred). The return edge tags an int return only
+    // for an explicit "any", while every caller reads the call as a uniform value either way, so an
+    // absent entry let std pack's `_unpack_one` (`-> any`, `return unpack_u8(b, off)`) hand callers
+    // a raw 42 that compared unequal to 42 (C-01 §8.38d). One file already had the entry, from TI.
     for _ar_fn in keys(b.ir_fn_returns)
         if b.ir_fn_returns[_ar_fn] == "any"
             _decl_bool[_ar_fn] = 1
+            if nova_emit_tags_active() and not contains(frt, _ar_fn)
+                frt[_ar_fn] = "any"
     // EXTERNS. ti returns nt_unit() for `extern_fn` without recording a signature, so an
     // extern never reached ti_fn_types and therefore never reached frt -- its call result
     // stayed untyped and `str()` lowered to any_to_str, which runs find_tag on raw double
@@ -31090,7 +31541,10 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
             let _xk = ""
             if _xr == "float"
                 _xk = "float"
-            else if _xr == "int" or _xr == "bool"
+            else if _xr == "int" or _xr == "bool" or _is_sized_int_name(_xr) or _xr == "int32"
+                // C-01 §8.36: a sized C int (`-> i32`) is the same raw i64 the wrapper sign-extends
+                // (ffi_llvm_type). Untyped, the caller read it as uniform and, with tags on, decoded
+                // strcmp's 1 to 0 and compared its 0 against a tagged 0.
                 _xk = "int"
             else if _xr == "string"
                 _xk = "str"
@@ -31135,7 +31589,8 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
         let _sfkinds = ""
         for _sfp in b.ir_sdefs[_sdn]
             match _sfp
-                Param(_pn, _pt, _pd) =>
+                Param(_pn, _pt_src, _pd) =>
+                    let _pt = ir_field_decl_norm(_pt_src)
                     if _pt == "float"
                         _sfkinds = _sfkinds + "f"
                     else if _pt == "any"
@@ -31239,7 +31694,9 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                     // later return was still untyped. Gate on only (ir_analyze_return_type).
                     if new_type == "@uniform@"
                         new_type = "any"
-                        if old_type != "any" and not contains(_decl_bool, fname)
+                        // §8.33: also when frt has no entry yet (old_type defaults to "any"): the
+                        // return edge tags an int return only for an explicit "any".
+                        if (old_type != "any" or not contains(frt, fname)) and not contains(_decl_bool, fname)
                             frt[fname] = "any"
                             changed = true
                     // TIER 1: a GENUINELY heterogeneous fn (ti_ widened its return to `any` on a real
@@ -31828,18 +32285,18 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
             _cdj = _cdj + 1
         _cdc = _cdc + ")"
         ire_indent(e, "%r = " + _cdc)
-        // NOVA i64 result -> the declared C return type. Floats go through nova_rt_unbox
+        // NOVA i64 result -> the declared C return type. Floats go through nova_rt_unbox_float (§8.27)
         // because the returned word may be a BOX or a raw bit pattern; unbox accepts both.
         if _cdrc == "void"
             ire_indent(e, "ret void")
         else if _cdrc == "i64"
             ire_indent(e, "ret i64 %r")
         else if _cdrc == "double"
-            ire_indent(e, "%ru = call i64 @nova_rt_unbox(i64 %r)")
+            ire_indent(e, "%ru = call i64 @nova_rt_unbox_float(i64 %r)")
             ire_indent(e, "%rd = bitcast i64 %ru to double")
             ire_indent(e, "ret double %rd")
         else if _cdrc == "float"
-            ire_indent(e, "%ru = call i64 @nova_rt_unbox(i64 %r)")
+            ire_indent(e, "%ru = call i64 @nova_rt_unbox_float(i64 %r)")
             ire_indent(e, "%rd = bitcast i64 %ru to double")
             ire_indent(e, "%rf = fptrunc double %rd to float")
             ire_indent(e, "ret float %rf")
@@ -31938,8 +32395,10 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                         Param(_pn, _pt, _pd) =>
                             let _fn_str = ire_intern_string(e, _pn)
                             let _fn_len = len(_pn) + 1
-                            let _ft_str = ire_intern_string(e, _pt)
-                            let _ft_len = len(_pt) + 1
+                            // §8.37: the runtime's struct readers (str, to_json) test the lower-case name.
+                            let _ptn = ir_field_decl_norm(_pt)
+                            let _ft_str = ire_intern_string(e, _ptn)
+                            let _ft_len = len(_ptn) + 1
                             let _np = "%sfld.n" + str(fld_i)
                             let _npi = "%sfld.ni" + str(fld_i)
                             let _tp = "%sfld.t" + str(fld_i)
@@ -32000,7 +32459,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                         let frpi_reg = "%freg.pi" + str(freg_i)
                         ire_indent(e, frp_reg + " = " + strlit_gep_name(rf_str, rf_len))
                         ire_indent(e, frpi_reg + " = ptrtoint ptr " + frp_reg + " to i64")
-                        ire_indent(e, "call void @nova_rt_register_fn(i64 " + frpi_reg + ", i64 ptrtoint (ptr @" + rfn + " to i64), i64 " + str(len(rfp)) + ")")
+                        ire_indent(e, "call void @nova_rt_register_fn(i64 " + frpi_reg + ", i64 ptrtoint (ptr @" + rfn + " to i64), i64 " + str(len(rfp)) + ", i64 " + str(ir_byname_abi(frt, fpt, rfn, rfp)) + ")")
                         freg_i = freg_i + 1
     // Pre-register all coverage-instrumented lines so the report shows
     // hit/total properly (lines never executed still appear as uncovered).
@@ -32352,53 +32811,11 @@ fn compile_module_ir(b: IrBuilder, mod_source: string, mod_name: string, visited
                     if len(name) > 0 and name[0] != "_"
                         push(exported, name)
                 else if tag == "extern_fn"
-                    // Modular FFI: register an IMPORTED module's extern declarations into the
-                    // same builder state the same-file path uses (15854-15892), so a wrapper
-                    // body in the imported module resolves its extern call to `call @name`
-                    // (not a stray %slot) + emits the declare + the right marshaling. @opaque
-                    // types are registered in the type case below; source order (types before
-                    // externs, the convention) makes them visible here.
-                    push(b.ir_externs, s)
-                    push(b.ir_fnames, name)
-                    b.ir_fn_arity[name] = len(params)
-                    let out_idxs = []
-                    let opi = 0
-                    for ep0 in params
-                        match ep0
-                            Param(epn0, ept0, epd0) =>
-                                if len(ept0) > 4 and ept0[0:4] == "out:"
-                                    push(out_idxs, opi)
-                        opi = opi + 1
-                    if len(out_idxs) > 0
-                        b.ir_extern_out_idx[name] = out_idxs
-                    let ext_ret_ll = "i64"
-                    match expr
-                        Expr(rxt, rxv, rxn, rxc, rxf, rxl) =>
-                            if rxt == "rettype"
-                                ext_ret_ll = ffi_llvm_type(rxv)
-                                if contains(b.ir_opaque_types, rxv) or contains(b.ir_repr_c_types, rxv)
-                                    ext_ret_ll = "ptr"
-                                // A by-value RETURN needs the wrapper on its own: the wrapper is
-                                // what allocates the NOVA struct the result is materialised into.
-                                // Without this an extern with no struct PARAMS (abi_r_i1(int)) was
-                                // called directly and the call site's nova_ffi_ name had no
-                                // definition.
-                                if _abi_byval_type(rxv) != ""
-                                    ext_ret_ll = "byval"
-                    let ext_needs = ext_ret_ll != "i64"
-                    if not ext_needs
-                        for ep in params
-                            match ep
-                                Param(epn, ept, epd) =>
-                                    let ep_ll = ffi_llvm_type(ept)
-                                    if contains(b.ir_opaque_types, ept) or contains(b.ir_repr_c_types, ept)
-                                        ep_ll = "ptr"
-                                    if _abi_byval_type(ept) != ""
-                                        ep_ll = "byval"
-                                    if ep_ll != "i64"
-                                        ext_needs = true
-                    if ext_needs
-                        b.ir_ffi_wrapped[name] = 1
+                    // Modular FFI: an IMPORTED module's extern declarations go into the same builder state as
+                    // the main module's, so a wrapper body here resolves its extern call to `call @name` (not a
+                    // stray %slot) with the declare and the right marshaling. @opaque types are registered in the
+                    // type case below; source order (types before externs, the convention) makes them visible.
+                    ir_register_extern(b, s, name, params, expr)
                 else if tag == "type"
                     // Register @opaque / @repr(C) annotations (mirrors 15899-15916) so imported
                     // FFI handle types lower as ptr at the C boundary.
@@ -32426,7 +32843,7 @@ fn compile_module_ir(b: IrBuilder, mod_source: string, mod_name: string, visited
                                 if contains(b.ir_fmap, pname) and b.ir_fmap[pname] != fi
                                     b.ir_fmap_collision[pname] = 1
                                 b.ir_fmap[pname] = fi
-                                b.ir_field_types[name + "." + pname] = ptype
+                                b.ir_field_types[name + "." + pname] = ir_field_decl_norm(ptype)
                         fi = fi + 1
                 else if tag == "enum"
                     for variant in body
@@ -32442,7 +32859,7 @@ fn compile_module_ir(b: IrBuilder, mod_source: string, mod_name: string, visited
                                                 if contains(b.ir_fmap, vpname) and b.ir_fmap[vpname] != vfi
                                                     b.ir_fmap_collision[vpname] = 1
                                                 b.ir_fmap[vpname] = vfi
-                                                b.ir_field_types[vname + "." + vpname] = vptype
+                                                b.ir_field_types[vname + "." + vpname] = ir_field_decl_norm(vptype)
                                         vfi = vfi + 1
                 else if tag == "const"
                     // An imported module's top-level `const X = [...]` had NO branch in this loop

@@ -1,0 +1,89 @@
+// Golden for floats that pass through a shared (uniform) slot (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md
+// §8.37). A float in a uniform slot is a box. Five places let it change form without one:
+// a raw float returned from a function its callers read as uniform (`-> any`, mixed returns); a
+// raw float stored into an `any` or type-parameter field; a field declared `Float`, raw for a
+// match on the variant but shared for `.radius`, str() and to_json; a loop the float-list
+// versioning pass cloned, whose clone returned the element as a float so the function's return
+// kind became float (an int read back as 1.48e-323); and tensor_get, whose result was untyped
+// and whose index list was read raw (with tags on every index was doubled and every read was 0).
+// All but the tensor index were wrong in both modes; every float below has its low bit set, so
+// with tags on a raw pattern also reads as a tagged int.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 15
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+type AnyField
+    x: any
+
+type Holder<T>
+    v: T
+
+type CapField
+    x: Float
+
+enum Shape
+    Circle(radius: Float)
+
+fn twice_radius(s)
+    match s
+        Circle(r) => 2.0 * r
+        _ => 0.0
+
+fn ret_any_float() -> any
+    3.14
+
+fn ret_mixed(f: bool) -> any
+    if f
+        return 3.14 * 1.0
+    return "none"
+
+// Untyped `c`: the versioning pass clones the loop for a float list `c`; here c is a dict.
+fn count_of(c, item) -> int
+    let k = keys(c)
+    let i = 0
+    while i < len(k)
+        if k[i] == item
+            return c[item]
+        i = i + 1
+    0
+
+fn main()
+    check("any return", str(ret_any_float()), "3.14")
+    check("mixed return float", str(ret_mixed(true)), "3.14")
+    check("mixed return str", str(ret_mixed(false)), "none")
+    let a = AnyField { x: 3.14 }
+    check("any field literal", str(a.x), "3.14")
+    a.x = 2.0 * 1.57
+    check("any field store", str(a.x), "3.14")
+    let h = Holder { v: 3.14 }
+    check("type-param field", str(h.v), "3.14")
+    let cf = CapField { x: 3.14 }
+    check("Float field", str(cf.x), "3.14")
+    check("Float field in str", str(cf), "CapField \{ x: 3.14 }")
+    check("Float payload by field", str(Circle(1.57).radius * 2.0), "3.14")
+    check("Float payload by match", str(twice_radius(Circle(1.57))), "3.14")
+    let cnt = {}
+    cnt["x"] = 3
+    cnt["y"] = 1
+    check("versioned loop return", str(count_of(cnt, "x")), "3")
+    check("versioned loop sum", str(count_of(cnt, "x") + count_of(cnt, "y")), "4")
+    let t = tensor_from_list([1, 2, 3, 4.5], [2, 2])
+    check("tensor index", str(tensor_get(t, [1, 1]) * 2.0), "9.0")
+    check("tensor_get str", str(tensor_get(t, [0, 1])), "2.0")
+    check("tensor_sum str", str(tensor_sum(t)), "10.5")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

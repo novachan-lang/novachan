@@ -28,86 +28,9 @@ env:
   JAVA_VERSION: '21'
 
 jobs:
-  # ─── Windows: full 114-test regression + benchmarks ───────────────
-  windows-full-regression:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Show toolchain
-        run: |
-          clang --version
-          Write-Host "CPU: $([System.Environment]::ProcessorCount) cores"
-
-      # The step ran bare `_run_final_regression.ps1`, which is the FULL suite (3,590 tests as of
-      # 2026-08-27), not the 114 the old label claimed. One mode takes ~25 min on a fast dev box,
-      # so a 20-minute cap could never pass -- every run died on the clock, not on a test. The
-      # hosted runner has fewer cores than a dev machine, hence 90. GitHub's hard job ceiling is
-      # 6 h, so this is still well inside it.
-      # DIAGNOSTICS, for the same reason the macOS job has them: the Actions LOGS endpoint is 403
-      # without a token, so a bare `exit 1` here is unreadable -- we learn the run failed and
-      # nothing whatsoever about which test. ::error::/::notice:: become ANNOTATIONS, which the
-      # public API DOES expose. Tee keeps the human-readable log intact while letting us scrape
-      # the FAIL lines and the RESULTS summary back out.
-      - name: Run full regression suite (all ~3,590 tests, NORMAL mode)
-        shell: pwsh
-        run: |
-          Set-Location nova-compiler/test_programs
-          # POSTGRES. GitHub's windows-latest image ships PostgreSQL PREINSTALLED and exports
-          # PGUSER/PGPASSWORD, but leaves the SERVICE STOPPED. _kat_pg_replace is written to skip
-          # cleanly when PGPASSWORD is empty -- but because the image sets it, the test does NOT
-          # skip: it tries to connect to a server that is not running, fails, and exit(1)s.
-          # Try to start the bundled service so the PG tests genuinely RUN (a stronger gate than
-          # skipping). If it cannot start, clear PGPASSWORD so they take their designed skip path
-          # instead of failing on an absent server. Either way the outcome is reported.
-          $pgsvc = Get-Service -Name postgresql* -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($pgsvc) {
-            try { Start-Service $pgsvc.Name -ErrorAction Stop; Start-Sleep -Seconds 5 } catch { }
-            $pgsvc.Refresh()
-          }
-          if ($pgsvc -and $pgsvc.Status -eq 'Running') {
-            Write-Host "::notice title=Windows postgres::$($pgsvc.Name) RUNNING -- PG tests will execute for real"
-          } else {
-            $env:PGPASSWORD = ""
-            Write-Host "::notice title=Windows postgres::no running PG service; PGPASSWORD cleared so PG tests take their designed skip path"
-          }
-          # MUST be a CHILD PROCESS, not `& .\script.ps1`. _run_final_regression.ps1 ends with
-          # `exit 1`, and in PowerShell an `exit` inside a script invoked with `&` tears down the
-          # CALLING script as well -- so the annotation code below never ran and the first attempt
-          # at diagnostics produced nothing at all. A separate pwsh process cannot do that, and
-          # $LASTEXITCODE still carries its status.
-          pwsh -NoProfile -File .\\_run_final_regression.ps1 2>&1 | Tee-Object -FilePath regression.log
-          $code = $LASTEXITCODE
-          $all = @(Get-Content regression.log -ErrorAction SilentlyContinue)
-          $summary = @($all | Where-Object { $_ -match 'RESULTS:' }) -join ' '
-          if ($summary) { Write-Host "::notice title=Windows regression summary::$summary" }
-          # WARN lines matter as much as FAIL ones: a failed sqlite/runtime PRE-COMPILE is only
-          # a WARN, yet it makes every dependent test fail downstream with a misleading error.
-          # Scraping only ^FAIL hid exactly that.
-          $warns = @($all | Where-Object { $_ -match '^(WARN|sqlite3_test\.o|Pre-compiling)' } | Select-Object -First 6)
-          if ($warns.Count -gt 0) { Write-Host "::notice title=Windows regression setup::$(($warns -join ' | '))" }
-          $fails = @($all | Where-Object { $_ -match '^(FAIL|TIMEOUT)' } | Select-Object -First 20)
-          if ($fails.Count -gt 0) {
-            Write-Host "::error title=Windows regression FAILS ($($fails.Count) shown)::$(($fails -join ' | '))"
-          } elseif ($code -ne 0) {
-            # ONLY meaningful when the run actually failed. This branch used to fire on SUCCESS
-            # too, so a clean 3592 PASS / 0 FAIL was reported as "suite likely died early" --
-            # a false alarm that would teach a future reader to distrust a genuine green.
-            Write-Host "::error title=Windows regression::exit=$code but no FAIL line matched -- the suite died before reporting; see the setup notice above"
-          }
-          exit $code
-        timeout-minutes: 90
-
-      - name: Run benchmark suite
-        shell: pwsh
-        run: |
-          if (Test-Path "bench/run_bench.ps1") {
-            Set-Location bench
-            & .\\run_bench.ps1
-          } else {
-            Write-Host "No bench suite found, skipping"
-          }
-        timeout-minutes: 10
+  # ─── Windows: retired 2026-12-14. windows-full-regression tested the committed gen3_test.exe
+  # (2026-09-07), not the branch's compiler; windows-source.yml covers Windows from source on
+  # master and claude/** in both memory modes. ───
 
   # ─── Linux: self-hosted compiler (the LIVE compiler, not Kotlin) ───
   linux-selfhosted:
@@ -1016,7 +939,7 @@ jobs:
   #
   # NOW BLOCKING (2026-08-30) for every platform that has passed. It went green 12/12 on ffc3e88f,
   # and the run reported "17/17" while THIRTEEN of those jobs were advisory -- a board that cannot
-  # turn red is a dashboard, not a gate. Same principle already written on windows-fullrc below.
+  # turn red is a dashboard, not a gate.
   # macos-15-intel is the sole exception: brand new, never built, so it reports without blocking
   # until it passes once -- exactly the discipline the other platforms just graduated from.
   posix-full-suite:
@@ -1136,37 +1059,11 @@ jobs:
       # keeps the thing only it can prove: that aarch64+ELF+glibc reaches a byte-identical
       # fixpoint. Leaving an unsharded copy here would just re-time-out and mask that result.
 
-  # ─── TIER 3: the second memory mode (NOVA_NO_FULLRC=1 since roadmap 0.4; was the dead NOVA_T8_FULLRC) ─────
-  # The local arc runs BOTH memory modes, but CI has only ever run NORMAL, on any platform.
-  # FULLRC exercises a different refcount path and historically catches a different bug class
-  # (use-after-free, leaks) that NORMAL cannot see. Separate job rather than a second pass in
-  # the existing one, so it runs in PARALLEL instead of doubling that job's wall time.
-  windows-fullrc:
-    runs-on: windows-latest
-    # BLOCKING as of 2026-08-28: passed 3592 PASS / 0 FAIL / 0 SKIP on its FIRST run, so the
-    # leak-checking mode is now enforced rather than merely observed. A gate that has proven it
-    # can pass and is left non-blocking is not a gate, it is a decoration.
-    steps:
-      - uses: actions/checkout@v4
-      # ROADMAP 0.4 (2026-12-13): this step set NOVA_T8_FULLRC, which no compiler reads (the
-      # committed gen3_test.exe does not even contain the string), so it ran the default mode a
-      # second time. FULLRC is now the DEFAULT; the other mode is NOVA_NO_FULLRC=1, which the
-      # exe and the seed both read. The job id is kept so nothing that refers to it breaks.
-      - name: Run full regression (NOVA_NO_FULLRC=1, the non-default memory mode)
-        shell: pwsh
-        run: |
-          Set-Location nova-compiler/test_programs
-          $env:NOVA_NO_FULLRC = "1"
-          $env:PGPASSWORD = ""     # same reason as the NORMAL job: the image exports it with the service stopped
-          pwsh -NoProfile -File .\_run_final_regression.ps1 2>&1 | Tee-Object -FilePath fullrc.log
-          $code = $LASTEXITCODE
-          $all = @(Get-Content fullrc.log -ErrorAction SilentlyContinue)
-          $summary = @($all | Where-Object { $_ -match 'RESULTS:' }) -join ' '
-          if ($summary) { Write-Host "::notice title=Windows FULLRC summary::$summary" }
-          $fails = @($all | Where-Object { $_ -match '^(FAIL|TIMEOUT)' } | Select-Object -First 20)
-          if ($fails.Count -gt 0) { Write-Host "::error title=Windows FULLRC FAILS::$(($fails -join ' | '))" }
-          exit $code
-        timeout-minutes: 120
+  # ─── TIER 3: the second memory mode on Windows ─────
+  # Retired 2026-12-14 (roadmap 0.4 follow-up): the windows-fullrc job ran the committed
+  # gen3_test.exe from 2026-09-07, which cannot compile current code (`defer`). windows-source.yml
+  # builds the compiler from the branch's source and runs the full suite in BOTH memory modes; it
+  # now runs on master too.
 
   # ─── TIER 3b: the second memory mode on POSIX (NOVA_NO_FULLRC=1; see TIER 3) ───────
   # FULLRC had CI coverage on Windows only, so a leak or use-after-free that manifests solely on

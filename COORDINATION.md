@@ -183,6 +183,93 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-14 19:30 IST — Account B — 1.3: batch 3 (C01 §8.40-8.42) and a boxed false (§8.43)
+- Three more parallel helpers fixed the last 9 real census programs (list_remove result, a bool in
+  ok/err/some, int-first dynamic returns, is_null of a shared 0, div/mod edges, ptr_read,
+  try_send). One duplicate fix (list_remove, found by two helpers) was merged once.
+- CI on the §8.34-8.39 push failed 11 Prism KATs (gate off): a boxed `false` was truthy, exposed
+  by §8.35c. Fixed in nova_rt_truthy (§8.43). Helpers now also run prism/kat locally.
+- 1.3's real list is empty; the rest of the census is timing/random noise.
+
+### 2026-12-14 18:15 IST — Account B — 1.3: six parallel helpers, C01 §8.34-8.39
+- Remaining 1.3 causes split across helpers in isolated worktrees (3 at a time, two batches),
+  each with its own fixpoint, goldens and sweep; merged one at a time; combined fixpoint
+  a1a81489c39ecfeb, 13 new goldens pass tags off and on.
+- Fixed: trait/protocol dispatch panics, the Forge HTTP group (20), equal-looking asserts, floats
+  through shared slots, bytes/hex and sized conversions, generators/coroutines and rtti show.
+- Left: ~10 real programs (EXECUTION_STATE 1.3). Parallel helpers are the default from now on.
+
+### 2026-12-14 14:20 IST — Account B — 1.3: imported functions with mixed return kinds (C01 §8.33)
+- An imported function's return kind came from its first return; with tags on, int-then-string,
+  shared-then-int and intlist-then-list returns split values into two forms (std defaultdict,
+  siphash, ternarytree). New `c01_mixed_return_golden` (old build fails 3 of 6). Fixpoint 7b9fb4b17912687a.
+- Left for 1.3: 81 programs differ tags on vs off, ~69 real, ~15 causes (EXECUTION_STATE 1.3).
+
+### 2026-12-14 13:40 IST — Account B — 1.3: abs, call_by_name, list builtins exact with tags on (C01 §8.30-8.32); Windows CI from source on master
+- `abs` of a typed int calls a new raw `nova_rt_abs_i` (abs(0 - 5) gave 7 with tags on).
+- `call_by_name`: each registered function carries an ABI word (`nova_rt_register_fn` has a 4th
+  argument), so arguments arrive in the form the callee reads and the result comes back shared.
+  Also fixes bool and float results with tags off.
+- Eight list and dict builtins decode tagged elements (join, group_by_mod, partition_even_odd,
+  chunk_by_sum, the threshold counts, dict_to_query_string, list_print).
+- Three goldens: c01_abs (old build fails 3), c01_byname (5 on, 2 off), c01_list_int_builtin (5).
+  Fixpoint a4d36f147671a1e5.
+- CI: the two Windows jobs in cross-platform.yml that ran the September gen3_test.exe are retired;
+  windows-source.yml (both memory modes, from source) now runs on master too. Owner left the call to us.
+
+### 2026-12-14 13:20 IST — Account B — 1.3: compares, min/max and `~` exact with tags on (C01 §8.28-8.29)
+- A typed float beside a shared value in a dynamic compare is boxed; a typed int argument of a
+  dynamic min/max is tagged. New `c01_uniform_compare_golden` (9 checks; old build fails 5).
+- `~x` had no IR type rule, so an imported `-> int` function using it (std `inet_checksum`) came
+  back halved with tags on, and `~` of a list element lost its tag. Now typed int, and a shared
+  operand is decoded first. New `c01_bitnot_golden` (6 checks; old build fails 3).
+- Census: 35 + 14 + 13 more programs match tags on vs off, none worse.
+
+### 2026-12-14 12:47 IST — Account B — 1.3: computed floats stay floats with tags on (C01 §8.27)
+- With tags on, a float whose low bit is 1 (about half of computed floats) was decoded as a tagged
+  int on its way into a float parameter, field or slot (`_harmonic_test`: 3.0 printed 1.86e-154).
+  New `nova_rt_unbox_float` (no tag decode) at the 7 float-destination sites.
+- New `c01_float_slot_golden` (7 checks; old build fails 3). Census of the 379 tags-on/off differing
+  programs: 141 now match, none worse (3 flagged are run-to-run noise with tags off too).
+- Clears the float blocker for 1.8. What is left of the census: ints read back from containers,
+  method dispatch panics, Forge 401; list in `/tmp/work/cen/still2_first.txt` (local only).
+
+### 2026-12-14 12:32 IST — Account B — 1.3: monitor exit status tagged (C01 §8.26)
+- With tags on, `receive(monitor(p))` gave 0 for a crashed process: the runtime wrote the raw
+  exit status into monitor channels at six places. All six use `nova_int_to_uniform` now.
+- `c01_runtime_producer_golden` 16 -> 18. Sweep of 353 process/channel programs: tags off same,
+  tags on FIXED 14 (supervisors, crash isolation, Forge nursery/OTP/task tests), none worse.
+- New open item: `forge_recover_test` tags on, the concurrent serve path answers a good request
+  with 401 (was hidden behind a hang).
+
+### 2026-12-14 12:11 IST — Account B — CI fix: the 4 Result predicates stay read-only
+- windows-source run 49227188622 (69dc368d) failed `check_ir_attrs.py`: my missing-value guard made
+  `is_ok/is_err/is_some/is_none` able to panic, but the compiler declares them readonly, so LLVM
+  could merge or drop the call. They now answer false for a missing value (neither state); the
+  7 accessors that extract a value still panic by name. Check passes locally (0 problems).
+- Lesson: run `python3 tools/check_ir_attrs.py` before pushing any runtime change (it needs only
+  clang, about 10 s).
+
+### 2026-12-14 12:07 IST — Account B — 1.3: `else` default and `?.` field reads (C01 §8.25)
+- With tags on, `f() else 43` gave 21 and `find_user(1)?.age ?? -1` gave 15. `nova_rt_unwrap_or`'s
+  default joins `ir_builtin_tvar_param`; a field read through an untyped receiver is typed by its
+  owners' declared type when they agree (`ir_field_owners_type`, `ir_type_of_field_decl`).
+- Golden `c01_tvar_param_golden` 35 -> 40 (old compiler fails 4 of the 5 with tags on). Sweep of 79
+  nearby programs: tags off same output, tags on FIXED 4 (`_kat_else_fallback`, `_opt_chain_test`,
+  `typed_result_test`, the golden), none worse. Fixpoint 8b000285cf3ace40.
+
+### 2026-12-14 11:45 IST — Account B — fuzz finding fixed; 1.3 struct int fields in JSON (C01 §8.24)
+- Nightly fuzz (run 49220300820) mutation finding: a function that fell off its end returned 0, and
+  `unwrap` read through NULL. Runtime: the 11 Result/Option accessors now panic by name on a 0
+  handle (`nova_result_need`). The language gap itself (no all-paths-return check) is new roadmap
+  row 3.10, for Phase 3.
+- 1.3: with tags on `to_json` printed an int field 7 as 3. Four bare type-variable builtin positions
+  were missing from the tagged-argument list (`json_stringify`, `json_stringify_pretty`, `copy`,
+  `get` default), and the runtime JSON writer read raw int fields through `any` as uniform. Fixed;
+  golden `c01_tvar_param_golden` 27 -> 35 checks. Fixpoint d1b1817d0d45a1c7.
+- `tools/nova_sweep.py` now records `on_vs_off` (MATCH/DIFF) per program, so a full-tier run with
+  base = cand is a real tags-on census (SAMEOUT alone cannot say when both builds are wrong).
+
 ### 2026-12-14 11:27 IST — Account B — bootstrap seeds regenerated (master cross-platform CI fix)
 - Master's Cross-Platform CI went red after the 246a4f3f merge: defer_test, _kat_defer_panic,
   _kat_orm_phase0 and forge_db_test failed to LINK on every OS (forge_db uses `defer`).

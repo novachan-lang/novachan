@@ -504,6 +504,9 @@ class Sweep:
                 r["on"] = "CAND-" + ob["code"]
                 return r
             r["on"] = classify(oa, ob, ref)
+            # Census view, independent of the baseline: does the gate-on candidate print what
+            # its own gate-off build prints? (SAMEOUT alone cannot say, when both builds are wrong.)
+            r["on_vs_off"] = "MATCH" if same(ob, ref) else "DIFF"
             if r["on"] == "SAMEOUT" and ob["code"] == "MEMLIMIT":
                 r["on"] = "MEMLIMIT-BOTH"  # listed for a human; not a pass of anything
             if r["on"] in ("BROKEN", "BOTHWRONG-WORSE"):

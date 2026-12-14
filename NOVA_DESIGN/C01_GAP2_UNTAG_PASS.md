@@ -1237,3 +1237,1113 @@ passes in both memory modes at -O0 and -O2 and is clean under ASan and UBSan wit
 **Effect on speed, memory and safety (runtime part).** These are linear searches; each comparison
 now costs a call to `nova_rt_eq` (a few compares for ints, a string compare for strings) instead of
 one instruction. Memory: none. Safety: equal values are found in every build.
+
+### 8.24 Struct int fields read through JSON, and four missed type-variable positions (Phase 1, 2026-12-14)
+
+**Found by** the 1.3 census probe: with tags on, `to_json(Item(7, 2.5))` printed `{"id":3,...}`.
+`str(p)`, `p.id`, `field_get` and a dict or list read of the same 7 were all right.
+
+**Two causes, both fixed.**
+
+1. *Call edge.* The derived `<Type>__to_json` renders an int field as `json_stringify(self.id)`.
+   `json_stringify` is registered with a bare type variable (`T`), and §8.23's reading of the 90
+   bare type-variable positions had wrongly counted it as specialized per call site. So the raw
+   field value reached a runtime function that serializes uniform values, and 7 read as 3. Rather
+   than read bodies again, every bare type-variable builtin was then called with a proven odd int
+   (and a 2^62+1 big int) in both tag modes: 28 positions, four wrong. `json_stringify`,
+   `json_stringify_pretty`, `copy` (`nova_rt_deep_copy` gave its operand back decoded: `copy(7) + 1`
+   was 4) and the default of `get(dict, key, default)` (`nova_rt_dict_get_default`). All four join
+   `ir_builtin_tvar_param`. The results come back through the existing generic egress, so
+   `copy(7) + 1` is 8.
+2. *Runtime struct reader.* A struct that reaches the JSON writer through `any` is rendered from
+   its registered field metadata. Bool and float fields were already read by their declared type;
+   an int field went through the uniform path, so the pretty writer printed 3 for a raw 7 (the
+   compact writer reaches the derived method first). Both writers now share
+   `json_write_raw_field`, which writes a declared `int`, `float` or `bool` slot by its type and
+   leaves a slot that holds a box to the uniform path. It replaces two copies of the bool and float
+   code.
+
+**Evidence.** The golden `c01_tvar_param_golden.nova` grew from 27 to 35 checks. Old compiler and
+old runtime with tags on: 7 of the 8 new checks fail. New compiler, old runtime: only the pretty
+writer through `any` fails. New compiler and runtime: all 35 pass in both modes at -O0 and -O2, and
+the tags-on build is clean under ASan and UBSan. With tags off the IR of the derived methods and
+every call site is unchanged (the new list is consulted only inside the gated row). Sweep of the 592
+nearby programs (quick tier plus every program using JSON, `copy`, `get` with a default or a Result
+accessor), old build vs new, programs run with tags off too: tags off same output everywhere except
+four that print something different on every run (a random CSRF nonce, a clock seed, and the stack
+addresses of two orphan KATs that fail in both builds, `_kat_ip_filter` and `_kat_ring_buffer`,
+bugs in their Forge modules); tags on SAMEOUT 560, FIXED 9 (`auto_json_test`, `auto_reflect_test`,
+`rtti_json_test`, `structser_test`, `json_list_test`, `_kat_redact`, `forge_coerce_test`,
+`forge_typed_dispatch_test` and the golden), none worse. Fixpoint d1b1817d0d45a1c7.
+
+**Effect on speed, memory and safety.** Gate off: same IR; the JSON writer does one string compare
+more per int field when a struct is serialized through `any` (it already compared for bool and
+float). Gate on: one inlined tag per int argument at the four new positions. Memory: none. Safety:
+removes silent wrong numbers from JSON output, which is what web and API code hands to other
+systems.
+
+**Feeds and limits later phases.** Phase 2 (monomorphization) can delete most of these lists: once
+`json_stringify` and `copy` are specialized per type, an int argument never meets a uniform reader.
+Until then the empirical probe (every bare type-variable position, odd int, both modes) is the check
+to rerun whenever a builtin with a type-variable parameter is added. Phase 3.4 (overflow) and
+Phase 4 (exact RC) are not affected: no arithmetic or ownership changes here.
+
+### 8.25 The `else` default, and fields read through an optional chain (Phase 1, 2026-12-14)
+
+**Found by** the 1.3 census: with tags on, `_kat_else_fallback` and `_opt_chain_test` printed wrong
+numbers. `bump(ctr) else 43` gave 21, `unwrap_or(r, 45)` gave 22, and `find_user(1)?.age ?? -1`
+gave 15 for an age of 31. Tags off was right in every case.
+
+**Two causes, both fixed.**
+
+1. *`else` / `unwrap_or` default.* `x else d` lowers to `unwrap_or(x, d)`, registered as
+   `(Result<RT, RE>, RT) -> RT`. The default sits in a bare type-variable slot that the runtime
+   returns as a uniform value, but it was missing from `ir_builtin_tvar_param`, so a proven int
+   went in raw. The §8.24 probe did not catch it because the default is read only on the error
+   path. `nova_rt_unwrap_or` joins the index-1 list.
+2. *Field read through an untyped receiver.* When the receiver's struct type is not known at
+   compile time (the `?.` desugar binds the unwrapped value to a fresh name with no struct type),
+   the 3.6 guard already checks at run time that the receiver is one of the types declaring the
+   field. But the read was still typed `any`, so a raw int field went on to `some(...)` untagged.
+   Past the guard the receiver is one of those owners, so when every owner declares the field with
+   the same scalar type (`int`, `float`, `string`) the read now has that type, exactly as the typed
+   path does. When the owners disagree it stays `any`. The scalar mapping is now one function,
+   `ir_type_of_field_decl`, shared with the typed path instead of written twice.
+
+**Evidence.** The golden grew from 35 to 40 checks (`else` default, `unwrap_or` default, an
+optional-chain int field, the missing case, and arithmetic on the chained field). Old compiler,
+tags on: 4 of the 5 fail (21, 22, 15, 16). New compiler: 40/40 in both modes at -O0 and -O2,
+in the second memory mode, and clean under ASan and UBSan with tags on. Sweep of the 79 nearby
+programs (quick tier plus every program using `?.`, `??`, `unwrap_or` or `else`), old vs new,
+programs run with tags off too: tags off same output everywhere; tags on SAMEOUT 73, FIXED 4
+(`_kat_else_fallback`, `_opt_chain_test`, `typed_result_test`, the golden), none worse.
+Fixpoint 8b000285cf3ace40.
+
+**Effect on speed, memory and safety.** Gate off: the `unwrap_or` row is consulted only inside the
+gated tagging row, so its IR is unchanged. A field read through an untyped receiver whose owners
+agree now carries `int`, `float` or `string`, so later arithmetic and printing use the direct path
+instead of the uniform one: the same or faster, never slower. A float field read this way no longer
+reaches `str()` or arithmetic as raw bits. Gate on: one inlined tag per default. Memory: none.
+Safety: removes silent wrong numbers from the two most common "value or fallback" idioms.
+
+**Feeds and limits later phases.** Phase 2 (monomorphization) makes `unwrap_or` per type, so its
+row in the list goes away. The field typing is the same fact Phase 2 needs anyway (the receiver's
+possible types); Phase 3 exhaustive ADTs can then type the `?.` binding directly and skip the
+guard. Phase 3.4 (overflow) and Phase 4 (exact RC) are unaffected: a `string` field read is still
+a borrowed read, as on the typed path.
+
+### 8.26 A crashed process reported "clean exit" to its monitor (Phase 1, 2026-12-14)
+
+**Found by** the 1.3 census: `deep_copy_depth_test` passed with tags off and failed with tags on
+("50000-deep deep_copy must be a contained crash, got 0"). The deep copy did panic as designed;
+the wrong part was the report. `receive(monitor(p))` gave 0 for a process that crashed.
+
+**Cause.** A channel carries uniform values: NOVA code tags an int it sends, and `receive` reads
+the slot as uniform. The runtime itself writes the exit status (0 clean, 1 crash) into monitor
+channels at six places: the green-task notify loop, both OS-thread notify loops, the "already
+finished or stale" answer in `monitor()` for a green task, and the same answer for an OS process
+on both platforms. All six sent the raw number, so with tags on a crash's 1 decoded as 0. That is
+the worst kind of wrong for supervision code: a crash looks like success and nothing restarts it.
+All six now go through `nova_int_to_uniform`, the same helper every other runtime producer of a
+uniform int uses (identity with tags off).
+
+**Evidence.** `c01_runtime_producer_golden` grew from 16 to 18 checks (a crash reports 1, a clean
+exit reports 0). Old runtime, tags on: the crash check fails with 0. New runtime: 18/18 in both
+modes and in the second memory mode. Sweep of the 353 programs using `spawn`, `monitor` or channels,
+old runtime vs new: tags off same output everywhere; tags on FIXED 14 (`crash_isolation_test`,
+`deep_copy_depth_test`, `exit_reason_test`, `green_monitor_test`, `green_supervisor_test`,
+`supcrash_test`, `overflow_recovery_test`, `linkx2`, `spawn_assign_body_test`,
+`_n1_stale_pid_test`, `forge_nursery_test`, `forge_otp_sweep_test`, `forge_sup_one_for_one_test`,
+`forge_task_test`), none worse. Four flagged as noisy were checked by hand: three print the same
+on both runtimes; `forge_recover_test` used to hang with tags on (its crash read as a clean exit,
+so it waited for a reply that never came) and now runs to a separate tags-on fault in Forge's
+concurrent serve path (a good request gets 401), tracked under 1.3.
+`check_ir_attrs.py`: 0 problems.
+
+**Effect on speed, memory and safety.** Gate off: no change (the helper is the identity). Gate on:
+one shift and or per monitor notification, which happens once per process exit. Memory: none.
+Safety: supervisors (Erlang-style restart on crash) now see crashes; before, with tags on, every
+crash read as a normal exit.
+
+**Feeds and limits later phases.** Phase 5 (concurrency at N>1) builds supervision trees on
+`monitor`; this is a precondition for any restart policy to be right. A general rule follows for
+the runtime audit: every runtime write into a channel, list, dict or `any` return must be uniform.
+A grep for `channel_send(` and `channel_enqueue(` in the runtime now shows only user values (already
+uniform) and these six.
+
+### 8.27 A computed float with its low bit set read as a tagged int (Phase 1, 2026-12-14)
+
+**Found by** the 1.3 census (all 4,481 programs, tags off vs tags on): the largest group of the 379
+programs whose output differs. `_harmonic_test` printed a geometric mean of 3.0 as 1.86e-154, and
+the same shape showed up in distance, physics, finance and matrix tests as tiny numbers, inf or nan.
+This is the open item "a raw float with its low bit set is read as a tagged int" listed under
+§8.22, which blocks the gate flip (roadmap 1.8).
+
+**Cause.** A `-> float` function's result can sit in a uniform (`any`) register in the caller.
+When that value is then passed to a `float` parameter, stored into a `float` field or reloaded from
+a float slot, the compiler inserts `nova_rt_unbox`, which accepts either a raw double or a box. With
+tags on, `nova_rt_unbox` first decodes any odd value as a tagged int (`handle >> 1`). A raw IEEE
+double has its low bit set about half the time once it is computed (3.0000000000000004 is
+0x4008000000000001), so half of all computed floats were halved in their bits and became garbage.
+
+**Fix.** A new runtime entry `nova_rt_unbox_float` is `nova_rt_unbox` without the tag decode: it
+still unwraps a float box and passes a raw double through. The compiler uses it at every place
+whose destination is a float: the argument normaliser before a float parameter, a float field in
+a struct literal, a float field store, the float slot load (`ire_float_load`), an FFI `double`
+argument, and an FFI callback's `double`/`float` return. A float destination never legitimately
+receives a tagged int (an int headed for a float goes through `nova_rt_int_to_float` first), so
+dropping the decode there is exact. `nova_rt_unbox` keeps the decode for the readers that can see
+either kind (`to_f64`, `list_get_f`, `format`). The new entry is declared `readonly` like
+`nova_rt_unbox` and listed in `tools/ir_attrs_debt.txt` for the same reason.
+
+**Evidence.** New `c01_float_slot_golden` (7 checks, every value built to be odd). Old compiler,
+tags on: 3 fail (float result to float parameter, the same result in arithmetic, a float slot
+reloaded in a loop), e.g. 1.86e-154 for 3.0. New compiler and runtime: 7/7 tags off and on, at
+-O0 and -O2, and in the second memory mode; under ASan+UBSan only the 264 bytes of process-lifetime
+runtime allocations that every program shows. Census rerun of the 379 differing programs, old build
+vs new: 141 now print the same with tags on as off (`_harmonic_test`, `_orf_test`, the `_dist_*`,
+physics, finance and matrix groups among them); 3 looked worse but each varies from run to run with
+tags off too (`_n1_stale_pid_test`, `fiber_test`, `mt_select_test`); 187 still differ, 45 of those
+vary run to run with tags off (timing and benchmark output). None of the remaining first
+differences is a float value. `check_ir_attrs.py`: 0 problems. Fixpoint 5c8a3bb794f2e8aa.
+
+**Effect on speed, memory and safety.** Gate off: identical behaviour (the decode branch is dead
+there), and one fewer compare per float unbox once tags are on. Memory: none. Safety: float results
+are exact again with tags on; before, about half of computed floats were silently wrong.
+
+**Feeds and limits later phases.** This clears the float blocker for 1.8 (flip the gate). Phase 2
+(float arrays and non-scalar speed) wants floats raw end to end; this keeps the box-tolerant path
+correct meanwhile, and every site that can prove its source is a raw double still skips the call
+entirely (`ir_reg_is_raw_double`). Remaining tags-on differences after this are ints read back from
+containers (1.3), method dispatch (`no implementation of method`) and a Forge 401, tracked under 1.3.
+
+### 8.28 A plain number beside a shared value in a compare or min/max (Phase 1, 2026-12-14)
+
+**Found by** the 1.3 census rerun after §8.27: the next largest group of tags-on differences was
+in numeric tests that compare a computed value against a bound (`_circle_test`, the `_poly*`,
+`_mat*` and `_stat_*` tests, Forge's Kalman filter and the tensor tests), and in std chunk and
+partition helpers whose second and later chunks came back empty (`_it_chunk_test`, `_kat_collect`).
+
+**Cause.** Two edges where a typed number meets a shared (`any`) value were not covered.
+1. A dynamic compare (`got >= lo`, `got` shared, `lo` a typed float) goes to `nova_rt_cmp`, which
+   with tags on reads an odd raw operand as a tagged int. A computed float bound has its low bit
+   set about half the time, so the compare used a wrong number. The int side was already tagged
+   (§8.22); the float side was passed raw.
+2. `min`/`max` of a shared value and a typed int (`min(i * n + n, len(xs))` in std chunk) return
+   whichever argument wins, so the result is uniform. The raw int argument was not tagged, so the
+   runtime compared a tagged 13 against a raw 7 and the "smaller" value was wrong.
+
+**Fix.** In the compare, a float register beside a shared operand is boxed with
+`nova_rt_box_float` (new helper `ir_box_float_call`), the same rule a float argument follows when
+it widens into an `any` parameter. In the call edge, an int argument to `nova_rt_min`/`nova_rt_max`
+whose result register is `any` is tagged. Both-int min/max stays typed int and raw, and a float box
+passed to `nova_rt_box_float` comes back unchanged, so neither change touches code that was already
+right. Both edges are gated on `nova_emit_tags_active()`.
+
+**Evidence.** New `c01_uniform_compare_golden` (9 checks). Old compiler, tags on: 5 fail. New: 9/9
+tags off and on, at -O0 and -O2, in the second memory mode, and under ASan+UBSan (only the 264 bytes
+of process-lifetime runtime allocations). Census rerun: the compare box makes 35 more programs print
+the same with tags on as off, the min/max tag 14 more, none worse. Regression sweep (quick tier plus
+every program using min/max or a float literal, 1,359 programs) against the §8.27 build: tags off
+identical in both memory modes, tags on 33 fixed and none worse. Fixpoint a678a1340147d71c for this
+fix alone, de22cd3ef5687ffa together with §8.29 (one commit).
+
+**Effect on speed, memory and safety.** Gate off: unchanged. Tags on: one box per dynamic compare
+that mixes a typed float with a shared value, and one tag per int argument of a dynamic min/max;
+typed compares and typed min/max are untouched. Memory: a short-lived float box per such compare.
+Safety: these compares and min/max results are exact again with tags on.
+
+**Feeds and limits later phases.** Clears two more blockers for 1.8. Phase 2 (typed float arrays)
+removes most shared floats at the source, which makes the box here rarer; until then it is the
+correct path. The remaining census groups are listed under 1.3 in EXECUTION_STATE.
+
+### 8.29 `~x` had no type rule, so an imported checksum came back halved (Phase 1, 2026-12-14)
+
+**Found by** the census rerun after §8.28: `_inetchecksum_test`, `_ipv4hdr_test` and
+`_pseudohdr_test` printed half the right checksum with tags on (32767 for 65535), and
+`_unaryfold_test` printed a wrong `~` of a list element.
+
+**Cause.** The `bitnot` instruction had no rule in the IR type inference, so `(~acc) & 0xFFFF`
+stayed untyped, and the `&` after it as well. Inside one file this was hidden: the type checker's
+return type for the function (int) seeds the IR. An IMPORTED function's return type comes from the
+IR alone, so `inet_checksum`'s came out untyped. The caller then read the call as a shared value and
+decoded it as a tagged int (`>> 1`), while the callee returned it raw. Separately, `~` on a shared
+value (a list element) ran `xor -1` on the tagged bits, which clears the tag: `~5` came out -12.
+
+**Fix.** `~int` is int (a sized operand is excluded, as for the other bitwise ops), so the result
+and everything after it are typed again in both modes. With tags on, `~` joins the bitwise ops that
+decode a shared operand before the raw `xor -1`.
+
+**Evidence.** New `c01_bitnot_golden` (6 checks: two imported std checksum calls, `~` of a shared
+element and a shared parameter, a masked `~` of a typed int, and that result stored in a dict). Old
+compiler, tags on: 3 fail. New: 6/6 tags off and on, at -O0, -O1 and -O2, in the second memory mode,
+and under ASan+UBSan (baseline only). Census rerun of the 138 programs still differing after §8.28:
+13 now match (the three checksum tests, `_unaryfold_test`, `_kat_crypto_ext`, `_kat_inetproto`,
+Forge's sha512, ed25519, x509, chain and TLS tests, `kat_png_encode`, `demo_edge_test`), none worse;
+every gate-off difference in that rerun is a timing, address or random value. Fixpoint
+de22cd3ef5687ffa.
+
+**Effect on speed, memory and safety.** Gate off: `~` results are now typed int, so code after them
+uses plain integer ops instead of the generic runtime helpers (faster, and it removes an
+address-range guess on an int). Tags on: one decode per `~` of a shared value. Memory: none. Safety:
+checksums, hashes and crypto that use `~` are exact with tags on.
+
+**Feeds and limits later phases.** One more 1.8 blocker cleared. A sized `~` (u8, u16) still uses a
+full-width `xor -1`; whether it wraps at the width is checked with the u8/u16 conversion group
+(`_kat_l7_annwidth`, `_l7_conv_test`) under 1.3.
+
+### 8.30 `abs` of a proven int decoded it as a tag (Phase 1, 2026-12-14)
+
+**Found by** `_absfloat_test` in the census: with tags on, `abs(0 - 5)` printed 7.
+
+**Cause.** `nova_rt_abs` is the generic `T -> T` builtin: it reads its argument as a shared value.
+With tags on it decodes an odd word as a tagged int, so a raw int from a typed register was halved
+or shifted (-5 is odd: read as tag, decoded, then the raw result came back).
+
+**Fix.** When the IR proves the argument is a plain int (typed `int`, no width), the call is
+rewritten to a new `nova_rt_abs_i(int64)`, declared `readnone`, typed int. It negates through
+`uint64_t`, so `abs(INT64_MIN)` wraps to itself instead of being undefined, which matches the
+wrap-on-overflow rule for all NOVA ints. Every other argument (a float, a shared value) keeps the
+generic builtin, which reads it correctly.
+
+**Evidence.** New `c01_abs_golden` (6 checks: a negative literal, a positive one, a loop sum of a
+typed `dist`, a shared list element, a float, and a typed result stored in a dict). Old compiler,
+tags on: 3 fail (7 for 5, 14 for 10, 9 for 7). New: 6/6 tags off and on, at -O0 and -O2, in the
+second memory mode and under ASan+UBSan (baseline only). `_absfloat_test` passes.
+
+**Effect on speed, memory and safety.** Faster in both modes: a typed `abs` is now one inlined
+branch-free helper with no shared-value checks, and LLVM can fold it (`readnone`). Memory: none.
+Safety: `abs` of the most negative int is defined.
+
+**Feeds and limits later phases.** The same pattern (a typed fast form beside the generic one) is
+how the other `T -> T` numeric builtins should be handled if the census finds them; none other has
+shown up so far. 2.x number work can lean on `abs` being a plain int op.
+
+### 8.31 `call_by_name` passed and returned values in the wrong form (Phase 1, 2026-12-14)
+
+**Found by** `call_by_name_test` in the census: `call_by_name("add", [3, 4])` gave 5 with tags on.
+
+**Cause.** The runtime unboxed every list element and called the function, then handed back what
+it returned. With tags on, an int element is tagged in a shared list, and the callee may read its
+parameter raw (a declared `int`) or shared (an untyped one); unboxing gave neither for a tagged
+value. The result was returned raw, but the caller of `call_by_name` reads it as a shared value, so
+an odd int was decoded. With tags off, a `-> bool` function's 0/1 printed as 1/0 numbers and a
+`-> float` result printed as its bits, because the caller had no way to know what it got back.
+
+**Fix.** Each registered function now carries a small ABI word, computed by the compiler from the
+same facts the direct call edge uses (`ir_byname_abi`): two bits per parameter (with tags on: 1 =
+read raw, so decode; 2 = read shared, so pass as is; 0 = unbox) and two bits for the return kind
+(int, bool, float). `nova_rt_register_fn` takes the word as a fourth argument. The runtime reads each
+argument with `nova_list_uniform_at` and converts it by its code (`nova_byname_arg`), and converts
+the result to a shared value (`nova_byname_result`: tag an int with tags on, box a raw bool, box a
+float). Tags off, arguments are unboxed as before. A function with more than 16 parameters keeps the
+old unbox for the rest (call_by_name allows 8).
+
+**Evidence.** New `c01_byname_golden` (8 checks: int params declared and untyped, a typed callee
+mixed with a direct call, a no-argument call, bool and float results, a string-and-int callee, and
+a result used in arithmetic). Old compiler: tags on 5 fail, tags off 2 fail (the bool and the
+float). New: 8/8 both modes, -O0 and -O2, second memory mode, ASan+UBSan baseline only.
+`call_by_name_test` passes in both modes.
+
+**Effect on speed, memory and safety.** One shift and switch per argument and one for the result on
+a by-name call, which already does a name lookup; direct calls are unchanged. Memory: 8 bytes per
+registered function; a bool or float result is now a box. Safety: by-name calls (RPC handlers,
+`remote_spawn`, plugin tables) get the value the function returned, in both modes.
+
+**Feeds and limits later phases.** `remote_spawn` and Phase 4 distribution dispatch by name, so they
+inherit the right argument and result forms. The ABI word is the start of a per-function calling
+signature in the binary; Phase 5's dynamic loading can reuse it.
+
+### 8.32 List and dict builtins read tagged elements as raw ints (Phase 1, 2026-12-14)
+
+**Found by** `_kat_batch25_26` (`dict_to_query_string` gave `a=3&b=5`) and `_kat_batch27_28`
+(`list_group_by_mod`) in the census, and `list_to_string_join` printing "3-5-7" for [1, 2, 3].
+
+**Cause.** These builtins make the list's storage uniform on entry (§8.6) and then read
+`l->data[i]` as an int, which with tags on is `2n + 1`. `join` printed it, `group_by_mod` and
+`partition_even_odd` took its remainder (every element looked odd), `chunk_by_sum` added it, and
+`dict_to_query_string` printed a dict value the same way. The threshold builtins (`count_where_gt`,
+`count_where_lt`, `indices_where_gt`, `chunk_by_sum`) get their bound tagged by the compiler
+(`ir_builtin_int_param_read_uniform`), which kept a plain compare right but not a sum.
+
+**Fix.** Each of the eight readers now reads an element with `nova_list_int_at` (raw for a kind-1
+int list, decoded otherwise), and the four bounds and the query-string value are decoded with
+`nova_uniform_to_int`, which is the identity with tags off. Builtins that only compare two elements
+of the same list (min, max, sort, is_sorted, argmax) are left alone: tagging keeps the order.
+
+**Evidence.** New `c01_list_int_builtin_golden` (8 checks, one per builtin). Old runtime, tags on:
+5 fail. New: 8/8 both modes, -O0 and -O2, second memory mode, ASan+UBSan baseline only.
+`_kat_batch25_26` and `_kat_batch27_28` pass both modes. Sweeps against §8.29 (quick tier plus
+programs that use these builtins, `abs`, `min`, `max` or `call_by_name`; 548 + 58 programs): tags on
+35 fixed, none worse; tags off identical except timings, crash addresses, and `c01_byname_golden`'s
+now-right bool and float. The four bootstrap seeds are regenerated for the four-argument
+`nova_rt_register_fn`; the Linux seed rebuilds to the same fixpoint.
+
+**Effect on speed, memory and safety.** One branch per element read (the kind check in
+`nova_list_int_at`), cheaper than the box read it replaces for a deopted list. Memory: none.
+Safety: these builtins return the right numbers with tags on.
+
+**Feeds and limits later phases.** The remaining runtime readers of `l->data[i]` as an int should go
+through the same helper; the census will show any that matter. Phase 2's typed int lists (2.x) skip
+the deopt for kind-1 lists, and `nova_list_int_at` already reads those raw.
+
+### 8.33 Imported functions whose returns differ in kind (Phase 1, 2026-12-14)
+
+**Found by** the census: `_defaultdict_test` ("" != "" with tags on), `_siphash_test` (wrong
+hash) and `_ternarytree_test` (a prefix search lost a key). Each passed with the module pasted
+into the test file and failed when imported.
+
+**Cause.** In one file the type checker's return type seeds the IR. An imported function's return
+kind comes from the IR fixpoint alone (`ir_return_type_of`), which takes the FIRST return's kind
+(a full join was tried long ago and reverted, see the note there). With tags on that splits one
+value into two forms:
+- `return 0` first, then `return ""`, `[]` or `{}` (defaultdict's `_dd_default`): typed int, so
+  `dd_get` tagged the string pointer it got back.
+- `return x` first, with x a shared value, then a typed int (siphash's `_sip_rotl64`): the verdict
+  "any" was not stored (frt had no entry and the update skipped an "any" over a default "any"),
+  so the return edge left the int raw while every caller read the call as a shared value.
+- `return [0, 0]` first, an int list, then `return [nd["eq"], nd["end"]]`, a shared list
+  (ternarytree's `_tst_prefix_node`): typed intlist, so the caller read the dict in slot 0 with
+  the raw int reader and tagged it.
+
+**Fix** (tags on only; tags off gives the same answers as before). A first int return beside a
+later pointer return (string, list, dict, struct) is uniform; a first shared return beside a later
+int return is uniform; a first typed list beside a later different list kind is a plain `list`.
+"Uniform" now also sets frt to "any" when frt had no entry, so the return edge tags the int. A
+first int beside a later dynamic or float return keeps its old answer, so the float fixpoint the
+old note warns about is not touched.
+
+**Evidence.** New `c01_mixed_return_golden` (6 checks through the three std modules). Old compiler,
+tags on: 3 fail. New: 6/6 tags off and on, -O0 and -O2. The three census programs pass. Sweep of the
+1,787 quick-tier programs that import a module: tags off the emitted IR is identical for every one;
+tags on 2 fixed, none worse. Fixpoint 7b9fb4b17912687a.
+
+**Effect on speed, memory and safety.** Only functions with returns of two kinds change, and they
+now return one form: a tag on the int path, or a generic list read in place of the raw int read.
+Memory: none. Safety: no tagged pointers or raw ints read as tags across an import.
+
+**Feeds and limits later phases.** This is the import-side half of the "absent frt" gap noted in
+§8.29. A typed return join at the TI level for imported functions (so the IR starts from the
+declared or inferred type, as in one file) would retire the first-return rule; that belongs with
+the 3.x module work.
+
+### 8.34 The dynamic dispatch key compared as a shared value (Phase 1, 2026-12-14)
+
+**Found by** the census: `protocol_poly_test`, `_bench_dispatch`, `_kat_dispatch`,
+`phase75_dyn_trait_test`, `protocol_builtin_dyn_test` and `trait_bounds_test` all panicked with tags
+on ("no implementation of method '<name>' for this value's runtime type") and passed with tags off.
+
+**Cause.** A method call whose receiver type is known only at run time lowers to
+`nova_rt_type_hash(receiver)` followed by an `eq` against each implementing type's djb2 hash (a raw
+`const_int`), or, at 8 or more implementations, a binary search that also uses `lt`. The runtime
+function returns the RAW hash (struct slot 0 holds it raw too), but `ir_infer_one` had no return
+kind for `nova_rt_type_hash`, so its register was typed "val". With tags on the compare of a "val"
+against a raw int goes to `nova_rt_eq_int(u, n)`, which reads `u` as a uniform value: an odd raw hash
+is decoded as a tag (halved), an even one is taken as a pointer. No implementation ever matched, so
+the miss block's panic ran for every dynamic call, whatever the receiver (struct, builtin int, generic
+bound, untyped parameter). The receiver itself was never the problem: `nova_rt_type_hash` already
+answers "int" for a tagged int, and the dispatched call hands the argument over like any other call.
+
+**Fix.** `nova_rt_type_hash` joins the list of runtime calls whose result is a raw "int" in
+`ir_infer_one`. The compare is now a plain raw `icmp eq` (and the tree's `icmp slt`, which also
+matches the signed order `_disp_sort_by_hash` sorted the hashes in). Not gated: the hash is raw in
+both modes, so tags off gets the same raw compare in place of `nova_rt_eq` / `nova_rt_lt` calls on
+two raw ints; the answers are the same.
+
+**Evidence.** New `c01_dyn_dispatch_golden` (10 checks: 2-impl linear chain, 9-impl tree, untyped
+parameter loop, float-returning method, generic trait bound, builtin int receivers (negative and
+positive) beside a struct). Old compiler (rc_e81 + rt55), tags on: panics at the first check, exit 1.
+New: 10/10 tags off and on, -O0, -O1 and -O2, and with NOVA_NO_FULLRC=1. All six census programs now
+give the tags-off output with tags on (`_bench_dispatch` differs only in its timing line). Sweep of
+208 quick-tier programs (goldens, the quick list, and every program with a trait, protocol, a
+`Type__m` / `Type.m` method or "dispatch"): tags off 193 SAME, 8 OFF-SAMEOUT (the IR of the dispatch
+compare changed, output identical), 6 FAILSAME (negative trait tests), 1 OFF-CHANGED
+(`_bench_dispatch`, its `dispatch ns=` timing line only); tags on 6 FIXED, 189 SAMEOUT, 12 SKIP, 1
+BOTHWRONG (`_bench_dispatch` again: base panicked, the new output differs from tags off only in the
+timing line), none worse. Fixpoint 4b20e32065f825a2.
+
+**Effect on speed, memory and safety.** Each dynamic dispatch step is now one inline compare instead
+of a runtime call: `_bench_dispatch` (12 impls, 2.4M dispatches) tags off went from about 350-400 ms
+to about 81 ms; tags on from a panic to about 30 ms. Memory: none. Safety: dynamic method calls reach
+their implementation again with tags on instead of trapping.
+
+**Feeds and limits later phases.** The runtime-call return-kind lists in `ir_infer_one` are a
+hand-kept table; any raw-int runtime function missing from it is typed "val" and, with tags on, every
+compare against a raw int goes through the uniform path. A declared return kind per runtime function
+(one table shared with the declare emitters) would retire that class of bug.
+
+### 8.35 Forge and HTTP: three ways an int reached a shared slot raw (Phase 1, 2026-12-14)
+
+**Found by** the 1.3 census group "Forge web framework / HTTP": 20 programs (`forge_binary_file`,
+`forge_compose`, `forge_conditional`, `forge_etag`, `forge_idempotency`, `forge_keepalive`,
+`forge_pctdecode`, `forge_range`, `forge_read_timeout`, `forge_recover`, `forge_recv_security`,
+`forge_redirect_query`, `forge_routing_correctness`, `forge_spawn`, `forge_static_symlink`,
+`forge_static`, `forge_typed_core`, `forge_ws_routing` (all `_test`), `_exf_forge`,
+`_kat_http_redirect`) printed different output with tags on. Diffing the smallest
+(`forge_redirect_query_test`: "303 reason phrase" failed) and reducing each failure by hand gave
+three causes, none in the Forge code itself.
+
+**Cause 1 (§8.35): an int key in a dict literal was stored raw.** A dict stores keys as shared
+values; `d[k] = v` tags a proven-int key (§8.20's dict key edge) and `k in d` / `d[k]` tag the key
+they look up. A literal entry `{303: "x"}` lowers to `nova_rt_dict_set(d, key, val)` and only the
+VALUE had a tagging rule (row 12), so the key went in raw: `303 in d` missed, and `keys(d)` read raw
+303 as the tag of 151. Forge's `_status_table()` is such a literal, so every status line said "303"
+instead of "303 See Other" and the routing and redirect checks failed.
+**Fix.** `ir_tag_dict_literal_key` tags a proven-int key of a literal insert, at the call edge in
+`ir_infer_block`, before `ir_infer_one` renames the call for the value's kind (`_itag`, `_fbox`,
+`_bbox`), so every form gets it. A first version put the key into the builtin-parameter lists; it
+missed the renamed calls (they are not in the call-site table), and the golden caught it (int, float
+and bool values still failed). Gated on `nova_emit_tags_active()`.
+
+**Cause 2 (§8.35b): an imported module's extern lost its declared return type.** The main module
+records an `extern fn`'s return type in `ir_fn_returns`, which types the call's result (and seeds
+`frt`, the raw-ABI record). The import path (`compile_module_ir`) had its own copy of the extern
+registration without that record, so a module's `extern fn f(..) -> int` came back untyped. With
+tags on the raw result was read as a shared value: Forge's `path_within` is
+`unsafe nova_rt_path_within(root, path) == 1`, which compared a raw 1 (a tagged 0) and returned
+false, so every static file was refused with 404 (etag, static, range, binary, symlink,
+pctdecode). With tags off an imported `-> float` extern gave its raw bits as an int
+(`atof("2.5") + 1.0` printed 4.6e18).
+**Fix.** The two copies (about 70 lines each, identical except the missing record) are now one
+function, `ir_register_extern`, called from both paths.
+
+**Cause 3 (§8.35c): field reads whose receiver type is unknown returned a raw int.** Two paths read
+a struct field when the compiler cannot type the receiver, and both hand the value on as a shared
+value:
+1. *By name* (`nova_rt_field_get`, `_strict`, `_abs`): a field name two types declare at different
+   slots, `field_get` on an untyped value, and the address-taken-function read. The runtime boxed
+   float and bool slots but returned an int slot raw, against the producer rule (§8.19).
+2. *Guarded slot read* (3.6 guard, §8.25): when the declaring types disagree on the field's type,
+   the read stays `any`, but the slot is raw for an int, float or bool declaration. Forge declares
+   `status: int` in `Response` and `HttpResponse` and `status: string` in another type, so
+   `next(req).status` in the idempotency middleware read 201 as 100 and the replay answered 100;
+   `_kat_http_redirect` got `status == 200` false for a 200.
+**Fix.** One runtime helper, `nova_field_slot_uniform(ft, fv)`, turns a slot into a shared value by
+its declared type (float and bool boxed as before; an int tagged under the gate; a box or pointer
+passed through). The by-name lookup uses it, and a new entry `nova_rt_field_read_uniform(obj, fi)`
+reads slot `fi` through it. The compiler emits that entry for the guarded read when the owners
+disagree and one declares a raw scalar (`ir_field_owner_has_raw_scalar`); the guard has already
+proved the receiver is one of the owners, so slot 0 is its type hash and `fi` is in range, and a
+stack struct works (the heap tag is not consulted). The address-taken read (3.1 POLYFIELD), which
+calls `nova_rt_field_get` for a register typed by a compile-time guess, decodes the result again
+when that register is typed `int`.
+With tags off the int path is unchanged; the guarded read now boxes a float or bool slot, so a bool
+read through disagreeing owners prints `true` instead of `1` in both modes (the old gate-off output
+was wrong).
+
+**Evidence.** Three goldens:
+`c01_forge_dict_key_golden` (8 checks: status-table lookups, keys summed, int keys with int, float
+and bool values, an index write meeting a literal key), `c01_forge_extern_ret_golden` (6 checks,
+with helper module `_c01_extern_ret_mod`: `strlen`/`labs`/`atof` declared in the module; a compare
+inside the module, odd int, arithmetic, through a dict, float, a float with its low bit set), and
+`c01_forge_field_uniform_golden` (12 checks: guarded int, compare, arithmetic, string, bool and
+float reads; by-name int read and compare; `field_get`; a read through a function value; a typed
+read inside a function value (the POLYFIELD decode); a list element receiver).
+Old build (rc_e81 + rt55), tags on: 8, 5 and 8 checks fail; tags off: 0, 1 (float) and 1 (bool)
+fail. New build: all pass tags off and on, at -O0, -O1 and -O2, in NOVA_NO_FULLRC=1, and clean
+under ASan+UBSan with tags on.
+All 20 census programs now print the same with tags on as off, every one exiting 0.
+`forge_recover_test`'s `reason=` line is a race (it reads `exit_reason` of a process that may not
+have recorded it yet): it came out empty once with tags off and once with tags on across runs, so it
+is noise in both modes. Sweep (quick tier plus every program importing forge or forge_http, declaring an extern, writing
+an int dict key literally or using field_get: 251 programs), old build vs new: tags off SAMEOUT
+226 / FAILSAME 20 with full RC and 227 / 20 without; the OFF-CHANGED ones are the two goldens (the
+float extern and the bool read, wrong before), `forge_csrf_test` (a random CSRF nonce in its output),
+`forge_recover_test` (the race above) and `_f31_scalar_det` and `_mn_churn` (vary from run to run on
+the old build too: `_mn_churn` printed 2 and then 3 task slots). Tags on: SAMEOUT 170, FIXED 27 (the
+20 census programs, the three goldens, `rtti_any_test`, `_f31_polyfield_known_gap`,
+`_forge_wasm_demo`, `_residual_leak_probe`, `demo_frameworks_v2_test`), BOTHWRONG 2 (`forge_csrf_test`
+and `forge_recover_test`, the nonce and the race), SKIP 52, none worse. The tool printed SWEEP FAIL
+only for those explained gate-off changes. `check_ir_attrs.py`: 0 problems.
+Fixpoint d226f52fe3b1f036.
+
+**Effect on speed, memory and safety.** Gate off: the dict key change is gated (same IR); the
+extern change types an imported extern's result as its declaration says (direct integer ops instead
+of the generic ones: faster); the guarded read through disagreeing owners with a scalar owner is now
+a call (one metadata lookup) instead of an inline load, only for that rare read; the by-name read
+does one more string compare per int field. Tags on: one inlined tag per int literal key, one tag
+per by-name or guarded int read. Memory: a box per float or bool read through disagreeing owners
+(as the by-name path already did). Safety: status codes, byte counts and file checks in web code
+are exact with tags on; an imported float extern is exact in both modes.
+
+**Feeds and limits later phases.** Phase 2 (monomorphization) removes most unknown receivers, and
+with them both runtime reads. Phase 3 exhaustive ADTs can type `Ok(resp)` bindings directly, so
+`resp.status` takes the typed path. Phase 4 (exact RC) is unaffected: a field read is still
+borrowed. Found and not fixed: (a) two modules that both declare the same `extern fn` produce two
+definitions of `nova_ffi_<name>` and the link fails (both modes); (b) the type checker gives a dict
+literal with int keys the key type `string`, so `let c = {1: "u"}; c[1] = "t"` is rejected with
+E1000 (both modes; the goldens go through `-> dict` returns to avoid it).
+
+### 8.36 "expected 0 but got 0": a raw 0 beside a known int in assert_eq, an extern's sized int return, and a yielded int (Phase 1, 2026-12-14)
+
+**Found by** the census: `index_soundness_test`, `router`, `phase14_stabilize_test` and
+`ffi_dedupe_test` failed an `assert_eq` with tags on that printed two equal values ("expected 0 but
+got 0"), and `_lazy_gen_probe` printed halved Fibonacci numbers (55 as 27). Tags off all five pass.
+
+**Cause.** Three edges, each a value that reached a compare in a form the compare did not expect.
+1. `assert_eq(u, n)` / `assert_ne(u, n)`, with `n` a typed int or bool (a literal, a `null`, a
+   `false` register) and `u` a raw 0: none, a missing key (`d["nope"]`), an index into a
+   non-container (`json_decode("5")["type"]`), a function's `null` read back from a dict, a unit
+   result. Gate off a raw 0 is the int 0, so these are equal. `assert_eq` is a generic
+   `(any, any)` builtin, so the call edge tagged `n`, and `nova_rt_eq` was asked raw 0 against
+   tagged 0. It answers unequal on purpose (§8.21: beside a tagged 0, a raw 0 may be a raw `false`
+   and the tagged 0 a raw `true`). The `==` operator never meets this: its edge sees that `n` is
+   a typed int and calls `nova_rt_eq_int` (§8.21), which reads a raw 0 as the int 0. `assert_eq`
+   lost that knowledge at the call edge. The message printed equal because printing reads both forms.
+   (`index_soundness_test`, `router`'s `assert_eq(m, null)`, `phase14_stabilize_test`'s unit result.)
+2. An extern declared `-> i32` (or any sized int) returns the raw i64 its wrapper sign-extends, but
+   the extern return seeding in frt mapped only `int`/`bool`/`float`/`string`. The call stayed
+   untyped, so with tags on the caller read the raw int as a shared value: `strcmp("x", "x")`'s 0
+   met a tagged 0, and `strcmp("banana", "apple")`'s 1 was decoded to 0 (`ffi_dedupe_test`).
+3. `yield v` lowers to `nova_rt_gen_yield(v)`, which stores `v` in the fiber's slot, and
+   `nova_rt_gen_value` hands it to the `for` variable (or `gen_collect`'s list) as a shared value.
+   `gen_yield` was not in the builtin `any`-parameter list, so a typed int was stored raw and then
+   decoded: 0, 1, 1, 2, 3, 5 read as 0, 0, 0, 2, 1, 2 (`_lazy_gen_probe`). A yielded float was
+   already boxed (the float row does not need the list).
+
+**Fix.** Each at the edge that loses the form, not in the generic equality.
+1. In the call edge, when `nova_rt_assert_eq`/`nova_rt_assert_ne` gets one of its two arguments
+   from a typed int or bool register (the edge tags it), the call becomes
+   `nova_rt_assert_eq_k`/`nova_rt_assert_ne_k(actual, expected, k)`, k saying which side was the
+   known int. The runtime applies `nova_rt_eq_int`'s rule: a raw 0 on the other side equals the
+   known int exactly when it is 0; every other pairing is `nova_rt_eq`. Making `nova_rt_eq` itself
+   accept raw 0 as tagged 0 was rejected: that is the pairing §8.21 removed, and it is still wrong
+   where raw bools remain in shared slots (`some(true)`, `ok(true)`, §8.22 open list). The
+   pass/fail reporting moved into two static helpers shared by the plain and `_k` entry points.
+   Emitted only with `NOVA_EMIT_TAGS=1`; the declares are in the gated block.
+2. An extern whose declared return is a sized int name (`_is_sized_int_name`, plus `int32`) is
+   seeded `int` in frt under both spellings, like `-> int`. This applies in both modes (the typing
+   is the extern ABI, not a tag rule), as `-> int` externs already are.
+3. `nova_rt_gen_yield` joins the gen family in `ir_builtin_any_param` at position 0, so the call
+   edge tags a typed int or bool yield (gated, as every row of that list is).
+
+**Evidence.** New `c01_eq_repr_golden` (14 checks: missing key against 0 both ways and against
+`null`, an index into a non-container, a stored 0, two negative controls (a raw 0 against 5, and
+`assert_ne` of equal values), a `false` register against a missing key, an extern `-> i32` equal
+and sign, three yielded-int checks (list, compare and break, loop sum) and a yielded float). Old
+compiler and runtime (rc_e81 + rt55), tags on: 11 fail; tags off 14/14. New: 14/14 tags off and on,
+at -O0 and -O2, and with `NOVA_NO_FULLRC=1`. The five census programs now print the same with tags
+on as off; their tags-off output is unchanged. `check_ir_attrs`: 0 problems. Sweep against the §8.33 build (quick tier plus every program using
+`assert_eq`, `assert_ne`, `yield` or `extern fn`; 409 of 409 attempted): tags off same output on
+406 (default memory mode) and 405 (second mode), 2 failing the same in both builds, and the
+OFF-CHANGED ones are timings (`phase9_devx_test`'s profiler nanoseconds, `fiber_test`'s ns/switch;
+its IR is identical); tags on 8 fixed (the five census programs, `lazy_gen_test`, `yield_test` and
+the golden), none worse; `_f31_scalar_det` varies run to run in both builds (§8.22 open list);
+`phase75_ffi_test` is wrong in both but one assert better (the other two are the `ptr_read` raw
+return on the §8.22 open list).
+Fixpoint f5565b2ba4df6fd7.
+
+**Effect on speed, memory and safety.** Gate off: an extern returning a sized int is now typed int,
+so code after it uses plain integer ops instead of the generic helpers (one fewer address-range
+guess); nothing else changes. Tags on: one constant argument per `assert_eq`/`assert_ne` that has a
+typed side, one tag per yielded int. Memory: none. Safety: test assertions and generator values
+answer as they do gate off; FFI sized-int results are no longer decoded as tags.
+
+**Feeds and limits later phases.** Other builtins that compare a tagged needle against stored
+shared values (`contains`, `index_of`, `assert_contains`) can in principle meet a raw 0 element
+against a tagged 0 the same way; none showed up in the census, so they are left as they are. The `-> unit` builtins are
+called as `i64` and their "result" is whatever the C function left in the return register
+(`deprecated_warn` in `phase14_stabilize_test` happens to leave 0); that is separate from tags and
+not fixed here. Phase 2's sized ints should carry the extern's width (`-> u8` is read as a full i64
+by `ffi_llvm_type`, which leaves the upper bits unspecified); this section only types it.
+
+### 8.37 Floats that reach a shared slot without a box (Phase 1, 2026-12-14)
+
+**Found by** the census: `_vm_probe` (`ret_any_float` printed 4614253070214989087 tags off and
+2307126535107494543 tags on, for 3.14), `struct_advanced_test` (a `Float` field, same numbers),
+`track7_collections_lib_test` ("expected 3 but got 3.45845952088873e-323", an int's bit pattern
+read as a double), `ai_infer_test` and `ai_model_test` (every `tensor_get` gave 0 with tags on).
+All but the tensor case were wrong with tags off as well; tags off only hid them better (an even
+float pattern prints the same wrong integer in both modes, and an int read as a double compares
+equal bit for bit).
+
+**Cause.** A float in a uniform slot is a box (decision T). Five edges let a raw float, or an int
+read as one, cross into or out of a uniform slot without the box:
+1. **Return edge.** A function whose callers read its result as uniform (declared `-> any`, mixed
+   returns, or no `frt` entry) returned a raw float register. The return-edge coercion only
+   covered ints and bools, and only with tags on.
+2. **Struct field write.** A float stored into a field that `field_get` reads uniform (declared
+   `any`, or a type parameter such as `v: T`) went in raw, in a struct literal and in `obj.x = v`.
+3. **Capitalised field types.** A field declared `x: Float` (or `Int`, `String`, `Bool`) is a
+   float to the type checker and to the variant-payload binder (`Circle(r) => ...` read the slot
+   raw), but the IR's field-kind map, `ir_type_of_field_decl` and the runtime struct metadata
+   only knew the lower-case names, so `c.radius`, `str(c)` and `to_json(c)` read the raw double as
+   a shared value (`struct_advanced_test`, `enum_test`).
+4. **Float-list loop versioning (S4.2).** The pass clones a loop over an escaped list `xs` as
+   `if list_is_kind2(xs): <clone with xs a typed float list> else: <original>`. A `return xs[i]`
+   inside the clone is a raw float, and the return-type analysis takes the first return it
+   meets, the clone's. `counter_count(c, item) -> int` (c a dict, `return c[item]` in the loop)
+   got return kind float, and every caller read the int as a double.
+5. **Tensor builtins.** `nova_tensor_flat_index` read the index list's slots raw; the list is
+   deopted to uniform storage on entry, so with tags on every index was doubled, out of range,
+   and the read returned 0. Separately, `tensor_get`, `tensor_sum`, `list_sum_float`,
+   `list_average`, `list_product_float`, `math_round_to` and `ptr_read_f64/f32` return raw double
+   bits but were not in the compiler's raw-double builtin list, so their results were untyped and
+   `str()` printed the bits as an int (and, tags on, decoded an odd pattern as a tagged int).
+
+**Fix.**
+1. The return edge boxes a float register (`nova_rt_box_float`, which leaves a box unchanged)
+   when `frt` is `any`/`val` or absent. This one row runs in both modes; `@cur_fn@` is now set in
+   both modes and the int/bool rows test `nova_emit_tags_active()` themselves. `@export`/`@cdecl`
+   functions are still skipped.
+2. `make_struct` and `field_set` box a float register bound for an `a` or `.` field, in both
+   modes (the existing rows already unbox into `f` fields and tag ints into `a`/`.` fields).
+3. New `ir_field_decl_norm` maps `Float`/`Int`/`String`/`Bool` to the lower-case name where the
+   field kinds are recorded: `ir_field_types` (main file and imports), the `@sfkinds@` map and the
+   type string registered with the runtime. `ir_sdefs` keeps the source spelling, which
+   `ire_field_is_managed` and the FFI layout already read in both cases. A `Float` field is now
+   raw everywhere, as `float` is.
+4. `s4_versioning` does not version a loop that returns a value computed from `xs`
+   (`s4_returns_from`: xs plus every variable assigned from it, to a fixpoint; values reach a
+   return only through assignments). Loops whose returns do not use xs (`return i`) still version.
+4. Runtime: the flat index reads `nova_list_int_at`. Compiler: the two copies of the raw-double
+   builtin list (typing in `ir_infer_one`, proof in `ir_reg_is_raw_double`) are one helper,
+   `ir_builtin_returns_raw_double`, with the builtins above added; each was checked to end in a
+   memcpy/`f2i` of a C double.
+
+**Evidence.** New `c01_float_shared_golden` (15 checks, every float odd). Old build (rc_e82 +
+rt56): 13 fail tags off and 13 tags on. New: 15/15 tags off and on, at -O0 and -O2, in
+`NOVA_NO_FULLRC=1` both modes, and under gcc ASan+UBSan (tags on) only the 264 bytes of
+process-lifetime runtime allocations. The five census programs now print the same with tags on
+as off, and the right answer (`struct_advanced_test` matches its expected output file).
+`check_ir_attrs.py`: 0 problems. Fixpoint aedded09fdc583db. Sweep (quick tier plus every
+program with a float literal, `-> any`, a type parameter, a capitalised field type, a tensor or
+float-list builtin, or an indexed return: 1,431 programs, attempted == expected): tags on SAMEOUT
+1,330, FIXED 9 (the golden, `_vm_probe`, `struct_advanced_test`, `ai_infer_test`,
+`ai_model_test`, `tensor_demo`, `value_model_golden`, `_da_het`, `_cle_debug_test`), none worse
+(two NOISE entries, `_f31_scalar` and `_kat_uri_parse_audit`, differ only in printed timings).
+Tags off, both memory modes: SAME 1,292, SAMEOUT 98, FAILSAME 31, OFF-CHANGED 10. Seven of the
+ten are tags-off fixes (the golden and the six FIXED programs above other than the two ai tests,
+e.g. `value_model_golden` "ret float" went from 4614253070214989087 to 3.14 and now passes, and
+`_cle_debug_test`'s `len` went from 0 to 1, the S4 clone case); three print timings or stack
+addresses (`messagepack_perfscale_kat`, `_stk_diag`, `_stk_nosleep`). The tool says SWEEP FAIL
+because it counts every OFF-CHANGED; each is explained here. `track7_collections_lib_test` is
+outside the sweep's grep and was checked by hand: same output in both modes and both memory
+modes.
+
+**Effect on speed, memory and safety.** One box per float returned through a uniform return or
+stored into a uniform field (the same box every other float-to-`any` edge already pays); the
+raw-double builtins drop a dynamic print/arithmetic path for a typed one. A versioned loop that
+returns an element of xs now runs the original (boxed-read) loop; it was only correct before when
+xs really was a float list. Safety: these values are exact in both modes; before, a float could
+print as its bit pattern and an int could be read as a denormal double.
+
+**Feeds and limits later phases.** Not fixed, same output in both modes: `math_lerp(1.0, 3.0,
+0.5)` and `lerp_float(1.0, 3.0, 0.25)` give 1.0, `math_round_to(2.345, 1)` gives 0.0 and
+`list_product_float([1.5, 2.0])` gives 0.0 (the last reads deopted boxes as raw doubles; the
+others look like a float parameter edge). A typed return join at the IR level (Phase
+2 float work) would let the S4 clone keep a return without changing the function's kind.
+
+### 8.38 Bytes read and written through `b[i]` (Phase 1, 2026-12-14)
+
+**Found by** the census: `_bytes_anyops_test` ("any-index [0] == 65" failed), `showcase_hex_test`
+and `showcase_codec_roundtrip_test` (hex and base-N round trips gave other bytes).
+
+**Cause.** `bytes()` returns `any`, so `b[i]` and `b[i] = v` lower to the runtime's dynamic index
+read and write. Their BYTES arms called `nova_rt_bytes_get` / `nova_rt_bytes_set` as they are: the
+read handed back the raw byte where every caller holds the result as a shared value (65 read as the
+tag of 32), and the write stored the shared value it was given as a raw byte (`b[2] = 88` stored
+the low byte of 177). The typed builtins `bytes_get`/`bytes_set` were right; the TARRAY arm beside
+them already followed the §8.19 producer rule.
+
+**Fix** (runtime only). The BYTES arm of `nova_index_get_at` returns
+`nova_int_to_uniform(nova_rt_bytes_get(...))`; the BYTES arm of `nova_index_set_at` stores
+`nova_uniform_to_int(value)`. Both are the identity with tags off.
+
+**Evidence.** New `c01_bytes_anyindex_golden` (7 checks: reads, compares, writes, a copy, `for`,
+hex). Old build, tags on: 6 fail. New: 7/7. The three census programs pass.
+
+### 8.38b Slot types that settle after more than three rounds
+
+**Found by** the census: `_punycode_test` (`pc_decode("bcher-kva")` gave "bżcher": ü is U+00FC,
+ż is U+017C, 128 more).
+
+**Cause.** `ir_infer_types` re-types a function until its slot types (`st`) stop changing, and the
+code is emitted from the last round, but it stopped after three rounds. In punycode's decoder,
+imported, `bias` is a uniform result, `t = k - bias` turns uniform one round later, `w = w * (base -
+t)` one round after that, and `i += digit * w` a fourth round later. At the cap the slot of `i` was
+still raw int at its first stores and its loads, while the round's own `i += ...` stored the uniform
+sum into it: i went 10, 756 (the tag of 10 plus 735), 1513. In one file the type checker typed these
+slots up front, so it needed fewer rounds; any function with a chain of four slots each widening
+after the one it reads shows it (the golden's `chain`, which is one file).
+
+**Fix.** The cap is `ir_slot_rounds_cap(st) = 3 * (entries in st + 1)`, recomputed each round. Every
+round that does not settle moves at least one `st` entry up a short lattice (absent, a kind, list,
+any; a width, then ""; a flag set), so this bounds the rounds; a function that settles still stops
+the round it does (most settle in one or two). Gate off and on alike: it is the typing, not the
+tagging, that was cut short.
+
+**Evidence.** New `c01_bytes_slotrounds_golden` (4 checks: the four-slot chain, its compare,
+punycode decode and round trip). Old build, tags on: 4 fail. New: 4/4. Tags off, 59 sampled
+programs emit identical IR; `_kat_prism_ui_profile` compiles in the same time (1.7 s both).
+
+### 8.38c u8() .. i64() on a typed int
+
+**Found by** the census: `_kat_l7_annwidth` ("FAIL conversions: 128 64 32768") and `_l7_conv_test`
+(u8(255) != 255).
+
+**Cause.** The sized conversions are `nova_rt_to_int(val)` then a mask or sign extension, and
+`nova_rt_to_int` is int()'s any-ABI path: a string parses, a box unboxes, an odd value decodes as a
+tag. `int(x)` of a typed int is rewritten to a copy, so it never meets this, but u8(x) of a typed
+int passed the raw int, and every odd value was halved (u8(255) = 127, i8(127) = 63). Even values
+were right (u8(300) = 44), which is how it hid.
+
+**Fix** (compiler, tags on). The eight conversions join `ir_builtin_any_param` at index 0, the list
+`nova_rt_to_float`/`to_f32`/`to_f64` are already on, so a typed int (or bool) argument is tagged on
+the way in, as for every other genuinely uniform builtin parameter. The runtime is unchanged.
+
+**Evidence.** New `c01_bytes_sizedconv_golden` (8 checks: literals, wrap, runtime odd values from a
+call, a string argument). Old build, tags on: 7 fail. New: 8/8. Both census programs pass.
+
+### 8.38d Imported functions declared `-> any` that return a typed int
+
+**Found by** the census: `_pack_float_kat` ("fmt_Id_int: got 42 expected 42") and `_pack_test`
+("fmt roundtrip").
+
+**Cause.** std pack's `_unpack_one(c, b, off, big) -> any` returns `unpack_u8(b, off)` (typed int)
+on one path and a float on another. Callers read the call as a shared value. The return edge tags an
+int return only when frt names the function "any", and a declared `-> any` only blocked narrowing
+(`_decl_bool`): for an imported function frt had no entry at all (ti_fn_types covers only the
+module being inferred), so the int left raw and `unpack_fmt` pushed a raw 42 that printed as 42 and
+compared unequal to 42. In one file TI had already put "any" there.
+
+**Fix** (compiler, tags on). The declared-`-> any` loop also seeds `frt[f] = "any"` when nothing
+else typed it, so the return edge tags its int returns, as in one file.
+
+**Evidence.** New `c01_bytes_declany_golden` (5 checks through `unpack_fmt`/`pack_fmt`: unsigned,
+signed, arithmetic, `contains`). Old build, tags on: 5 fail. New: 5/5.
+
+**Evidence for all four.** The eight census programs (`_bytes_anyops_test`, `showcase_hex_test`,
+`showcase_codec_roundtrip_test`, `_punycode_test`, `_kat_l7_annwidth`, `_l7_conv_test`,
+`_pack_float_kat`, `_pack_test`) print the same tags off and on, also with NOVA_NO_FULLRC=1. The four
+goldens pass tags off and on, at -O0 and -O2, and with NOVA_NO_FULLRC=1. Sweep (quick tier plus every program naming bytes, a sized conversion, `-> any`, punycode or pack; 537/537 attempted): gate off SAME 523, OFF-SAMEOUT 4 (the slot-rounds golden and the three RADIUS KATs, whose IR the settled rounds change, output equal), FAILSAME 10; tags on FIXED 12, SAMEOUT 499, BOTHWRONG 9 and 1 noise (timings, random bytes, addresses only), none worse; SWEEP PASS.
+Fixpoint eef9846371d3aa3a. check_ir_attrs: 0 problems.
+
+**Effect on speed, memory and safety.** §8.38: one tag or untag per dynamic bytes index, the cost
+the list and typed-array arms already pay. §8.38b: compile time only, and only for functions that
+had not settled; emitted code is now typed by settled slots. §8.38c: one inline tag per sized
+conversion of a typed int, decoded by the existing fast first test in `nova_rt_to_int`. §8.38d: one
+tag on an int return of an imported `-> any` function. Memory: none. Safety: no raw int is read as a
+tag (or the reverse) on these paths any more.
+
+**Feeds and limits later phases.** The return-type analysis (`ir_return_type_of` via
+`ir_infer_rounds(..., 3)`) and the param-type harvest (4 rounds) still stop at a fixed count; a
+function whose slots need more rounds can get a stale return kind there. The return edge then
+converts to that kind, so it is a precision loss unless the kind is int and a non-int value flows
+out. Using `ir_slot_rounds_cap` there too changes frt, so it belongs with the import-side TI work
+§8.33 points to. A sized conversion of a typed int could skip the runtime call (a mask, or a sign
+extension, inline); that is a speed change for a later phase.
+
+### 8.39 A function value invisible to the param collector, a handle held in an `int` slot, and an erased struct's int fields (Phase 1, 2026-12-14)
+
+**Found by** the census: `_kat_cache_stream_queue`, `_coro_test` and `coro_lib_test` crashed with
+tags on, `_kat_math_graph_misc` crashed half way, and `rtti_show_test` printed `id: 3` for `id: 7`.
+Tags off all five pass. (`lazy_gen_test` and `yield_test` were fixed by §8.36; these five were not.)
+Three causes.
+
+**Cause 1 (§8.39), the param collector.** A parameter with no written type takes the kind its
+callers pass (`ir_collect_param_types`, `fpt`), and an argument it cannot type is skipped. Two kinds
+of argument were skipped although they are known not to be ints:
+- a function value: rt has no kind for a `make_closure` result, nor for a local holding one;
+- a parameter that is `any` because its own callers disagree: it was seeded "any" for the harvest,
+  the same label as an unknown register, so forwarding it was skipped too.
+
+std/stream/pipeline's `_sp_with_op(stream, kind, fnval, nval)` is called with `0` by `sp_take` and
+with a closure by `sp_map`/`sp_filter` (forwarded through their own untyped parameter), so `fnval`
+became a raw int. With tags on the closure crossed the call edge decoded (no change for a pointer)
+and was tagged by `{"fn": fnval}` as (p<<1)|1; calling it crashed. std/pipeline/transform's
+`_pt_push_step` is the same shape (`_kat_math_graph_misc`). The forwarded-`any` half is wrong in both
+modes for a float: `keep(v)` called with 7 and 2.5 forwarding to `wrap(v)` = `[v]`, whose other
+caller passes an int, built an int list holding the float box's address (tags off printed
+70368744178200 for 2.5).
+
+**Fix 1.** In the harvest, a function value (`ir_pt_fn_values`: `make_closure` results and loads of
+a local slot a closure is stored into) is observed as a generic value "val", and a parameter whose
+previous-round kind is `any` is seeded "val" instead of "any". `ir_pt_merge` already collapses int
+beside "val" to `any`, so the parameter becomes a shared slot: int callers tag, the body reads it
+uniform. Only the harvest's local seeding changes; codegen still seeds parameters from `fpt`.
+Absent kinds are still seeded "any" and skipped, so the optimistic chaining (a recursive `f(n - 1)`
+stays int) is unchanged. Not gated: the forwarded-float half is a tags-off bug. Measured gate-off
+effect: the compiler's own IR is byte-identical; 11 of a 347-program sample change IR (a parameter
+that was list or int becomes `any`, e.g. `list_get` -> `index_get`), all with unchanged output.
+
+**Cause 2 (§8.39b), a handle in an `int` slot.** std/util/coro keeps its fiber in `Gen.fib: int`,
+where the handle is held raw. `fiber_resume`/`fiber_is_done`/`gen_next`/... are registered with an
+`any` parameter, so the call edge tagged the typed int and `fiber_resume` cast (p<<1)|1 to a
+`NovaFiber*`: crash (`_coro_test`, `coro_lib_test`).
+
+**Fix 2.** Row A.4 in `ir_tag_addr_param_unsafe`, beside the socket row A.3 (§8.8): param 0 of the
+single-handle opaque accessors (tarray, rng, fiber_resume/is_done, gen_next/value/collect,
+weak_upgrade/alive, arena) is an address and is never tagged. `gen_yield` (a yielded value, §8.36),
+`fiber_create`, `weak_create` and `weak_invalidate` (a closure, a referent object) are not on it.
+Tags on only, like every row of that list.
+
+**Cause 3 (§8.39c), show of an erased struct.** `nova_struct_to_str` renders a struct reached
+through a shared value field by field and sent int fields to `nova_rt_elem_to_str`, which reads a
+stored shared value, where an odd int is a tag: `id: 7` printed `id: 3`, `tag: 1` printed `tag: 0`.
+
+**Fix 3.** The int and pointer fields go through `nova_field_slot_uniform(ft, fv)` first, the rule
+the by-name field read already uses (§8.35c): an int slot is tagged under the gate (boxed past the
+tag range), everything else passes through, identity gate off.
+
+**Evidence.** Three goldens:
+`c01_gen_closure_param_golden` (7 checks: int beside a closure, a forwarded lambda, a forwarded
+named function, a direct lambda, a lambda through a local, int and float forwarded through an `any`
+parameter); `c01_gen_handle_param_golden` (7: coro resume, value, take, done; a tarray, an rng and
+an arena handle in an `int` field); `c01_gen_rtti_show_golden` (5: static show as a guard, an erased
+struct with odd, even and negative ints, nested, inside a list). Old compiler and runtime (rc_e82 +
+rt56), tags on: the closure and handle goldens crash, the show golden fails 3; tags off the closure
+golden fails 1 (the forwarded float), the others pass. New: all 19 checks pass tags off and on, at
+-O0 and -O2, and with `NOVA_NO_FULLRC=1`. The five census programs print the same with tags on as
+off, in both memory modes. `check_ir_attrs`: 0 problems.
+Sweep against the §8.36 build (rc_e82 + rt56; quick tier plus every program using fibers, generators,
+handles, std/stream, std/pipeline, std/util/coro, std/event, `erase(` or a lambda argument, plus the 11
+programs whose gate-off IR changed in the sample; 155 of 155 attempted): tags off same output on 151
+(default memory mode) and 150 (second mode); the OFF-CHANGED ones are the closure golden (the intended
+forwarded-float fix) and four with byte-identical IR whose output varies run to run (`fiber_test`'s
+ns/switch, `forge_csrf_test`'s random nonce, `parallel_test`'s thread order, `_f31_scalar_det`, §8.22
+open list); tags on 8 fixed (the five census programs and the three goldens), none worse, 3 both
+wrong (the same three run-to-run programs), 5 skipped.
+Fixpoint 1b12f6d6964939ee.
+
+**Effect on speed, memory and safety.** A parameter that receives a function value or a forwarded
+`any` beside an int is now a shared slot: its int callers tag (tags on) and its body uses the
+generic helpers. That is the price of the value really being dynamic; before, it was a raw int that
+could hold a pointer. Handle accessors lose one tag per call with an int-typed handle. Show of an
+erased struct tags each int field (no allocation in the tag range). Memory: none. Safety: no closure
+or handle is stored as (p<<1)|1, and a float no longer lands in an int list as an address.
+
+**Feeds and limits later phases.** The collector still skips registers it cannot type at all and
+parameters with no observed kind; the lattice has no bottom, so "unknown" and "shared" share the
+"any" label everywhere except this harvest. A proper bottom in `ir_infer_rounds` would let it
+observe every shared value without locking recursive parameters to `any`; that is the Phase 2
+design question for param inference. Function values carried through a container and back
+(`op["fn"]` is already "val"), through a struct field, or through a parameter written `x: any`
+(guarded from narrowing, so never seeded) are not followed by `ir_pt_fn_values`. Row A.4 covers the
+single-handle family only; the collection handles (pq, deque, smap, lru, counter, ringbuf), mmap,
+offheap, atomic, set, bytes and tensor handles have the same shape if one is held in an `int` slot,
+and none showed up in the census. `nova_field_slot_uniform` knows `int` only: a sized int field
+(`i32`, `u8`) in an erased struct still renders through the stored-value reader.
+
+### 8.40 Two names for one runtime remove, and a bool in a Result payload (Phase 1, 2026-12-14)
+
+**Found by** the census: `_kat_event_bus` ("Assertion failed: unsubscribe ok"),
+`_kat_anomaly_scorer` ("Assertion failed: anomaly above threshold") and `_kat_aws_sqs` (stopped at
+"FAIL G.delete.success: expected true", before the delete, list-queues and guard checks). Tags off
+all three pass. Two causes.
+
+**Cause 1 (§8.40), `remove` / `list_remove`.** Both surface names lower to `nova_rt_list_remove`,
+which returns the raw int 1 (removed) or 0 (absent). `remove` is registered `-> int`;
+`list_remove`, wired to the same runtime function in July, was registered `-> list` (`nt_list(T)`).
+The builtin int-result seeding (§8.8) marks a symbol `int` only when every name that lowers to it
+agrees, so the disagreement left the result of both untyped ("val"). With tags on the raw 1 was then
+read as a shared value, the tag of 0: `removed == 0` was true after a successful remove, so
+forge_event_bus's `eb_unsubscribe` answered "not subscribed", and `str(remove(xs, v))` printed 0.
+`list_remove`'s registration was also simply wrong in both modes: `list_remove(xs, v) + 1` was a
+type error and its result could be passed where a list was expected. A scan of every
+`resolve_runtime_fn` target against the registry found no other symbol whose names disagree on an
+int or bool result.
+
+**Fix 1.** `list_remove` is registered `-> int`, like `remove` and like `list_remove_at` (§8.18).
+The seeding then types both results raw `int`, and the compare and print use the int paths. No
+program in the repository used `list_remove`'s result as a list.
+
+**Cause 2 (§8.40b), a bool payload.** `ok`/`err`/`some` (and `format_one`, interpolation with a
+spec) store their argument as a shared value. Producer row 3 tagged a typed int argument and boxed a
+float, but a typed `bool` (`ok(true)`, `ok(score(v)? >= t)`) went in as the raw 0/1 that gate off
+stores, so unwrap read raw 1 as the tag of 0. forge_anomaly_scorer's `as_is_anomaly` gave
+`unwrap(a) == 1` false, std/net/aws_sqs's `sqs_parse_delete_response` returns `ok(true)` and the KAT's
+`if not v` took it as false, and `"{b:>5}"` printed 0. This was on the §8.22 open list.
+
+**Fix 2.** Row 3 also takes a `bool` argument, through `ir_bool_uniform_call` (§8.22): the raw 0/1 is
+tagged, and a bool box (a `-> bool` function reading a field dynamically) passes through unchanged.
+Gated on `nova_emit_tags_active()` like the int arm.
+
+**Evidence.** Two goldens. `c01_kat_list_remove_golden` (8 checks: remove found and absent, the list
+after, `== 0` after a remove, `list_remove` found and absent, the event-bus unsubscribe shape twice).
+`c01_kat_result_bool_golden` (10 checks: `unwrap(ok(true))`, `ok(compare)` against 1 and 0, the
+payload through an `any` return with `not` for true and false, `some(compare) == true`,
+`err(false) == false`, a bool in a formatted interpolation, and two negative controls with a bool
+box, false and true, that must pass through untouched). Old build (rc_e83 + rt57), tags on: 4 and 5
+fail; tags off 0. New: all pass tags off and on, at -O0, -O1 and -O2, and with NOVA_NO_FULLRC=1.
+The three census programs print the same with tags on as off, in both memory modes. All 34 c01
+goldens pass tags off and on. Runtime unchanged. Fixpoint 2c46dd509f0161c5.
+Sweep against rc_e83 + rt57 (quick tier plus every program that uses `remove(`/`list_remove(`,
+`ok`/`err`/`some` of a bool literal or a compare, or imports one of the 68 std, forge or prism
+modules that do; 143 of 143 attempted): tags off SAME 141 and FAILSAME 2 in both memory modes
+(emitted IR identical); tags on FIXED 6 (the three census programs, the two goldens,
+`list_dict_ops_test`), SAMEOUT 129, SKIP 8 (need a database or do not build standalone), none worse.
+SWEEP PASS.
+
+**Effect on speed, memory and safety.** One inline tag (or one `nova_rt_bool_to_uniform` call) per
+bool put into a Result, Option or formatted interpolation, tags on only. `remove`/`list_remove`
+results are now plain int compares instead of `nova_rt_eq_int` calls, tags on only (the seeding is
+gated). Memory: none. Safety: removal results and boolean Result payloads read the same in both
+modes.
+
+**Feeds and limits later phases.** The seeding's agreement rule turns any wrong registration of a
+name that shares a runtime symbol into a silent untyped result; a check at registry build time that
+names sharing a symbol agree on their signature would catch the next one. User-defined `Ok(...)`
+style constructors and other uniform-storing builtins with a bool argument go through the
+generic-parameter edges, which already tag bools (§8.22); only this producer row had the int-only
+test.
+
+### 8.41 remove() typed by a stale registration, a first int beside a later dynamic return, is_null of a shared 0, and dynamic `/` and `%` edge answers (Phase 1, 2026-12-14)
+
+**Found by** the census: `list_dict_ops_test` ("FAIL remove present"), `triex` (a prefix search
+lost "car" and "card"), `validate` (`v_required(0)` and `v_required(null)` gave "" for
+"required") and `forge_intmatrix_test` (Bareiss determinant disagreed with cofactor expansion in
+5 of 40 random trials). Each passed with tags off. Four separate causes.
+
+**8.41 Cause and fix.** The same cause as §8.40 (`list_remove` registered `-> list(T)` beside
+`remove -> int`, both lowering to `nova_rt_list_remove`); found independently by a parallel helper
+on `list_dict_ops_test`, and fixed by §8.40's one registration change. A scan of all 1,316
+registrations for other symbols whose names disagree on an int or bool result found none.
+
+**8.41b Cause.** `ir_return_type_of`: a function whose FIRST return is a plain int (`return 0`)
+and a later return a DYNAMIC value (a uniform parameter, a dict value, a list element) kept the
+int verdict (§8.33 widened only for a later pointer kind). With tags on its return edge decoded the
+dict the trie walk returns (`_trie_node`: `return 0` on a miss, `node` otherwise; even, so the
+decode left it alone) and every caller that passed the result on to a uniform parameter tagged
+the pointer, so `_trie_collect` read a garbage node. **Fix** (tags on only). A later `any`/`val`
+return that is not a `null` makes the function uniform, as it already did after a first `null`;
+a later float keeps the old int answer, so the S4 float fixpoint is not touched.
+
+**8.41c Cause.** `is_null(x)` lowers to `nova_rt_is_null`, a raw-address test (`x == 0` or the
+null box). With tags on, the int 0 or a `null` passed to an untyped parameter is the tag pattern 1
+there, so `is_null` reported "not null" where gate off says null (null is the int 0). `x == null`
+already handles this (`nova_rt_eq_null`, §8.21); `is_null` did not. Tagging `is_null`'s argument
+is not an option: it is on the FFI no-tag list, and a raw typed int 1 must stay not null.
+**Fix** (tags on only). A call to `is_null` whose argument is typed `any`/`val` becomes
+`nova_rt_is_null_u`, which also matches the tag of 0; typed int, bool and pointer arguments keep
+the raw test. Its result is seeded `@bret@` int like `is_null`'s bool.
+
+**8.41d Cause.** `nova_rt_div` returned `x / 0` and `x / -1` early and raw, and `nova_rt_mod`
+`x % 0` and `x % -1`, while every other integer result goes through `nova_tag_or_box`. With tags
+on a uniform slot read the raw `-x` as the tag of another int: the Bareiss step
+`(rowi[j] * pivot - rowi[k] * rowk[j]) / prev` with a pivot of -1 turned -5 / -1 into 2. The raw 0
+answers were read as none (harmless in arithmetic through `nova_null0`, but not the int 0).
+**Fix.** Both functions compute the integer answer, edge cases included, in one expression and
+re-tag it on the single exit. Gate off: same values (the tag call is dead code).
+
+**Evidence.** Three goldens, all with `attempted=N expected=N`:
+(the remove case is covered by §8.40's `c01_kat_list_remove_golden`) `c01_coll_dyn_return_golden`
+(6; old fails 1), `c01_coll_is_null_golden` (9; old fails 4), `c01_coll_divmod_golden` (8; old
+fails 2). New build: all pass tags off and on, -O0 and -O2, and with NOVA_NO_FULLRC=1. All
+`c01_` goldens match tags off with tags on. The four census programs now print the same tags off
+and on. Tags-on IR changed in 44 of 231 programs that use `is_null`, `remove` or an untyped
+function with a literal int return (the new declare line aside). Sweep (quick tier plus those 44,
+`forge_intmatrix_test` and programs using pivots or `/ -1`, `% -1`; 136 programs, attempted ==
+expected): tags on 125 SAMEOUT, 8 FIXED, 0 worse, 3 SKIP (two need sqlite3, absent here;
+`showcase` fails to build in both); gate off 134 OFF-SAMEOUT, 1 FAILSAME, 1 OFF-CHANGED
+(`_f31_scalar_det`, a timing line). `check_ir_attrs`: 0 problems. Fixpoint de733bb81014c6c9.
+
+**Effect on speed, memory and safety.** A function with an int first return and a dynamic later
+return now returns a uniform value: one tag on the int path and a decode at callers that need the
+int, in place of a wrong answer. `is_null` of a uniform value costs one extra compare. Div and mod
+are unchanged on the common path. Memory: none. Safety: no pointer is tagged through such a
+return, and none, 0 and false keep their gate-off meaning in `is_null`.
+
+**Feeds and limits later phases.** The first-return rule in `ir_return_type_of` is now a join in
+all but the float case; a TI-level typed return join (noted in §8.33) would retire it. The
+remaining runtime functions that return an early raw int under the gate should be checked the
+same way (div/mod were the only arithmetic entries found; `abs`, `neg`, `add`, `sub`, `mul`
+re-tag on every exit).
+
+### 8.42 ptr_read registered as returning a shared value, and try_send's value queued raw (Phase 1, 2026-12-14)
+
+**Found by** the census: `phase75_ffi_test` printed "FAIL assert_eq: expected 12345 but got 6172"
+and "expected 67890 but got 67890" with tags on, and `try_chan_test` printed "FAIL try_recv after
+send got=1 val=42". Tags off both pass. A third program on the list, `_green_sl2`, prints the
+wall-clock length of twenty `sleep(10)` calls; its lines (10..12) differ between runs of the same
+binary in each mode (three runs per mode), so it is timing noise, not a tag cause, and is left as
+it is.
+
+**Cause.** Two edges, each a value whose form the compiler did not know.
+1. (§8.42) `nova_rt_ptr_read` returns the 8 raw bytes at an address as a C int64, exactly like its
+   sized siblings `ptr_read_u8` .. `ptr_read_u64`, which are registered `nt_int()`. `ptr_read`
+   alone was registered `nt_any()`, so `ir_seed_builtin_int_abi` (§8.7) gave its symbol no raw-int
+   verdict and its result was typed uniform. With tags on an odd result was decoded as a tag
+   (12345 read as 6172, -7 as -4) and an even one compared unequal to the same typed int (the
+   `nova_rt_eq` raw/tagged split of §8.21). The write side was already right: `ptr_write`'s value
+   position is on `ir_tag_addr_param_unsafe`'s list, so a typed int is written raw.
+2. (§8.42b) Every channel carries uniform values (§8.26): `send` tags a typed int at the call edge
+   (`nova_rt_channel_send` position 1 in `ir_builtin_any_param`), and `recv`/`try_recv` hand the
+   queued value back as a shared value. `try_send(ch, v)` is registered with `v: T`, a bare type
+   variable, so it belongs on `ir_builtin_tvar_param`'s list (§8.23: "a value queued on a channel at
+   task exit" is there as `on_exit_send`), but it had been missed. A typed int went into the queue
+   raw: `try_recv`'s `[1, 42]` compared its 42 unequal to 42, an odd 7 came back as 3, and a plain
+   `recv` after `try_send` decoded the same way. `try_recv`'s own flag was already tagged in the
+   runtime (`nova_int_to_uniform`).
+
+**Fix.** At the registration and the edge list, not at each call.
+1. `reg["ptr_read"]` returns `nt_int()`, like its siblings. The §8.7 walk then marks
+   `nova_rt_ptr_read` as a raw-int result with tags on, and the value is tagged where it enters a
+   shared slot. An address read back through `ptr_read` stays raw in its `int` register and goes
+   back into `ptr_read`/`ptr_write`/`ptr_add` raw (position 0 of all of them is on the no-tag list).
+2. `nova_rt_try_send` joins `ir_builtin_tvar_param`'s position-1 row, so the call edge tags a typed
+   int or bool value exactly as it does for `send`.
+Both are gated as before (the §8.7 seed and the tvar list only act with `NOVA_EMIT_TAGS=1`); the
+gate-off IR of all 89 swept programs is byte-identical.
+
+**Evidence.** Two goldens. `c01_ffi_ptr_read_golden` (9 checks: an odd read compared, printed and
+stored in a list, an even read through an untyped compare, a negative read, a negative control,
+an address written to memory and read back then dereferenced, a read stored in a dict, a zeroed
+read). `c01_ffi_try_send_golden` (9 checks: try_send's result, try_recv of an even and an odd
+value, recv after try_send, try_recv after send, a negative control, a full bounded channel, the
+bounded value, a drain loop sum). Old build (rc_e83 + rt57), tags on: 5 of 9 fail in each; tags
+off 9/9. New: 9/9 each with tags off and on, at -O0, -O1 and -O2, and with `NOVA_NO_FULLRC=1`.
+`phase75_ffi_test` and `try_chan_test` now print the same with tags on as off (full output
+compared); `ptr_width_test` unchanged and passing. Sweep (quick tier plus every program using
+`try_send`, `try_recv`, `ptr_read`, `ptr_write`, `alloc_raw`, `on_exit_send` or forge's SSE
+hub, 89 of 89 attempted): gate off SAME 89/89 in both memory modes; tags on SAMEOUT 84, FIXED 4
+(the two goldens, `phase75_ffi_test`, `try_chan_test`), 1 SKIP (`_kat_orm_pool_balance`, the
+sweep's own skip), none broken or worse. No runtime change (check_ir_attrs not needed).
+Fixpoint 3c1fd75dc2692239.
+
+**Effect on speed, memory and safety.** Gate off: none (IR identical). Tags on: `ptr_read`'s result
+is now a typed int, so arithmetic on it uses plain integer ops instead of the generic helpers; one
+tag per typed int passed to `try_send`. Memory: none. Safety: raw memory reads and non-blocking
+channel values now answer as they do gate off.
+
+**Feeds and limits later phases.** An address read back with `ptr_read` and then stored in an
+`any` slot is now tagged, which `ptr_read` (position 0 not decoded) cannot undo; that is the
+W1004 case already warned about for `alloc_raw`/`ptr_add` results and waits for a distinct pointer
+type. `ptr_write`'s value stays `any`: a value that is already uniform (read from a dict) is
+written in its tagged form, which the sized `ptr_write_u64` (registered `int`, decoded at the edge)
+does not do; moving `ptr_write` to `int` would reject the float writes its `raw_float_safe` row
+allows, so it is left for Phase 2's sized ints. `remote_send`'s value is on the tvar list already;
+`select` was not audited here.
+
+### 8.43 A boxed `false` was truthy (Phase 1, 2026-12-14)
+
+**Found by** CI after the §8.34-8.39 merge: 11 Prism KATs failed in both memory modes with the tag
+gate off (`_kat_prism_ui_nav` "exactly one entry must be active, got 3", `_kat_prism_ui_grid` let a
+non-editable column be edited, `_kat_prism_ui_tree` "is_dir false", and eight more built on them).
+The parallel helpers' sweeps run `test_programs`; the Prism KATs live in `prism/kat`, so no local
+check saw them. Bisected to §8.35c.
+
+**Cause.** `nova_rt_truthy` (the truthiness of an `any` condition) answered a float box by its
+value and a null box as false, but every other box, a bool box included, as true. Bools mostly
+reached `any` slots raw (0/1), so the gap stayed hidden; it was on the open list as "false bool box
+truthy". §8.35c made a bool read through a field whose declaring types disagree come back boxed in
+both modes (right for printing: `true`, not `1`), and from then on `if item.active` was true for
+every item.
+
+**Fix.** `nova_rt_truthy` answers a bool box by its payload. That is the only change: the box
+stays (printing and equality need it), and conditions on statically typed bools keep the raw
+`icmp`. Ungated, because the box means the same in both modes.
+
+**Evidence.** New `c01_bool_box_truthy_golden` (8 checks: boxed false and true in `if`, `not`, a
+count over a list, a string owner of the same field, and raw-bool, float and null controls). Old
+runtime: 3 fail with tags off and 3 with tags on. New: 8/8 both. The 11 Prism KATs pass; the whole
+Prism KAT directory passes in both memory modes (below). check_ir_attrs: 0 problems.
+
+**Effect on speed, memory and safety.** One more compare on the box path of a dynamic condition;
+raw ints and typed conditions are untouched. Memory: none. Safety: a dynamic condition now agrees
+with the value it prints.
+
+**Feeds and limits later phases.** The helper brief now requires the Prism KAT directory
+(`tools/run_kat_dir.py`) for any change to field reads, boxes or the runtime, since `test_programs`
+does not cover it. Phase 2's typed field reads (monomorphisation) remove most disagreeing-owner
+reads, and with them most of these boxes.

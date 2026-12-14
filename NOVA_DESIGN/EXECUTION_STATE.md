@@ -38,7 +38,8 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
 
 - **Phase 0, measure honestly** (scripts and CI only)
   - [x] 0.0 Windows built from source in CI (owner, 2026-12-13): `.github/workflows/windows-source.yml`
-    runs on every push to `claude/**`. Linux builds from the seed and reconverges (gen5 == gen6), then
+    runs on every push to `claude/**` and, since 2026-12-14, `master`, where it replaces the two old
+    Windows jobs in cross-platform.yml that ran the stale exe (owner left the choice to Claude). Linux builds from the seed and reconverges (gen5 == gen6), then
     cross-emits the compiler's Windows IR; Windows builds `nova.exe` from it with the branch's runtime,
     reconverges natively (w2 == w3), then runs the full regression with that compiler in both memory
     modes (FULLRC and `NOVA_NO_FULLRC=1`), failing on any test FAIL, a failed link, or a test that
@@ -340,6 +341,18 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     run on it (49177664428) is the first clean one: 9,425 generated programs and 2,020 mutants, no
     finding beyond the known gate-on class. Phase 0 now waits only on a week of nightly runs, which
     start once the workflow is on master (the cron runs from the default branch).
+    (j) Mutation finding, nightly run 49220300820 (2026-12-14): `safemathx.nova` with its `ok(result)`
+    line deleted made `safe_add` fall off its end, which returns 0; `unwrap` then read `r->tag` through
+    NULL (UBSan "member access within null pointer of type 'struct NovaResult'"). Runtime fixed now:
+    the 7 Result/Option accessors that extract or transform (`unwrap/unwrap_err/result_tag/
+    result_map/map_err/and_then/or_else`) go through `nova_result_need`, which turns handle 0 into
+    a named panic ("unwrap called on a missing value"); one predictable branch, no lookup. The 4
+    predicates (`is_ok/is_err/is_some/is_none`) answer false for a missing value instead, because
+    the compiler declares them readonly (CI's IR-attribute check caught the first version, which
+    made them panic: LLVM then infers readwrite, and a readonly call may be merged or dropped). Root
+    cause is a language gap and is tracked as roadmap 3.10: a function that returns a value on
+    some paths can end without one, and the caller silently gets 0 (`fn f(a: int) -> int` with
+    only `if a > 0: return 1` prints 0 for f(-1)).
     CI for a027e93a (run 49162817034) green on all 30 jobs, so 0.3, 0.4 and 0.6 are ticked.
   - Gate: a planted wrong checksum and a planted 10% slowdown each turn CI red. 2026-12-14:
     `bench/gate_selftest.py` proves it on every push (CI step "Phase 0 gate self-test", linux-seed
@@ -354,6 +367,62 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
   - [x] 1.1 true/false tagged values (C01 §8.21-8.22): pushed 2026-12-13; two independent reviews and a re-review; the missing `nova_ci.ps1` run is now CI's full regression in both memory modes plus the nova_ci sub-gates, green on a3529a4e (run 49177664329), 2026-12-14
   - [x] 1.2 land §8.15-8.21 with the null edge fixed: same evidence as 1.1
   - [ ] 1.3 container egress: int list items, struct fields, dict values read back typed
+    2026-12-14 (C01 §8.40-8.43, batch 3 of parallel helpers): list_remove's result typed int and a
+    bool in ok/err/some tagged (§8.40); a first int return beside a later dynamic return, is_null
+    of a shared 0, dynamic / and % edge answers (§8.41); ptr_read typed int and try_send's value
+    tagged (§8.42); a boxed false is falsy (§8.43, found by CI: 11 Prism KATs broke after §8.35c
+    boxed bools; the Prism KAT dir is now part of every helper's local check). The census list
+    of real 1.3 programs is empty; what still differs tags on vs off is timing/random noise
+    (_csprng, _f31_scalar, _green_rb2, _green_sl2, _kat_peer_addr, _stk_diag, _test_fn_ptr,
+    forge_csrf_test, mt_supervisor_test, parallel_test, prof_test, sys_test, test_crypto_stdlib,
+    _bench_dispatch's timing line). 1.3 closes when CI is green on this head.
+    2026-12-14 (C01 §8.34-8.39, six parallel helpers in two batches, merged one at a time): the
+    dyn-dispatch hash typed raw (§8.34); int dict-literal keys, imported extern return types,
+    field reads with disagreeing owners (§8.35); assert_eq with a typed side, sized-int extern
+    returns, yield of a typed int (§8.36); floats boxed at return/struct/tensor edges and S4.2 loop
+    versioning no longer types a function float (§8.37); bytes b[i], slot types settling past three
+    rounds, u8()..i64(), imported `-> any` (§8.38); closure and handle params, erased struct ints
+    in show (§8.39). 13 new goldens; combined fixpoint a1a81489c39ecfeb.
+    What is left of 1.3 (census on the combined build): 58 of the 81 now match; of the 23 still
+    differing, 13 are timing/random noise; ~10 real: _kat_anomaly_scorer, _kat_aws_sqs,
+    _kat_event_bus, forge_intmatrix_test, list_dict_ops_test, phase75_ffi_test (ptr_read family),
+    triex, try_chan_test, validate, and _green_sl2 (to confirm as noise).
+    2026-12-14 (C01 §8.33): an imported function's return kind came from its first return, so
+    mixed returns (int then string, shared then int, int list then shared list) split one value
+    into two forms with tags on (std defaultdict, siphash, ternarytree). Fixpoint 7b9fb4b17912687a.
+    What is left of 1.3 (census, newest build): 81 programs differ tags on vs off, about 12 of
+    them noise; the ~69 real ones fall in about 15 causes (Forge HTTP ~20, trait method dispatch 6,
+    assert_eq int compare 5, generators 5, floats returned shared 5, bytes/hex 4, u8/u16 4, rtti 2,
+    ~15 singles). List: /tmp/work/cen/diff6.txt (local only).
+    2026-12-14 (C01 §8.30-8.32): `abs` of a typed int calls a new raw `nova_rt_abs_i` (the generic
+    one decoded an odd raw int as a tag); `call_by_name` now carries a per-function ABI word, so
+    each argument reaches the callee in the form it reads and the result comes back as a shared
+    value (also fixes bool and float results with tags off); eight list and dict builtins decode
+    tagged elements (`join` printed "3-5-7" for [1, 2, 3]). Three new goldens; fixpoint
+    a4d36f147671a1e5.
+    2026-12-14 (C01 §8.28, §8.29): a typed float beside a shared value in a dynamic compare is
+    boxed, and a typed int argument of a dynamic min/max is tagged (49 more census programs match);
+    `~x` now has a type rule (int) and decodes a shared operand, which fixes imported functions
+    such as `inet_checksum` coming back halved and the Forge crypto tests (13 more match).
+    Remaining census list: `/tmp/work/cen/still4.txt` minus `fixed5.txt` (local only).
+    2026-12-14 (C01 §8.27): with tags on, a computed float whose low bit is 1 (about half of them)
+    was read as a tagged int on its way into a float parameter, field or slot (3.0 printed as
+    1.86e-154). Those places now use `nova_rt_unbox_float`, which never decodes a tag. 141 of the
+    379 census programs that differed now match; fixpoint 5c8a3bb794f2e8aa.
+    2026-12-14 (C01 §8.26): with tags on, a crashed process reported exit status 0 to its monitor
+    (the runtime wrote the raw number into the channel at six places). Fixed with
+    `nova_int_to_uniform`; 14 supervision and crash-isolation programs now pass with tags on.
+    Open from it: `forge_recover_test` with tags on, a good request in the concurrent serve path
+    gets 401 (it hung before, so this was hidden).
+    2026-12-14 (C01 §8.25): with tags on, `f() else 43` gave 21 and `find_user(1)?.age ?? -1` gave 15
+    for 31. `unwrap_or`'s default joins the tagged-argument list, and a field read through a receiver
+    of unknown type is typed by its declaring types when they all agree (the 3.6 guard already
+    proves the receiver is one of them). Golden 35 -> 40 checks; fixpoint 8b000285cf3ace40.
+    2026-12-14 (C01 §8.24): with tags on, `to_json` printed a struct's int field 7 as 3. Four builtin
+    positions with a bare type variable were missing from the tagged-argument list (`json_stringify`,
+    `json_stringify_pretty`, `copy`, `get`'s default; found by calling all 28 with an odd int in both
+    modes), and the runtime JSON writer read a raw int field through `any` as a uniform value. Both
+    fixed; golden `c01_tvar_param_golden` 27 -> 35 checks.
     2026-12-14 (wrong answers fixed on the way, C01 §8.23): 21 builtin parameters registered as a
     bare type variable (fold seeds of `list_reduce`/`list_scan`/`reduce` and friends, fill values,
     dict value needles, `dict_get_or`'s default, set members, `hash`) now get a tagged int with
@@ -624,8 +693,9 @@ then **standard 1** (no silent `any`: C-01 finished, then C-23 monomorphization)
 - [x] gate on: a lambda's int return stayed raw, and int args / bool returns were wrong: closed by
   §8.22 T1/T2 (lambdas go through the trampoline like named functions; `_kat_typedarray` now
   prints the gate-off output)
-- [ ] open, gate on (old build too): a raw float with its low bit set is read as a tagged int
-  (`_orf_test`, `_f31_scalar` seed 3); blocks the gate flip (roadmap 1.8)
+- [x] gate on: a raw float with its low bit set was read as a tagged int (`_orf_test`,
+  `_f31_scalar` seed 3, `_harmonic_test`): closed by C01 §8.27 (`nova_rt_unbox_float` at every
+  float destination), 2026-12-14
 - [ ] open, every build: a `-> bool` function returning a false bool BOX is truthy in `if` and
   `filter` (`nova_rt_truthy` treats every non-float box as true); roadmap Phase 3
 - [ ] open, gate on: Option/Result payloads, float tarray / kind-2 raw bits, `tensor_flat_index`,
