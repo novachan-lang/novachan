@@ -183,6 +183,14 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-14 22:12 IST — Account B — batch 7 merged (C01 §8.53-8.56)
+- Bool edges and bool(x) (§8.53); float/any annotations, int-keyed dict literals (§8.54); unknown
+  methods E1016 and conflicting externs E1017 at compile time, checked handles (§8.55);
+  parse_float_safe boxes its float (§8.56, found by CI on batch 6).
+- Combined: fixpoint 2d4dda282c29d5ec; 56 c01 goldens tags off and on; Prism 134/134 both modes;
+  attrs, wasm, builtin-kind checks clean. Known flake: _kat_comptime (impure const evaluated at
+  each use, pre-existing), queued for batch 8.
+
 ### 2026-12-14 21:12 IST — Account B — 1.6 phase C and batch 6 merged (C01 §8.50-8.52)
 - Imported module variables set up at first use (owner's choice); cells retire replaced values.
 - Builtin result kinds from the registration (bool builtins print true/false; new CI check

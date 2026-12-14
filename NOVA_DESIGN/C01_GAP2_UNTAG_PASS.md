@@ -3319,6 +3319,399 @@ mode gives a usable answer for an int operand, so nothing correct can change.
     not a real uniform value. The golden uses list, dict, json and untyped-parameter values instead.
   - A bool register into a float parameter is not converted (none seen).
 
+### 8.53 Bool-typed places take the raw 0/1; `bool(x)`; sorting bool boxes; bools into float params (Phase 1, 2026-12-14)
+
+**Found by** earlier helpers' open items (§8.50 and §8.51 "found, not fixed", §8.52 `@bpflt@`), reproduced here on the base build (rc_e88 + rt63) before any change. Each case below is wrong in both tag modes:
+- A `-> bool` function that returns a computed module variable (`let F = len(s) > 5`; its cell holds a bool box) or a field whose declaring types disagree (§8.35c) handed the box to its caller. `str(f())`, an f-string and `not f()` read any box as true, so `str(f())` printed `true` for a false box. With tags on, `if f()` was also true.
+- A param declared `bool` was typed `int` in the IR (source_type_to_ir lowers bool to int). As a result:
+  - `str(b)` printed `1`/`0`.
+  - A bool box passed to it was read raw: `str(b)` printed the box's address and `if b` was true for a false box.
+  - With tags on, the call edge decoded the box's address as a tagged int.
+- `let b: bool = js[0]` kept the int 0/1 that an element read gives (§8.22 B3), so `str(b)` printed `0`.
+- `bool(x)` had no lowering. It compiled as a call through an uninitialized slot named "bool" and segfaulted.
+- `sorted([true, false, true, false])` and `sort` left a list of bool boxes in address order (`[false, true, false, true]`).
+- A bool passed to a builtin's float param went in as raw bits: `sqrt(true)` printed 2.2e-162 and `hypot(t, false)` printed 4.9e-324.
+
+Four cases the open items named are already right on the base: a `-> bool` function returning a list element, a dict value, a generic field (`Bx<bool>.val`) or a literal-initialized module variable.
+
+**Cause.** A bool-typed place can receive a uniform value: a tagged 0/1, a bool box, or a raw 0/1 with tags off. The places are:
+- a `-> bool` function's return;
+- a declared `bool` param;
+- an annotated `let`.
+
+Only the return edge converted that value, only with tags on, and only for a tagged 0/1. A box passed through by design (§8.22 R), because a `-> bool` field reader then printed `[false, true]` under `map`. Every consumer of a bool register (bool_to_str, an `icmp` condition, `not`, the f-string) assumes 0/1, so the box reached them as "true". The other causes are separate:
+- `bool` was missing from resolve_runtime_fn.
+- nova_rt_list_sort picked cmp_int64 for any list with no float and no string, so it compared box addresses.
+- The §8.52 float-param edge converted only int registers, not bool registers.
+
+**Fix.**
+- *One conversion, `nova_rt_to_bool` (runtime).* It is the truth `if x` gives for every value a condition can hold:
+  - a tagged int decodes;
+  - a bool box gives its payload, a float box its value, and a null box false;
+  - a raw 0/1 with tags off is itself.
+  
+  A string, list, dict, bytes or typed array is "not empty", as in Python. `nova_rt_int_to_bool` (`n != 0`) is for a statically typed int, which is raw in both modes and needs no pointer test. `nova_rt_uniform_to_bool` (§8.22 R) is replaced and deleted.
+- *Return edge (compiler).* When frt is bool and the returned register is any/val, the return goes through `nova_rt_to_bool` (helper `ir_to_bool_call`). This now happens in both modes, where before it was tags on only.
+- *Declared bool params.*
+  - `IrBuilder.ir_bool_params` (§8.44) is seeded into frt as `@pbool@<fn>#<i>` in both modes.
+  - ir_infer_types, ir_analyze_return_type and ir_returns_raw_double give such a param the "bool" kind (`ir_param_declared_bool`). Its IR type stays int, so the C ABI is unchanged.
+  - The direct call edge converts an any/val argument for it with `nova_rt_to_bool` in both modes. This replaces the tags-on untag, which decoded a box's address.
+  - The call edge visits a user fn with a bool param even when fpt has no entry for it (`ir_fn_has_bool_param`). Method calls go through the same edge.
+- *`let b: bool = e`.* Lowered as `bool(e)`.
+- *`bool(x)`.*
+  - resolve_runtime_fn maps `bool` to `nova_rt_to_bool`. Its registration (`T -> bool`) already gave the bool result kind through ir_seed_builtin_abi, and check_builtin_kinds now checks its body. That needed the comment moved above the `else if`, since the tool's parser expects the symbol on the line after the name.
+  - ir_infer_one turns `bool(<bool register>)` into a copy and `bool(<int register>)` into `nova_rt_int_to_bool`.
+  - Any other argument reaches `nova_rt_to_bool` uniform: it is in `ir_builtin_any_param`, so the call edge tags an int or bool with tags on and boxes a float in both modes.
+- *Sort.* nova_rt_list_sort uses the new `cmp_elem_key` when a list that is not a typed int list holds a non-float box. `cmp_elem_key` is `nova_cb_key` + `nova_cb_key_cmp`, the same order sort_by gives its keys: a bool box as 0/1, and a boxed big int by value.
+- *Float params.* At the §8.52 edge, a bool register for a float param takes `do_itof` like an int, so `sqrt(true)` is 1.0.
+
+**Decisions (made by me, per the standing owner preference).**
+1. *Truth of `bool(x)`.* It is `if x`'s truth wherever `if` accepts the value. Strings and containers answer "non-empty", Python-like, as the lead suggested. The checker rejects `if s` for a statically typed string or list, so the two cannot disagree on typed code. A dynamic `if` on an `any` empty string or list still answers true (nova_rt_truthy is unchanged). Making it Python-like too would change existing programs that test json values, so I left it as an open item rather than change `if`.
+2. *Box results become 0/1 for callbacks.* A `-> bool` function whose result was a box now hands its callbacks the 0/1, like every other bool callback. So `str(map([ta, tb], d1))` prints `[0, 1]`, exactly as `map(xs, fn(x: int) -> bool ...)` always has. This is the trade §8.22 R refused. It is taken now because the box was wrong for every direct caller. Printing bools in uniform slots as `true`/`false` belongs to the representation work (below), not to one edge.
+3. *A declared bool param prints `true`/`false`.* Before, it printed `1`/`0`. This is user-visible in both modes, and the same direction as §8.51 took for builtin results.
+
+**Evidence.**
+- *Golden:* new `c01_bool_edges_golden` (36 checks):
+  - the return edge through a module cell and a disagreeing-owner field (str, f-string, `not`, `if`, list, filter);
+  - declared params with raw, boxed and json arguments;
+  - annotated lets;
+  - `bool()` over int, float, string, list, dict, bool, json elements and boxes;
+  - sort and sorted of bool literals and bool expressions, with int and string controls;
+  - sqrt/hypot/float of a bool;
+  - negative controls.
+- *Golden on the old build:* it segfaults at the first `bool()` in both modes. Without the `bool()` checks it fails 17 of 27 tags off and 18 tags on.
+- *Golden on the new build:* `attempted=36 expected=36` tags off and on, at -O0 and -O2, in both memory modes.
+- *Two goldens updated* to the decided behaviour:
+  - c01_review_edge "map over -> bool field fn" is now `[0, 1]`.
+  - c01_kat_result_bool "ok(bool box false/true)" is now `0`/`1`, as `unwrap(ok(true))` already printed `1`.
+- *All c01 goldens:* 53 pass tags off and on (106/106). Before the update, the base and new outputs differed only in those two goldens and the new one.
+- *Sweep 1* (quick tier, plus every program whose source has a `-> bool` fn ending in a field, index or name read, a `bool(` call, an annotated bool let, or a sort of a bool literal, plus a 1-in-12 sample of programs with a declared bool param): 162 attempted = 162 expected.
+  - Gate off: SAMEOUT 159 with FULLRC and 158 with NO_FULLRC. The changes are the 3 goldens above, plus `_f31_scalar_det` (elapsed_ms) in one mode.
+  - Tags on: SAMEOUT 158, FIXED 3, plus `_f31_scalar_det` as BROKEN-NOISE (timing).
+- *Sweep 2* (quick tier, plus all 63 programs that print a declared bool param in that function): 151 = 151.
+  - Gate off: one more change, `_probe_bool_tag`, where `takes_typed(v: bool)` now prints `val=true` for `val=1` (decision 3).
+  - Tags on: SAMEOUT 147, FIXED 4.
+  - The tool says SWEEP FAIL only for these explained lines.
+- *Prism KATs:* 134/134 in both memory modes.
+- *Checks:* check_ir_attrs 0 problems; check_wasm_symbols PASS (1463 declared, both modes); check_builtin_kinds PASS. Negative control: a mutated `return 7` in nova_rt_to_bool gives BOOLRET.
+- *Fixpoint:* RECONVERGED cda1677876f951d9.
+
+**Effect on speed, memory and safety.**
+- Speed:
+  - One call at the return of a `-> bool` function whose result is dynamic. Gate off, this is new: a raw 0/1 hits the second test.
+  - One call per uniform argument into a declared bool param.
+  - sort scans for a box in the loop it already makes, and pays the key compare only when a box is present.
+  - Typed bool and int paths are unchanged: copy and `n != 0`.
+- Memory: none.
+- Safety:
+  - Removes a segfault (`bool(x)`).
+  - Removes a class of silent wrong answers: a false box read as true at every bool consumer.
+  - No new UB: every pointer test in `nova_rt_to_bool` is the classification nova_rt_type_of already uses.
+
+**Feeds and limits later phases.**
+- The representation of a bool in a uniform slot is still the int 0/1 (§8.21), so bools print `0`/`1` inside lists built by `map` or stored through `ok()`. Bool literals and builtin results print `true`/`false` (boxes). Unifying this, with bools as boxes or a third tag, is the real fix for display consistency, and it removes `nova_rt_bool_to_uniform`/`bool_raw`.
+- Found, not fixed:
+  - dynamic `if` on an empty `any` string or container is true (decision 1);
+  - `min`/`max` of a bool list print `0`/`1`;
+  - `type_of(b)`/`type_name(b)` of a bool register, a declared bool param included, say `int`;
+  - a baked constant bool list (`let G = [false, true]` at top level) reads its elements as the ints 0/1.
+
+### 8.54 A `float` annotation converts an int, an `any` annotation holds the uniform form, `math_pow_int` wraps, int-keyed dict literals type-check (Phase 1, 2026-12-14)
+
+**Found by** the open items of §8.52 (lead's list, items 1-3) and an earlier helper's report of
+E1000 on an int-keyed dict literal (item 4). Each was reproduced on rc_e88 + rt63 before fixing.
+- `let f: float = 4; print(f)` printed 4, and `f / 2` gave 2. The same happened to a module
+  `let G: float = 4`, to `f = 3` after the let, to a float struct field built from an int
+  (`P{w: 3}` read back a denormal), to a float parameter default, and to `fn r() -> float` returning
+  an int (`r() / 2` gave 3 for 7). Most of these were wrong in BOTH tag modes.
+- `let a: any = 9` gave no visible wrong answer in either mode. The slot was simply a typed int, so
+  the annotation did nothing.
+- `math_pow_int(3, 40)` overflowed a signed int64 in C. Built with
+  `-fsanitize=signed-integer-overflow -fsanitize-trap=...`, the old runtime trapped (SIGILL, exit
+  132); the new one prints -6289078614652622815, the same as `3 ** 40`.
+- `let d = {1: "a"}; d[1]` gave E1000: the dict literal rule typed every literal `Dict<string, any>`.
+  A bare `-> dict` returning `{5: 1.5}` gave E1001, and `d: dict` indexed by an int gave E1000.
+
+**Cause.**
+1. *Float annotation.* The builder emitted the let's slot_store with the slot's type, but nothing
+   converted the value. An int register reached a float slot as its int bits. Three more paths
+   bypassed even that: the const-fold pass forwarded the stored register straight to later loads;
+   `_module_const_map` inlined a never-reassigned `let G: float = 4` as the int literal 4; and the frt
+   fixpoint re-derived a declared `-> float` function's return kind from its first `return`, so an
+   int (or, tags off, a `val`) return replaced the declared float. Struct float fields from an `any`
+   register used `nova_rt_unbox_float`, which reads a tagged or raw int's bits as a double.
+2. *`any` annotation.* The annotation was dropped at the builder, so the slot took its kind from the
+   value (int). It was not a real uniform value. A slot kind of plain "any" would also not have
+   worked: fpt skips arguments typed "any" when it records parameter kinds, so `show(a)` beside
+   `show(true)` would take its kind from the bool.
+3. *`math_pow_int`.* Its own square-and-multiply loop on `int64_t`. Signed overflow is UB in C.
+4. *Dict literals.* The TI `dict` rule never looked at the keys, and a bare `dict`/`Dict`/`Map`
+   annotation meant `Dict<string, any>`.
+
+**Fix.**
+- *Builder.* A `let` with a type annotation records `@ann@<name>` (`ir_ann_bind_kind`: float/f64 ->
+  "float", any -> "any") in `ir_locals`. The let, `x = e` and `x op= e` stores carry that type
+  (`ir_ann_store_type`). A plain `let` clears it, so a shadowing let loses it. A module variable
+  with a float annotation wraps its value in `nova_rt_to_float`.
+- *`ir_infer_one`.* A float slot_store whose source is int/any/val gets value kind float. An `any`
+  slot_store whose source is int or float gets kind `val` (uniform, and still recorded by fpt). A
+  bool keeps its typed slot, so `str(b)` still prints true/false (c01_builtin_kinds_golden checks
+  this).
+- *`ir_infer_block`.* One new edge row: a float slot_store from an int/any/val register converts
+  through the new `ir_float_dest_conv` (int -> `nova_rt_int_to_float`, any/val ->
+  `nova_rt_uniform_to_float`), boxing the double when the slot is uniform. The same helper serves
+  the return edge (frt float, register int/any/val, both modes). Struct float fields (make_struct and
+  field_set) use `ir_float_field_conv`, which keeps the old `nova_rt_unbox_float` only for a register
+  with no known kind. `ir_float_arg_call` (§8.52) now shares `ir_to_double_call` with these.
+- *Const-fold.* A slot_store with a float or any type no longer forwards its register to loads.
+- *Module constants.* `_module_const_map` turns an int literal under a float annotation into a float
+  literal (`_int_literal_as_float`).
+- *frt.* A function whose declared return is float keeps frt float when the analysis gives
+  int/any/val/@uniform@ (`_decl_float`).
+- *Runtime.* `nova_rt_math_pow_int` is `nova_rt_int_pow` (unsigned wrapping; negative exponent
+  still 0).
+- *Type checker.* A dict literal infers its keys: all int -> `Dict<int, any>`, all string ->
+  `Dict<string, any>`, empty or mixed -> `Dict<any, any>`. A bare `dict`/`Dict`/`Map` annotation
+  is `Dict<any, any>`. Explicit `Dict<K, V>` annotations are unchanged. This is a local change to two
+  rules, not a type-system redesign.
+
+**Decisions** (made myself, per the standing owner preference; none changes a correct answer):
+- A bare `dict` annotation means any keys. It used to mean string keys, which rejected int-keyed
+  code. Programs that index it with strings still type-check, since `any` unifies with string.
+- An empty or mixed-key dict literal gets any keys, so `let e = {}; e[7] = "x"` works.
+- `let a: any = <bool>` keeps a typed bool slot: tagging a bool would print 1 instead of true. Only
+  int and float values go uniform, using kind `val`.
+- A typed `any`/`val` register into a float field converts by `nova_rt_uniform_to_float` (§8.52's
+  decision-T reading) instead of `nova_rt_unbox_float`.
+- A declared `-> float` is authoritative for the return kind.
+
+**Evidence.**
+- *Golden:* new `c01_num_types_golden`, 37 checks (`attempted=37 expected=37`): float lets (literal,
+  variable, expression, shared int, reassign, compound, list element, interpolation, zero, shadow),
+  module `G: float` and `GA: any`, struct float fields (literal, set, shared int, int field beside
+  it), int returned from `-> float` (direct and shared), a float parameter default and argument,
+  `let a: any` (arithmetic, untyped param, beside a bool argument, closure capture), math_pow_int and
+  its wrap, int-keyed literal, empty dict with int key, bare dict annotation; two negative controls.
+- *Golden on the old build* (rc_e88 + rt63): does not compile (E1000/E1001 from the dict checks)
+  in either mode. Without the five dict checks (32 checks): 20 of 32 fail tags off and 20 tags on.
+- *Golden on the new build:* 37/37 tags off and on, at -O0, -O1 and -O2, and with
+  NOVA_NO_FULLRC=1 tags off and on.
+- *Other goldens:* all 53 `c01_` goldens pass tags off and on, in both memory modes.
+- *Type-checker reach:* compile verdicts, old vs new, over 791 programs with dict literals or bare
+  dict annotations: no new rejection; one new acceptance (the golden); `_kat_logger` fails in both
+  with only the type in the message changed.
+- *UB:* the trap-sanitizer demonstration above (old traps, new wraps).
+- *Sweep* (quick tier plus `--grep` for float/any-annotated lets, float returns, float fields,
+  int-keyed dict literals and math_pow_int): 236 attempted = 236 expected.
+  - Gate off: OFF-SAMEOUT 227 (full RC) / 226 (no full RC), FAILSAME 5 (same compile errors as
+    before), EXIT 1 (the golden: the old build cannot compile it).
+  - OFF-CHANGED, each explained: `_s3probe` is a real fix (`P(3, 4)` into float fields printed
+    3.5e-323 in both modes, now 7.0). `_gen_zerocost` and `_f31_scalar` seed their loops from
+    `time_ms()`, so the answer changes from run to run (both old values appear on both builds).
+    `_f31_scalar_det` prints elapsed_ms.
+  - Tags on: SAMEOUT 215, FIXED 2 (`_s3probe`; `_f31_scalar`, time-seeded), BOTHWRONG 2
+    (`_gen_zerocost`, time-seeded; `_f31_scalar_det`, elapsed_ms), SKIP 17 (programs whose
+    tags-off build does not compile or link here on either build: FFI programs needing their C
+    objects, ORM/forge programs, the 5 FAILSAME, the golden). No CAND-COMPILE or CAND-LINK.
+  - The tool says SWEEP FAIL only for these explained lines.
+- *Prism KATs:* 134/134 in both memory modes.
+- *Checks:* check_ir_attrs 0 problems; check_wasm_symbols PASS (1462 declared, both modes);
+  check_builtin_kinds PASS.
+- *Fixpoint:* RECONVERGED da1edc83c9f0c1be.
+
+**Effect on speed, memory and safety.**
+- *Speed:* an int stored into a float-annotated slot, field or float return costs one
+  `nova_rt_int_to_float` (readnone); a uniform one costs `nova_rt_uniform_to_float`. Float-typed
+  values are unchanged. Float/any-annotated slots no longer get store-to-load forwarding in the
+  const-fold pass (LLVM's mem2reg still promotes them). A `let a: any` int is held tagged with tags
+  on, which costs tag/untag on use. Generated `<Struct>__field_get` functions for float fields now
+  convert their fallback `return 0`; 0 and 0.0 have the same bits, so the result is unchanged.
+- *Memory:* a float into a uniform `any` slot is boxed, as any float entering a uniform slot is.
+- *Safety:* removes one signed-overflow UB in the runtime. No new UB.
+
+**Feeds and limits later phases.**
+- *Found, not fixed:*
+  - `let x: f32 = 4` is still wrong: `nova_rt_to_f32` reads the int's bits.
+  - A float-annotated module variable reassigned with an int inside a function is not converted
+    (only the module-level let is).
+  - A function parameter `x: float` reassigned with an int (`x = 3`) is not tracked; the
+    annotation lives on the parameter, not on a let.
+  - A never-reassigned module `let GA: any = 9` is inlined as a typed literal, so it is not
+    uniform (no wrong answer seen).
+- *Assumption:* the uniform-to-float conversion relies on decision T, as in §8.52.
+
+### 8.55 Link-time failures become compile errors; handle builtins check their handle (Phase 1, 2026-12-14)
+
+**Found by** the lead's batch list (three reports, none confirmed). All three reproduced on the
+base build (rc_e88 + rt63), in both tag modes:
+- `p.nrom()` on a `Pt` that has `norm`, `"hello".no_such_method()`, `5.lenx()`, `[1, 2].pushh(3)`
+  compiled with no error. clang then failed with `use of undefined value '@nova_rt_nrom'`, which
+  names no NOVA line.
+- `strlen` declared as an `extern fn` by two imported modules, or by a module and the main file,
+  compiled. clang then rejected the module with `invalid redefinition of function
+  'nova_ffi_strlen'`. This happened with the same signature and with different signatures.
+- `deque_is_empty(12345)`, `pq_is_empty`, `ringbuf_is_full`, `smap_has`, `lru_has`, `weak_alive`
+  and `bytes_equal` with an int that is not a handle segfaulted. A live handle of the wrong kind
+  gave a wrong answer or corrupted memory. `deque_is_empty(pq)` said false for an empty pq.
+  `weak_alive(list)` said true. `smap_set(lru, ...)` corrupted the lru, and the next `lru_get`
+  segfaulted.
+
+**Cause.**
+1. *Unknown method.* The IR's method-call lowering tries, in order:
+   - a module function;
+   - the receiver type's `T__m`;
+   - dynamic dispatch;
+   - the bare-name method table;
+   - a closure held in a field;
+   - a free function;
+   - a field read by name.
+
+   Its last resort is `resolve_method_fn`, which returns `nova_rt_<name>` for any name. For a name
+   that no builtin has, that symbol does not exist. The type checker's `method_call` case ended in
+   `return nt_any()` for a name it could not resolve, so nothing stopped it before link time.
+2. *Duplicate extern.* `ir_register_extern` is shared by the main file and every imported module,
+   and it pushed every declaration into `ir_externs`. The FFI emitter wrote one `nova_ffi_<name>`
+   wrapper per entry. The type checker's duplicate-extern check (the 0.8 fuzzer fix, row
+   `dup_extern`) sees one file only.
+3. *Handle builtins.*
+   - The pq, deque, sorted-map, lru and ring-buffer builtins (36 functions) cast their int argument
+     straight to the struct. They are all RAW heap objects, so `nova_mem_find_tag` alone cannot
+     tell one kind from another.
+   - `weak_alive` and `weak_upgrade` dereferenced theirs. Weak refs are malloc'd, outside the NOVA
+     heap.
+   - `bytes_equal` and nine other bytes builtins (`bytes_len`, `view`, `slice`, `concat`,
+     `append`, `append_str`, `to_str`, `to_hex`, `to_list`, `size`) cast without the R-08 check
+     that `bytes_get` and `bytes_set` already make.
+
+**Fix.**
+1. *Unknown method: E1016, at two levels.*
+   - **Type checker (`ti_check_method_resolves`).** At the end of `method_call`, after every other
+     resolution has failed, it reports `type T has no method 'm'; did you mean 'n'?` with file,
+     line and snippet. It only does so when the receiver's type is known: a builtin kind (int,
+     float, bool, string, list, dict) or a struct the checker has the declaration of. It does not
+     report when the name is any of these: a field of that struct (a closure called as a method),
+     a trait method, a name in scope, or a builtin the IR maps under another symbol. An `any` or
+     unresolved receiver is left alone.
+   - **Suggestions.** They come from the receiver type's own methods first, then names in scope and
+     builtins. `ti_suggest_name`'s distance loop became `ti_closest_name(cands, name)`, which both
+     use. The result is the same: the same candidates are scanned in the same order.
+   - **IR backstop (`ir_stop_unknown_method`).** The type checker does not type struct literals
+     (see "Found, not fixed"), so `let p = Pt {..}; p.nrom()` reaches the IR as `any`. The
+     lowering's last resort now stops when `resolve_method_fn` would invent a symbol and the name
+     is not in the type checker's builtin table (`b.ir_builtin_names = ti_state.ti_stdlib`). It
+     names the line and the function, as the IR-side E1007 does, and suggests a name from the
+     receiver struct's own methods first. Dynamic dispatch, field closures and every function of
+     every module have been tried before this point. So a call that reaches it, to a name that is
+     not a builtin, could only ever have failed to link.
+2. *Duplicate extern.*
+   - `ir_register_extern` now takes the declaring file and line. It keeps
+     `ir_extern_sigs[name] = [signature, "file:line"]`, where the signature is `(T1, T2) -> R`
+     from the annotations.
+   - A repeat with the same signature is dropped. It is still recorded in the new
+     `ir_extern_decls`, which the `@link`/`@link_source`/`@link_object` marker loop now reads, so a
+     dropped repeat's library is still linked.
+   - A repeat with a different signature stops the compile with E1017, which names both
+     declarations: `extern 'strlen' is declared with two different signatures: (string) -> i64 at
+     extern_shared_a_mod.nova:2, and (string) -> i32 at extern_conflict_mod.nova:2`.
+   - The type checker's same-file error (`dup_extern`) is unchanged.
+3. *Handle builtins, in the runtime.*
+   - Each of the five raw collection structs has a 64-bit kind word as its FIRST field, set at
+     creation. `nova_handle_of(h, kind)` returns the struct only when `nova_mem_find_tag(h) ==
+     NOVA_MEM_RAW` (owned, aligned, RC magic, rc >= 1) and the kind word matches. Reading the word
+     is in bounds for every raw object, because the smallest body is 8 bytes.
+   - All 36 accessors take their handle through it, not only the predicates. The mutators had the
+     same hole: `deque_push_back(pq, 99)` wrote into the pq.
+   - Weak refs are looked up in `g_weak_list` under its lock (`nova_weak_find`), instead of being
+     dereferenced. The lock and unlock moved into `nova_weak_lock`/`nova_weak_unlock`, which
+     `weak_create` uses too.
+   - The bytes builtins use `nova_as_bytes`, the R-08 check shaped like `nova_as_list`.
+   - Decision: an int that is not a live handle of the right kind gets the answer the builtin
+     already gave the 0 handle. That means `is_empty` is true, `is_full`/`has`/`alive` are false, a
+     mutator is a no-op, and a getter returns 0. This changes nothing for 0. It also means a loop
+     `while not deque_is_empty(x)` ends on a bad handle. A "false" from `is_empty`, the other
+     reading of the request, would spin forever, since `pop` returns 0.
+   - `bytes_equal` is the exception: a value that is not bytes now equals nothing, so it returns
+     0. Before, two NULLs compared equal, and so would two stray ints have.
+
+**Evidence.**
+- *Golden.* `c01_link_errors_golden` has 30 checks:
+  - 13 are a negative control: real handles answering both ways;
+  - 7 pass plain ints;
+  - 7 pass live handles of another kind;
+  - 3 check that a wrong-kind mutator leaves both handles intact.
+
+  On the OLD build it segfaults at the first plain int in every configuration: tags off and on,
+  `-O0` and `-O2`, and `NOVA_NO_FULLRC=1`. With the plain-int checks removed, the old build fails
+  `deque of a pq` and `weak of a list`, then segfaults at `lru after an smap set`. On the new build
+  it reports `attempted=30 expected=30` with 30 PASS: tags off and on, `-O0` and `-O2`, and
+  `NOVA_NO_FULLRC=1` with tags on and off.
+- *Correctness rows* (`run_correctness.py`). There are five new rows:
+  - `method_unknown`: typed receiver, E1016 from the type checker with snippet and suggestion;
+  - `method_unknown_literal`: struct-literal receiver, E1016 from the IR;
+  - `method_resolves`: positive control for extension, UFCS, closure field, builtin, trait default
+    and untyped-receiver calls;
+  - `extern_shared`: the same extern in two modules and the main file, which now runs and prints
+    10;
+  - `extern_conflict`: E1017.
+
+  On the old build four of them FAIL, at link, with the undefined `@nova_rt_nrom` or the
+  `nova_ffi_strlen` redefinition. `method_resolves` passes on both builds. The full suite on the new
+  build: attempted 74 of 74, PASS 63, FAIL 0, XFAIL 11, XPASS 0. `_neg_type_tests.ps1` gained the
+  three err rows.
+- *Corpus scan for E1016/E1017.* `nova check` ran on every `.nova` file in the repo (9,737 of them,
+  excluding the compiler). The only hit is `nova-compiler/stdlib/list.nova` (`result.append(..)`),
+  which already failed to link on the base build (undefined `@nova_rt_append`). For the IR
+  backstop: of the 182 runtime symbols that are not type-checker builtins, every use as
+  `.name(` in the repo resolves earlier, as a module call or a user method or function.
+- *Goldens.* All 54 `c01_*` goldens pass with tags off and on.
+- *Sweep.* The narrow sweep selected 192 programs and ran all of them (attempted 192 of 192): the
+  collection, weak and bytes builtins, `extern fn`, the goldens and the quick list.
+  - Tags off: SAMEOUT in 188 with full RC and 187 with `NOVA_NO_FULLRC`, FAILSAME 1
+    (`ffi_unsafe_required_test`, which is meant to be rejected).
+  - The OFF-CHANGED programs are the new golden (it segfaulted before) and three programs whose
+    output changes between runs:
+    - `_bytes_view_ro_neg` prints stack-trace addresses;
+    - `_f31_scalar_det` prints `elapsed_ms`;
+    - `_mn_churn` prints a slot count that is 2 or 3 from run to run on both builds (old 5/7, new
+      4/8 in 12 runs).
+  - Tags on: SAMEOUT 164 and FIXED 3 (the golden, plus the two programs above whose output
+    varies). BOTHWRONG 1 is `_bytes_view_ro_neg`'s addresses. No new wrong output.
+- *Prism KATs*, tags off, both memory modes: 134 of 134 passed.
+- *Checks.* `check_ir_attrs` reports 0 problems. `check_wasm_symbols` and `check_builtin_kinds`
+  both PASS.
+- *Fixpoint* bc65c2928848bb47.
+
+**Effect on speed, memory and safety.**
+- *Compile time.* The checks run only on a call that has already failed every other resolution,
+  so successful compiles pay nothing.
+- *Runtime.*
+  - Each collection accessor now pays one `nova_mem_find_tag` and one 8-byte compare. That is the
+    same check every list and dict builtin already makes.
+  - Each collection object is 8 bytes larger.
+  - `weak_alive`/`weak_upgrade` are linear in the number of live weak refs. Every `nova_rc_free`
+    already walks the same list, unlocked, in `weak_invalidate`.
+- *Safety.* An arbitrary int can no longer make these builtins read or write an arbitrary address.
+
+**Feeds and limits later phases.**
+- The IR-level E1016 has no source snippet or file name. The builder does not track which imported
+  file a function came from, the same limit as the IR-side E1007.
+- A main-file extern that repeats one in the SAME file is still the type checker's error, even with
+  the same signature. That is the earlier decision, kept: it is a duplicate definition, like a
+  repeated `fn`. A same-file repeat inside an imported module is now silently deduplicated, because
+  the type checker does not run its duplicate check on modules.
+
+**Found, not fixed.**
+- The type checker does not infer `struct_init`: there is no case for it, so the default is `any`.
+  So `Pt { x: undefined_var, y: 2 }` compiles, and `p.x` prints 0. Unknown names inside a struct
+  literal are never checked. This is a type-system soundness gap, outside this cause, and fixing it
+  is RED (it would start type-checking every struct literal).
+- `nova_rt_weak_invalidate` walks `g_weak_list` without the lock, on every RC free. That is a race
+  with `weak_create` from another thread, and its cost grows with the number of weak refs.
+- `method_resolves` (trait default methods) prints `unmatched match` warnings from the compiler
+  itself, on the base build too.
+- `nova-compiler/stdlib/list.nova` (a legacy copy) calls `.append`, which never existed. It now
+  fails at compile time instead of at link time.
+
 ### 8.56 parse_float_safe puts a float box in its result (Phase 1, 2026-12-14)
 **Found by** CI on the batch 6 push: `parse_safe_test` failed on Linux and Windows in both memory
 modes (`assert_near: expected 3.14 but got 4.61e18`). **Cause.** `nova_rt_parse_float_safe` was the

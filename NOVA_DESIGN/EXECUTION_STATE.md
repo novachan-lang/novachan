@@ -445,6 +445,10 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     Batch 6 also: builtin result kinds come from the type registration (§8.51; 85 bool builtins
     print true/false instead of 1/0, tools/check_builtin_kinds.py in CI; int(float) saturates like
     Rust) and ints reach float params as floats, `**` by both operands' kinds (§8.52).
+    Batch 7: bool-typed places and `bool(x)` (§8.53), float/any annotations convert and int-keyed
+    dict literals type-check (§8.54), unknown methods and conflicting externs are compile errors
+    E1016/E1017 and handle builtins check their handle (§8.55); parse_float_safe boxes its float
+    (§8.56, found by CI).
   - [ ] 1.6 module variables phase B and C, real storage (write rule = option 1)
     2026-12-14 (C01 §8.45, MODULE_STORAGE §11): phase B (main file) done locally, waits on CI: one
     runtime cell per computed top-level variable a function names; read-before-let stops with a
