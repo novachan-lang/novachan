@@ -453,6 +453,11 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     modes, so it prints true/false everywhere and type_of says "bool" (§8.58); struct literals are
     type-checked, missing/duplicate fields are E1018, f32 and float module/param stores convert an
     int (§8.59). Six benchmarks measured identical old vs new.
+    Batch 9: bool struct fields read as bools, `sorted` returns a new list (`sort` stays in place),
+    float folds removed, trampoline int params decode a box with tags off (§8.60); serializers
+    (msgpack, cbor, bson, ubjson, plist, yaml, edn, influx, otel, sqlite and more) write their
+    format's own boolean and decode a bool (§8.61). CI on batch 8 found two tests encoding the old
+    bool-is-int output (_s30_eval_check, _kat_testing_debug_web); updated.
   - [ ] 1.6 module variables phase B and C, real storage (write rule = option 1)
     2026-12-14 (C01 §8.45, MODULE_STORAGE §11): phase B (main file) done locally, waits on CI: one
     runtime cell per computed top-level variable a function names; read-before-let stops with a
@@ -3003,7 +3008,7 @@ but not the strategic bottleneck.
 | 0.11 float-return-uninit | 0-A | A | ✅ DONE + RE-VERIFIED (stddev=1.4142; `bfc55fba`+`29e380c1`) | 29e380c1 |
 | abs(float) mistypes return -> i64/pointer | 0-A | A | ✅ DONE (compiler types abs-of-any 'any' + runtime nova_rt_abs re-boxes) | 058cbea5 |
 | is_dict/is_list/is_* return 0 on any-typed | 0-A | A | ✅ DONE (new nova_rt_type_pred; compiler emits runtime check for undecidable case) | 441819d6 |
-| type_of() returned "int" for float/bool/null (can't discriminate scalars) | 0-A | C | ✅ DONE `38927788` (compile-time fold _eval_type_of for static types + runtime NOVA_MEM_BOX kind-check for any-boxed float/null; reconverged, both-mode 1531/0. RESIDUAL: any-bool stays "int" — bools stored raw in containers, low-sev) | 38927788 |
+| type_of() returned "int" for float/bool/null (can't discriminate scalars) | 0-A | C | ✅ DONE `38927788` (compile-time fold _eval_type_of for static types + runtime NOVA_MEM_BOX kind-check for any-boxed float/null; reconverged, both-mode 1531/0. RESIDUAL closed 2026-12-14 by C01 §8.58: a bool in a container is a bool box and type_of says "bool") | 38927788 |
 | HOF float-ABI: typed-float arg to a fn-VALUE (dyn_call) transmitted RAW → misread as int (ap_f(dblf,3.5)=9.23e18) | 0-A | B | ✅ DONE `687f41d4` (box float args at dyn_call in ir_infer_block; reconverged gen5==gen6, both-mode 1530/0). This was the "int-from-list-elem→corrupt-float" (#1 braille) root; that + #9/#10 HOF reports resolved. Other ~8 fleet-reported "bugs" = FALSE ALARMS (repro-first triage, see [[project_codegen_bugs_from_stdlib_fleet]]) | 687f41d4 |
 | **DOGFOOD C1: float/bool/format-spec string interpolation → raw int64 bits** | 0-A | A | ✅ DONE (reconverged gen5==gen6, both-mode, KAT `_kat_interp_float`) — `"{150.0}"`→4639481672377565184, `"{f:.2f}"`, `"{true}"`→1 all silently wrong. Interpolation is an `any`-widen point that didn't box the raw float/bool. Fix: specialize `any_to_str(float)`→`float_to_str` + `(bool)`→`bool_to_str` in `ir_infer_one` (zero-alloc, mirrors str()/print()); box the float for `format_one` in `ir_infer_block` + **exclude `format_one` from the fpt-boxing branch** (it had recorded `fpt["nova_rt_format_one"]["0"]="float"` and wrongly skipped boxing under the "concrete-float ⇒ reads-raw-bits" rule — the same trap that hits `ok`/`err`). | (dogfood c1) |
 | **DOGFOOD C3-F: `ok`/`err`/`some` float payload stored unboxed → match reads raw int64 bits** | 0-A | A | ✅ DONE (batch 2; reconverge + both-mode + KAT `_kat_result_float`) — `ok(9.99)` payload read as 4621813488089437307; context-sensitive (a 2nd Result fn conflict-merged `fpt["nova_rt_ok"]` to `any` and hid it). Fix: exclude ok/err/some from the fpt-boxing branch + box their raw-float payload in the combined any-store branch (same trap as `format_one`). | (batch 2) |

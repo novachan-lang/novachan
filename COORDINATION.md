@@ -183,6 +183,15 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-14 00:47 IST — Account B — batch 9 merged (C01 §8.60-8.61)
+- Bool struct fields, `sorted` copies, float folds, trampoline params (§8.60); serializers write
+  their format's own boolean (§8.61; fixes the 4 ORM tests CI failed on batch 8).
+- Two tests updated that encoded bool-is-int (_s30_eval_check, _kat_testing_debug_web).
+- Combined: fixpoint 42086bc22bc465c7; 60 c01 goldens tags off and on; Prism 134/134 both modes;
+  4 new bool KATs pass; attrs, wasm, builtin-kind checks clean.
+- Local note: build a fresh NOVA_HOME (std + nova-compiler/lib + forge/*.nova in lib) for local
+  runs; an old synced install hides library changes.
+
 ### 2026-12-14 23:44 IST — Account B — batch 8 merged (C01 §8.57-8.59)
 - Const evaluated once (fixes the _kat_comptime flake); bools in uniform slots are bool boxes in
   both modes; struct literals type-checked (one corpus program newly rejected, genuinely wrong).

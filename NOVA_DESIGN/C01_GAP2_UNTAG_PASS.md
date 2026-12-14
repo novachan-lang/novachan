@@ -4230,3 +4230,287 @@ All of these gave the same wrong answer with tags off and on.
   - A struct literal error inside an imported module is found only with `NOVA_CHECK_IMPORTS=1`
     (imported bodies are not type-checked by default), as for every other type error there.
 - *Assumption*: the uniform-to-float conversions rely on decision T, as in §8.52 and §8.54.
+
+### 8.60 Declared bool fields read as bools; `sorted` copies; no int folds of float arithmetic; trampoline int params decode a bool box with tags off (Phase 1, 2026-12-14)
+
+**Found by** open items of §8.58 ("found, not fixed") and earlier helpers, each reproduced on the
+base build (rc_e91 + rt66) before any change. All four were wrong in BOTH tag modes unless noted.
+
+- `type Nm  on: bool` then `str(nm.on)`, `f"{nm.on}"`, `print(nm.on)`, `[nm.on]` and
+  `type_of(nm.on)` printed `1`/`0` and `int`, also for the positional constructor `Nm("c", false, 5)`,
+  a chained read (`h.inner.on`) and an enum payload (`match s  Lamp(l, i) => str(l)`).
+- `let ys = sorted(xs)` reordered `xs` too. `_ergo_survey` printed `reversed(items)` of the
+  already-sorted list.
+- `f * 0`, `0 * f` and `f % 1` gave the INT 0 for a float `f` (`str` printed `0`), `-2.5 * 0` gave
+  `0` (not `-0.0`), `5.5 % 1` gave `0` (not `0.5`), and `nan * 0 == nan * 0` was true.
+- Tags off only: `map([true, false, true], add1)` with `fn add1(x: int)` printed
+  `[70368744178361, ...]` (the bool boxes' addresses plus 1); `reduce(bs, sum2, 0)` likewise. With
+  tags on these were already right.
+
+**Cause.**
+1. *Field reads.* `ir_type_of_field_decl` types a field read only for `float`, `int` and `string`;
+   a declared `bool` read was `any`. The slot of a bool field holds the uniform int 0/1 (raw with
+   tags off, tagged with tags on: the §8.22 "." rule), so the `any` register reached str(), the
+   f-string formatter and print as the int 0/1. The slot can also hold a bool box (a uniform value
+   stored through an untyped receiver, `x.on = v`), and the address-taken by-name read
+   (`nova_rt_field_get`) returns a box. The enum payload binder (`ir_bind_variant_payload_type`)
+   had the same gap.
+2. *sorted.* The parser renamed `sorted` to `sort` (as it renames `reversed` to `reverse`), and
+   `nova_rt_list_sort` sorts in place and returns its argument. `reverse` builds a new list, so
+   only `sorted` was wrong.
+3. *Folds.* `ir_const_fold` runs before type inference and folded `x - x`, `x * 0`, `0 * x` and
+   `x % 1` into `const_int 0` whatever `x` was. §8.58 removed the identity folds for the same
+   reason and left these.
+4. *Trampolines.* The trampoline decodes an argument for a target param that reads it raw
+   (`ir_tramp_param_raw`: declared int, or typed int/bool by its callers) with
+   `nova_rt_untag_int`, tags on only. Since §8.58 a uniform bool is its bool box in both modes, so
+   with tags off the box went into the `int` param unconverted.
+
+**Fix.**
+1. `ir_type_of_field_decl("bool")` and the payload binder give `bool`. A new
+   `ir_emit_field_read` emits every typed field read: a bool field is read as its uniform slot and
+   converted by `nova_rt_to_bool`, which answers each form the slot can hold (raw 0/1, tagged 0/1,
+   a bool box); every other field keeps the single typed `field_get`. The register is then a bool
+   and every bool consumer (str, f-string, `not`, `if`, list store, compare, call edge) already
+   handles it. The slot representation, the struct layout and the runtime readers of struct
+   fields (str() of a struct, to_json, by-name reads) are unchanged.
+2. `sorted` is its own builtin: `nova_rt_list_sorted` = `nova_rt_list_sort(nova_rt_list_copy(xs))`,
+   registered like `sort` (resolve_runtime_fn, the type registry, both declare lists, the result
+   kind list, the docs map) and in docs/STDLIB_API.md, whose `sort` row now says it sorts in place
+   (it said "stable sort", and the compiler's doc map said "returns a new list"; both described
+   `sorted`, not `sort`). A value that is not a list gives an empty list, as `list_copy` does, so
+   the result is always a fresh list and its ownership never depends on the argument.
+3. The `x - x`, `x * 0`, `0 * x` and `x % 1` folds are removed. LLVM folds them for typed ints
+   (`sub x, x`, `mul x, 0`, `srem x, 1`). The bitwise absorbing folds (`x & 0`, `x ^ x`, `0 << x`,
+   `0 >> x`) stay: their operands are decoded ints in every mode. The both-constant folds stay.
+4. The trampoline decodes such a param in both modes: `nova_rt_untag_int` with tags on,
+   `nova_rt_bool_raw` with tags off (the gate-off decode `ir_untag_int_reg` uses at every other
+   uniform-to-int edge since §8.58).
+5. Runtime: `nova_rt_to_bool` is split like `nova_rt_untag_int`. The 0, raw 1 and tagged-int cases
+   are answered in a leaf function, and everything else goes to `NOVA_NOINLINE
+   nova_to_bool_slow`. Before this, its prologue saved registers before the first test.
+   Semantics are unchanged: for an odd `v`, `nova_tag_decode(v) != 0` is `v != 1`.
+
+**Decisions (mine, per the standing owner preference).**
+- *Read-side conversion, not a new slot representation.* The alternative was to make a bool field
+  a raw "typed slot" like an int field ("i"): canonical raw 0/1 in both modes, read with no call.
+  That needs every writer of a bool slot to canonicalize (make_struct, field_set, the by-name
+  set, from_json/from_dict and the variant constructors in the runtime) and every runtime reader
+  (`nova_field_slot_uniform`, str() of a struct, to_json, json_pretty, field_get_or) to change
+  from `nova_cb_truth` to the raw 0/1. That is a much wider change with more ways to be
+  half-done. The read-side call is cheap, which the measurement below confirms: the old `if p.on`
+  already paid a `nova_rt_truthy` call on the `any` register. It is now one `nova_rt_to_bool`
+  call, and the bool consumers that follow are free.
+- `type_of(nm.on)` is now `"bool"`, and a declared bool field prints `true`/`false`. This is
+  user-visible in both modes, and it is the same direction §8.53 (declared bool params) and
+  §8.58 (uniform bools) took.
+- `sort` keeps sorting in place. Twelve corpus programs call `sort(xs)` as a statement, so this
+  is not changed. `reversed` was already a copy, so it is not touched.
+- The trampoline decode is a plain call (about 13 instructions per callback per int param, tags
+  off). An inline fast path needs either an address threshold, which wasm breaks (boxes may sit
+  low there), or the two bool cells exported as data symbols. Tags on already pays the same call.
+
+**Evidence.**
+- Golden `c01_field_bool_golden.nova` (30 checks: 18 field and payload checks, 4 `sorted`/`sort`,
+  5 folds, 3 trampoline). The negative controls are the int and string fields, `sort` in place,
+  the int folds (`7 * 0`, `7 % 1`) and an int list through the same callback.
+  | config | old (rc_e91 + rt66) | new |
+  |---|---|---|
+  | tags off, FULLRC | 17 FAIL | 0 FAIL |
+  | tags on, FULLRC | 15 FAIL | 0 FAIL |
+  | tags on, NO_FULLRC | 15 FAIL | 0 FAIL |
+  | tags off, NO_FULLRC | 17 FAIL | 0 FAIL |
+
+  The new build was checked at both -O0 and -O2, with `attempted=30 expected=30` every time. The
+  two extra old failures with tags off are the trampoline checks.
+- One golden updated: `c01_struct_iter_edge_golden` "bool field set" encoded the old `0`; it now
+  expects `false`. All 60 c01 goldens pass with tags off and on on the fixpointed compiler.
+- Sweep (quick tier plus every program that declares a bool field, calls `sorted(`, or has a
+  `* 0` / `% 1` / `0 *` operand): attempted 157 == expected 157.
+  - Gate off: 154 same with FULLRC and 153 with NO_FULLRC. The changes are:
+    - the new golden;
+    - the updated golden;
+    - `_ergo_survey`: `reversed(items)` now reverses the unsorted list, as in Python. This is a
+      correction;
+    - `_f31_scalar_det` in one memory mode (elapsed_ms, timing only, as in §8.53/§8.58; on the
+      first run of this sweep it was the FULLRC mode).
+  - Tags on: 142 SAMEOUT, 3 FIXED (the three corrections above, now matching tags off), 1
+    BOTHWRONG (`_f31_scalar_det`, timing), and 11 SKIP. The SKIPs are ORM/Postgres programs with no
+    tags-on reference, and they are OFF-SAMEOUT. Nothing is BROKEN. The tool says SWEEP FAIL only for these explained OFF-CHANGED lines.
+  The sweep ran on the final source except for one later rename of the runtime's slow-path
+  helper (for check_builtin_kinds, no behaviour change). The goldens, the KATs and the checks
+  below were rerun after the rename.
+- Prism KATs (tags off): 134 of 134 passed in both FULLRC and NOVA_NO_FULLRC=1.
+- check_ir_attrs: 0 problems. check_wasm_symbols: PASS (1464 declared, up from 1463 by
+  `nova_rt_list_sorted`, in both tag modes). check_builtin_kinds: PASS (1312 registrations). It
+  follows `nova_rt_to_bool` into `nova_to_bool_slow` (a helper without the `nova_rt_` prefix and
+  with NOVA_NOINLINE on its own line, so the tool reads its body). Negative control: a mutated
+  `return 7` in the slow path gives BOOLRET.
+- Fixpoint: RECONVERGED 42086bc22bc465c7.
+
+**Effect on speed, memory and safety.** All runs below are best of 5, linked at -O2, with
+instruction counts from cachegrind (`--cache-sim=no`). The host is shared, so wall time is noisy.
+- `bench_track8` and `_bench_struct` (int fields only): their IR is byte-identical to the old
+  build except one added `declare`. Wall time: 12 ms against 12 ms elapsed, and 24 ms against
+  25 ms.
+- Bool-field micro (`if c.alive` over 1000 structs, 20M reads):
+  - tags off: 2.988G → 2.862G instructions (-4.2%). The old `nova_rt_truthy` on the `any` read
+    cost more than the split `nova_rt_to_bool`.
+  - tags on: 2.9819G → 2.9815G (equal).
+  - Before the runtime split, the new read cost +0.9% tags off and +6.0% tags on.
+- Trampoline micro (`map(xs, add1)` over 1M ints, 10 rounds, tags off): 1.509G → 1.639G
+  instructions (+8.6%). This is the `nova_rt_bool_raw` call per callback (see the decision
+  above). Tags on is unchanged.
+- Memory: no change. Struct layout is unchanged. `sorted` allocates the one copy it returns, as
+  Python does.
+- Safety: removes four classes of silent wrong answers. The trampoline case passed a heap address
+  into int arithmetic.
+
+**Feeds and limits later phases.**
+- Found, not fixed:
+  - A bare unit-variant pattern in a `match` (`Dark => ...` for an enum variant `Dark` with no
+    payload) emits invalid IR (`call i64 @nova_rt_eq(i64 , ...)`) and fails to link in both modes.
+    `_ =>` works.
+  - `str(nan)` prints `nan.0` (Python: `nan`), and `str(inf - inf)` does too.
+  - `call_by_name` param decoding (`ir_byname_abi` codes 1/2) is still tags-on only, so a bool box
+    passed by name into a declared-int param is not decoded with tags off. It is the same class as
+    cause 4, through the runtime.
+  - `sort` is documented "stable" nowhere now, and qsort is not stable. That is invisible for
+    ints, strings and bools; it is visible only for equal floats in different forms (raw against
+    boxed).
+- The bool-field slot still holds the uniform int 0/1 (raw tags off, tagged tags on). Making it a
+  raw typed slot like "i" would let the read drop the call. That belongs to the representation
+  work, and the field readers in the runtime would change with it.
+- An inline gate-off decode for `nova_rt_bool_raw` (trampolines and `ir_untag_int_reg`) needs the
+  two bool cells as exported data symbols; that is left for the gate flip (1.8).
+
+### 8.61 Library serializers and kind-dispatch give a bool its own form (Phase 1, 2026-12-14)
+
+**Found by** §8.58 follow-up. Since §8.58 a bool in a uniform slot is its bool box, and
+`type_of`/`type_name` say `"bool"` (they used to say `"int"`). About 59 std/forge/prism modules
+dispatch on `type_of(x) == "int"` (or `type_name`) with no `"bool"` branch. A survey grepped by
+concept (`type_of(`, `type_name(`, `is_int(`, `== "int"`) across std/, nova-compiler/std/, forge/,
+prism/ and test_programs/ (the local sqlitex copy).
+
+**Cause.** These modules were written when a bool reached them as int 0/1. Now a bool misses the
+`"int"` branch. Worse, `false == null` and `false == 0` are both true, so a `v == null` test placed
+first catches `false`. Before this fix, with the e91 build (rc_e91 + rt66), in both tag modes:
+
+- msgpack `true` encoded as `c0` (nil);
+- a bson bool became a null element;
+- a binary-plist bool became the int 0;
+- bencode wrote `de`;
+- edn and yaml wrote `false` as `nil`/`null`;
+- an influx bool field was quoted as a string;
+- otel sent `intValue "true"`;
+- a cookie `Secure: true` flag was dropped;
+- a template `false` section rendered;
+- a workflow `true` guard failed;
+- a sqlitex bool parameter was bound as text, so `forge_orm` bool columns read back as `""`.
+
+The decoders gave back an int 0/1 where the format has a native boolean.
+
+**Fix.** Each module now tests `t == "bool"` *before* `v == null` and `t == "int"`, and writes the
+format's own boolean. Decoders give back a real bool. Where a module had an explicit marker
+(`msgpack_bool`, bson/ubjson/plist/influx markers), the marker and the native bool share one small
+helper, so there is no copy-paste:
+`_mp_encode_bool`, `_bs_bool_byte`, `_ub_encode_bool`, `_plist_bool_desc`, `_infl_fmt_bool`.
+Every std module is changed identically in `std/` and `nova-compiler/std/`.
+
+| module | verdict | encode / decode |
+|---|---|---|
+| std/data/msgpack | FIXED | true/false to `c3`/`c2`; `c2`/`c3` decode to bool |
+| std/encoding/messagepack | FIXED | same; the `msgpack_bool` marker shares the helper |
+| std/data/cbor | FIXED | `f5`/`f4` (major 7, info 21/20); decode to bool; `cb_encode_bool(int)` unchanged |
+| std/encoding/bson | FIXED | element type `0x08`, byte 01/00; decode: nonzero is true |
+| std/encoding/ubjson | FIXED | `T`/`F`; decode to bool |
+| std/encoding/plist (bplist00) | FIXED | `0x09`/`0x08`; decode to bool (before: encoded as int 0) |
+| std/encoding/avro | FIXED (decode) | the boolean decoder returns a bool (the encoder already took any truthy value) |
+| std/encoding/thrift | FIXED (decode) | BOOL field decodes to bool |
+| std/data/bencode | FIXED | BEP-0003 has no boolean: `i1e`/`i0e`, the common convention; documented in the header |
+| std/data/edn | FIXED | `true`/`false` written and parsed as bool (before: `false` was written `nil`) |
+| std/data/yamlemit | FIXED | `true`/`false` (before: `false` was emitted as `null`) |
+| std/net/cookie | FIXED | `_ck_truthy` treats a bool by its value |
+| std/text/template_engine | FIXED | `_tme_truthy`: a bool is falsy iff false |
+| forge/forge_influxdb | FIXED | line protocol `t`/`f` (before: a quoted string) |
+| forge/forge_otel | FIXED | `{"boolValue": v}` |
+| forge/forge_workflow | FIXED | guard: a bool is its own truth |
+| forge/sqlitex + test_programs/sqlitex | FIXED | bool bound with `sqlite3_bind_int` 1/0 (SQLite has no bool type) |
+| forge/forge_mongodb | FIXED | reply `ok` may now be a bool (the bson decode change); the check was pulled out as public `mongo_reply_status` |
+| forge/forge_json_pretty | doc only | a decoded true/false already renders through `str()` per §8.58 |
+| rlp, statsd | done in §8.58 | - |
+| tomlwrite, toml (comment only), schema, inspect, diff, typename, gql_schema, migrate, mysql, orm, ops_config, schema_validator, zookeeper, prism_form, prism_node, prism_obs, prism_ui_switch, prism_event `flag_at`, prism_telemetry `tel_bool` | already correct | each has a bool branch, or a bool takes its documented path |
+| getin, gametheory x3, proof x3, lambda_term, typesystem x5, syslog5424, forge.nova JWT exp/nbf, forge_admin, forge_errmap, forge_graphql | bool cannot reach / not in the documented domain | path steps are string/int; leaves or terms are int/string/tagged lists; JWT rejects a bool `exp` as invalid, which is correct; int-0 sentinels compared with fn |
+| config_validator; the 22 prism validators (clipboard, download, route, session, sync, event, inspect, size, datetime, i18n, number, flag, telemetry, render_image, motion, print, find, select, textmodel, ui_segment, media, notice); `is_int` users forge_svg, prism_ui_chart, data, grid, pager, rating, table, content | documented "must be an int" | a bool is now correctly rejected as not-an-int |
+| csvpivot, groupby, dataframe `_df_is_na`, query, validate, `di_compare` | behaviour unchanged | `int(v)` gives 0/1; `false` is NA exactly as int 0 was; numeric `*1.0`; documented falsy; `str` fallback keeps the order false < true (probed in both modes) |
+
+Decisions, each an ordinary one:
+- The bson, avro and thrift decoders treat any nonzero byte as true. That is lenient on input, and it
+  matches what the previous int 0/1 path accepted.
+- The `schema_validator` int-for-bool shim is now unnecessary but left in place, because removing it
+  would change int behaviour.
+- `cb_encode_bool` keeps its `b: int` signature and `b == 1` test, so int callers do not change.
+- The mongo ok-check became a public function so a KAT can reach it. Private `_` names are not
+  exported to importers.
+
+**Evidence.**
+- Four new KATs in test_programs, wired through `_orphan_coverage_manifest.txt`. Each has
+  hardcoded `EXPECTED_CHECKS` with an attempted==expected line, spec byte vectors, round-trips, and an
+  int-1/int-0 negative control for every codec.
+  - `_kat_bool_codecs`: 57 checks.
+  - `_kat_bool_messagepack`: 7 checks. It is a separate file because `std/data/msgpack` and
+    `std/encoding/messagepack` both define `_mp_read_str` and cannot link together.
+  - `_kat_bool_libs`: 19 checks.
+  - `_kat_bool_sqlitex`: 4 checks.
+  - Examples: bson `{"a":true}` is `090000000861000100`; cbor `[true,false]` is `82f5f4`; thrift
+    struct is `020003010800040000000100`; influx is `m bad=f,n=1i,ok=t`.
+  - They pass 32/32 configs: tags off and on, FULLRC and NO_FULLRC, -O0 and -O2.
+  - With the old modules they fail: codecs 39/57 fail (every int control passes); messagepack 5/7
+    fail; libs 6/15 fail (the mongo checks need the new function); sqlitex 2/4 fail.
+- Old vs new modules, same compiler (rc_e91 + rt66): 103 programs that import a changed module, tags
+  off and on, FULLRC and NO_FULLRC. After normalising backtrace addresses and timings, every
+  difference is a bool now in its spec form, or a test that now passes:
+  - `adv_ubjson_sentinel_v2`: the decoded `type_of` is now `bool`;
+  - `_exf_forge_orm`: `u_active` reads back `"1"`/`"0"`, not `""`;
+  - `_orm_probe`: `done=1`;
+  - now pass: `_kat_orm_pool_balance` ("sqlite bool round-trip"), `_orm_fetch_test`,
+    `_orm_zero_test`, `forge_orm_test` (two `assert_eq true` failures gone).
+  - Nothing got worse. Tags-off output changed only by these corrections.
+  - In the new set, tags-off output equals tags-on output for every program except the ~35
+    SQLite/forge_db programs. Those crash with tags on in base and in new alike (see below).
+- The 59 c01 goldens: all exit 0, with tags off and on. Off output equals on output. None of them
+  imports a changed module.
+- Narrow sweep: `nova_sweep.py --tier quick` with `--grep` set to the importers of every changed
+  module, `--jobs 1 --gate-off-run`. Base and cand are both rc_e91 + rt66, since the compiler did
+  not change.
+  - attempted 199 == expected 199.
+  - Tags off, FULLRC: SAME 197, FAILSAME 2. Tags off, NO_FULLRC: SAME 197, FAILSAME 2. The two
+    FAILSAME are `_negty_ormcol`/`_negty_ormcol2`, negative type tests that are meant to fail.
+  - Tags on: SAMEOUT 148, SKIP 51. The skips are the SQLite programs; the sweep does not link
+    sqlite3. My own runs above link sqlite3 and cover them.
+  - Result: SWEEP PASS.
+  - The new KATs: SAME/SAME, with on_vs_off MATCH (sqlitex is a SKIP with tags on in the sweep; it
+    passed tags on in the KAT matrix).
+- No compiler or runtime change, so there is no fixpoint to check.
+
+**Effect on speed, memory and safety.** One string compare (`t == "bool"`) is added ahead of the
+existing chain in each changed dispatch. `messagepack_perfscale_kat` timings were within noise.
+No allocation changes. Safety improves: a bool `false` no longer silently becomes null/nil (data
+loss), and a bool no longer encodes as an unrelated type.
+
+**Feeds and limits later phases.**
+- Found, not fixed (pre-existing, outside this section's scope):
+  - `mp_encode(0)` (std/data/msgpack) and `ed_write(0)` (edn) give nil, because `0 == null`. That is
+    the language's int-0/null equality, not a bool issue.
+  - A null inside an edn list prints 0.
+  - `ck_serialize` stringifies unknown attributes, so `{"httponly": false}` gives `; Httponly=false`.
+- Compiler/runtime oddities seen in probes, reported and not touched:
+  - top-level `let b = id(true)`: then `is_bool(b)` is false and `is_int(b)` is true, while
+    `type_of(b)` is `"bool"`;
+  - `let a: any = true; print(is_bool(a))` prints `1`, not `true`, in both modes.
+- Pre-existing tags-on crash, the same before and after this change: every program that uses
+  forge_db/forge_orm over SQLite segfaults at start with tags on. gdb shows the fault in
+  `sqlite3_exec` called from an FFI trampoline, which points at the db handle crossing the extern
+  boundary still tagged. About 35 of the 103 importers are affected; with tags off they run.
+  `_kat_tx_panic` also exits 1 with tags off before and after. These belong to the FFI/untag work,
+  not to the libraries.
