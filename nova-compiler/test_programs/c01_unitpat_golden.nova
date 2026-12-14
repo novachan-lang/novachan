@@ -1,0 +1,158 @@
+// Golden for four small wrong-output causes (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.63):
+// 1. a bare unit-variant pattern (`Light =>`) was lowered as a catch-all binder, so its arm matched
+//    every value, and a constructor arm beside a binder compared an unset register (invalid IR);
+//    and an or-pattern sent a constructor or variant alternative straight to its arm;
+// 2. str/print/f-string of NaN or an infinity gave "nan.0" / "inf.0";
+// 3. is_bool of a bool that came back raw from a function only ever given bools said false;
+// 4. a type predicate decided at compile time printed `1`, the runtime one `true`.
+// Each check runs at top level (module variables) and inside a function.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+enum Theme
+    Light
+    Dark
+    Auto
+
+enum Shade
+    Wrap(t: Theme)
+    Plain
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 38
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+// ── 1. bare unit-variant patterns ──────────────────────────────────────────────
+// The last statement of the body: the return-match lowering.
+fn code(t: Theme) -> int
+    match t
+        Light => 1
+        Dark => 2
+        Auto => 3
+
+// A match expression.
+fn name(t: Theme) -> string
+    let r = match t
+        Dark => "dark"
+        Light => "light"
+        _ => "auto"
+    return r
+
+// A statement match that is not the last statement.
+fn flag(t: Theme) -> int
+    let out = [0]
+    match t
+        Light => out[0] = 10
+        Auto => out[0] = 30
+        _ => out[0] = 20
+    return out[0]
+
+// A constructor arm beside a binder: the subject's type hash must be read.
+fn mixed(t: Theme) -> string
+    match t
+        Dark() => "D"
+        other => "x"
+
+// A bare variant inside a payload pattern; and the variant name in the arm is still its constructor.
+fn shade(s: Shade) -> int
+    match s
+        Wrap(Dark) => code(Light())
+        Wrap(other) => 5
+        Plain => 9
+
+// Or-patterns of variants, bare and with parentheses: each alternative tests its tag.
+fn group(t: Theme) -> int
+    match t
+        Light | Dark => 1
+        Auto => 2
+
+fn group2(t: Theme) -> string
+    let r = match t
+        Light() | Auto() => "la"
+        _ => "d"
+    return r
+
+let g_code_dark = code(Dark())
+let g_name_light = name(Light())
+
+// ── 3. a bool through a function only ever given bools ────────────────────────
+fn id(x)
+    return x
+
+let g_b = id(true)
+
+// ── 4. compile-time and runtime predicates print alike ─────────────────────────
+let g_any: any = true
+
+fn float_checks(z: float)
+    let nan = z / z
+    let inf = 1.0 / z
+    check("str nan", str(nan), "nan")
+    check("str -nan", str(0.0 - nan), "nan")
+    check("fstring nan", f"v={nan}", "v=nan")
+    check("str inf", str(inf), "inf")
+    check("str -inf", str(0.0 - inf), "-inf")
+    check("list nan inf", str([nan, inf, 1.5, 2.0]), "[nan, inf, 1.5, 2.0]")
+    let a: any = inf
+    check("any inf", str(a), "inf")
+    check("finite still .0", str(z + 3.0), "3.0")
+
+let g_zero = 0.0
+let g_nan_s = str(g_zero / g_zero)
+
+fn main()
+    check("code Light", str(code(Light())), "1")
+    check("code Dark", str(code(Dark())), "2")
+    check("code Auto", str(code(Auto())), "3")
+    check("name Dark", name(Dark()), "dark")
+    check("name Auto", name(Auto()), "auto")
+    check("flag Light", str(flag(Light())), "10")
+    check("flag Dark", str(flag(Dark())), "20")
+    check("flag Auto", str(flag(Auto())), "30")
+    check("mixed Dark", mixed(Dark()), "D")
+    check("mixed Light", mixed(Light()), "x")
+    check("shade Wrap Dark", str(shade(Wrap(Dark()))), "1")
+    check("shade Wrap Light", str(shade(Wrap(Light()))), "5")
+    check("shade Plain", str(shade(Plain())), "9")
+    check("or Dark", str(group(Dark())), "1")
+    check("or Auto", str(group(Auto())), "2")
+    check("or2 Auto", group2(Auto()), "la")
+    check("or2 Dark", group2(Dark()), "d")
+    check("top code Dark", str(g_code_dark), "2")
+    check("top name Light", g_name_light, "light")
+    let t = Auto()
+    let local = [""]
+    match t
+        Light => local[0] = "L"
+        Dark => local[0] = "D"
+        Auto => local[0] = "A"
+    check("main match Auto", local[0], "A")
+
+    float_checks(0.0)
+    check("top str nan", g_nan_s, "nan")
+
+    check("top is_bool id(true)", str(is_bool(g_b)), "true")
+    check("top is_int id(true)", str(is_int(g_b)), "false")
+    let d = id(false)
+    check("is_bool id(false)", str(is_bool(d)), "true")
+    check("is_int id(false)", str(is_int(d)), "false")
+    check("type_of id(false)", type_of(d), "bool")
+
+    let a: any = true
+    check("is_bool any true", str(is_bool(a)), "true")
+    check("is_bool top any", str(is_bool(g_any)), "true")
+    check("is_int 5", str(is_int(5)), "true")
+    check("is_bool 1", f"{is_bool(1)}", "false")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

@@ -12714,7 +12714,10 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                     let tp_result = _eval_type_pred(fn_name, tp_stype)
                     let tp_dest = ir_fresh_reg(b)
                     if tp_result >= 0
-                        ir_emit_inst(b, "const_int", tp_dest, ir_type_int(), [], str(tp_result), tp_result)
+                        // C-01 §8.63: the folded answer has the kind of the runtime one (nova_rt_type_pred
+                        // is a raw 0/1 bool, §8.51), so `is_bool(a)` prints `true` whether or not the
+                        // argument's type is known here. As an int it printed `1`.
+                        ir_emit_inst(b, "const_int", tp_dest, ir_type_bool(), [], str(tp_result), tp_result)
                     else
                         // Undecidable at compile time (arg is 'any'/unknown): emit a REAL runtime
                         // type check nova_rt_type_pred(arg, pred_id) -> 1/0, instead of the old
@@ -13724,19 +13727,16 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                 let m_exit = ir_fresh_label(b, "mexpr_exit")
                 let m_slot = "__mexpr_" + str(b.ir_lc)
                 b.ir_lc = b.ir_lc + 1
-                let m_is_value = 0
+                let m_need = 0
                 let m_si = 1
                 while m_si < len(children)
                     match children[m_si]
                         Expr(m_at, m_av, m_an, m_ac, m_af, m_aln) =>
                             if len(m_ac) >= 1
-                                match m_ac[0]
-                                    Expr(m_spt, m_spv, m_spn, m_spc, m_spf, m_spln) =>
-                                        if m_spt == "pat_lit" or m_spt == "pat_str" or m_spt == "pat_var" or m_spt == "pat_range" or m_spt == "pat_or"
-                                            m_is_value = 1
+                                m_need = m_need | ir_pattern_need(b, m_ac[0])
                     m_si = m_si + 1
                 let m_hash = ""
-                if m_is_value == 0
+                if m_need != 1
                     m_hash = ir_fresh_reg(b)
                     ir_emit_inst(b, "field_get", m_hash, ir_type_int(), [m_subject], "__type_hash", 0)
                 let m_arm_labels = []
@@ -13755,7 +13755,7 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                 while m_ai < len(children)
                     match children[m_ai]
                         Expr(m_at2, m_av2, m_an2, m_ac2, m_af2, m_aln2) =>
-                            let m_pattern = m_ac2[0]
+                            let m_pattern = ir_resolve_pattern(b, m_ac2[0])
                             let m_body_expr = m_ac2[1]
                             match m_pattern
                                 Expr(m_pt, m_pv, m_pn, m_pchildren, m_pf, m_pln2) =>
@@ -13833,52 +13833,10 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                                     else if m_pt == "pat_or"
                                         if m_arm_idx > 0
                                             ir_start_block(b, m_check_labels[m_arm_idx - 1])
-                                        let _mo_i = 0
-                                        while _mo_i < len(m_pchildren)
-                                            match m_pchildren[_mo_i]
-                                                Expr(_mot, _mov, _mon, _moc, _mof, _mol) =>
-                                                    let _mo_ok = m_arm_labels[m_arm_idx]
-                                                    let _mo_fail = m_fall
-                                                    if _mo_i + 1 < len(m_pchildren)
-                                                        _mo_fail = ir_fresh_label(b, "mor_" + str(m_arm_idx) + "_" + str(_mo_i + 1))
-                                                    else if m_arm_idx + 1 < m_arm_count
-                                                        _mo_fail = m_check_labels[m_arm_idx]
-                                                    if _mot == "pat_lit"
-                                                        let _mo_e = ir_fresh_reg(b)
-                                                        ir_emit_inst(b, "const_int", _mo_e, ir_type_int(), [], _mov, _mon)
-                                                        let _mo_c = ir_fresh_reg(b)
-                                                        ir_emit_inst(b, "eq", _mo_c, ir_type_int(), [m_subject, _mo_e], "==", 0)
-                                                        ir_finish_block(b, IrInst("branch", "", ir_type_void(), [_mo_c, _mo_fail], _mo_ok, 0, "pure", b.ir_cur_line))
-                                                    else if _mot == "pat_str"
-                                                        let _mo_e = ir_fresh_reg(b)
-                                                        ir_emit_inst(b, "const_str", _mo_e, ir_type_str(), [], _mov, 0)
-                                                        let _mo_c = ir_fresh_reg(b)
-                                                        ir_emit_inst(b, "eq", _mo_c, ir_type_str(), [m_subject, _mo_e], "==", 0)
-                                                        ir_finish_block(b, IrInst("branch", "", ir_type_void(), [_mo_c, _mo_fail], _mo_ok, 0, "pure", b.ir_cur_line))
-                                                    else if _mot == "pat_range"
-                                                        let _mo_rlo = ir_fresh_reg(b)
-                                                        ir_emit_inst(b, "const_int", _mo_rlo, ir_type_int(), [], _mov, _mon)
-                                                        let _mo_rge = ir_fresh_reg(b)
-                                                        ir_emit_inst(b, "ge", _mo_rge, ir_type_int(), [m_subject, _mo_rlo], ">=", 0)
-                                                        let _mo_rhi_v = ""
-                                                        let _mo_rhi_n = 0
-                                                        if len(_moc) > 0
-                                                            match _moc[0]
-                                                                Expr(_mrt, _mrv, _mrn, _mrc, _mrf, _mrl) =>
-                                                                    _mo_rhi_v = _mrv
-                                                                    _mo_rhi_n = _mrn
-                                                        let _mo_rhi = ir_fresh_reg(b)
-                                                        ir_emit_inst(b, "const_int", _mo_rhi, ir_type_int(), [], _mo_rhi_v, _mo_rhi_n)
-                                                        let _mo_rle = ir_fresh_reg(b)
-                                                        ir_emit_inst(b, "le", _mo_rle, ir_type_int(), [m_subject, _mo_rhi], "<=", 0)
-                                                        let _mo_ra = ir_fresh_reg(b)
-                                                        ir_emit_inst(b, "and", _mo_ra, ir_type_int(), [_mo_rge, _mo_rle], "and", 0)
-                                                        ir_finish_block(b, IrInst("branch", "", ir_type_void(), [_mo_ra, _mo_fail], _mo_ok, 0, "pure", b.ir_cur_line))
-                                                    else
-                                                        ir_finish_block(b, IrInst("goto", "", ir_type_void(), [], _mo_ok, 0, "pure", b.ir_cur_line))
-                                                    if _mo_i + 1 < len(m_pchildren)
-                                                        ir_start_block(b, _mo_fail)
-                                            _mo_i = _mo_i + 1
+                                        let _mo_next = m_fall
+                                        if m_arm_idx + 1 < m_arm_count
+                                            _mo_next = m_check_labels[m_arm_idx]
+                                        ir_lower_or_pattern(b, m_subject, m_hash, m_pchildren, m_arm_labels[m_arm_idx], _mo_next, "mor_" + str(m_arm_idx) + "_")
                                         ir_start_block(b, m_arm_labels[m_arm_idx])
                                     else
                                         if m_arm_idx > 0
@@ -14083,6 +14041,96 @@ fn ir_variant_field_name(b: IrBuilder, sname: string, idx: int) -> string
                     return _vfn_pn
     "__f" + str(idx)
 
+// C-01 §8.63: a bare identifier pattern that names a user enum variant (`Light =>` for `enum Theme`
+// `Light` `Dark`) is that variant's tag test, not a binder. Inference already reads it so
+// (ti_check_exhaustive counts it as the variant, ti_infer_pattern rejects it against a scalar
+// subject); the lowering took it as a catch-all binder, so the first such arm matched every value.
+fn ir_resolve_pattern(b: IrBuilder, pat: Expr) -> Expr
+    match pat
+        Expr(pt, pv, pn, pc, pf, pl) =>
+            if pt == "pat_var" and contains(b.ir_enum_variants, pv)
+                return Expr("pat_ctor", pv, 0, [], [], pl)
+    pat
+
+// C-01 §8.63: what one match pattern needs of the subject: 1 a value compare (a literal, string,
+// range, or-pattern or binder), 2 the subject's type hash (a constructor), 0 nothing (a wildcard).
+// A match reads the hash unless its arms' needs OR to exactly 1 (value patterns only). Before, the
+// hash was read only when no arm was a value pattern, so a constructor beside a binder
+// (`Light() => 1` `other => 2`) compared an unset register: `nova_rt_eq(i64 , ...)`.
+fn ir_pattern_need(b: IrBuilder, pat: Expr) -> int
+    match ir_resolve_pattern(b, pat)
+        Expr(pt, pv, pn, pc, pf, pl) =>
+            if pt == "pat_ctor"
+                return 2
+            if pt == "pat_or"
+                // An alternative that is a constructor (`Light | Dark`) is tested on the hash too.
+                let or_need = 1
+                for alt in pc
+                    or_need = or_need | ir_pattern_need(b, alt)
+                return or_need
+            if pt == "pat_lit" or pt == "pat_str" or pt == "pat_var" or pt == "pat_range"
+                return 1
+    0
+
+// C-01 §8.63: an or-pattern's alternatives, tested in order. One that holds jumps to `ok_label`;
+// each failure moves to the next alternative, the last to `next_label` (the following arm, or the
+// match's fall-through). A binder or wildcard alternative holds always. This was three inline
+// copies (match expression, statement, returned match) that tested only literal, string and range
+// alternatives and sent any other straight to the arm: `Light | Dark =>` matched every value.
+fn ir_lower_or_pattern(b: IrBuilder, subject: string, hash: string, alts: list, ok_label: string, next_label: string, lprefix: string)
+    let i = 0
+    while i < len(alts)
+        let fail = next_label
+        if i + 1 < len(alts)
+            fail = ir_fresh_label(b, lprefix + str(i + 1))
+        let cond = ""
+        match ir_resolve_pattern(b, alts[i])
+            Expr(t, v, n, c, f, l) =>
+                if t == "pat_lit" or t == "pat_ctor"
+                    // A literal compares the subject; a constructor compares the subject's type hash
+                    // with the variant's tag (ir_ctor_expected_tag, as a constructor arm does).
+                    let lhs = subject
+                    let want_n = n
+                    let want_v = v
+                    if t == "pat_ctor"
+                        lhs = hash
+                        want_n = ir_ctor_expected_tag(b, v, n)
+                        want_v = str(want_n)
+                    let e = ir_fresh_reg(b)
+                    ir_emit_inst(b, "const_int", e, ir_type_int(), [], want_v, want_n)
+                    cond = ir_fresh_reg(b)
+                    ir_emit_inst(b, "eq", cond, ir_type_int(), [lhs, e], "==", 0)
+                else if t == "pat_str"
+                    let e = ir_fresh_reg(b)
+                    ir_emit_inst(b, "const_str", e, ir_type_str(), [], v, 0)
+                    cond = ir_fresh_reg(b)
+                    ir_emit_inst(b, "eq", cond, ir_type_str(), [subject, e], "==", 0)
+                else if t == "pat_range"
+                    let lo = ir_fresh_reg(b)
+                    ir_emit_inst(b, "const_int", lo, ir_type_int(), [], v, n)
+                    let ge = ir_fresh_reg(b)
+                    ir_emit_inst(b, "ge", ge, ir_type_int(), [subject, lo], ">=", 0)
+                    let hi_v = ""
+                    let hi_n = 0
+                    if len(c) > 0
+                        match c[0]
+                            Expr(ht, hv, hn, hc, hf, hl) =>
+                                hi_v = hv
+                                hi_n = hn
+                    let hi = ir_fresh_reg(b)
+                    ir_emit_inst(b, "const_int", hi, ir_type_int(), [], hi_v, hi_n)
+                    let le = ir_fresh_reg(b)
+                    ir_emit_inst(b, "le", le, ir_type_int(), [subject, hi], "<=", 0)
+                    cond = ir_fresh_reg(b)
+                    ir_emit_inst(b, "and", cond, ir_type_int(), [ge, le], "and", 0)
+        if cond == ""
+            ir_finish_block(b, IrInst("goto", "", ir_type_void(), [], ok_label, 0, "pure", b.ir_cur_line))
+        else
+            ir_finish_block(b, IrInst("branch", "", ir_type_void(), [cond, fail], ok_label, 0, "pure", b.ir_cur_line))
+        if i + 1 < len(alts)
+            ir_start_block(b, fail)
+        i = i + 1
+
 // N-01: THE one shadowing rule for constructor names, shared by every lowering site.
 // Answers: is `name` the BUILT-IN Result/Option sum constructor here, or a user variant?
 // Matches the inference predicate at ti_infer_pattern's pat_ctor arm exactly
@@ -14132,7 +14180,8 @@ fn ir_ctor_expected_tag(b: IrBuilder, pv: string, pn: int) -> int
 fn ir_destructure_ctor(b: IrBuilder, subj: string, pv: string, pfields: list, next_label: string, subj_expr: Expr)
     let _dc_fi = 1
     for _dc_fp in pfields
-        match _dc_fp
+        // C-01 §8.63: a bare variant name in a field (`Wrap(Light)`) tests that variant's tag too.
+        match ir_resolve_pattern(b, _dc_fp)
             Expr(_dc_ft, _dc_fv, _dc_fn, _dc_fc, _dc_ff, _dc_fl) =>
                 if _dc_ft == "pat_ctor"
                     let _dc_nm = ir_variant_field_name(b, pv, _dc_fi - 1)
@@ -15020,16 +15069,13 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
             else if tag == "match"
                 let subject = ir_lower_expr(b, expr)
                 let exit_label = ir_fresh_label(b, "match_exit")
-                let sm_is_value = 0
+                let sm_need = 0
                 for sm_scan in body
                     match sm_scan
                         Stmt(sm_at, sm_an, sm_pat, sm_ab, sm_ap, sm_ae, sm_aa, sm_sl) =>
-                            match sm_pat
-                                Expr(sm_pt, sm_pv, sm_pn, sm_pc, sm_pf, sm_pln) =>
-                                    if sm_pt == "pat_lit" or sm_pt == "pat_str" or sm_pt == "pat_var" or sm_pt == "pat_range" or sm_pt == "pat_or"
-                                        sm_is_value = 1
+                            sm_need = sm_need | ir_pattern_need(b, sm_pat)
                 let hash_reg = ""
-                if sm_is_value == 0
+                if sm_need != 1
                     hash_reg = ir_fresh_reg(b)
                     ir_emit_inst(b, "field_get", hash_reg, ir_type_int(), [subject], "__type_hash", 0)
                 let arm_count = len(body)
@@ -15048,7 +15094,7 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                 for arm in body
                     match arm
                         Stmt(at, an, pattern, arm_body, ap, ae, aa, _aln) =>
-                            match pattern
+                            match ir_resolve_pattern(b, pattern)
                                 Expr(pt, pv, pn, pchildren, pf, pln2) =>
                                     if pt == "pat_ctor"
                                         if arm_idx > 0
@@ -15124,52 +15170,10 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                                     else if pt == "pat_or"
                                         if arm_idx > 0
                                             ir_start_block(b, check_labels[arm_idx - 1])
-                                        let _so_i = 0
-                                        while _so_i < len(pchildren)
-                                            match pchildren[_so_i]
-                                                Expr(_sot, _sov, _son, _soc, _sof, _sol) =>
-                                                    let _so_ok = arm_labels[arm_idx]
-                                                    let _so_fail = fall_label
-                                                    if _so_i + 1 < len(pchildren)
-                                                        _so_fail = ir_fresh_label(b, "sor_" + str(arm_idx) + "_" + str(_so_i + 1))
-                                                    else if arm_idx + 1 < arm_count
-                                                        _so_fail = check_labels[arm_idx]
-                                                    if _sot == "pat_lit"
-                                                        let _so_e = ir_fresh_reg(b)
-                                                        ir_emit_inst(b, "const_int", _so_e, ir_type_int(), [], _sov, _son)
-                                                        let _so_c = ir_fresh_reg(b)
-                                                        ir_emit_inst(b, "eq", _so_c, ir_type_int(), [subject, _so_e], "==", 0)
-                                                        ir_finish_block(b, IrInst("branch", "", ir_type_void(), [_so_c, _so_fail], _so_ok, 0, "pure", b.ir_cur_line))
-                                                    else if _sot == "pat_str"
-                                                        let _so_e = ir_fresh_reg(b)
-                                                        ir_emit_inst(b, "const_str", _so_e, ir_type_str(), [], _sov, 0)
-                                                        let _so_c = ir_fresh_reg(b)
-                                                        ir_emit_inst(b, "eq", _so_c, ir_type_str(), [subject, _so_e], "==", 0)
-                                                        ir_finish_block(b, IrInst("branch", "", ir_type_void(), [_so_c, _so_fail], _so_ok, 0, "pure", b.ir_cur_line))
-                                                    else if _sot == "pat_range"
-                                                        let _so_rlo = ir_fresh_reg(b)
-                                                        ir_emit_inst(b, "const_int", _so_rlo, ir_type_int(), [], _sov, _son)
-                                                        let _so_rge = ir_fresh_reg(b)
-                                                        ir_emit_inst(b, "ge", _so_rge, ir_type_int(), [subject, _so_rlo], ">=", 0)
-                                                        let _so_rhi_v = ""
-                                                        let _so_rhi_n = 0
-                                                        if len(_soc) > 0
-                                                            match _soc[0]
-                                                                Expr(_srt, _srv, _srn, _src, _srf, _srl) =>
-                                                                    _so_rhi_v = _srv
-                                                                    _so_rhi_n = _srn
-                                                        let _so_rhi = ir_fresh_reg(b)
-                                                        ir_emit_inst(b, "const_int", _so_rhi, ir_type_int(), [], _so_rhi_v, _so_rhi_n)
-                                                        let _so_rle = ir_fresh_reg(b)
-                                                        ir_emit_inst(b, "le", _so_rle, ir_type_int(), [subject, _so_rhi], "<=", 0)
-                                                        let _so_ra = ir_fresh_reg(b)
-                                                        ir_emit_inst(b, "and", _so_ra, ir_type_int(), [_so_rge, _so_rle], "and", 0)
-                                                        ir_finish_block(b, IrInst("branch", "", ir_type_void(), [_so_ra, _so_fail], _so_ok, 0, "pure", b.ir_cur_line))
-                                                    else
-                                                        ir_finish_block(b, IrInst("goto", "", ir_type_void(), [], _so_ok, 0, "pure", b.ir_cur_line))
-                                                    if _so_i + 1 < len(pchildren)
-                                                        ir_start_block(b, _so_fail)
-                                            _so_i = _so_i + 1
+                                        let _so_next = fall_label
+                                        if arm_idx + 1 < arm_count
+                                            _so_next = check_labels[arm_idx]
+                                        ir_lower_or_pattern(b, subject, hash_reg, pchildren, arm_labels[arm_idx], _so_next, "sor_" + str(arm_idx) + "_")
                                         ir_start_block(b, arm_labels[arm_idx])
                                     else
                                         if arm_idx > 0
@@ -15297,14 +15301,11 @@ fn ir_lower_last_stmt(b: IrBuilder, stmt: Stmt)
             else if tag == "match"
                 let subject = ir_lower_expr(b, expr)
                 let arm_count = len(body)
-                let rm_is_value = 0
+                let rm_need = 0
                 for rm_scan in body
                     match rm_scan
                         Stmt(rm_at, rm_an, rm_pat, rm_ab, rm_ap, rm_ae, rm_aa, rm_sl) =>
-                            match rm_pat
-                                Expr(rm_pt, rm_pv, rm_pn, rm_pc, rm_pf, rm_pln) =>
-                                    if rm_pt == "pat_lit" or rm_pt == "pat_str" or rm_pt == "pat_var" or rm_pt == "pat_range" or rm_pt == "pat_or"
-                                        rm_is_value = 1
+                            rm_need = rm_need | ir_pattern_need(b, rm_pat)
                 let arm_labels = []
                 let aidx = 0
                 while aidx < arm_count
@@ -15317,14 +15318,14 @@ fn ir_lower_last_stmt(b: IrBuilder, stmt: Stmt)
                     rcidx = rcidx + 1
                 let fall_label = ir_fresh_label(b, "rmatch_fall")
                 let hash_reg = ""
-                if rm_is_value == 0
+                if rm_need != 1
                     hash_reg = ir_fresh_reg(b)
                     ir_emit_inst(b, "field_get", hash_reg, ir_type_int(), [subject], "__type_hash", 0)
                 let arm_idx = 0
                 for arm in body
                     match arm
                         Stmt(at, an, pattern, arm_body, ap, ae, aa, _aln) =>
-                            match pattern
+                            match ir_resolve_pattern(b, pattern)
                                 Expr(pt, pv, pn, pchildren, pf, pln2) =>
                                     if pt == "pat_ctor"
                                         if arm_idx > 0
@@ -15396,52 +15397,10 @@ fn ir_lower_last_stmt(b: IrBuilder, stmt: Stmt)
                                     else if pt == "pat_or"
                                         if arm_idx > 0
                                             ir_start_block(b, rcheck_labels[arm_idx - 1])
-                                        let _ro_i = 0
-                                        while _ro_i < len(pchildren)
-                                            match pchildren[_ro_i]
-                                                Expr(_rot, _rov, _ron, _roc, _rof, _rol) =>
-                                                    let _ro_ok = arm_labels[arm_idx]
-                                                    let _ro_fail = fall_label
-                                                    if _ro_i + 1 < len(pchildren)
-                                                        _ro_fail = ir_fresh_label(b, "ror_" + str(arm_idx) + "_" + str(_ro_i + 1))
-                                                    else if arm_idx + 1 < arm_count
-                                                        _ro_fail = rcheck_labels[arm_idx]
-                                                    if _rot == "pat_lit"
-                                                        let _ro_e = ir_fresh_reg(b)
-                                                        ir_emit_inst(b, "const_int", _ro_e, ir_type_int(), [], _rov, _ron)
-                                                        let _ro_c = ir_fresh_reg(b)
-                                                        ir_emit_inst(b, "eq", _ro_c, ir_type_int(), [subject, _ro_e], "==", 0)
-                                                        ir_finish_block(b, IrInst("branch", "", ir_type_void(), [_ro_c, _ro_fail], _ro_ok, 0, "pure", b.ir_cur_line))
-                                                    else if _rot == "pat_str"
-                                                        let _ro_e = ir_fresh_reg(b)
-                                                        ir_emit_inst(b, "const_str", _ro_e, ir_type_str(), [], _rov, 0)
-                                                        let _ro_c = ir_fresh_reg(b)
-                                                        ir_emit_inst(b, "eq", _ro_c, ir_type_str(), [subject, _ro_e], "==", 0)
-                                                        ir_finish_block(b, IrInst("branch", "", ir_type_void(), [_ro_c, _ro_fail], _ro_ok, 0, "pure", b.ir_cur_line))
-                                                    else if _rot == "pat_range"
-                                                        let _ro_rlo = ir_fresh_reg(b)
-                                                        ir_emit_inst(b, "const_int", _ro_rlo, ir_type_int(), [], _rov, _ron)
-                                                        let _ro_rge = ir_fresh_reg(b)
-                                                        ir_emit_inst(b, "ge", _ro_rge, ir_type_int(), [subject, _ro_rlo], ">=", 0)
-                                                        let _ro_rhi_v = ""
-                                                        let _ro_rhi_n = 0
-                                                        if len(_roc) > 0
-                                                            match _roc[0]
-                                                                Expr(_rrt, _rrv, _rrn, _rrc, _rrf, _rrl) =>
-                                                                    _ro_rhi_v = _rrv
-                                                                    _ro_rhi_n = _rrn
-                                                        let _ro_rhi = ir_fresh_reg(b)
-                                                        ir_emit_inst(b, "const_int", _ro_rhi, ir_type_int(), [], _ro_rhi_v, _ro_rhi_n)
-                                                        let _ro_rle = ir_fresh_reg(b)
-                                                        ir_emit_inst(b, "le", _ro_rle, ir_type_int(), [subject, _ro_rhi], "<=", 0)
-                                                        let _ro_ra = ir_fresh_reg(b)
-                                                        ir_emit_inst(b, "and", _ro_ra, ir_type_int(), [_ro_rge, _ro_rle], "and", 0)
-                                                        ir_finish_block(b, IrInst("branch", "", ir_type_void(), [_ro_ra, _ro_fail], _ro_ok, 0, "pure", b.ir_cur_line))
-                                                    else
-                                                        ir_finish_block(b, IrInst("goto", "", ir_type_void(), [], _ro_ok, 0, "pure", b.ir_cur_line))
-                                                    if _ro_i + 1 < len(pchildren)
-                                                        ir_start_block(b, _ro_fail)
-                                            _ro_i = _ro_i + 1
+                                        let _ro_next = fall_label
+                                        if arm_idx + 1 < arm_count
+                                            _ro_next = rcheck_labels[arm_idx]
+                                        ir_lower_or_pattern(b, subject, hash_reg, pchildren, arm_labels[arm_idx], _ro_next, "ror_" + str(arm_idx) + "_")
                                         ir_start_block(b, arm_labels[arm_idx])
                                     else
                                         if arm_idx > 0
@@ -20781,6 +20740,9 @@ fn ti_infer_pattern(st: TiState, pat: Expr, expected: NType)
                         NType(pvk, pvn, pvp, pvi) =>
                             if pvk == "int" or pvk == "float" or pvk == "bool" or pvk == "string" or pvk == "range" or pvk == "list" or pvk == "dict"
                                 ti_error(st, "cannot match enum variant '" + value + "' against subject of type " + ti_type_str(pv_w), eline)
+                    // C-01 §8.63: it is that variant's tag test (ir_resolve_pattern), so it binds no
+                    // name: in the arm, `Light` is still the constructor.
+                    return
                 // 3.7: lowercase `none =>` is a BINDER that matches everything, not the None case.
                 else if value == "none"
                     ti_error(st, "'none' here is a new variable that matches every value; write None to match an empty option", eline)
@@ -20842,13 +20804,13 @@ fn ti_infer_pattern(st: TiState, pat: Expr, expected: NType)
                     for child in children
                         match child
                             Expr(ct, cv, cn, cc, cf, cln) =>
-                                if ct == "pat_var"
+                                if ct == "pat_var" and not contains(st.ti_variant_enum, cv)
                                     // C-22: `Ok(x)`/`Err(x)`/etc. payload binder -- `cln` is this
                                     // child pattern's own line. Logged directly too: no text-scan
                                     // fallback recognizes a payload binder.
                                     ti_define_at(st, cv, ti_mono(payload_t), cln)
                                     push(st.ti_hover_log, [cln, cv, payload_t, cln])
-                                else if ct == "pat_ctor" or ct == "pat_tuple"
+                                else if ct == "pat_ctor" or ct == "pat_tuple" or ct == "pat_var"
                                     // 2.1: `Ok(Some(x))` / `Err(MyErr(code))` -- recurse with the
                                     // sum's payload type so the inner pattern is checked and its
                                     // binders typed, rather than being silently ignored.
@@ -20877,7 +20839,7 @@ fn ti_infer_pattern(st: TiState, pat: Expr, expected: NType)
                     for child in children
                         match child
                             Expr(ct, cv, cn, cc, cf, cln) =>
-                                if ct == "pat_var"
+                                if ct == "pat_var" and not contains(st.ti_variant_enum, cv)
                                     let _bind_t = ti_fresh(st)
                                     if _pl_i < len(_pl_types) and _pl_types[_pl_i] != ""
                                         let _decl_t = ti_ann_to_type_g(st, _pl_types[_pl_i], {})
@@ -20888,7 +20850,7 @@ fn ti_infer_pattern(st: TiState, pat: Expr, expected: NType)
                                     // C-22: user-enum-variant payload binder, e.g. `x` in `Circle(x) =>`.
                                     ti_define_at(st, cv, ti_mono(_bind_t), cln)
                                     push(st.ti_hover_log, [cln, cv, _bind_t, cln])
-                                else if ct == "pat_ctor" or ct == "pat_tuple"
+                                else if ct == "pat_ctor" or ct == "pat_tuple" or ct == "pat_var"
                                     // 2.1: a NESTED pattern in a payload position. Recurse with the
                                     // payload's DECLARED type as `expected`, so the inner ctor is
                                     // checked against the right enum and its own binders are typed.
@@ -24570,7 +24532,10 @@ fn ir_builtin_any_param(name: string, idx: int) -> int
     // not a proven int or float, and reads both operands uniform (here and in p1).
     // nova_rt_to_bool (bool(x), C-01 §8.53) reads its argument uniform, as nova_rt_to_float does.
     // nova_rt_type_of reads it uniform too (C-01 §8.58): a bool goes in as its box, so it says "bool".
-    let p0g = "|nova_rt_type_of|nova_rt_type_name|nova_rt_exit_reason|nova_rt_pid_send|nova_rt_mailbox_of|nova_rt_mailbox_len|nova_rt_sha256_of_bytes|nova_rt_sha256_bytes|nova_rt_term_encode|nova_rt_term_decode|nova_rt_sched_spawn|nova_rt_at_exit|nova_rt_build_toml_format|nova_rt_build_changed_sources|nova_rt_doc_to_markdown|nova_rt_doc_to_html|nova_rt_doc_entry_count|nova_rt_ws_spawn|nova_rt_json_encode|nova_rt_deploy_validate|nova_rt_float_to_bits|nova_rt_to_float|nova_rt_to_f32|nova_rt_to_f64|nova_rt_to_u8|nova_rt_to_u16|nova_rt_to_u32|nova_rt_to_u64|nova_rt_to_i8|nova_rt_to_i16|nova_rt_to_i32|nova_rt_to_i64|nova_rt_pkg_resolve|nova_rt_from_json|nova_rt_form_as|nova_rt_pow_any|nova_rt_to_bool|"
+    // So does nova_rt_type_pred (is_bool / is_int / ..., C-01 §8.63), which classifies through
+    // type_of: a raw bool register (`let d = id(false)` with `id` only ever given bools) reached it
+    // as the int 0, and is_bool(d) said false.
+    let p0g = "|nova_rt_type_of|nova_rt_type_pred|nova_rt_type_name|nova_rt_exit_reason|nova_rt_pid_send|nova_rt_mailbox_of|nova_rt_mailbox_len|nova_rt_sha256_of_bytes|nova_rt_sha256_bytes|nova_rt_term_encode|nova_rt_term_decode|nova_rt_sched_spawn|nova_rt_at_exit|nova_rt_build_toml_format|nova_rt_build_changed_sources|nova_rt_doc_to_markdown|nova_rt_doc_to_html|nova_rt_doc_entry_count|nova_rt_ws_spawn|nova_rt_json_encode|nova_rt_deploy_validate|nova_rt_float_to_bits|nova_rt_to_float|nova_rt_to_f32|nova_rt_to_f64|nova_rt_to_u8|nova_rt_to_u16|nova_rt_to_u32|nova_rt_to_u64|nova_rt_to_i8|nova_rt_to_i16|nova_rt_to_i32|nova_rt_to_i64|nova_rt_pkg_resolve|nova_rt_from_json|nova_rt_form_as|nova_rt_pow_any|nova_rt_to_bool|"
     if idx == 0 and (find(p0a, "|" + name + "|") != -1 or find(p0b, "|" + name + "|") != -1 or find(p0c, "|" + name + "|") != -1 or find(p0d, "|" + name + "|") != -1 or find(p0e, "|" + name + "|") != -1 or find(p0f, "|" + name + "|") != -1 or find(p0g, "|" + name + "|") != -1)
         return 1
     // idx 1 -- second-position `any` params (a genuine mix: some of these ALSO have

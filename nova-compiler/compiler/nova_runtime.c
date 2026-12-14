@@ -4513,12 +4513,22 @@ int64_t nova_rt_float_to_str(int64_t bits) {
     double v;
     memcpy(&v, &bits, sizeof(double));
     char tmp[64];
-    int len = snprintf(tmp, 64, "%.15g", v);
-    if (!strchr(tmp, '.') && !strchr(tmp, 'e') && !strchr(tmp, 'E')) {
-        tmp[len++] = '.';
-        tmp[len++] = '0';
-        tmp[len] = '\0';
+    int len;
+    /* C-01 §8.63: a non-finite value is spelled nan / inf / -inf, never "nan.0" or "inf.0" (the
+       ".0" marks a finite float that %.15g wrote without a point). Spelled here rather than by
+       printf, so a NaN's sign bit (0.0/0.0 is "-nan" on x86 glibc) and a platform's own spelling
+       do not reach the output. */
+    if (isnan(v)) len = snprintf(tmp, sizeof(tmp), "nan");
+    else if (isinf(v)) len = snprintf(tmp, sizeof(tmp), "%s", v < 0 ? "-inf" : "inf");
+    else {
+        len = snprintf(tmp, sizeof(tmp), "%.15g", v);
+        if (len > 0 && len < (int)sizeof(tmp) - 2 && !strchr(tmp, '.') && !strchr(tmp, 'e') && !strchr(tmp, 'E')) {
+            tmp[len++] = '.';
+            tmp[len++] = '0';
+            tmp[len] = '\0';
+        }
     }
+    if (len < 0) len = 0;
     char* result = nova_fat_str_create(tmp, (size_t)len);
     if (!result) return 0;
     return (int64_t)(uintptr_t)result;
