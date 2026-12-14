@@ -348,10 +348,11 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     ratio 1.10-1.25, base vs base must PASS). Local run PASSED (ratio 1.150). The non-FULLRC mode
     is in every gate's log and the correctness suite runs on every push. [x] MET on CI run
     49167969206 (1ca3f8d5, every job green; self-test: plant caught at ratio 1.150, controls pass).
-    Phase 0 now waits only on 0.8's week of nightly runs (cron fires from master, the owner's merge).
+    Phase 0 now waits only on 0.8's week of nightly runs. 2026-12-14: the owner chose to merge; master
+    is 246a4f3f (merge of this branch), so the nightly cron runs from tonight. Phase 1 started.
 - **Phase 1, finish C-01: exact tags everywhere** (branch `claude/c01-gap2-untag-pass`, decision T)
-  - [~] 1.1 true/false tagged values (C01 §8.21-8.22): pushed as WIP 2026-12-13 (every gate here green; `nova_ci.ps1` not run)
-  - [~] 1.2 land §8.15-8.21 with the null edge fixed: pushed with 1.1 as WIP 2026-12-13
+  - [x] 1.1 true/false tagged values (C01 §8.21-8.22): pushed 2026-12-13; two independent reviews and a re-review; the missing `nova_ci.ps1` run is now CI's full regression in both memory modes plus the nova_ci sub-gates, green on a3529a4e (run 49177664329), 2026-12-14
+  - [x] 1.2 land §8.15-8.21 with the null edge fixed: same evidence as 1.1
   - [ ] 1.3 container egress: int list items, struct fields, dict values read back typed
   - [ ] 1.4 runtime higher-order egress: map, filter, reduce hand closures decoded values
   - [ ] 1.5 remaining consumer edges (builtins taking a raw int position)

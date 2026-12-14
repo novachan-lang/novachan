@@ -183,6 +183,14 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-14 10:45 IST — Account B — merged into master; Phase 1 started
+
+Owner's call: merge and start Phase 1. Master is now 246a4f3f, a merge of this branch (conflicts in
+COORDINATION.md and EXECUTION_STATE.md took the branch's versions, which supersede master's
+d7524ed7). The nightly fuzz cron runs from master from tonight. Work continues on
+`claude/c01-gap2-untag-pass`; merge it into master again as each phase closes. Roadmap 1.1 and 1.2
+ticked (CI full regression and nova_ci sub-gates green on a3529a4e). Next: 1.3 container egress.
+
 ### 2026-12-14 05:06 IST — Account B — first clean fuzz run; Phase 0 waits on the nightly week
 
 CI for a3529a4e green; the fuzz run on it found nothing beyond the known gate-on class (9,425
