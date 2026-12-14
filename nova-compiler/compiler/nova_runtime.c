@@ -7740,12 +7740,16 @@ void nova_rt_stdout_write(int64_t s_ptr) {
 
 /* Write raw bytes to stderr. Used by `write_raw` builtin so LSP servers and
    other stdio-protocol tools can log without corrupting their stdout stream. */
-void nova_rt_write_raw(int64_t s_ptr) {
+/* C-01 §8.46: returns int64_t 0 because the compiler declares it `i64 @nova_rt_write_raw(i64)`.
+   As `void` the native caller read a stale register as the unit result, and wasm-ld replaced every
+   call with a signature-mismatch trap (tools/check_wasm_symbols.py found it). */
+int64_t nova_rt_write_raw(int64_t s_ptr) {
     const char* s = (const char*)(uintptr_t)s_ptr;
-    if (!s) return;
+    if (!s) return 0;
     size_t len = strlen(s);
     fwrite(s, 1, len, stderr);
     fflush(stderr);
+    return 0;
 }
 
 int64_t nova_rt_read_file(int64_t path) {
@@ -17078,7 +17082,11 @@ static int nova_debug_was_freed(void* p) {
 }
 #endif
 
-static void nova_rt_weak_invalidate(int64_t obj_handle);  /* forward */
+/* C-01 §8.46: forward declaration WITHOUT `static`. It used to say `static`, which gave the later
+   definition internal linkage too (C11 6.2.2p4-5), so the compiler's `declare void
+   @nova_rt_weak_invalidate(i64)` for the `weak_invalidate` builtin named nothing: a native link
+   failed with an undefined reference, and a wasm link under --allow-undefined made it a host import. */
+void nova_rt_weak_invalidate(int64_t obj_handle);  /* forward */
 static void nova_rc_free(void* ptr) {
     NovaMemTag tag = NOVA_RC_TAG(ptr);
     NOVA_MEM_LIVE_ADD(-1);
@@ -18681,16 +18689,18 @@ int64_t nova_rt_clock_ns(void) {
 #endif
 }
 
-void nova_rt_sleep_ms(int64_t ms) {
+/* C-01 §8.46: int64_t 0 for the same reason as nova_rt_write_raw (declared `i64 @nova_rt_sleep_ms(i64)`). */
+int64_t nova_rt_sleep_ms(int64_t ms) {
     if (nova_sched_in_task()) {
         nova_sched_park_sleep(ms);
-        return;
+        return 0;
     }
 #ifdef _WIN32
     Sleep((DWORD)ms);
 #else
     usleep((useconds_t)(ms * 1000));
 #endif
+    return 0;
 }
 
 void nova_rt_assert(int64_t cond, int64_t msg) {
@@ -29767,6 +29777,9 @@ int64_t nova_rt_tls_upgrade(int64_t sock_val, int64_t host_val, int64_t verify_v
 /* Non-Windows without OpenSSL: TLS unavailable (build with -DNOVA_HAVE_OPENSSL). */
 int64_t nova_rt_tls_connect(int64_t host_val, int64_t port_val) { (void)host_val;(void)port_val; nova_set_error("tls: needs the OpenSSL build (-DNOVA_HAVE_OPENSSL)"); return 0; }
 int64_t nova_rt_tls_connect_alpn(int64_t a, int64_t b, int64_t c) { (void)a;(void)b;(void)c; nova_set_error("tls: needs the OpenSSL build (-DNOVA_HAVE_OPENSSL)"); return 0; }
+/* C-01 §8.46: tls_connect_insecure was the one TLS entry point missing from this list, so a build
+   without OpenSSL (and every wasm build) had no definition for a symbol the compiler declares. */
+int64_t nova_rt_tls_connect_insecure(int64_t host_val, int64_t port_val) { (void)host_val;(void)port_val; nova_set_error("tls: needs the OpenSSL build (-DNOVA_HAVE_OPENSSL)"); return 0; }
 int64_t nova_rt_tls_alpn(int64_t a) { (void)a; return nova_rt_create_string((void*)""); }
 int64_t nova_rt_tls_listen(int64_t a, int64_t b, int64_t c) { (void)a;(void)b;(void)c; nova_set_error("tls: needs the OpenSSL build (-DNOVA_HAVE_OPENSSL)"); return 0; }
 int64_t nova_rt_tls_listen_alpn(int64_t a, int64_t b) { (void)a;(void)b; nova_set_error("tls: needs the OpenSSL build (-DNOVA_HAVE_OPENSSL)"); return 0; }
