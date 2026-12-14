@@ -1442,6 +1442,11 @@ static pthread_mutex_t g_future_slot_lock = PTHREAD_MUTEX_INITIALIZER;
 #define NOVA_RC_VALID(ptr)  ((((const int32_t*)(ptr))[-1] & 0xFFFE0000) == (uint32_t)NOVA_RC_MAGIC)
 #define NOVA_STRUCT_HASHED_BIT 0x10000
 #define NOVA_STRUCT_HASHED(ptr) ((((const uint32_t*)(ptr))[-1] & 0x10000u) != 0u)
+/* C-01 §8.64: the same bit on a RAW object (a string never sets it) marks a collection handle
+   (pq, deque, smap, lru, ringbuf) whose first word is its §8.55 kind word and which owns buffers
+   that nova_rc_free must release (nova_coll_release). Set only by nova_coll_alloc. */
+#define NOVA_RAW_KINDED_BIT NOVA_STRUCT_HASHED_BIT
+#define NOVA_RAW_KINDED(ptr) NOVA_STRUCT_HASHED(ptr)
 /* CORE_GAP 0.8: per-type managed-slot bitmap lookup, consumed by nova_rc_free (above its
    definition with the reflection registry). Forward-declared here. */
 static uint64_t nova_struct_bitmap_for_hash(int64_t hash);
@@ -17253,6 +17258,7 @@ static int nova_debug_was_freed(void* p) {
    @nova_rt_weak_invalidate(i64)` for the `weak_invalidate` builtin named nothing: a native link
    failed with an undefined reference, and a wasm link under --allow-undefined made it a host import. */
 int64_t nova_rt_weak_invalidate(int64_t obj_handle);  /* forward */
+static void nova_coll_release(void* p);               /* forward: C-01 §8.64, collections section */
 static void nova_rc_free(void* ptr) {
     NovaMemTag tag = NOVA_RC_TAG(ptr);
     NOVA_MEM_LIVE_ADD(-1);
@@ -17459,6 +17465,11 @@ static void nova_rc_free(void* ptr) {
            intercepted by the pre-switch block above (type-directed managed-slot bitmap dec for HASHED
            structs; header-only free for closures/repr_c). This case is therefore unreachable for every
            struct tag and is intentionally omitted here — the pre-switch `return` handles them all. */
+        case NOVA_MEM_RAW:
+            /* C-01 §8.64: a collection handle releases its buffers first (this arm used to free
+               the header alone and leak them); then the header goes like any raw object's. */
+            if (NOVA_RAW_KINDED(ptr)) nova_coll_release(ptr);
+            /* fall through */
         default:
             nova_oa_free((char*)ptr - NOVA_RC_HDR_SIZE);
             break;
@@ -25976,9 +25987,10 @@ static const NovaFaceReadset* nova_face_readset_for_id(int64_t face_id, int64_t 
 static const char* g_fn_names[NOVA_MAX_FNS];
 static void*       g_fn_ptrs[NOVA_MAX_FNS];
 static int         g_fn_arities[NOVA_MAX_FNS];
-/* C-01 §8.31: how each function takes its arguments and gives its result with tags on (the
-   compiler's ir_byname_abi): two bits per parameter -- 1 raw int (decode the uniform element),
-   2 uniform (pass it as it is), 0 anything else (unbox, as before) -- and at bit 32 the result:
+/* C-01 §8.31: how each function takes its arguments and gives its result (the compiler's
+   ir_byname_abi; the parameter codes in both modes since §8.64): two bits per parameter -- 1 raw
+   int (decode the uniform element), 2 uniform (pass it as it is), 0 anything else (unbox, as
+   before) -- and at bit 32 the result:
    1 raw int (tag; tags on only), 2 raw 0/1 bool (box), 3 raw double (box). The caller reads the
    result as a shared value, where a bool or a float is a box in both modes. */
 static int64_t     g_fn_abi[NOVA_MAX_FNS];
@@ -25993,15 +26005,19 @@ void nova_rt_register_fn(int64_t name_val, int64_t fn_ptr, int64_t arity, int64_
     g_fn_abi[g_fn_count]     = abi;
     g_fn_count++;
 }
-/* C-01 §8.31: argument k of a call_by_name, in the form the callee reads it. With tags on the list
-   element is first read uniform (a kind-1 int list stores raw ints; kind 2 was deopted to boxes
-   by the caller), then converted by the parameter's code. Tags off: the old unbox, unchanged. */
+/* C-01 §8.31: argument k of a call_by_name, in the form the callee reads it. The list element is
+   first read uniform (a kind-1 int list stores raw ints; kind 2 was deopted to boxes by the
+   caller), then converted by the parameter's code.
+   C-01 §8.64: in both modes. A parameter read uniform (code 2) takes the element as it is: since
+   §8.58 a bool or a float there is a box with tags off too, and the old tags-off unbox handed
+   `fn show(x)` the double's bits or the int 0/1. A raw int parameter (code 1) is decoded with
+   tags on; with tags off the unbox below gives a bool box's 0/1 and leaves a raw int, as before. */
 static int64_t nova_byname_arg(const NovaList* args, int k, int64_t abi) {
-    if (!NOVA_TAGS_ACTIVE) return nova_rt_unbox(args->data[k]);
     int64_t v = nova_list_uniform_at(args, k);
     switch ((abi >> (2 * k)) & 3) {
-        case 1:  return nova_rt_untag_int(v);
         case 2:  return v;
+        case 1:  if (NOVA_TAGS_ACTIVE) return nova_rt_untag_int(v);
+                 /* fall through: tags off */
         default: return nova_rt_unbox(v);
     }
 }
@@ -27071,12 +27087,26 @@ int64_t nova_rt_pkg_resolve(int64_t deps_dict, int64_t available_dict) {
 #define NOVA_HK_SMAP    0x4E564B534D000003ULL
 #define NOVA_HK_LRU     0x4E564B4C52000004ULL
 #define NOVA_HK_RINGBUF 0x4E564B5242000005ULL
+/* C-01 §8.64: the KINDED header bit (set by nova_coll_alloc alone) is checked before the kind
+   word, so a raw string whose bytes spell a kind word (a one-char string in a reused block) is
+   never taken for a collection here, nor freed as one by nova_rc_free. */
 static void* nova_handle_of(int64_t h, uint64_t kind) {
     void* p = (void*)(uintptr_t)h;
-    if (nova_mem_find_tag(p) != NOVA_MEM_RAW) return NULL;
+    if (nova_mem_find_tag(p) != NOVA_MEM_RAW || !NOVA_RAW_KINDED(p)) return NULL;
     uint64_t k;
     memcpy(&k, p, sizeof k);
     return k == kind ? p : NULL;
+}
+
+/* C-01 §8.64: a collection handle of `size` bytes whose first word is `kind`: a RAW object with the
+   KINDED bit, so nova_rc_free releases what it owns (nova_coll_release). NULL on allocation
+   failure. */
+static void* nova_coll_alloc(size_t size, uint64_t kind) {
+    void* p = nova_heap_alloc(size, NOVA_MEM_RAW);
+    if (!p) return NULL;
+    ((int32_t*)p)[-1] |= NOVA_RAW_KINDED_BIT;
+    memcpy(p, &kind, sizeof kind);
+    return p;
 }
 
 /* ── Priority Queue (binary min-heap, O(log n) push/pop) ─────────────────── */
@@ -27099,9 +27129,8 @@ static int nova_pq_cmp(int64_t a_prio, int64_t b_prio) {
 }
 
 int64_t nova_rt_pq_create(void) {
-    NovaPQ* pq = (NovaPQ*)nova_heap_alloc(sizeof(NovaPQ), NOVA_MEM_RAW);
+    NovaPQ* pq = (NovaPQ*)nova_coll_alloc(sizeof(NovaPQ), NOVA_HK_PQ);
     if (!pq) return 0;
-    pq->hk = NOVA_HK_PQ;
     pq->cap  = 16;
     pq->size = 0;
     pq->data = (int64_t*)malloc((size_t)pq->cap * 2 * sizeof(int64_t));
@@ -27190,9 +27219,8 @@ typedef struct {
 } NovaDeque;
 
 int64_t nova_rt_deque_create(void) {
-    NovaDeque* dq = (NovaDeque*)nova_heap_alloc(sizeof(NovaDeque), NOVA_MEM_RAW);
+    NovaDeque* dq = (NovaDeque*)nova_coll_alloc(sizeof(NovaDeque), NOVA_HK_DEQUE);
     if (!dq) return 0;
-    dq->hk = NOVA_HK_DEQUE;
     dq->cap  = 16;
     dq->size = 0;
     dq->head = 0;
@@ -27298,9 +27326,8 @@ typedef struct {
 } NovaSortedMap;
 
 int64_t nova_rt_smap_create(void) {
-    NovaSortedMap* m = (NovaSortedMap*)nova_heap_alloc(sizeof(NovaSortedMap), NOVA_MEM_RAW);
+    NovaSortedMap* m = (NovaSortedMap*)nova_coll_alloc(sizeof(NovaSortedMap), NOVA_HK_SMAP);
     if (!m) return 0;
-    m->hk = NOVA_HK_SMAP;
     m->cap  = 16;
     m->size = 0;
     m->keys = (const char**)malloc((size_t)m->cap * sizeof(const char*));
@@ -27435,9 +27462,8 @@ typedef struct {
 
 int64_t nova_rt_lru_create(int64_t cap) {
     if (cap <= 0) cap = 16;
-    NovaLRU* lru = (NovaLRU*)nova_heap_alloc(sizeof(NovaLRU), NOVA_MEM_RAW);
+    NovaLRU* lru = (NovaLRU*)nova_coll_alloc(sizeof(NovaLRU), NOVA_HK_LRU);
     if (!lru) return 0;
-    lru->hk = NOVA_HK_LRU;
     lru->cap    = cap;
     lru->size   = 0;
     lru->hits   = 0;
@@ -27759,9 +27785,8 @@ typedef struct {
 
 int64_t nova_rt_ringbuf_create(int64_t cap) {
     if (cap <= 0) cap = 64;
-    NovaRingBuf* rb = (NovaRingBuf*)nova_heap_alloc(sizeof(NovaRingBuf), NOVA_MEM_RAW);
+    NovaRingBuf* rb = (NovaRingBuf*)nova_coll_alloc(sizeof(NovaRingBuf), NOVA_HK_RINGBUF);
     if (!rb) return 0;
-    rb->hk = NOVA_HK_RINGBUF;
     rb->cap       = cap;
     rb->size      = 0;
     rb->head      = 0;
@@ -27769,6 +27794,47 @@ int64_t nova_rt_ringbuf_create(int64_t cap) {
     rb->data = (int64_t*)malloc((size_t)cap * sizeof(int64_t));
     if (!rb->data) { rb->cap = 0; }
     return (int64_t)(uintptr_t)rb;
+}
+
+/* C-01 §8.64: one buffer of raw words (the data of a pq, deque or ringbuf). */
+static void nova_coll_free_words(int64_t** data) {
+    free(*data);
+    *data = NULL;
+}
+
+/* C-01 §8.64: release what a collection handle owns, from nova_rc_free when its count reaches 0
+   (an arena-owned handle never gets here: the arena frees wholesale). The elements are raw words
+   or borrowed handles that the collection never counted, so only its own buffers go. An lru's
+   nodes hold two counts, their allocation's and the dict's: the walk drops the first, and dropping
+   the dict drops the second, which frees each node. Each pointer is cleared after its free. */
+static void nova_coll_release(void* p) {
+    uint64_t k;
+    memcpy(&k, p, sizeof k);
+    switch (k) {
+        case NOVA_HK_PQ:      nova_coll_free_words(&((NovaPQ*)p)->data); break;
+        case NOVA_HK_DEQUE:   nova_coll_free_words(&((NovaDeque*)p)->data); break;
+        case NOVA_HK_RINGBUF: nova_coll_free_words(&((NovaRingBuf*)p)->data); break;
+        case NOVA_HK_SMAP: {
+            NovaSortedMap* m = (NovaSortedMap*)p;
+            free(m->keys); m->keys = NULL;
+            nova_coll_free_words(&m->vals);
+            break;
+        }
+        case NOVA_HK_LRU: {
+            NovaLRU* lru = (NovaLRU*)p;
+            NovaLRUNode* n = lru->head;
+            while (n) {
+                NovaLRUNode* next = n->next;
+                nova_rc_dec((int64_t)(uintptr_t)n);
+                n = next;
+            }
+            lru->head = lru->tail = NULL;
+            nova_rc_dec(lru->dict);
+            lru->dict = 0;
+            break;
+        }
+        default: break;
+    }
 }
 
 int64_t nova_rt_ringbuf_push(int64_t handle, int64_t value) {
@@ -28074,7 +28140,8 @@ static void ensure_weak_init(void) {
     }
 }
 
-/* The registry lock, shared by weak_create and nova_weak_find (C-01 §8.55). */
+/* The registry lock, shared by weak_create, nova_weak_live_obj (C-01 §8.55) and
+   nova_rt_weak_invalidate (C-01 §8.64). A leaf lock: nothing is called while it is held. */
 static void nova_weak_lock(void) {
 #ifdef _WIN32
     EnterCriticalSection(&g_weak_mtx);
@@ -28099,43 +28166,52 @@ int64_t nova_rt_weak_create(int64_t obj_handle) {
     NovaWeakNode* node = (NovaWeakNode*)malloc(sizeof(NovaWeakNode));
     if (node) {
         nova_weak_lock();
-        node->ref = wr; node->next = g_weak_list; g_weak_list = node;
+        node->ref = wr; node->next = g_weak_list;
+        __atomic_store_n(&g_weak_list, node, __ATOMIC_RELEASE);   /* see nova_rt_weak_invalidate */
         nova_weak_unlock();
     }
     return (int64_t)(uintptr_t)wr;
 }
 
-/* C-01 §8.55: the weak ref behind h, or NULL when h is not one weak_create made. Weak refs are
-   malloc'd (outside the NOVA heap, so nova_mem_find_tag cannot vouch for them), and g_weak_list
-   already holds every one, so h is looked up there instead of dereferenced: weak_alive(5) read
-   address 5. Linear in the number of weak refs, which nova_rc_free already walks on every free. */
-static NovaWeakRef* nova_weak_find(int64_t h) {
-    if (!h) return NULL;
+/* C-01 §8.55: the object behind weak handle h while it is alive, else 0 (also when h is not one
+   weak_create made). Weak refs are malloc'd (outside the NOVA heap, so nova_mem_find_tag cannot
+   vouch for them), and g_weak_list already holds every one, so h is looked up there instead of
+   dereferenced: weak_alive(5) read address 5. Linear in the number of weak refs.
+   C-01 §8.64: `alive` is read under the lock too, since nova_rt_weak_invalidate writes it under
+   the lock from whichever thread frees the object. */
+static int64_t nova_weak_live_obj(int64_t h) {
+    if (!h) return 0;
     ensure_weak_init();
-    NovaWeakRef* found = NULL;
+    int64_t obj = 0;
     nova_weak_lock();
     for (NovaWeakNode* n = g_weak_list; n; n = n->next)
-        if ((int64_t)(uintptr_t)n->ref == h) { found = n->ref; break; }
+        if ((int64_t)(uintptr_t)n->ref == h) { if (n->ref->alive) obj = n->ref->obj_handle; break; }
     nova_weak_unlock();
-    return found;
+    return obj;
 }
 
 int64_t nova_rt_weak_upgrade(int64_t weak_handle) {
-    NovaWeakRef* wr = nova_weak_find(weak_handle);
-    return (wr && wr->alive) ? wr->obj_handle : 0;
+    return nova_weak_live_obj(weak_handle);
 }
 
 int64_t nova_rt_weak_alive(int64_t weak_handle) {
-    NovaWeakRef* wr = nova_weak_find(weak_handle);
-    return (wr && wr->alive) ? 1 : 0;
+    return nova_weak_live_obj(weak_handle) != 0 ? 1 : 0;
 }
 
+/* Called by nova_rc_free on EVERY free (and by the weak_invalidate builtin).
+   C-01 §8.64: the walk takes the registry lock, as weak_create and nova_weak_live_obj do; it used
+   to read g_weak_list and write `alive` with no lock, racing a weak_create on another thread (a
+   torn read of the list head, a lost write). The lock is a leaf: nothing is called while it is
+   held, so whatever lock the freeing caller holds (a channel's, the scheduler's) cannot invert
+   with it, and a free never runs under it. A program that never made a weak ref keeps the old
+   cost: the acquire load sees an empty list and returns before locking. It pairs with the release
+   store in weak_create, so a non-empty list also means ensure_weak_init has run. */
 int64_t nova_rt_weak_invalidate(int64_t obj_handle) {
-    NovaWeakNode* n = g_weak_list;
-    while (n) {
-        if (n->ref && n->ref->obj_handle == obj_handle) n->ref->alive = 0;
-        n = n->next;
-    }
+    if (!__atomic_load_n(&g_weak_list, __ATOMIC_ACQUIRE)) return 0;
+    nova_weak_lock();
+    for (NovaWeakNode* n = g_weak_list; n; n = n->next)
+        if (n->ref->obj_handle == obj_handle) n->ref->alive = 0;
+    nova_weak_unlock();
     return 0;
 }
 
