@@ -2354,10 +2354,6 @@ static inline int64_t nova_clo2(int64_t clo, int64_t a, int64_t b) {
    function did not deopt goes through nova_list_uniform_at. Runtime code that reads such a slot
    back as a C int decodes it (nova_list_int_at, nova_uniform_to_int). -1 needs no wrap: it is its
    own encoding. Every helper here is the identity with the gate off, so that build is unchanged. */
-/* C-01 gap 2 M2 §8.7: a boxed FLOAT (or bool/null) element, i.e. a box that is not an int box. */
-static inline int nova_is_nonint_box(int64_t v) {
-    return nova_is_box(v) && !nova_is_int_box(v);
-}
 
 /* ── C-01 GAP 2: raw-int-ABI division and modulo ─────────────────────────────────────────────
    nova_rt_div / nova_rt_mod serve TWO callers: dynamic (`any`) arithmetic, and statically-typed
@@ -16963,7 +16959,9 @@ int64_t nova_rt_fmax_ri(int64_t a, int64_t b) { return f2i(fmax(i2f(a), (double)
 int64_t nova_rt_fmax_li(int64_t a, int64_t b) { return f2i(fmax((double)a, i2f(b))); }
 int64_t nova_rt_fmin_ri(int64_t a, int64_t b) { return f2i(fmin(i2f(a), (double)b)); }
 int64_t nova_rt_fmin_li(int64_t a, int64_t b) { return f2i(fmin((double)a, i2f(b))); }
-int64_t nova_rt_float_to_int(int64_t x) { return (int64_t)nova_float_arg(x); }
+/* C-01 §8.51: int(float) saturates like Rust `as i64` (nova_f2i_sat): NaN -> 0, past either end ->
+   that end. A plain (int64_t) cast of an out-of-range double is undefined in C. */
+int64_t nova_rt_float_to_int(int64_t x) { return nova_f2i_sat(nova_float_arg(x)); }
 int64_t nova_rt_int_to_float(int64_t x) { return f2i((double)x); }
 
 int64_t nova_rt_to_int(int64_t val) {
@@ -16984,7 +16982,7 @@ int64_t nova_rt_to_int(int64_t val) {
        int(json_decode("2.5")) truncates to 2, int(boxed bool) is 0/1. Range-guarded. */
     if (nova_is_box(val)) {
         NovaBox* nb = (NovaBox*)(uintptr_t)val;
-        if (nb->kind == NOVA_BOX_FLOAT) return (int64_t)i2f(nb->payload);
+        if (nb->kind == NOVA_BOX_FLOAT) return nova_f2i_sat(i2f(nb->payload));  /* §8.51: saturating */
         return nb->payload;
     }
     void* ptr = (void*)(uintptr_t)val;
@@ -16996,7 +16994,7 @@ int64_t nova_rt_to_int(int64_t val) {
     }
     if (val < -(1LL << 52) || val > (1LL << 52)) {
         uint64_t exp = ((uint64_t)val >> 52) & 0x7FF;
-        if (exp > 0 && exp < 0x7FF) return (int64_t)i2f(val);
+        if (exp > 0 && exp < 0x7FF) return nova_f2i_sat(i2f(val));  /* §8.51: saturating */
     }
     return val;
 }
@@ -20885,6 +20883,20 @@ int64_t nova_rt_sum(int64_t handle) {
    it correctly either way. The statically-typed paths are untouched and stay
    unboxed/fast — nova_rt_sum for a known intlist, nova_rt_sum_f for a known
    floatlist; only the genuinely-unknown case pays for the box. */
+/* C-01 §8.51: sum/min/max over a list with no static element type count a bool element as its int
+   0/1 (as it is gate off when it is stored raw): a list of bool BOXES (a bool literal, or a bool
+   builtin's result pushed) was sent to the float path, so sum([true, false, true]) was 2.0 and
+   max of bools 1.0. Only a FLOAT box makes the list a float list. */
+static inline int nova_is_float_box(int64_t v) {
+    return nova_is_box(v) && ((const NovaBox*)(uintptr_t)v)->kind == NOVA_BOX_FLOAT;
+}
+static inline int64_t nova_list_count_at(const NovaList* l, int64_t i) {
+    int64_t v = l->data[i];
+    if (l->elem_kind != 1 && nova_is_box(v) && ((const NovaBox*)(uintptr_t)v)->kind == NOVA_BOX_BOOL)
+        return ((const NovaBox*)(uintptr_t)v)->payload ? 1 : 0;
+    return nova_list_int_at(l, i);
+}
+
 int64_t nova_rt_sum_any(int64_t handle) {
     NovaList* l = nova_as_list(handle);
     if (!l || l->size == 0) return 0;
@@ -20892,10 +20904,10 @@ int64_t nova_rt_sum_any(int64_t handle) {
     /* elem_kind 0/1: a boxed float may still be present in an Any/heterogeneous
        list, so only take the exact integer path when every element is a plain int. */
     for (int64_t i = 0; i < l->size; i++) {
-        if (nova_is_nonint_box(l->data[i])) return nova_rt_box_float(nova_rt_sum_f(handle));
+        if (nova_is_float_box(l->data[i])) return nova_rt_box_float(nova_rt_sum_f(handle));
     }
     int64_t acc = 0;
-    for (int64_t i = 0; i < l->size; i++) acc += nova_list_int_at(l, i);
+    for (int64_t i = 0; i < l->size; i++) acc += nova_list_count_at(l, i);
     return nova_int_to_uniform(acc);
 }
 
@@ -20907,11 +20919,11 @@ int64_t nova_rt_list_min_any(int64_t handle) {
     if (!l || l->size == 0) return 0;
     if (l->elem_kind == 2) return nova_rt_box_float(nova_rt_list_min_f(handle));
     for (int64_t i = 0; i < l->size; i++) {
-        if (nova_is_nonint_box(l->data[i])) return nova_rt_box_float(nova_rt_list_min_f(handle));
+        if (nova_is_float_box(l->data[i])) return nova_rt_box_float(nova_rt_list_min_f(handle));
     }
-    int64_t m = nova_list_int_at(l, 0);
+    int64_t m = nova_list_count_at(l, 0);
     for (int64_t i = 1; i < l->size; i++) {
-        int64_t v = nova_list_int_at(l, i);
+        int64_t v = nova_list_count_at(l, i);
         if (v < m) m = v;
     }
     return nova_int_to_uniform(m);
@@ -20922,11 +20934,11 @@ int64_t nova_rt_list_max_any(int64_t handle) {
     if (!l || l->size == 0) return 0;
     if (l->elem_kind == 2) return nova_rt_box_float(nova_rt_list_max_f(handle));
     for (int64_t i = 0; i < l->size; i++) {
-        if (nova_is_nonint_box(l->data[i])) return nova_rt_box_float(nova_rt_list_max_f(handle));
+        if (nova_is_float_box(l->data[i])) return nova_rt_box_float(nova_rt_list_max_f(handle));
     }
-    int64_t m = nova_list_int_at(l, 0);
+    int64_t m = nova_list_count_at(l, 0);
     for (int64_t i = 1; i < l->size; i++) {
-        int64_t v = nova_list_int_at(l, i);
+        int64_t v = nova_list_count_at(l, i);
         if (v > m) m = v;
     }
     return nova_int_to_uniform(m);
@@ -21049,7 +21061,7 @@ int64_t nova_rt_set_add(int64_t handle, int64_t item) {
         if (nova_rt_eq(l->data[i], item)) return 0;
     }
     nova_rt_list_append(handle, item);
-    return 0;
+    return 1;  /* C-01 §8.51: registered bool, "true if newly added" (STDLIB_API); it always said 0 */
 }
 
 int64_t nova_rt_set_has(int64_t handle, int64_t item) {
@@ -23621,7 +23633,7 @@ static void nova_format_value(int64_t val, const char* spec, char* out, int* pos
         int64_t ival;
         if (nova_is_likely_float(val)) {
             double d; int64_t ubv = nova_rt_unbox(val);
-            memcpy(&d, &ubv, sizeof(d)); ival = (int64_t)d;
+            memcpy(&d, &ubv, sizeof(d)); ival = nova_f2i_sat(d);  /* §8.51: `{x:d}` of a float, as int(x) */
         }
         /* ⚠ C-01-S1 GAP, closed here in passing. The x/o/b specs below all route through
            nova_rt_unbox, whose gated decode makes them tag-correct -- the runtime tag audit lists

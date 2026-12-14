@@ -1,0 +1,107 @@
+// Golden for builtin result kinds taken from the registration (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md
+// §8.51). The IR builder typed a builtin call's int or bool result from hand-kept name lists, and
+// 85 builtins registered as returning bool were on none of them: their raw C 0/1 printed 1/0 in
+// both tag modes (str, f-string, a list, a dict value) where true/false is the answer. The result
+// kind now comes from the builtin's registered return type. With the bool typed, its uses as the
+// int 0/1 must still hold with tags on: arithmetic, a dict key, a list index, sum and max over a
+// list of them (which also counted a bool box as a float, 2.0 for 2). The int results check that
+// an odd raw int from a builtin is not read as a tag anywhere it is stored or compared. set_add
+// is registered "true if newly added" and always returned 0.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 38
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+// Untyped on purpose: the argument arrives as a shared value.
+fn show(x) -> string
+    str(x)
+
+fn flag_str(f: bool) -> string
+    if f
+        return "yes"
+    "no"
+
+fn main()
+    // bool results under str() and an f-string, across the families the hand list missed
+    check("str_is_digit", str(str_is_digit("42")), "true")
+    check("is_digit false", str(is_digit("x")), "false")
+    check("list_is_sorted", str(list_is_sorted([1, 2, 3])), "true")
+    check("dict_has_key", str(dict_has_key({"a": 1}, "a")), "true")
+    check("dict_is_empty", str(dict_is_empty({"a": 1})), "false")
+    check("uge", str(uge(3, 2)), "true")
+    check("isnan", str(isnan(1.5)), "false")
+    check("math_is_prime", f"{math_is_prime(7)}", "true")
+    check("list_any", str(list_any([1, 2, 3], fn(v) v > 2)), "true")
+    check("is_ok (was registered int)", str(is_ok(ok(1))), "true")
+    check("path_exists (was registered int)", str(path_exists("/definitely/not/here")), "false")
+    let s = set_create()
+    check("set_add new", str(set_add(s, 3)), "true")
+    check("set_add again", str(set_add(s, 3)), "false")
+    // stored and passed on
+    let b = str_is_alpha("ab")
+    check("through a let", str(b), "true")
+    check("in a list", str([str_is_alpha("ab"), is_digit("x")]), "[true, false]")
+    let d = {}
+    d["k"] = list_is_empty([1])
+    check("as a dict value", str(contains(str(d), "false")), "true")
+    let a: any = str_is_upper("AB")
+    check("in an any slot", str(a), "true")
+    check("to a bool param", flag_str(str_is_lower("ab")), "yes")
+    check("compared to true", str(str_is_alpha("ab") == true), "true")
+    check("and", str(str_is_alpha("ab") and is_digit("1")), "true")
+    // a bool used as the int 0/1
+    let n = 5
+    n = n + str_is_alpha("ab")
+    check("int + bool", str(n), "6")
+    let cnt = 0
+    for w in ["a", "1", "b"]
+        cnt = cnt + str_is_alpha(w)
+    check("counting in a loop", str(cnt), "2")
+    // starts_with was on the hand list, typed bool: with tags on its raw `true` was read as the
+    // tag of 0 in arithmetic and as a dict key
+    let m = 5
+    m = m + starts_with("ab", "a")
+    check("int + listed bool", str(m), "6")
+    let dk2 = {}
+    dk2[starts_with("ab", "a")] = "one"
+    check("listed bool as a dict key", str(keys(dk2)), "[1]")
+    let av: any = str_is_alpha("ab")
+    check("any + 1", str(av + 1), "2")
+    let dk = {}
+    dk[str_is_alpha("ab")] = "one"
+    check("as a dict key", str(keys(dk)), "[1]")
+    let xs = [10, 20]
+    check("as a list index", str(xs[str_is_alpha("ab")]), "20")
+    let flags = []
+    for w in ["a", "1", "b"]
+        flags.push(str_is_alpha(w))
+    check("sum of pushed bools", str(sum(flags)), "2")
+    check("max of pushed bools", str(max(flags)), "1")
+    check("sum of a bool literal", str(sum([true, false, true])), "2")
+    // int results: odd values, stored and compared
+    check("gcd", str(gcd(21, 14)), "7")
+    check("popcount in a list", str([popcount(7), str_count("aaa", "a")]), "[3, 3]")
+    let di = {}
+    di["g"] = gcd(9, 6)
+    check("int in a dict", str(di["g"] == 3), "true")
+    let ai: any = list_count_val([3, 3, 1], 3)
+    check("int in an any slot", str(ai + 1), "3")
+    check("int to an untyped param", show(find("abc", "b")), "1")
+    check("int compared", str(char_count("abc") == 3), "true")
+    check("int in an f-string", f"{ord("a")}", "97")
+    check("int + int", str(gcd(21, 14) + popcount(1)), "8")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)
