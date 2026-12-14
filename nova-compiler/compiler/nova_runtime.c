@@ -24436,8 +24436,8 @@ static void nova_test_print_val(int64_t val) {
     else fprintf(stderr, "%lld", (long long)val);
 }
 
-int64_t nova_rt_assert_eq(int64_t actual, int64_t expected) {
-    if (nova_rt_eq(actual, expected)) {
+static int64_t nova_assert_eq_report(int eq, int64_t actual, int64_t expected) {
+    if (eq) {
         nova_test_pass++;
         return 1;
     }
@@ -24450,8 +24450,8 @@ int64_t nova_rt_assert_eq(int64_t actual, int64_t expected) {
     return 0;
 }
 
-int64_t nova_rt_assert_ne(int64_t actual, int64_t expected) {
-    if (!nova_rt_eq(actual, expected)) {
+static int64_t nova_assert_ne_report(int eq, int64_t actual) {
+    if (!eq) {
         nova_test_pass++;
         return 1;
     }
@@ -24460,6 +24460,34 @@ int64_t nova_rt_assert_ne(int64_t actual, int64_t expected) {
     nova_test_print_val(actual);
     fprintf(stderr, "\n");
     return 0;
+}
+
+/* C-01 §8.36: equality when the compiler knows a side was a typed int or bool, which it tagged.
+   k bit 0: `actual` is that side; bit 1: `expected` is. A raw 0 on the OTHER side is none, a missing
+   key, a unit result or a raw `false`: the int 0 with the gate off, so it equals the known int
+   exactly when that int is 0 (nova_rt_eq_int's rule for `u == n`). nova_rt_eq alone cannot apply
+   it, because beside a tagged 0 a raw 0 may be a raw `false` and the tagged 0 a raw `true`. Any
+   other pairing is nova_rt_eq. Emitted only with NOVA_EMIT_TAGS=1. */
+static int nova_assert_eq_known(int64_t actual, int64_t expected, int64_t k) {
+    if ((k & 1) && expected == 0) return nova_uniform_to_int(actual) == 0;
+    if ((k & 2) && actual == 0) return nova_uniform_to_int(expected) == 0;
+    return nova_rt_eq(actual, expected) != 0;
+}
+
+int64_t nova_rt_assert_eq(int64_t actual, int64_t expected) {
+    return nova_assert_eq_report(nova_rt_eq(actual, expected) != 0, actual, expected);
+}
+
+int64_t nova_rt_assert_ne(int64_t actual, int64_t expected) {
+    return nova_assert_ne_report(nova_rt_eq(actual, expected) != 0, actual);
+}
+
+int64_t nova_rt_assert_eq_k(int64_t actual, int64_t expected, int64_t k) {
+    return nova_assert_eq_report(nova_assert_eq_known(actual, expected, k), actual, expected);
+}
+
+int64_t nova_rt_assert_ne_k(int64_t actual, int64_t expected, int64_t k) {
+    return nova_assert_ne_report(nova_assert_eq_known(actual, expected, k), actual);
 }
 
 int64_t nova_rt_assert_true(int64_t val) {

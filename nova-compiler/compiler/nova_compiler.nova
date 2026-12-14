@@ -23801,8 +23801,10 @@ fn ir_builtin_any_param(name: string, idx: int) -> int
     // a0 exactly; genuinely `any` per the registration, excluded downstream by that
     // function, not by this one).
     let p0a = "|nova_rt_ptr_read|nova_rt_ptr_write|nova_rt_ptr_read_u8|nova_rt_ptr_read_i8|nova_rt_ptr_read_u16|nova_rt_ptr_read_i16|nova_rt_ptr_read_u32|nova_rt_ptr_read_i32|nova_rt_ptr_read_u64|nova_rt_ptr_read_f32|nova_rt_ptr_read_f64|nova_rt_ptr_write_u8|nova_rt_ptr_write_u16|nova_rt_ptr_write_u32|nova_rt_ptr_write_u64|nova_rt_ptr_write_f32|nova_rt_ptr_write_f64|nova_rt_ptr_add|nova_rt_ptr_diff|nova_rt_memcpy_unsafe|nova_rt_memset_unsafe|nova_rt_free_raw|nova_rt_str_from_cstr|nova_rt_is_null|nova_rt_tls_send_bytes|nova_rt_tls_recv_bytes|nova_rt_tls_upgrade|"
-    // idx 0 -- single-handle opaque-ADT accessors (tarray/rng/fiber/gen/weak/arena).
-    let p0b = "|nova_rt_tarray_get|nova_rt_tarray_getf|nova_rt_tarray_setf|nova_rt_tarray_pushf|nova_rt_tarray_set|nova_rt_tarray_push|nova_rt_tarray_len|nova_rt_tarray_kind|nova_rt_tarray_fill|nova_rt_tarray_bytes|nova_rt_rng_next|nova_rt_rng_int|nova_rt_rng_float|nova_rt_fiber_create|nova_rt_fiber_resume|nova_rt_fiber_is_done|nova_rt_gen_next|nova_rt_gen_value|nova_rt_gen_collect|nova_rt_weak_create|nova_rt_weak_upgrade|nova_rt_weak_alive|nova_rt_weak_invalidate|nova_rt_arena_alloc|nova_rt_arena_reset|nova_rt_arena_free|nova_rt_arena_used|"
+    // idx 0 -- single-handle opaque-ADT accessors (tarray/rng/fiber/gen/weak/arena). gen_yield is
+    // not a handle: its param is the YIELDED value, which gen_value hands to a `for` variable or
+    // gen_collect's list as a uniform value, so a typed int is tagged here (C-01 §8.36).
+    let p0b = "|nova_rt_tarray_get|nova_rt_tarray_getf|nova_rt_tarray_setf|nova_rt_tarray_pushf|nova_rt_tarray_set|nova_rt_tarray_push|nova_rt_tarray_len|nova_rt_tarray_kind|nova_rt_tarray_fill|nova_rt_tarray_bytes|nova_rt_rng_next|nova_rt_rng_int|nova_rt_rng_float|nova_rt_fiber_create|nova_rt_fiber_resume|nova_rt_fiber_is_done|nova_rt_gen_next|nova_rt_gen_value|nova_rt_gen_collect|nova_rt_gen_yield|nova_rt_weak_create|nova_rt_weak_upgrade|nova_rt_weak_alive|nova_rt_weak_invalidate|nova_rt_arena_alloc|nova_rt_arena_reset|nova_rt_arena_free|nova_rt_arena_used|"
     // idx 0 -- collection-ADT handles (pq/deque/smap/lru/counter/ringbuf).
     let p0c = "|nova_rt_pq_push|nova_rt_pq_pop|nova_rt_pq_peek|nova_rt_pq_peek_priority|nova_rt_pq_len|nova_rt_pq_is_empty|nova_rt_deque_push_back|nova_rt_deque_push_front|nova_rt_deque_pop_front|nova_rt_deque_pop_back|nova_rt_deque_front|nova_rt_deque_back|nova_rt_deque_get|nova_rt_deque_len|nova_rt_deque_is_empty|nova_rt_deque_to_list|nova_rt_smap_set|nova_rt_smap_get|nova_rt_smap_has|nova_rt_smap_del|nova_rt_smap_len|nova_rt_smap_keys|nova_rt_smap_values|nova_rt_smap_range|nova_rt_lru_get|nova_rt_lru_has|nova_rt_lru_put|nova_rt_lru_len|nova_rt_lru_hits|nova_rt_lru_misses|nova_rt_lru_cap|nova_rt_counter_inc|nova_rt_counter_add|nova_rt_counter_get|nova_rt_counter_total|nova_rt_counter_most_common|nova_rt_ringbuf_push|nova_rt_ringbuf_pop|nova_rt_ringbuf_len|nova_rt_ringbuf_cap|nova_rt_ringbuf_is_full|"
     // idx 0 -- mmap/offheap/atomic/remote/set/process handles.
@@ -24070,6 +24072,9 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                             let pm = fpt[value]
                             let new_args = []
                             let ai = 0
+                            // §8.36: which of the first two arguments were typed int/bool registers
+                            // tagged here (bit 0: arg 0, bit 1: arg 1); read by the assert_eq rewrite below.
+                            let eq_known = 0
                             for a in args
                                 let do_box = false
                                 let do_itof = false
@@ -24237,13 +24242,32 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 else if do_tag
                                     let tag_r = ir_tag_int_call(rt, new_insts, a, line)
                                     push(new_args, tag_r)
+                                    if ai < 2
+                                        eq_known = eq_known + ai + 1
                                 else if do_untag
                                     let untag_r = ir_untag_int_reg(rt, new_insts, a, line)
                                     push(new_args, untag_r)
                                 else
                                     push(new_args, a)
                                 ai = ai + 1
-                            push(new_insts, IrInst(op, dest, typ, new_args, value, num, effect, line))
+                            if eq_known > 0 and len(new_args) == 2 and (value == "nova_rt_assert_eq" or value == "nova_rt_assert_ne")
+                                // C-01 §8.36: assert_eq(u, n) must decide as `u == n` does (§8.21's
+                                // nova_rt_eq_int). A typed int or bool tagged here beside a raw 0 on the
+                                // other side (none, a missing key, a unit result, a `null` the runtime
+                                // returned) is the int 0 with the gate off, but nova_rt_eq cannot tell a raw
+                                // 0 from a raw `false` beside a tagged 0 from a raw `true`, so it answers
+                                // unequal and the failure prints "expected 0 but got 0". The _k form is told
+                                // which side is a known int and applies the eq_int rule to it.
+                                let akc = 0
+                                if contains(rt, "@wbox@")
+                                    akc = rt["@wbox@"]
+                                let akr = "%wassk" + str(akc)
+                                rt["@wbox@"] = akc + 1
+                                push(new_insts, IrInst("const_int", akr, ir_type_int(), [], str(eq_known), eq_known, "pure", line))
+                                rt[akr] = "int"
+                                push(new_insts, IrInst(op, dest, typ, [new_args[0], new_args[1], akr], value + "_k", num, effect, line))
+                            else
+                                push(new_insts, IrInst(op, dest, typ, new_args, value, num, effect, line))
                             handled = true
                         else if op == "call" and (value == "nova_rt_channel_send" or value == "nova_rt_channel_send_move" or value == "nova_rt_pid_send") and len(args) >= 2
                             // Channel/mailbox payloads are `any`; box a float payload so recv()/recv_msg()
@@ -29382,6 +29406,8 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
         ire_line(e, "declare i64 @nova_rt_neq_null(i64) nounwind")
         ire_line(e, "declare i64 @nova_rt_eq_int(i64, i64) nounwind")
         ire_line(e, "declare i64 @nova_rt_neq_int(i64, i64) nounwind")
+        ire_line(e, "declare i64 @nova_rt_assert_eq_k(i64, i64, i64) nounwind")
+        ire_line(e, "declare i64 @nova_rt_assert_ne_k(i64, i64, i64) nounwind")
         ire_line(e, "declare i64 @nova_rt_bool_to_uniform(i64) nounwind readnone")
         ire_line(e, "declare i64 @nova_rt_uniform_to_bool(i64) nounwind readnone")
         ire_line(e, "declare i64 @nova_rt_bool_raw(i64) nounwind readonly")
@@ -31303,7 +31329,10 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
             let _xk = ""
             if _xr == "float"
                 _xk = "float"
-            else if _xr == "int" or _xr == "bool"
+            else if _xr == "int" or _xr == "bool" or _is_sized_int_name(_xr) or _xr == "int32"
+                // C-01 §8.36: a sized C int (`-> i32`) is the same raw i64 the wrapper sign-extends
+                // (ffi_llvm_type). Untyped, the caller read it as uniform and, with tags on, decoded
+                // strcmp's 1 to 0 and compared its 0 against a tagged 0.
                 _xk = "int"
             else if _xr == "string"
                 _xk = "str"
