@@ -2359,6 +2359,18 @@ int64_t nova_rt_unbox(int64_t handle) {
     return nova_rt_unbox_slow(handle);
 }
 
+int64_t nova_rt_unbox_float(int64_t handle) {
+    /* C01 §8.27: the unbox for a FLOAT destination (a float param, field, slot or FFI
+       double). It is nova_rt_unbox without the tag decode. A raw IEEE double has its low
+       bit set about half the time (3.0000000000000004 is 0x4008000000000001), so the
+       general unbox read it as a tagged int and shifted it right by one: a float function
+       result held in a uniform slot came back as 1.86e-154 instead of 3.0. A float slot
+       never legitimately holds a tagged int, so skipping the decode is exact here.
+       Identical to nova_rt_unbox when tags are off (that branch is dead there). */
+    if (nova_unbox_cannot_be_box(handle)) return handle;
+    return nova_rt_unbox_slow(handle);
+}
+
 /* Shared int finalizer: nova_rt_hash's plain-int tail (below, ~line 19444+) and
    nova_dict_keyhash's C-01-S1 tagged-int fast path both need the IDENTICAL mix so a value
    hashes the same regardless of which caller reached it -- factored once here instead of

@@ -366,6 +366,10 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
   - [x] 1.1 true/false tagged values (C01 §8.21-8.22): pushed 2026-12-13; two independent reviews and a re-review; the missing `nova_ci.ps1` run is now CI's full regression in both memory modes plus the nova_ci sub-gates, green on a3529a4e (run 49177664329), 2026-12-14
   - [x] 1.2 land §8.15-8.21 with the null edge fixed: same evidence as 1.1
   - [ ] 1.3 container egress: int list items, struct fields, dict values read back typed
+    2026-12-14 (C01 §8.27): with tags on, a computed float whose low bit is 1 (about half of them)
+    was read as a tagged int on its way into a float parameter, field or slot (3.0 printed as
+    1.86e-154). Those places now use `nova_rt_unbox_float`, which never decodes a tag. 141 of the
+    379 census programs that differed now match; fixpoint 5c8a3bb794f2e8aa.
     2026-12-14 (C01 §8.26): with tags on, a crashed process reported exit status 0 to its monitor
     (the runtime wrote the raw number into the channel at six places). Fixed with
     `nova_int_to_uniform`; 14 supervision and crash-isolation programs now pass with tags on.
@@ -650,8 +654,9 @@ then **standard 1** (no silent `any`: C-01 finished, then C-23 monomorphization)
 - [x] gate on: a lambda's int return stayed raw, and int args / bool returns were wrong: closed by
   §8.22 T1/T2 (lambdas go through the trampoline like named functions; `_kat_typedarray` now
   prints the gate-off output)
-- [ ] open, gate on (old build too): a raw float with its low bit set is read as a tagged int
-  (`_orf_test`, `_f31_scalar` seed 3); blocks the gate flip (roadmap 1.8)
+- [x] gate on: a raw float with its low bit set was read as a tagged int (`_orf_test`,
+  `_f31_scalar` seed 3, `_harmonic_test`): closed by C01 §8.27 (`nova_rt_unbox_float` at every
+  float destination), 2026-12-14
 - [ ] open, every build: a `-> bool` function returning a false bool BOX is truthy in `if` and
   `filter` (`nova_rt_truthy` treats every non-float box as true); roadmap Phase 3
 - [ ] open, gate on: Option/Result payloads, float tarray / kind-2 raw bits, `tensor_flat_index`,

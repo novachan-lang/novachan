@@ -1370,3 +1370,49 @@ crash read as a normal exit.
 the runtime audit: every runtime write into a channel, list, dict or `any` return must be uniform.
 A grep for `channel_send(` and `channel_enqueue(` in the runtime now shows only user values (already
 uniform) and these six.
+
+### 8.27 A computed float with its low bit set read as a tagged int (Phase 1, 2026-12-14)
+
+**Found by** the 1.3 census (all 4,481 programs, tags off vs tags on): the largest group of the 379
+programs whose output differs. `_harmonic_test` printed a geometric mean of 3.0 as 1.86e-154, and
+the same shape showed up in distance, physics, finance and matrix tests as tiny numbers, inf or nan.
+This is the open item "a raw float with its low bit set is read as a tagged int" listed under
+§8.22, which blocks the gate flip (roadmap 1.8).
+
+**Cause.** A `-> float` function's result can sit in a uniform (`any`) register in the caller.
+When that value is then passed to a `float` parameter, stored into a `float` field or reloaded from
+a float slot, the compiler inserts `nova_rt_unbox`, which accepts either a raw double or a box. With
+tags on, `nova_rt_unbox` first decodes any odd value as a tagged int (`handle >> 1`). A raw IEEE
+double has its low bit set about half the time once it is computed (3.0000000000000004 is
+0x4008000000000001), so half of all computed floats were halved in their bits and became garbage.
+
+**Fix.** A new runtime entry `nova_rt_unbox_float` is `nova_rt_unbox` without the tag decode: it
+still unwraps a float box and passes a raw double through. The compiler uses it at every place
+whose destination is a float: the argument normaliser before a float parameter, a float field in
+a struct literal, a float field store, the float slot load (`ire_float_load`), an FFI `double`
+argument, and an FFI callback's `double`/`float` return. A float destination never legitimately
+receives a tagged int (an int headed for a float goes through `nova_rt_int_to_float` first), so
+dropping the decode there is exact. `nova_rt_unbox` keeps the decode for the readers that can see
+either kind (`to_f64`, `list_get_f`, `format`). The new entry is declared `readonly` like
+`nova_rt_unbox` and listed in `tools/ir_attrs_debt.txt` for the same reason.
+
+**Evidence.** New `c01_float_slot_golden` (7 checks, every value built to be odd). Old compiler,
+tags on: 3 fail (float result to float parameter, the same result in arithmetic, a float slot
+reloaded in a loop), e.g. 1.86e-154 for 3.0. New compiler and runtime: 7/7 tags off and on, at
+-O0 and -O2, and in the second memory mode; under ASan+UBSan only the 264 bytes of process-lifetime
+runtime allocations that every program shows. Census rerun of the 379 differing programs, old build
+vs new: 141 now print the same with tags on as off (`_harmonic_test`, `_orf_test`, the `_dist_*`,
+physics, finance and matrix groups among them); 3 looked worse but each varies from run to run with
+tags off too (`_n1_stale_pid_test`, `fiber_test`, `mt_select_test`); 187 still differ, 45 of those
+vary run to run with tags off (timing and benchmark output). None of the remaining first
+differences is a float value. `check_ir_attrs.py`: 0 problems. Fixpoint 5c8a3bb794f2e8aa.
+
+**Effect on speed, memory and safety.** Gate off: identical behaviour (the decode branch is dead
+there), and one fewer compare per float unbox once tags are on. Memory: none. Safety: float results
+are exact again with tags on; before, about half of computed floats were silently wrong.
+
+**Feeds and limits later phases.** This clears the float blocker for 1.8 (flip the gate). Phase 2
+(float arrays and non-scalar speed) wants floats raw end to end; this keeps the box-tolerant path
+correct meanwhile, and every site that can prove its source is a raw double still skips the call
+entirely (`ir_reg_is_raw_double`). Remaining tags-on differences after this are ints read back from
+containers (1.3), method dispatch (`no implementation of method`) and a Forge 401, tracked under 1.3.

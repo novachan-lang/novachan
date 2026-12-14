@@ -183,6 +183,15 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-14 12:47 IST — Account B — 1.3: computed floats stay floats with tags on (C01 §8.27)
+- With tags on, a float whose low bit is 1 (about half of computed floats) was decoded as a tagged
+  int on its way into a float parameter, field or slot (`_harmonic_test`: 3.0 printed 1.86e-154).
+  New `nova_rt_unbox_float` (no tag decode) at the 7 float-destination sites.
+- New `c01_float_slot_golden` (7 checks; old build fails 3). Census of the 379 tags-on/off differing
+  programs: 141 now match, none worse (3 flagged are run-to-run noise with tags off too).
+- Clears the float blocker for 1.8. What is left of the census: ints read back from containers,
+  method dispatch panics, Forge 401; list in `/tmp/work/cen/still2_first.txt` (local only).
+
 ### 2026-12-14 12:32 IST — Account B — 1.3: monitor exit status tagged (C01 §8.26)
 - With tags on, `receive(monitor(p))` gave 0 for a crashed process: the runtime wrote the raw
   exit status into monitor channels at six places. All six use `nova_int_to_uniform` now.
