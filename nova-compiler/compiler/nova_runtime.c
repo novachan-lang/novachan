@@ -6360,6 +6360,12 @@ static int cmp_elem_str(const void* a, const void* b) {
     return strcmp(sa, sb);
 }
 
+/* C-01 §8.53: two elements compared as callback keys are (nova_cb_key, nova_cb_key_cmp): a bool box
+   as its 0/1, a boxed big int by value. Used by nova_rt_list_sort when a list holds such a box. */
+static int cmp_elem_key(const void* a, const void* b) {
+    return nova_cb_key_cmp(nova_cb_key(*(const int64_t*)a), nova_cb_key(*(const int64_t*)b));
+}
+
 /* Is this list element a string value? Uses the SAME sound tag/readability test as
    nova_rt_eq/nova_rt_add (hardened by the int/pointer-soundness work) so a bare int is
    never misclassified as a string pointer. */
@@ -6380,13 +6386,19 @@ int64_t nova_rt_list_sort(int64_t handle) {
        by CONTENT (was a bug — strings sorted by raw heap-pointer address); a list with any
        float sorts by numeric value; otherwise exact int64 ordering (preserves precise order
        for ints >= 2^53 that doubles can't hold). */
-    int has_float = 0, all_str = 1;
+    /* C-01 §8.53: a list holding a box that is not a float (a bool box from a bool literal or a
+       pushed bool, an int past 2^62 with tags on) sorts by the boxes' values, not their addresses:
+       sorted([true, false, true, false]) left the list as it was, in both modes. cmp_elem_key
+       compares as sort_by compares its keys (nova_cb_key turns a bool box into its 0/1). A typed
+       int list (elem_kind 1) holds raw ints only. */
+    int has_float = 0, all_str = 1, has_box = 0;
     for (int64_t i = 0; i < l->size; i++) {
         if (nova_elem_is_float(l->data[i])) has_float = 1;
+        else if (l->elem_kind != 1 && nova_is_box(l->data[i])) has_box = 1;
         if (!nova_elem_is_str(l->data[i])) all_str = 0;
     }
     int (*cmp)(const void*, const void*) =
-        all_str ? cmp_elem_str : (has_float ? cmp_elem_double : cmp_int64);
+        all_str ? cmp_elem_str : (has_float ? cmp_elem_double : (has_box ? cmp_elem_key : cmp_int64));
     qsort(l->data, (size_t)l->size, sizeof(int64_t), cmp);
     return handle;
 }
@@ -9465,13 +9477,34 @@ int64_t nova_rt_truthy(int64_t v) {
     return v != 0 ? 1 : 0;
 }
 
-/* C01 §8.22 R: what a "-> bool" function returns after reading a bool dynamically (a generic
-   field, a dict value). A tagged 0/1 decodes to its raw 0/1 (a tagged false is the bit pattern 1,
-   which a caller would read as a raw true); anything else, a bool box included, passes through
-   unchanged, as gate off returns it. Emitted at the return edge only with NOVA_EMIT_TAGS=1. */
-int64_t nova_rt_uniform_to_bool(int64_t v) {
-    return (NOVA_TAGS_ACTIVE && (v & 1)) ? (nova_tag_decode(v) != 0 ? 1 : 0) : v;
+/* C-01 §8.53: `bool(x)`, and the raw 0/1 of a uniform value wherever a bool-typed place receives
+   one: the return edge of a `-> bool` function, a declared `bool` parameter, `let b: bool = ...`.
+   Its answer is the truth `if x` gives for every value a condition can hold (a bool, raw or tagged
+   or boxed, an int, a float, null), and for a string, list, dict, bytes or typed array it is
+   "not empty", as in Python. (A dynamic `if` on a string or a container still answers true for an
+   empty one: the checker rejects such a condition statically, so only an `any` value reaches it.)
+   Before this, a bool box passed through the return edge (§8.22 R) and the callers' bool
+   consumers (str(), f-strings, `if`, `not`) read any box as true: `str(f())` printed `true` for a
+   false box in both modes, and bool(x) did not exist (it compiled as a call through a slot named
+   "bool" and segfaulted). A raw int with tags off is told from a pointer as nova_rt_type_of tells
+   it; a statically typed int goes to nova_rt_int_to_bool instead, which needs no such test. */
+int64_t nova_rt_to_bool(int64_t v) {
+    if (v == 0) return 0;
+    if (NOVA_TAGS_ACTIVE && (v & 1)) return nova_tag_decode(v) != 0 ? 1 : 0;   /* a tagged int */
+    if (!NOVA_TAGS_ACTIVE && v == 1) return 1;                                /* a raw true */
+    if (nova_is_box(v)) return nova_rt_truthy(v) != 0 ? 1 : 0;   /* float by value, bool by payload, null false */
+    void* p = (void*)(uintptr_t)v;
+    NovaMemTag tag = nova_mem_find_tag(p);
+    if (tag == NOVA_MEM_LIST || tag == NOVA_MEM_DICT || tag == NOVA_MEM_BYTES || tag == NOVA_MEM_TARRAY ||
+        tag == NOVA_MEM_FAT_STR)
+        return nova_rt_len_any(v) != 0 ? 1 : 0;
+    if (tag == NOVA_MEM_RAW || (tag == (NovaMemTag)-1 && (uint64_t)v > 0x10000 && nova_is_readable_str(p)))
+        return *(const char*)p != 0 ? 1 : 0;
+    return 1;
 }
+
+/* C-01 §8.53: bool(n) for a statically typed int, which is raw in both modes. */
+int64_t nova_rt_int_to_bool(int64_t v) { return v != 0 ? 1 : 0; }
 
 /* C01 §8.22 T2: a trampoline's "bool" result as a uniform value. A raw 0/1 is the tagged int 0/1
    (a bool in a uniform slot is its int gate off); anything else is a bool box a dynamic field read

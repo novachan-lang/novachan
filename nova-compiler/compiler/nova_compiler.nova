@@ -8429,6 +8429,10 @@ fn resolve_runtime_fn(name: string) -> string
         "nova_rt_list_reverse"
     else if name == "float"
         "nova_rt_to_float"
+    // C-01 §8.53: the conversion. Unmapped, `bool(x)` compiled as a call through a slot named
+    // "bool" and segfaulted in both modes. ir_infer_one picks the form by the argument's kind.
+    else if name == "bool"
+        "nova_rt_to_bool"
     else if name == "env"
         "nova_rt_env"
     else if name == "set_env"
@@ -14393,11 +14397,21 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                 // a width-typed copy so the existing register-width machinery (@w@) picks it up
                 // and the slot_store hook below records it on the slot.
                 let _annw = ""
+                let _annbool = false
                 if len(params) > 0
                     match params[0]
                         Param(_aw_n, _aw_t, _aw_d) =>
                             _annw = _lock4_ann_width(_aw_t)
+                            _annbool = _aw_t == "bool"
                 let val = val0
+                if _annbool
+                    // C-01 §8.53: `let b: bool = <uniform value>` holds the raw 0/1, as a bool-typed
+                    // place does. Lowered as bool(<value>): a bool register stays a copy
+                    // (ir_infer_one), a json/list/dict element (the int 0/1 there, or a bool box)
+                    // becomes the bool it is. Unconverted, `str(b)` printed 0 in both modes.
+                    let _abreg = ir_fresh_reg(b)
+                    ir_emit_inst(b, "call", _abreg, ir_type_int(), [val0], "nova_rt_to_bool", 0)
+                    val = _abreg
                 if _annw != ""
                     let _awreg = ir_fresh_reg(b)
                     // f32 is a FLOAT width -- emitting it as an int-typed copy would tell the
@@ -23421,6 +23435,18 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                         if dest != ""
                             rt[dest] = "float"
                         return IrInst("copy", dest, ir_type_int(), args, "", 0, "pure", line)
+                if value == "nova_rt_to_bool" and len(args) == 1
+                    // C-01 §8.53: bool(x). A bool register is already the raw 0/1 (a copy), a typed
+                    // int is raw in both modes (nova_rt_int_to_bool, no pointer test). Anything else
+                    // takes the uniform form: the call edge tags an int or bool and boxes a float
+                    // (ir_builtin_any_param), and nova_rt_to_bool answers by the value's kind.
+                    let b_arg_type = ir_reg_type(rt, args[0])
+                    if b_arg_type == "bool" or b_arg_type == "int"
+                        if dest != ""
+                            rt[dest] = "bool"
+                        if b_arg_type == "bool"
+                            return IrInst("copy", dest, ir_type_int(), args, "", 0, "pure", line)
+                        return IrInst(op, dest, typ, args, "nova_rt_int_to_bool", num, effect, line)
                 if value == "nova_rt_to_int" and len(args) == 1
                     let i_arg_type = ir_reg_type(rt, args[0])
                     if i_arg_type == "int" or (i_arg_type == "bool" and nova_emit_tags_active())
@@ -24175,7 +24201,8 @@ fn ir_builtin_any_param(name: string, idx: int) -> int
     // tagged on the way in (C-01 §8.38c): raw, u8(255) read the odd 255 as the tag of 127.
     // nova_rt_pow_any (C-01 §8.52) is not registered: it is the lowering of `**` when an operand is
     // not a proven int or float, and reads both operands uniform (here and in p1).
-    let p0g = "|nova_rt_type_name|nova_rt_exit_reason|nova_rt_pid_send|nova_rt_mailbox_of|nova_rt_mailbox_len|nova_rt_sha256_of_bytes|nova_rt_sha256_bytes|nova_rt_term_encode|nova_rt_term_decode|nova_rt_sched_spawn|nova_rt_at_exit|nova_rt_build_toml_format|nova_rt_build_changed_sources|nova_rt_doc_to_markdown|nova_rt_doc_to_html|nova_rt_doc_entry_count|nova_rt_ws_spawn|nova_rt_json_encode|nova_rt_deploy_validate|nova_rt_float_to_bits|nova_rt_to_float|nova_rt_to_f32|nova_rt_to_f64|nova_rt_to_u8|nova_rt_to_u16|nova_rt_to_u32|nova_rt_to_u64|nova_rt_to_i8|nova_rt_to_i16|nova_rt_to_i32|nova_rt_to_i64|nova_rt_pkg_resolve|nova_rt_from_json|nova_rt_form_as|nova_rt_pow_any|"
+    // nova_rt_to_bool (bool(x), C-01 §8.53) reads its argument uniform, as nova_rt_to_float does.
+    let p0g = "|nova_rt_type_name|nova_rt_exit_reason|nova_rt_pid_send|nova_rt_mailbox_of|nova_rt_mailbox_len|nova_rt_sha256_of_bytes|nova_rt_sha256_bytes|nova_rt_term_encode|nova_rt_term_decode|nova_rt_sched_spawn|nova_rt_at_exit|nova_rt_build_toml_format|nova_rt_build_changed_sources|nova_rt_doc_to_markdown|nova_rt_doc_to_html|nova_rt_doc_entry_count|nova_rt_ws_spawn|nova_rt_json_encode|nova_rt_deploy_validate|nova_rt_float_to_bits|nova_rt_to_float|nova_rt_to_f32|nova_rt_to_f64|nova_rt_to_u8|nova_rt_to_u16|nova_rt_to_u32|nova_rt_to_u64|nova_rt_to_i8|nova_rt_to_i16|nova_rt_to_i32|nova_rt_to_i64|nova_rt_pkg_resolve|nova_rt_from_json|nova_rt_form_as|nova_rt_pow_any|nova_rt_to_bool|"
     if idx == 0 and (find(p0a, "|" + name + "|") != -1 or find(p0b, "|" + name + "|") != -1 or find(p0c, "|" + name + "|") != -1 or find(p0d, "|" + name + "|") != -1 or find(p0e, "|" + name + "|") != -1 or find(p0f, "|" + name + "|") != -1 or find(p0g, "|" + name + "|") != -1)
         return 1
     // idx 1 -- second-position `any` params (a genuine mix: some of these ALSO have
@@ -24351,6 +24378,18 @@ fn ir_bool_uniform_call(rt: dict, new_insts: list, a: string, line: int) -> stri
     rt[bur] = "any"
     bur
 
+// C-01 §8.53: a uniform register (a tagged 0/1, a bool box, a raw 0/1 with tags off) as the raw 0/1
+// a bool-typed place holds: `call @nova_rt_to_bool(a)`. Both modes.
+fn ir_to_bool_call(rt: dict, new_insts: list, a: string, line: int) -> string
+    let tbc = 0
+    if contains(rt, "@wbox@")
+        tbc = rt["@wbox@"]
+    let tbr = "%wtob" + str(tbc)
+    rt["@wbox@"] = tbc + 1
+    push(new_insts, IrInst("call", tbr, ir_type_int(), [a], "nova_rt_to_bool", 0, "pure", line))
+    rt[tbr] = "bool"
+    tbr
+
 // §8.28: box a float register for a uniform consumer (a dynamic compare).
 fn ir_box_float_call(rt: dict, new_insts: list, a: string, line: int) -> string
     let bfc = 0
@@ -24377,6 +24416,15 @@ fn ir_float_arg_call(rt: dict, new_insts: list, a: string, cvfn: string, callee:
     if starts_with(callee, "nova_rt_") and ir_builtin_raw_float_safe(callee) == 0
         return ir_box_float_call(rt, new_insts, itfr, line)
     itfr
+
+// C-01 §8.53: does the user fn `callee`, called with `n` arguments, have a param declared `bool`?
+fn ir_fn_has_bool_param(frt: dict, callee: string, n: int) -> bool
+    let i = 0
+    while i < n
+        if ir_param_declared_bool(frt, callee, i)
+            return true
+        i = i + 1
+    false
 
 // C-01 §8.52: does the builtin `callee`, called with `n` arguments, have a registered float param
 // (@bpflt@, ir_seed_builtin_int_abi)?
@@ -24490,7 +24538,7 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                             // FFI no-tag list keeps is_null's parameter untagged), so a raw 1 is not null.
                             push(new_insts, IrInst(op, dest, typ, args, "nova_rt_is_null_u", num, effect, line))
                             handled = true
-                        else if op == "call" and (contains(fpt, value) or ir_builtin_has_float_param(frt, value, len(args))) and len(args) > 0 and value != "nova_rt_format_one" and value != "nova_rt_ok" and value != "nova_rt_err" and value != "nova_rt_some"
+                        else if op == "call" and (contains(fpt, value) or ir_builtin_has_float_param(frt, value, len(args)) or ir_fn_has_bool_param(frt, value, len(args))) and len(args) > 0 and value != "nova_rt_format_one" and value != "nova_rt_ok" and value != "nova_rt_err" and value != "nova_rt_some"
                             // §8.52: a builtin with a registered float param is visited even when
                             // fpt has no entry for it (no argument was typed), so a uniform
                             // argument still reaches the float edge below.
@@ -24525,7 +24573,9 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                         do_box = true
                                     else if pm[akey] == "any" or pm[akey] == "val"
                                         do_box = true
-                                else if ir_reg_type(rt, a) == "int" and (contains(pm, "d" + str(ai)) or to_float)
+                                else if (ir_reg_type(rt, a) == "int" or ir_reg_type(rt, a) == "bool") and (contains(pm, "d" + str(ai)) or to_float)
+                                    // C-01 §8.53: a bool is the int 0/1 there too (float(b) is 0.0/1.0);
+                                    // its bits read as a denormal, so sqrt(true) gave 2.2e-162.
                                     do_itof = true
                                 else if to_float and contains(rt, a) and (rt[a] == "any" or rt[a] == "val")
                                     do_ufloat = true
@@ -24592,6 +24642,13 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                         do_tag = true
                                     else if pm[akey3] == "any" or pm[akey3] == "val"
                                         do_tag = true
+                                // C-01 §8.53: a param declared `bool` holds the raw 0/1 (ir_infer_types).
+                                // A uniform argument (a tagged 0/1, a bool box from a field read or a
+                                // module variable, a raw 0/1 with tags off) is converted to it, in
+                                // both modes: `g(on_of(item))` handed g a box, and its `if b` and
+                                // str(b) read the box's address. Tags on, the untag below decoded the
+                                // box's address instead.
+                                let do_tobool = not starts_with(value, "nova_rt_") and ir_param_declared_bool(frt, value, ai) and contains(rt, a) and (rt[a] == "any" or rt[a] == "val")
                                 // C-01 GAP 2 consumer, CALL EDGE (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md):
                                 // a register typed any/val (never the "any" default ir_reg_type gives
                                 // an unknown register) passed to a user fn whose int param is read
@@ -24602,7 +24659,7 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 // A builtin's int param is the same edge (§8.15): its registration
                                 // says nt_int(), and the call must have the registered arity.
                                 let do_untag = false
-                                if nova_emit_tags_active() and not do_box and not do_itof and not do_tag and not do_ufloat
+                                if nova_emit_tags_active() and not do_box and not do_itof and not do_tag and not do_ufloat and not do_tobool
                                     if contains(rt, a) and (rt[a] == "any" or rt[a] == "val")
                                         // §8.49: a declared extern (forge's `extern fn nova_rt_os_random(n: int)`
                                         // too) is called with the ABI its declaration states, so it
@@ -24642,7 +24699,7 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 // nova_rt_list_append wants a BOXED float so the list stays
                                 // heterogeneous-safe. Unboxing there stores raw double bits where a box
                                 // belongs. Do not "simplify" this condition.
-                                if not do_box and not do_itof and not do_tag and not do_untag and not do_ufloat and not starts_with(value, "nova_rt_")
+                                if not do_box and not do_itof and not do_tag and not do_untag and not do_ufloat and not do_tobool and not starts_with(value, "nova_rt_")
                                     // PROOF-GATE. Normalising an argument that is ALREADY raw is pure
                                     // overhead, and it is the difference between a win and a loss:
                                     // axpy(a, acc, 0.5) has three float args, all provably raw, so
@@ -24686,6 +24743,8 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 else if do_untag
                                     let untag_r = ir_untag_int_reg(rt, new_insts, a, line)
                                     push(new_args, untag_r)
+                                else if do_tobool
+                                    push(new_args, ir_to_bool_call(rt, new_insts, a, line))
                                 else
                                     push(new_args, a)
                                 ai = ai + 1
@@ -25287,7 +25346,7 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                     //                                     a direct caller narrowing that "val"
                     //                                     would decode a raw int.
                     //   frt any/val, register bool     -> tagged as the int 0/1 it is gate off (§8.22 B2).
-                    //   frt bool,    register any/val  -> a tagged 0/1 decoded via nova_rt_uniform_to_bool (§8.22 R).
+                    //   frt bool,    register any/val  -> its raw 0/1 via nova_rt_to_bool, both modes (§8.22 R, §8.53).
                     //   frt any/val/none, register float -> boxed, in both modes (§8.37).
                     // Skipped for @export/@cdecl fns (a C host reads raw). Lambdas are NOT skipped
                     // (§8.22 T2): every callback result now leaves its trampoline uniform, and the
@@ -25316,19 +25375,16 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 rnew = ir_untag_int_reg(rt, new_insts, rarg, btline)
                             else if rtags and (rkind == "any" or rkind == "val") and (rregk == "int" or rregk == "bool")
                                 rnew = ir_tag_int_call(rt, new_insts, rarg, btline)
-                            else if rtags and rkind == "bool" and (rregk == "any" or rregk == "val")
-                                // §8.22 R: frt bool means the raw 0/1, but a dynamic read (a generic
-                                // field, a dict value) can hand back a tagged 0/1, and a tagged false
-                                // is the bit pattern 1, which a caller or the trampoline reads as a
-                                // raw true. Decode it here. A bool box passes through unchanged: it
-                                // is what gate off returns, and the trampoline keeps it a box.
-                                let rbc = 0
-                                if contains(rt, "@wbox@")
-                                    rbc = rt["@wbox@"]
-                                rnew = "%wrbool" + str(rbc)
-                                rt["@wbox@"] = rbc + 1
-                                push(new_insts, IrInst("call", rnew, ir_type_int(), [rarg], "nova_rt_uniform_to_bool", 0, "pure", btline))
-                                rt[rnew] = "bool"
+                            else if rkind == "bool" and (rregk == "any" or rregk == "val")
+                                // §8.22 R, §8.53: frt bool means the raw 0/1, but a dynamic read (a
+                                // generic field, a dict value, a module variable's cell) hands back a
+                                // tagged 0/1 or a bool BOX. A tagged false is the bit pattern 1, and
+                                // every caller's bool consumer (str(), an f-string, `not`) read a box as
+                                // true: `str(f())` printed `true` for a false box in both modes. Both
+                                // decode here, in both modes. A trampoline then tags the 0/1 like any
+                                // bool result, so `map(xs, f)` prints [0, 1] as it does for every other
+                                // bool callback (it printed [false, true] only for a box).
+                                rnew = ir_to_bool_call(rt, new_insts, rarg, btline)
                             if rnew != ""
                                 let ret_args = [rnew]
                                 let rti = 1
@@ -25466,7 +25522,11 @@ fn ir_infer_types(func: IrFunction, frt: dict, fpt: dict) -> IrFunction
                         let ek = "any"
                         match ptype
                             IrType(tk, tn, tp, tid) =>
-                                if tk == "int" or tk == "str" or tk == "list" or tk == "dict"
+                                if ir_param_declared_bool(frt, name, pi)
+                                    // C-01 §8.53: its slot holds the raw 0/1 (the IR type stays int,
+                                    // the C ABI), so str(b) prints true/false, not 1/0.
+                                    ek = "bool"
+                                else if tk == "int" or tk == "str" or tk == "list" or tk == "dict"
                                     ek = tk
                                 else if contains(fpt, name)
                                     let pm = fpt[name]
@@ -25474,7 +25534,7 @@ fn ir_infer_types(func: IrFunction, frt: dict, fpt: dict) -> IrFunction
                                     if contains(pm, pk)
                                         ek = pm[pk]
                         st[pname] = ek
-                        if ek != "any"
+                        if ek != "any" and ek != "bool"
                             push(new_params, IrParam(pname, IrType(ek, "", [], 0)))
                         else
                             push(new_params, p)
@@ -25540,6 +25600,12 @@ fn ir_infer_types(func: IrFunction, frt: dict, fpt: dict) -> IrFunction
                             new_blocks[0] = IrBlock(b0l, ent, b0t)
             IrFunction(name, new_params, ret_type, new_blocks, type_params, is_extern)
 
+// C-01 §8.53: was param `idx` of `fname` declared `bool` (@pbool@, seeded from
+// IrBuilder.ir_bool_params in both modes)? Its slot is a raw 0/1 "bool" register, and a direct
+// caller converts a uniform argument into it (ir_infer_block's call edge).
+fn ir_param_declared_bool(frt: dict, fname: string, idx: int) -> bool
+    contains(frt, "@pbool@" + fname + "#" + str(idx))
+
 fn ir_analyze_return_type(func: IrFunction, frt: dict, fpt: dict, addr_taken: dict, icache: dict) -> string
     match func
         IrFunction(name, params, ret_type, blocks, type_params, is_extern) =>
@@ -25550,7 +25616,9 @@ fn ir_analyze_return_type(func: IrFunction, frt: dict, fpt: dict, addr_taken: di
                     IrParam(pname, ptype) =>
                         match ptype
                             IrType(tk, tn, tp, tid) =>
-                                if tk == "int" or tk == "str" or tk == "list" or tk == "dict"
+                                if ir_param_declared_bool(frt, name, pidx)
+                                    st[pname] = "bool"
+                                else if tk == "int" or tk == "str" or tk == "list" or tk == "dict"
                                     st[pname] = tk
                                 // 3.1 POLYFIELD: fpt is derived from the VISIBLE call sites. For an
                                 // ADDRESS-TAKEN function they are not all visible -- a __fnref_ trampoline
@@ -25776,7 +25844,9 @@ fn ir_returns_raw_double(func: IrFunction, frt: dict, fpt: dict, addr_taken: dic
                     IrParam(pname, ptype) =>
                         match ptype
                             IrType(tk, tn, tp, tid) =>
-                                if tk == "int" or tk == "str" or tk == "list" or tk == "dict"
+                                if ir_param_declared_bool(frt, name, pidx)
+                                    st[pname] = "bool"
+                                else if tk == "int" or tk == "str" or tk == "list" or tk == "dict"
                                     st[pname] = tk
                                 // 3.1 POLYFIELD: fpt is derived from the VISIBLE call sites. For an
                                 // ADDRESS-TAKEN function they are not all visible -- a __fnref_ trampoline
@@ -30031,7 +30101,6 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
         ire_line(e, "declare i64 @nova_rt_assert_eq_k(i64, i64, i64) nounwind")
         ire_line(e, "declare i64 @nova_rt_assert_ne_k(i64, i64, i64) nounwind")
         ire_line(e, "declare i64 @nova_rt_bool_to_uniform(i64) nounwind readnone")
-        ire_line(e, "declare i64 @nova_rt_uniform_to_bool(i64) nounwind readnone")
         ire_line(e, "declare i64 @nova_rt_bool_raw(i64) nounwind readonly")
         ire_line(e, "declare i64 @nova_rt_tag_int(i64) nounwind")
         ire_emit_tag_int_inl_def(e)
@@ -30078,6 +30147,8 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     ire_line(e, "declare i64 @nova_rt_mod(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_neg(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_truthy(i64) nounwind readonly")
+    ire_line(e, "declare i64 @nova_rt_to_bool(i64) nounwind")
+    ire_line(e, "declare i64 @nova_rt_int_to_bool(i64) nounwind readnone")
     ire_line(e, "declare i64 @nova_rt_eq(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_neq(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_any_to_str(i64) nounwind")
@@ -32101,6 +32172,9 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     //   @bpint@<nova_rt_fn>#<i> the registered parameter count, when param i is registered nt_int():
     //                    the runtime reads it raw, so a uniform argument is decoded (§8.15).
     ir_seed_builtin_abi(frt, nova_emit_tags_active())
+    //   @pbool@<fn>#<i>  param i was declared `bool` (ir_param_declared_bool). Both modes.
+    for _pb_key in keys(b.ir_bool_params)
+        frt["@pbool@" + _pb_key] = 1
     if nova_emit_tags_active()
         for _g2_ts in b.ir_tramps
             if _g2_ts[2] > 0
