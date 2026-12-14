@@ -343,9 +343,12 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     (j) Mutation finding, nightly run 49220300820 (2026-12-14): `safemathx.nova` with its `ok(result)`
     line deleted made `safe_add` fall off its end, which returns 0; `unwrap` then read `r->tag` through
     NULL (UBSan "member access within null pointer of type 'struct NovaResult'"). Runtime fixed now:
-    the 11 Result/Option accessors (`is_ok/is_err/is_some/is_none/unwrap/unwrap_err/result_tag/
+    the 7 Result/Option accessors that extract or transform (`unwrap/unwrap_err/result_tag/
     result_map/map_err/and_then/or_else`) go through `nova_result_need`, which turns handle 0 into
-    a named panic ("unwrap called on a missing value"); one predictable branch, no lookup. Root
+    a named panic ("unwrap called on a missing value"); one predictable branch, no lookup. The 4
+    predicates (`is_ok/is_err/is_some/is_none`) answer false for a missing value instead, because
+    the compiler declares them readonly (CI's IR-attribute check caught the first version, which
+    made them panic: LLVM then infers readwrite, and a readonly call may be merged or dropped). Root
     cause is a language gap and is tracked as roadmap 3.10: a function that returns a value on
     some paths can end without one, and the caller silently gets 0 (`fn f(a: int) -> int` with
     only `if a > 0: return 1` prints 0 for f(-1)).

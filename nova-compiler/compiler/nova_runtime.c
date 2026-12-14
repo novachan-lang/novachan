@@ -23232,25 +23232,18 @@ static NovaResult* nova_result_need(int64_t handle, const char* op) {
     return (NovaResult*)(uintptr_t)handle;
 }
 
-int64_t nova_rt_is_ok(int64_t handle) {
-    NovaResult* r = nova_result_need(handle, "is_ok");
-    return r->tag == 0 ? 1 : 0;
+/* The four predicates answer "neither" for a missing value (handle 0) instead of panicking, so
+ * they stay read-only (the compiler declares them readonly and LLVM may CSE or hoist them). Any
+ * branch that then extracts the value reaches an accessor below that panics by name. */
+static int64_t nova_result_tag_is(int64_t handle, int64_t tag) {
+    if (handle == 0) return 0;
+    return ((NovaResult*)(uintptr_t)handle)->tag == tag ? 1 : 0;
 }
 
-int64_t nova_rt_is_err(int64_t handle) {
-    NovaResult* r = nova_result_need(handle, "is_err");
-    return r->tag == 1 ? 1 : 0;
-}
-
-int64_t nova_rt_is_some(int64_t handle) {
-    NovaResult* r = nova_result_need(handle, "is_some");
-    return r->tag == 0 ? 1 : 0;
-}
-
-int64_t nova_rt_is_none(int64_t handle) {
-    NovaResult* r = nova_result_need(handle, "is_none");
-    return r->tag == 1 ? 1 : 0;
-}
+int64_t nova_rt_is_ok(int64_t handle) { return nova_result_tag_is(handle, 0); }
+int64_t nova_rt_is_err(int64_t handle) { return nova_result_tag_is(handle, 1); }
+int64_t nova_rt_is_some(int64_t handle) { return nova_result_tag_is(handle, 0); }
+int64_t nova_rt_is_none(int64_t handle) { return nova_result_tag_is(handle, 1); }
 
 int64_t nova_rt_unwrap(int64_t handle) {
     NovaResult* r = nova_result_need(handle, "unwrap");

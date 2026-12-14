@@ -183,6 +183,14 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-14 12:11 IST — Account B — CI fix: the 4 Result predicates stay read-only
+- windows-source run 49227188622 (69dc368d) failed `check_ir_attrs.py`: my missing-value guard made
+  `is_ok/is_err/is_some/is_none` able to panic, but the compiler declares them readonly, so LLVM
+  could merge or drop the call. They now answer false for a missing value (neither state); the
+  7 accessors that extract a value still panic by name. Check passes locally (0 problems).
+- Lesson: run `python3 tools/check_ir_attrs.py` before pushing any runtime change (it needs only
+  clang, about 10 s).
+
 ### 2026-12-14 12:07 IST — Account B — 1.3: `else` default and `?.` field reads (C01 §8.25)
 - With tags on, `f() else 43` gave 21 and `find_user(1)?.age ?? -1` gave 15. `nova_rt_unwrap_or`'s
   default joins `ir_builtin_tvar_param`; a field read through an untyped receiver is typed by its
