@@ -167,6 +167,16 @@ Test-ShouldReject "correctness\method_unknown.nova"          "has no method 'nro
 Test-ShouldReject "correctness\method_unknown_literal.nova"  "has no method 'nrom'; did you mean 'norm'"
 Test-ShouldReject "correctness\extern_conflict.nova"         "declared with two different signatures"
 
+# C-01 §8.59: struct literals were never type-checked (the checker had no rule for them): an
+# undefined name, a misspelled, missing or repeated field, a wrong field type and an undeclared
+# struct all compiled. The rows live in correctness/ with their .errre patterns.
+Test-ShouldReject "correctness\struct_lit_undefined.nova"     "unknown identifier 'undefined_var'"
+Test-ShouldReject "correctness\struct_lit_bad_field.nova"     "struct Pt has no field 'yy'; did you mean 'y'"
+Test-ShouldReject "correctness\struct_lit_missing.nova"       "this User literal is missing field 'name'"
+Test-ShouldReject "correctness\struct_lit_type.nova"          "expected int, found string"
+Test-ShouldReject "correctness\struct_lit_unknown_type.nova"  "unknown struct type 'Pointt'; did you mean 'Point'"
+Test-ShouldReject "correctness\struct_lit_dup.nova"           "field 'x' is given twice"
+
 # 2.9: NESTED-pattern exhaustiveness. 2.1 made nested ctor patterns work at runtime, but the
 # exhaustiveness check remained OUTER-level only -- Wrap(IntVal(n)) + Empty() names both Outer
 # variants so it passed, while a Wrap(StrVal(...)) value matched no arm and fell through to "".
