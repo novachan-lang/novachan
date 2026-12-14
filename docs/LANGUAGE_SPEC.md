@@ -175,7 +175,7 @@ In order of decreasing precedence:
 
 ### Comparison
 
-`==` and `!=` work on every type. They compare by value for ints, floats, bools, and strings; by handle identity for lists, dicts, and structs (unless a type has overridden equality via `impl`).
+`==` and `!=` work on every type and compare by value: ints, floats, bools and strings by their value (an int equals an equal float), lists and structs element by element in order, dicts entry by entry in any order (unless a type has overridden equality via `impl`). Builtins that search for a value (`in`, `contains`, `index_of`, `list_index_of_val`, `list_count_eq`, `dict_has_value`, `dict_key_of_value` and the like) use this same equality, so an equal string built separately is found (2026-12-14; before, ten of them compared stored bits and missed it).
 
 `<`, `<=`, `>`, `>=` work on ordered scalar types.
 

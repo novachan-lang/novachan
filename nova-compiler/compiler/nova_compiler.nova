@@ -23786,6 +23786,29 @@ fn ir_builtin_elem_param(name: string, idx: int) -> int
         return 1
     0
 
+// C-01 Phase 1 (C01_GAP2_UNTAG_PASS.md §8.23): the other builtins whose parameter is a BARE type
+// variable (T or U, not inside nt_list/nt_dict) and whose runtime body keeps it as a uniform value:
+// a fold seed handed to the closure and returned (reduce, scan), a fill value stored into a new
+// list, a value needle compared bit-for-bit against stored dict values, a dict_get_or default
+// that comes back as the result, a set member, a value queued on a channel at task exit, a value
+// serialized for a remote node, and hash's operand (hashed against stored uniform keys). Before
+// this list the int arrived raw, so with tags on an odd one read as a tag: list_reduce(xs, 7, add)
+// started from 3. Derived by listing every registration with a bare type-variable parameter and
+// keeping the positions whose runtime body stores, compares, returns or hashes it uniform; the
+// rest are specialized per call site (print, len, str, abs, max, min, the conversions) or already
+// listed in ir_builtin_any_param / ir_builtin_elem_param.
+fn ir_builtin_tvar_param(name: string, idx: int) -> int
+    let t0 = "|nova_rt_list_repeat_val|nova_rt_list_filled|nova_rt_hash|"
+    if idx == 0 and find(t0, "|" + name + "|") != -1
+        return 1
+    let t1 = "|nova_rt_list_reduce|nova_rt_list_reduce_right|nova_rt_list_scan|nova_rt_list_scan_left|nova_rt_list_create_filled|nova_rt_dict_count_values|nova_rt_dict_key_of_value|nova_rt_dict_has_value|nova_rt_dict_filter_values|nova_rt_dict_keys_with_value|nova_rt_set_add|nova_rt_set_has|nova_rt_set_remove|nova_rt_task_on_exit_send|nova_rt_task_cancel_exit_val|nova_rt_remote_send|"
+    if idx == 1 and find(t1, "|" + name + "|") != -1
+        return 1
+    let t2 = "|nova_rt_reduce|nova_rt_dict_get_or|"
+    if idx == 2 and find(t2, "|" + name + "|") != -1
+        return 1
+    0
+
 // ── C-01 STAGE 2 GATE (compiler side) ────────────────────────────────────────────────────
 // Mirrors nova_runtime.c's `#define NOVA_TAGS_ACTIVE 0` (NOVA_DESIGN/
 // C01_TAGGED_VALUES_MIGRATION_PLAN.md). Purpose: future producer edits (tagging an int at
@@ -23965,7 +23988,7 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                     //      ptr_write payload (M3: tag(42)=85 written to foreign memory).
                                     let akey3 = str(ai)
                                     if starts_with(value, "nova_rt_")
-                                        if (ir_builtin_any_param(value, ai) == 1 or ir_builtin_elem_param(value, ai) == 1 or ir_builtin_int_param_read_uniform(value + "#" + akey3)) and ir_tag_addr_param_unsafe(value, ai) == 0
+                                        if (ir_builtin_any_param(value, ai) == 1 or ir_builtin_elem_param(value, ai) == 1 or ir_builtin_tvar_param(value, ai) == 1 or ir_builtin_int_param_read_uniform(value + "#" + akey3)) and ir_tag_addr_param_unsafe(value, ai) == 0
                                             do_tag = true
                                     else if contains(frt, "@pdecl@" + value + "#" + akey3)
                                         // C-01 GAP 2: a DECLARED concrete param is the callee's ABI (its

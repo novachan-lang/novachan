@@ -207,7 +207,7 @@ Phase 0 makes CI able to fail on a wrong answer or a slowdown, which every later
 Status (2026-12-14): [~] design committed ([`FUZZ_0_8_DESIGN.md`](FUZZ_0_8_DESIGN.md)); `tools/fuzz/`
 (generator that is also the oracle, six-build runner, AST shrinker, ASan mutation mode) and
 `.github/workflows/fuzz-nightly.yml` landed. First local runs: 2,575 generated programs with every
-tags-off build right (tags-on differs, as Phase 1 expects; shrunk to `list_reduce`, item 1.4); mutation
+tags-off build right (tags-on differs, as Phase 1 expects; shrunk to `list_reduce`, whose odd seed read as a tag: fixed 2026-12-14, C01 §8.23); mutation
 found a wrong-answer bug (code after `break`/`continue`/`return` ran on the other path), fixed the same
 day, and a duplicate-extern crash, filed. Capping the fuzzer's children (a runaway mutant shut a CI
 runner down) found two more, both fixed the same day: every program crashed under an address-space
@@ -235,7 +235,7 @@ Phase 1 ends type guessing: every value in an `any` slot carries an exact tag, b
 | --- | --- | --- |
 | [x] 1.1 Land the true/false work now in progress (C01 sections 8.21 and 8.22) (2026-12-14: reviewed twice plus a re-review; CI full regression both modes and nova_ci sub-gates green on a3529a4e, run 49177664329) | other thread, same branch | Done |
 | [x] 1.2 Re-review and land the saved sections 8.15 to 8.21; fix the null edge the fourth review rejected (2026-12-14: landed with 1.1, same evidence) | `wip_c01_8_21/wip36.patch` | 1.1 |
-| [ ] 1.3 Container egress: int list items, struct fields and dict values read back typed, not as `any` | `ir_infer_one` (22,535), list and dict readers | 1.2 |
+| [ ] 1.3 Container egress: int list items, struct fields and dict values read back typed, not as `any` (2026-12-14: on the way, builtins whose parameter is a bare type variable now get tagged ints, and ten value searches compare like `==`; C01 §8.23) | `ir_infer_one` (22,535), list and dict readers | 1.2 |
 | [ ] 1.4 Runtime higher-order egress: `map`, `filter`, `reduce` and friends hand closures decoded values | `nova_rt_list_map` (6,165) and siblings | 1.3 |
 | [ ] 1.5 Remaining consumer edges, starting with builtins that take a raw int position | gap 2 edge list | 1.3 |
 | [ ] 1.6 Module variables phase B and C (real storage), using write rule option 1 as the owner decided | `MODULE_STORAGE_2026_12_13.md` | 1.2 |

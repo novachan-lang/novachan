@@ -296,7 +296,7 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     on the old build, passes on the new; a scratch build that logs every dropped instruction found 0 drops
     over the compiler and all 4,543 test programs; rerun in both tag modes, it flagged only the new
     golden `dead_after_jump`, so no other program's IR changes). (b) `extern` declared twice reaches LLVM twice: `correctness/dup_extern`
-    (fixed 2026-12-14, see (i)). (c) tags-on `list_reduce` ignores the closure: Phase 1 item 1.4, counted as gate-on.
+    (fixed 2026-12-14, see (i)). (c) tags-on `list_reduce` gave a wrong sum: not the closure but its seed, an odd int read as a tag; fixed 2026-12-14 in Phase 1, see C01 §8.23. The shrinker had kept a program that does not compile, because a failed compile left the previous `.ll` in place; `compile_ll` now deletes it first and treats any nonzero exit as a failure.
     (d) The first CI smoke run lost a shard: a mutated test ran away and the runner shut down. The
     fuzzer now gives every child a 256 MiB output cap (RLIMIT_FSIZE, output read back from files,
     1 MiB tail), a 3 GiB address cap, and under ASan hard_rss_limit_mb=2048 with
@@ -354,6 +354,15 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
   - [x] 1.1 true/false tagged values (C01 §8.21-8.22): pushed 2026-12-13; two independent reviews and a re-review; the missing `nova_ci.ps1` run is now CI's full regression in both memory modes plus the nova_ci sub-gates, green on a3529a4e (run 49177664329), 2026-12-14
   - [x] 1.2 land §8.15-8.21 with the null edge fixed: same evidence as 1.1
   - [ ] 1.3 container egress: int list items, struct fields, dict values read back typed
+    2026-12-14 (wrong answers fixed on the way, C01 §8.23): 21 builtin parameters registered as a
+    bare type variable (fold seeds of `list_reduce`/`list_scan`/`reduce` and friends, fill values,
+    dict value needles, `dict_get_or`'s default, set members, `hash`) now get a tagged int with
+    tags on (`ir_builtin_tvar_param`); before, an odd seed read as a tag (`list_reduce([1, 2], 7,
+    add)` gave 6). And ten value searches (`dict_has_value`, `list_index_of_val`, ...) compared stored
+    bits, so in every build an equal string built separately was not found; they use `nova_rt_eq`
+    now. Golden `c01_tvar_param_golden` (27 checks; old build fails 5 gate off, segfaults gate on).
+    Fixpoint c1cde51774e4b5d0; gate-off IR identical; sweeps: 125 programs (compiler part) and 53
+    (runtime part), 0 worse, 6 fixed with tags on; ASan/UBSan clean.
   - [ ] 1.4 runtime higher-order egress: map, filter, reduce hand closures decoded values
   - [ ] 1.5 remaining consumer edges (builtins taking a raw int position)
   - [ ] 1.6 module variables phase B and C, real storage (write rule = option 1)
