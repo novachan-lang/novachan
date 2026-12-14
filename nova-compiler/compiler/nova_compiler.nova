@@ -24922,13 +24922,38 @@ fn ir_tag_dict_literal_key(rt: dict, new_insts: list, inst: IrInst) -> IrInst
                 if len(args) == 3
                     push(bix, args[2])
                 return IrInst(op, dest, typ, bix, value, num, effect, line)
-            if op == "call" and value == "nova_rt_dict_set" and len(args) == 3 and (ir_reg_type(rt, args[1]) == "int" or ir_reg_type(rt, args[1]) == "bool")
-                let key_r = args[1]
-                if ir_reg_type(rt, key_r) == "bool"
-                    key_r = ir_bool_raw_call(rt, new_insts, key_r, line)
-                let key_t = ir_tag_int_call(rt, new_insts, key_r, line)
-                return IrInst(op, dest, typ, [args[0], key_t, args[2]], value, num, effect, line)
+            // §8.68a: every builtin key position (ir_builtin_dict_key_param), not only dict_set's.
+            if op == "call" and ir_builtin_dict_key_param(value, 1)
+                let kargs = []
+                let kchanged = false
+                let ki = 0
+                for ka in args
+                    let kt = ir_reg_type(rt, ka)
+                    if ir_builtin_dict_key_param(value, ki) and (kt == "int" or kt == "bool")
+                        let key_r = ka
+                        if kt == "bool"
+                            key_r = ir_bool_raw_call(rt, new_insts, key_r, line)
+                        push(kargs, ir_tag_int_call(rt, new_insts, key_r, line))
+                        kchanged = true
+                    else
+                        push(kargs, ka)
+                    ki = ki + 1
+                if kchanged
+                    return IrInst(op, dest, typ, kargs, value, num, effect, line)
     inst
+
+// C-01 §8.68a: the positions of a dict builtin that take a KEY, which the runtime hashes and
+// compares as a stored (uniform) key: dict_set's key (a dict literal entry, §8.35) and the key of
+// every lookup or update by key -- get / d.get and dict_get_or (nova_rt_dict_get_default /
+// _get_or), dict_has_key, dict_update_value, dict_delete, del / d.del, and both keys of dict_swap
+// and dict_rename_key. Derived from the registrations whose first parameter is nt_dict(T, U) and
+// that take a bare T. Before this only dict_set tagged its key, so with tags on `t.get(19, "")`
+// looked up the raw 19, which is the tag of 9, and found 9's value (std braille decoded "hello" as
+// "cbbi"). `k in d` and contains are the element edge (ir_builtin_elem_param) and were right.
+fn ir_builtin_dict_key_param(name: string, idx: int) -> bool
+    if idx == 1
+        return find("|nova_rt_dict_set|nova_rt_dict_get_default|nova_rt_dict_get_or|nova_rt_dict_has_key|nova_rt_dict_update_value|nova_rt_dict_delete|nova_rt_dict_del|nova_rt_dict_swap|nova_rt_dict_rename_key|", "|" + name + "|") != -1
+    idx == 2 and (name == "nova_rt_dict_swap" or name == "nova_rt_dict_rename_key")
 
 fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> IrBlock
     match block
@@ -26741,6 +26766,19 @@ fn ir_collect_param_types(all_fns: list, frt: dict, tramp_map: dict, prev_fpt: d
                                             fpt_decl[_dname][str(_dpi)] = 1
                                             fpt[_dname]["d" + str(_dpi)] = 1
                         _dpi = _dpi + 1
+    // C-01 §8.68b: a parameter the last round left out of fpt is `any` at codegen (ir_infer_types
+    // seeds it "any"), so at run time it holds a uniform value: a lambda's param (the runtime calls
+    // it through its trampoline with list elements), a callback's, or one whose every caller passes
+    // an untyped value. Seeded "any" it read as an unknown register and was skipped when forwarded
+    // (ir_pt_harvest), so a callee it reaches was typed by its other callers alone. `[show(v) for v
+    // in xs]` beside `show(0)` made show's param int; the lambda's call edge decoded the dict it
+    // passed, and type_of(p) in show then tagged the pointer and said "int" (forge_graphql resolved
+    // every list field to ""). Like §8.39's "any" param, it is seeded "val" (observed: it collapses
+    // an int beside it to any). Only once a round has run (chg holds its count): in the first round
+    // nothing is in fpt yet, and absent means not yet known, not uniform.
+    let _absent_seed = "any"
+    if contains(chg, "n")
+        _absent_seed = "val"
     for ir_fn in all_fns
         match ir_fn
             IrFunction(fname, fp, fret, fblocks, ftp, fex) =>
@@ -26789,9 +26827,9 @@ fn ir_collect_param_types(all_fns: list, frt: dict, tramp_map: dict, prev_fpt: d
                                                 if st[pname] == "any"
                                                     st[pname] = "val"
                                             else
-                                                st[pname] = "any"
+                                                st[pname] = _absent_seed
                                         else
-                                            st[pname] = "any"
+                                            st[pname] = _absent_seed
                         _spi = _spi + 1
                     // Warm-up inference, run to a FIXPOINT rather than once. A local reassigned
                     // with a different type must widen BEFORE any call site is harvested below,

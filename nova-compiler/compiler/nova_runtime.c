@@ -31335,28 +31335,34 @@ int64_t nova_rt_hot_sym(int64_t mod_id, int64_t name_val) {
     return (int64_t)(uintptr_t)sym;
 }
 
+/* C-01 §8.68c: a hot-loaded symbol is a C function on int64 words (the plugin ABI, _hot_plugin.c),
+   but hot_callN's arguments and result are `any`, so they cross here in the uniform form. Each
+   argument is decoded to the C int it stands for (nova_uniform_to_int: a tagged int decoded, a
+   pointer unchanged), and the C result, or the 0 of a null symbol, goes back as a uniform int
+   (nova_int_to_uniform). Both are the identity with tags off. Before, with tags on,
+   hot_call2(add, 3, 4) passed the tags 7 and 9 and returned 16, and an odd result read as a tag. */
 int64_t nova_rt_hot_call0(int64_t fn_ptr) {
-    if (!fn_ptr) return 0;
+    if (!fn_ptr) return nova_int_to_uniform(0);
     typedef int64_t (*fn_t)(void);
-    return ((fn_t)(uintptr_t)fn_ptr)();
+    return nova_int_to_uniform(((fn_t)(uintptr_t)fn_ptr)());
 }
 
 int64_t nova_rt_hot_call1(int64_t fn_ptr, int64_t a) {
-    if (!fn_ptr) return 0;
+    if (!fn_ptr) return nova_int_to_uniform(0);
     typedef int64_t (*fn_t)(int64_t);
-    return ((fn_t)(uintptr_t)fn_ptr)(a);
+    return nova_int_to_uniform(((fn_t)(uintptr_t)fn_ptr)(nova_uniform_to_int(a)));
 }
 
 int64_t nova_rt_hot_call2(int64_t fn_ptr, int64_t a, int64_t b) {
-    if (!fn_ptr) return 0;
+    if (!fn_ptr) return nova_int_to_uniform(0);
     typedef int64_t (*fn_t)(int64_t, int64_t);
-    return ((fn_t)(uintptr_t)fn_ptr)(a, b);
+    return nova_int_to_uniform(((fn_t)(uintptr_t)fn_ptr)(nova_uniform_to_int(a), nova_uniform_to_int(b)));
 }
 
 int64_t nova_rt_hot_call3(int64_t fn_ptr, int64_t a, int64_t b, int64_t c) {
-    if (!fn_ptr) return 0;
+    if (!fn_ptr) return nova_int_to_uniform(0);
     typedef int64_t (*fn_t)(int64_t, int64_t, int64_t);
-    return ((fn_t)(uintptr_t)fn_ptr)(a, b, c);
+    return nova_int_to_uniform(((fn_t)(uintptr_t)fn_ptr)(nova_uniform_to_int(a), nova_uniform_to_int(b), nova_uniform_to_int(c)));
 }
 
 /* ======== Phase 12: WASM + GPU ======== */
@@ -37071,29 +37077,15 @@ int64_t nova_rt_str_truncate_ellipsis(int64_t str_handle, int64_t max_len) {
 }
 
 /* nova_rt_dict_update_value: set key to new_val only if key exists, return 1 if updated, 0 if not */
+/* C-01 §8.68a: update by key through the dict's own key test (nova_rt_dict_has, then the setter,
+   which releases the value it replaces). Before, this probed the pre-index open-addressing layout
+   by a string hash, so it never found an int key in either tag mode, and an update of a string key
+   wrote whichever entry the stale probe landed on. Returns 1 when the key was present, else 0
+   (the key is not added). */
 int64_t nova_rt_dict_update_value(int64_t handle, int64_t key, int64_t new_val) {
-    NovaDict* d = nova_as_dict(handle);
-    if (!d) return 0;
-    const char* k = nova_str_safe(key);
-    if (!k) return 0;
-    uint64_t h = 14695981039346656037ULL;
-    for (const char* p = k; *p; p++) {
-        h ^= (uint64_t)(unsigned char)*p;
-        h *= 1099511628211ULL;
-    }
-    if (h == 0) h = 1;
-    for (int64_t i = 0; i < d->size; i++) {
-        int64_t idx = (int64_t)((h + (uint64_t)i) % (uint64_t)d->cap);
-        if (d->hashes[idx] == 0) return 0;
-        if (d->hashes[idx] == (int64_t)h) {
-            const char* ek = nova_str_safe(d->keys[idx]);
-            if (ek && strcmp(ek, k) == 0) {
-                d->vals[idx] = new_val;
-                return 1;
-            }
-        }
-    }
-    return 0;
+    if (!nova_rt_dict_has(handle, key)) return 0;
+    nova_rt_dict_set(handle, key, new_val);
+    return 1;
 }
 
 /* nova_rt_str_replace_chars: replace each char in 'from' with corresponding char in 'to' */
@@ -38026,17 +38018,17 @@ int64_t nova_rt_str_encode_hex(int64_t str_handle) {
 }
 
 /* nova_rt_dict_rename_key: rename a key in dict */
+/* C-01 §8.68a: a new dict with old_key's entry under new_key, matched by the dict's own key test
+   (nova_dict_keymatch). Before, both keys went through nova_str_safe, so an int key never matched
+   in either tag mode and the dict came back unrenamed. */
 int64_t nova_rt_dict_rename_key(int64_t handle, int64_t old_key, int64_t new_key) {
     NovaDict* d = nova_as_dict(handle);
     int64_t out = (int64_t)(uintptr_t)nova_rt_dict_create();
     if (!d) return out;
+    int old_is_str = nova_is_readable_str((const void*)(uintptr_t)old_key);
     for (int64_t i = 0; i < d->size; i++) {
-        const char* k = nova_str_safe(d->keys[i]);
-        const char* ok = nova_str_safe(old_key);
-        if (k && ok && strcmp(k, ok) == 0)
-            nova_rt_dict_set(out, new_key, d->vals[i]);
-        else
-            nova_rt_dict_set(out, d->keys[i], d->vals[i]);
+        int64_t k = nova_dict_keymatch(d->keys[i], old_key, old_is_str) ? new_key : d->keys[i];
+        nova_rt_dict_set(out, k, d->vals[i]);
     }
     return out;
 }
