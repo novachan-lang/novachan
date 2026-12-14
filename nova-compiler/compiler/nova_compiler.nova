@@ -13222,6 +13222,17 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                     // `any`, a raw int field (`find_user(1)?.age`) reached uniform consumers untagged
                     // and decoded wrong with tags on (31 -> 15).
                     fld_type = ir_type_of_field_decl(ir_field_owners_type(b, value))
+                    // C-01 §8.35c: when the declaring types disagree on the field's type the read
+                    // stays `any`, but a raw scalar slot (int, float, bool) is not a uniform value:
+                    // with tags on a raw int read as a tag (forge's `next(req).status`, 201 -> 100),
+                    // and in both modes a float slot gave its raw bits. Read the slot through the
+                    // runtime, which converts it by the receiver's own declared field type.
+                    if fld_type.kind == "any" and ir_field_owner_has_raw_scalar(b, value)
+                        let fir = ir_fresh_reg(b)
+                        ir_emit_inst(b, "const_int", fir, ir_type_int(), [], str(fi), fi)
+                        let udest = ir_fresh_reg(b)
+                        ir_emit_side(b, "call", udest, ir_type_any(), [obj, fir], "nova_rt_field_read_uniform", 0)
+                        return udest
                 let dest = ir_fresh_reg(b)
                 ir_emit_inst(b, "field_get", dest, fld_type, [obj], value, fi)
                 return dest
@@ -13594,6 +13605,15 @@ fn ir_field_owners_type(b: IrBuilder, name: string) -> string
         if b.ir_field_types[o + "." + name] != ft
             return ""
     ft
+
+// C-01 §8.35c: does some type that declares field `name` declare it as a raw scalar (int, float,
+// bool), whose slot holds raw bits rather than a uniform value?
+fn ir_field_owner_has_raw_scalar(b: IrBuilder, name: string) -> bool
+    for o in ir_field_owners(b, name)
+        let ft = b.ir_field_types[o + "." + name]
+        if ft == "int" or ft == "float" or ft == "bool"
+            return true
+    false
 
 // The IR type of a field whose declared type string is `ft`: the scalars, else `any`.
 fn ir_type_of_field_decl(ft: string) -> IrType
@@ -23995,6 +24015,23 @@ fn ir_tag_int_call(rt: dict, new_insts: list, a: string, line: int) -> string
     rt[tcr] = "any"
     tcr
 
+// C-01 Phase 1 (C01_GAP2_UNTAG_PASS.md §8.35): the KEY of a dict-literal entry. `{303: "x"}`
+// lowers to nova_rt_dict_set(d, key, val). A dict stores keys as uniform values, exactly as
+// `d[k] = v` does (§8.20's DICT KEY EDGE tags a proven-int key there), so a proven-int literal key
+// is tagged too. Before this the literal stored raw 303, so `303 in d` and `d[303]` (both tag the
+// key) missed and keys(d) read raw 303 as the tag of 151: Forge's status table printed "303" for
+// "303 See Other". Done before ir_infer_one, which renames the call for the VALUE's kind
+// (_itag/_fbox/_bbox), so every form gets it. Gated callers only.
+fn ir_tag_dict_literal_key(rt: dict, new_insts: list, inst: IrInst) -> IrInst
+    if not nova_emit_tags_active()
+        return inst
+    match inst
+        IrInst(op, dest, typ, args, value, num, effect, line) =>
+            if op == "call" and value == "nova_rt_dict_set" and len(args) == 3 and ir_reg_type(rt, args[1]) == "int"
+                let key_t = ir_tag_int_call(rt, new_insts, args[1], line)
+                return IrInst(op, dest, typ, [args[0], key_t, args[2]], value, num, effect, line)
+    inst
+
 fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> IrBlock
     match block
         IrBlock(label, insts, terminator) =>
@@ -24014,7 +24051,7 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
             // NB: "@fslot@" is set by the caller (ir_infer_types) and must survive here.
             let new_insts = []
             for inst in insts
-                let ti = ir_infer_one(rt, st, frt, inst)
+                let ti = ir_infer_one(rt, st, frt, ir_tag_dict_literal_key(rt, new_insts, inst))
                 // Value-model widen-boxing: a float-typed argument flowing into an
                 // `any` parameter must be boxed (NovaBox float), else its raw double
                 // bits are misread as an int / pointer by nova_to_double et al.
@@ -27495,7 +27532,16 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                     ire_indent(e, _pf_p + " = " + strlit_gep_name(_pf_g, _pf_len))
                     let _pf_i = ire_fresh_tmp(e, "_pf.ni")
                     ire_indent(e, _pf_i + " = ptrtoint ptr " + _pf_p + " to i64")
-                    ire_indent(e, dest + " = call i64 @nova_rt_field_get(i64 " + args[0] + ", i64 " + _pf_i + ")")
+                    // C-01 §8.35c: nova_rt_field_get returns a uniform value (an int field tagged under
+                    // the gate), but this read's register is typed by the compile-time guess, so an
+                    // int-typed one is decoded back to the raw int its users read.
+                    let _pf_dec = nova_emit_tags_active() and typ.kind == "int"
+                    let _pf_out = dest
+                    if _pf_dec
+                        _pf_out = ire_fresh_tmp(e, "_pf.u")
+                    ire_indent(e, _pf_out + " = call i64 @nova_rt_field_get(i64 " + args[0] + ", i64 " + _pf_i + ")")
+                    if _pf_dec
+                        ire_indent(e, dest + " = call i64 @nova_rt_untag_int(i64 " + _pf_out + ")")
                     return
                 // C-13c: NULL-handle guard on the INLINED field read (same class as the
                 // farray read and list_len). A 0 receiver -- NOVA's `null` IS 0, and a
@@ -28878,6 +28924,78 @@ fn ir_ntype_plain_bool(t: NType) -> bool
             return k == "bool" and n == ""
     false
 
+// Registers one `extern fn` declaration in the builder: the name and arity, the declared return
+// type, which params are `out:T`, and whether the call needs a marshaling wrapper. Shared by the
+// main module and every imported module. C-01 §8.35b: the imported copy of this code had lost the
+// return-type record, so a module's `extern fn f(..) -> int` came back untyped at its call and with
+// tags on its raw result was read as a uniform value: forge's `path_within` (`nova_rt_path_within(
+// root, path) == 1`) compared the raw 1 as tagged 0 and returned false, so every static file 404'd.
+fn ir_register_extern(b: IrBuilder, s: Stmt, name: string, params: list, expr: Expr)
+    push(b.ir_externs, s)
+    push(b.ir_fnames, name)
+    b.ir_fn_arity[name] = len(params)
+    match expr
+        Expr(_ert, _erv, _ern, _erc, _erf, _erl) =>
+            if _ert == "rettype" and _erv != ""
+                let _erb = _erv
+                // `byval:T` is a CALLING CONVENTION marker, not part of the type:
+                // at NOVA level this extern returns a T. Externs record their
+                // return type HERE, in their own block -- the generic function
+                // path is a different one -- so the prefix has to come off in both
+                // places or field access on the result silently uses the HASHED
+                // struct layout (slot j+1) against a @repr(C) object that has no
+                // hash slot, reading every field one position too high.
+                if len(_erb) > 6 and _erb[0:6] == "byval:"
+                    _erb = slice(_erb, 6, len(_erb))
+                let _erlt = find(_erb, "<")
+                if _erlt > 0
+                    _erb = slice(_erb, 0, _erlt)
+                b.ir_fn_returns[name] = _erb
+    // Record which params are 'out:T' (encoded by the extern
+    // parser as type_ann="out:...") so the call site can emit
+    // slot_addr for them instead of slot_load.
+    let out_idxs = []
+    let opi = 0
+    for ep0 in params
+        match ep0
+            Param(epn0, ept0, epd0) =>
+                if len(ept0) > 4 and ept0[0:4] == "out:"
+                    push(out_idxs, opi)
+        opi = opi + 1
+    if len(out_idxs) > 0
+        b.ir_extern_out_idx[name] = out_idxs
+    // Decide if we need a marshaling wrapper based on declared
+    // types — including @opaque types, which are "ptr" in C
+    // but "i64" in NOVA's calling convention.
+    let ext_ret_ll = "i64"
+    match expr
+        Expr(rxt, rxv, rxn, rxc, rxf, rxl) =>
+            if rxt == "rettype"
+                ext_ret_ll = ffi_llvm_type(rxv)
+                if contains(b.ir_opaque_types, rxv) or contains(b.ir_repr_c_types, rxv)
+                    ext_ret_ll = "ptr"
+                // A by-value RETURN needs the wrapper on its own: the wrapper is
+                // what allocates the NOVA struct the result is materialised into.
+                // Without this an extern with no struct PARAMS (abi_r_i1(int)) was
+                // called directly and the call site's nova_ffi_ name had no
+                // definition.
+                if _abi_byval_type(rxv) != ""
+                    ext_ret_ll = "byval"
+    let ext_needs = ext_ret_ll != "i64"
+    if not ext_needs
+        for ep in params
+            match ep
+                Param(epn, ept, epd) =>
+                    let ep_ll = ffi_llvm_type(ept)
+                    if contains(b.ir_opaque_types, ept) or contains(b.ir_repr_c_types, ept)
+                        ep_ll = "ptr"
+                    if _abi_byval_type(ept) != ""
+                        ep_ll = "byval"
+                    if ep_ll != "i64"
+                        ext_needs = true
+    if ext_needs
+        b.ir_ffi_wrapped[name] = 1
+
 fn compile_ir_core_named(source: string, base_dir: string, filename: string, target: string) -> string
     let tokens = tokenize_file(source, filename)
     let parse_errors = []
@@ -29014,70 +29132,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                         if not contains(b.ir_methods_ambig, method_suffix)
                             b.ir_methods[method_suffix] = fn_name
                 else if tag == "extern_fn"
-                    push(b.ir_externs, s)
-                    push(b.ir_fnames, name)
-                    b.ir_fn_arity[name] = len(params)
-                    match expr
-                        Expr(_ert, _erv, _ern, _erc, _erf, _erl) =>
-                            if _ert == "rettype" and _erv != ""
-                                let _erb = _erv
-                                // `byval:T` is a CALLING CONVENTION marker, not part of the type:
-                                // at NOVA level this extern returns a T. Externs record their
-                                // return type HERE, in their own block -- the generic function
-                                // path is a different one -- so the prefix has to come off in both
-                                // places or field access on the result silently uses the HASHED
-                                // struct layout (slot j+1) against a @repr(C) object that has no
-                                // hash slot, reading every field one position too high.
-                                if len(_erb) > 6 and _erb[0:6] == "byval:"
-                                    _erb = slice(_erb, 6, len(_erb))
-                                let _erlt = find(_erb, "<")
-                                if _erlt > 0
-                                    _erb = slice(_erb, 0, _erlt)
-                                b.ir_fn_returns[name] = _erb
-                    // Record which params are 'out:T' (encoded by the extern
-                    // parser as type_ann="out:...") so the call site can emit
-                    // slot_addr for them instead of slot_load.
-                    let out_idxs = []
-                    let opi = 0
-                    for ep0 in params
-                        match ep0
-                            Param(epn0, ept0, epd0) =>
-                                if len(ept0) > 4 and ept0[0:4] == "out:"
-                                    push(out_idxs, opi)
-                        opi = opi + 1
-                    if len(out_idxs) > 0
-                        b.ir_extern_out_idx[name] = out_idxs
-                    // Decide if we need a marshaling wrapper based on declared
-                    // types — including @opaque types, which are "ptr" in C
-                    // but "i64" in NOVA's calling convention.
-                    let ext_ret_ll = "i64"
-                    match expr
-                        Expr(rxt, rxv, rxn, rxc, rxf, rxl) =>
-                            if rxt == "rettype"
-                                ext_ret_ll = ffi_llvm_type(rxv)
-                                if contains(b.ir_opaque_types, rxv) or contains(b.ir_repr_c_types, rxv)
-                                    ext_ret_ll = "ptr"
-                                // A by-value RETURN needs the wrapper on its own: the wrapper is
-                                // what allocates the NOVA struct the result is materialised into.
-                                // Without this an extern with no struct PARAMS (abi_r_i1(int)) was
-                                // called directly and the call site's nova_ffi_ name had no
-                                // definition.
-                                if _abi_byval_type(rxv) != ""
-                                    ext_ret_ll = "byval"
-                    let ext_needs = ext_ret_ll != "i64"
-                    if not ext_needs
-                        for ep in params
-                            match ep
-                                Param(epn, ept, epd) =>
-                                    let ep_ll = ffi_llvm_type(ept)
-                                    if contains(b.ir_opaque_types, ept) or contains(b.ir_repr_c_types, ept)
-                                        ep_ll = "ptr"
-                                    if _abi_byval_type(ept) != ""
-                                        ep_ll = "byval"
-                                    if ep_ll != "i64"
-                                        ext_needs = true
-                    if ext_needs
-                        b.ir_ffi_wrapped[name] = 1
+                    ir_register_extern(b, s, name, params, expr)
                 else if tag == "type"
                     // @opaque marks a type as an FFI handle (held as int in
                     // NOVA, passed as ptr to C). @repr(C) marks a NOVA struct
@@ -30322,6 +30377,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     ire_line(e, "declare i64 @nova_rt_match_fail(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_field_missing(i64, i64) nounwind")   // 3.6: panics
     ire_line(e, "declare i64 @nova_rt_field_get_strict(i64, i64) nounwind")   // 3.6: panics on a missing field
+    ire_line(e, "declare i64 @nova_rt_field_read_uniform(i64, i64) nounwind")   // C-01 §8.35c: can box
     ire_line(e, "declare i64 @nova_rt_fiber_create(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_fiber_resume(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_fiber_yield() nounwind")
@@ -32511,53 +32567,11 @@ fn compile_module_ir(b: IrBuilder, mod_source: string, mod_name: string, visited
                     if len(name) > 0 and name[0] != "_"
                         push(exported, name)
                 else if tag == "extern_fn"
-                    // Modular FFI: register an IMPORTED module's extern declarations into the
-                    // same builder state the same-file path uses (15854-15892), so a wrapper
-                    // body in the imported module resolves its extern call to `call @name`
-                    // (not a stray %slot) + emits the declare + the right marshaling. @opaque
-                    // types are registered in the type case below; source order (types before
-                    // externs, the convention) makes them visible here.
-                    push(b.ir_externs, s)
-                    push(b.ir_fnames, name)
-                    b.ir_fn_arity[name] = len(params)
-                    let out_idxs = []
-                    let opi = 0
-                    for ep0 in params
-                        match ep0
-                            Param(epn0, ept0, epd0) =>
-                                if len(ept0) > 4 and ept0[0:4] == "out:"
-                                    push(out_idxs, opi)
-                        opi = opi + 1
-                    if len(out_idxs) > 0
-                        b.ir_extern_out_idx[name] = out_idxs
-                    let ext_ret_ll = "i64"
-                    match expr
-                        Expr(rxt, rxv, rxn, rxc, rxf, rxl) =>
-                            if rxt == "rettype"
-                                ext_ret_ll = ffi_llvm_type(rxv)
-                                if contains(b.ir_opaque_types, rxv) or contains(b.ir_repr_c_types, rxv)
-                                    ext_ret_ll = "ptr"
-                                // A by-value RETURN needs the wrapper on its own: the wrapper is
-                                // what allocates the NOVA struct the result is materialised into.
-                                // Without this an extern with no struct PARAMS (abi_r_i1(int)) was
-                                // called directly and the call site's nova_ffi_ name had no
-                                // definition.
-                                if _abi_byval_type(rxv) != ""
-                                    ext_ret_ll = "byval"
-                    let ext_needs = ext_ret_ll != "i64"
-                    if not ext_needs
-                        for ep in params
-                            match ep
-                                Param(epn, ept, epd) =>
-                                    let ep_ll = ffi_llvm_type(ept)
-                                    if contains(b.ir_opaque_types, ept) or contains(b.ir_repr_c_types, ept)
-                                        ep_ll = "ptr"
-                                    if _abi_byval_type(ept) != ""
-                                        ep_ll = "byval"
-                                    if ep_ll != "i64"
-                                        ext_needs = true
-                    if ext_needs
-                        b.ir_ffi_wrapped[name] = 1
+                    // Modular FFI: an IMPORTED module's extern declarations go into the same builder state as
+                    // the main module's, so a wrapper body here resolves its extern call to `call @name` (not a
+                    // stray %slot) with the declare and the right marshaling. @opaque types are registered in the
+                    // type case below; source order (types before externs, the convention) makes them visible.
+                    ir_register_extern(b, s, name, params, expr)
                 else if tag == "type"
                     // Register @opaque / @repr(C) annotations (mirrors 15899-15916) so imported
                     // FFI handle types lower as ptr at the C boundary.

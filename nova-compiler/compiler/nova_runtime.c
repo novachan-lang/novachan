@@ -9022,6 +9022,22 @@ int64_t nova_rt_field_types(int64_t val) {
    caller's point of view "this value has no such field" is the same answer as "this struct
    has no such field", and returning 0 for one and null for the other would make the
    distinction depend on the receiver's type rather than on presence. */
+/* A struct slot's value as a uniform value, by the field's declared type `ft`. Float and bool
+   slots hold raw bits and are boxed; an int slot holds a raw int (decision T) and is tagged under
+   the gate (C-01 §8.35c, the PRODUCER RULE of §8.19: before it a by-name read of `resp.status`
+   gave a raw 200 that compared unequal to 200). A slot that already holds a box, and every
+   pointer kind, passes through. Shared by the by-name read and the slot read below. */
+static int64_t nova_field_slot_uniform(const char* ft, int64_t fv) {
+    if (!ft) return fv;
+    int is_float = strcmp(ft, "float") == 0, is_bool = strcmp(ft, "bool") == 0;
+    int is_int = NOVA_TAGS_ACTIVE && strcmp(ft, "int") == 0;   /* gate off an int is already uniform */
+    if (!(is_float || is_bool || is_int)) return fv;      /* string/struct/list/dict pass through */
+    if (nova_mem_find_tag((void*)(uintptr_t)fv) == NOVA_MEM_BOX) return fv;
+    if (is_float) return nova_rt_box_float(fv);
+    if (is_bool) return nova_rt_box_bool(NOVA_TAGS_ACTIVE ? nova_cb_truth(fv) : fv);   /* §8.22: tagged under the gate */
+    return nova_int_to_uniform(fv);
+}
+
 /* Looks up field `name` by name; *found says whether the struct declares it. */
 static int64_t nova_field_lookup(int64_t val, int64_t name, int64_t missing, int* found) {
     *found = 0;
@@ -9035,16 +9051,23 @@ static int64_t nova_field_lookup(int64_t val, int64_t name, int64_t missing, int
         const char* fn = nova_struct_meta_fname(h, i);
         if (fn && strcmp(want, fn) == 0) {
             *found = 1;
-            int64_t fv = slots[i + 1];                    /* slot 0 = type hash */
-            const char* ft = nova_struct_meta_ftype(h, i);
-            if (ft && strcmp(ft, "float") == 0 && nova_mem_find_tag((void*)(uintptr_t)fv) != NOVA_MEM_BOX)
-                return nova_rt_box_float(fv);
-            if (ft && strcmp(ft, "bool") == 0 && nova_mem_find_tag((void*)(uintptr_t)fv) != NOVA_MEM_BOX)
-                return nova_rt_box_bool(NOVA_TAGS_ACTIVE ? nova_cb_truth(fv) : fv);   /* §8.22: tagged under the gate */
-            return fv;                                    /* int/string/struct/list/dict/boxed pass through */
+            return nova_field_slot_uniform(nova_struct_meta_ftype(h, i), slots[i + 1]);   /* slot 0 = type hash */
         }
     }
     return missing;
+}
+
+/* C-01 §8.35c: slot `fi` of a struct whose type the compiler could not resolve, as a uniform
+   value. Emitted after the 3.6 owner guard (ir_guard_field_owner) when the types declaring the
+   field disagree on its type and one of them is a raw scalar: the read is typed `any`, and before
+   this a raw int slot went on as a uniform value (forge's `next(req).status` read 201 as 100 with
+   tags on). The guard has already proved `obj` is one of those types, so slot 0 is its type hash
+   and slot `fi` is in range; the receiver may be a stack struct, so the heap tag is not consulted.
+   Null gives 0, as the guarded inline read does. */
+int64_t nova_rt_field_read_uniform(int64_t obj, int64_t fi) {
+    if ((uint64_t)obj <= 0x10000ULL || fi < 1) return 0;
+    const int64_t* slots = (const int64_t*)(uintptr_t)obj;
+    return nova_field_slot_uniform(nova_struct_meta_ftype(slots[0], (int)(fi - 1)), slots[fi]);
 }
 
 static int64_t nova_field_get_or(int64_t val, int64_t name, int64_t missing) {

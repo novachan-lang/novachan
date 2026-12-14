@@ -1,0 +1,87 @@
+// Golden for a struct field read whose receiver type is unknown at compile time
+// (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.35c). An int field is stored raw, but these reads hand the
+// value on as a shared (uniform) value, which with tags on holds an int tagged. Two paths read it
+// raw: the runtime's by-name read (a field name two types declare at different slots, and
+// field_get), and the guarded slot read when the declaring types disagree on the field's type
+// (forge's `next(req).status`, where one type declares `status: string`). With tags on, 201 came
+// back as 100, a 201 response failed `== 201`, and Forge's idempotency replay returned status 100.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 12
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+// `status`, `flag` and `w` are declared by both types at the same slot with different types.
+// `code` sits at different slots, so it is read by name.
+type GfHttp
+    status: int
+    flag: bool
+    w: float
+    code: int
+
+type GfText
+    status: string
+    flag: string
+    w: string
+    note: string
+    code: int
+
+type GfPad
+    pad: int
+    code: int
+
+// Only this type declares `gx`, so its read is typed int; inside a function passed as a value the
+// read goes by name at run time and must come back raw for that typed use.
+type GfPt
+    gx: int
+
+// Untyped receivers on purpose: these are the reads under test.
+fn status_of(x)
+    x.status
+
+fn flag_of(x)
+    x.flag
+
+fn weight_of(x)
+    x.w
+
+fn code_of(x)
+    x.code
+
+fn gx_of(p)
+    p.gx + 1
+
+fn apply(f, x)
+    f(x)
+
+fn main()
+    let h = GfHttp(201, true, 2.5, 7)
+    let t = GfText("ok", "y", "z", "n", 9)
+    let p = GfPad(0, 11)
+    check("guarded int read", str(status_of(h)), "201")
+    check("guarded int read compared", str(status_of(h) == 201), "true")
+    check("guarded int read in arithmetic", str(status_of(h) + 2), "203")
+    check("guarded string read", status_of(t), "ok")
+    check("guarded bool read", str(flag_of(h)), "true")
+    check("guarded float read", str(weight_of(h) + 1.0), "3.5")
+    check("by-name int read", str(code_of(h) + code_of(t) + code_of(p)), "27")
+    check("by-name int read compared", str(code_of(p) == 11), "true")
+    check("field_get of an untyped value", str(field_get(p, "code") + 1), "12")
+    check("read through a function value", str(apply(status_of, h) + 1), "202")
+    check("typed read in a function value", str(apply(gx_of, GfPt(7)) * 2), "16")
+    let rs = [h, h]
+    check("read from a list element", str(status_of(rs[1]) * 2), "402")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)
