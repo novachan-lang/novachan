@@ -9192,6 +9192,27 @@ static inline int64_t nova_from_double(double d) {
     int64_t v; memcpy(&v, &d, 8); return v;
 }
 
+/* C-01 §8.52: a UNIFORM value passed to a builtin's float parameter, as the raw double bits that
+   parameter is read as. A float box gives its value; an int (tagged with the gate on, raw with it
+   off, or an overflow int box) its number; a bool box 0/1 (nova_to_double). The compiler calls it
+   at the call edge for an `any`/`val` register (ir_infer_block's do_ufloat); a typed float goes
+   as it is and a typed int through nova_rt_int_to_float. Before, the uniform int's own bits were
+   read as a double: sqrt of a list element 9 gave 6.7e-162. */
+int64_t nova_rt_uniform_to_float(int64_t v) { return nova_from_double(nova_to_double(v)); }
+
+/* C-01 §8.52: `a ** b` where an operand is a uniform value (`any`), answered by the operands'
+   kinds as the typed forms answer: two ints give the exact int nova_rt_int_pow gives (uniform:
+   tagged with the gate on), anything with a float gives a float box of pow(). The compiler sends
+   `**` here only when it cannot prove both kinds (ir_infer_one); before, a uniform `**` went to
+   nova_rt_pow and its result was typed float, so 3 ** 4 from a list printed a denormal. */
+int64_t nova_rt_int_pow(int64_t base, int64_t exp);   /* fwd decl: defined with the math builtins */
+int64_t nova_rt_pow_any(int64_t a, int64_t b) {
+    a = nova_null0(a); b = nova_null0(b);   /* 1.6: absence coerces to zero */
+    if (!nova_is_likely_float(a) && !nova_is_likely_float(b))
+        return nova_int_to_uniform(nova_rt_int_pow(nova_rt_unbox(a), nova_rt_unbox(b)));   /* unbox decodes a tag */
+    return nova_rt_box_float(nova_from_double(pow(nova_to_double(a), nova_to_double(b))));
+}
+
 /* WRAPPING, NOT UNDEFINED. NOVA's semantics are that integer arithmetic WRAPS on overflow -- the
    codegen rules say so explicitly ("never use `nsw` on user arithmetic ... incorrectly turns
    overflow from wrong-answer into UB, which is WORSE"). The IR side honoured that; this C side
@@ -15863,15 +15884,15 @@ int64_t nova_rt_fabs(int64_t x)  { return f2i(fabs(nova_float_arg(x))); }
 int64_t nova_rt_fmod(int64_t x, int64_t y) { return f2i(fmod(nova_float_arg(x), nova_float_arg(y))); }
 int64_t nova_rt_round(int64_t x) { return nova_f2i_sat(round(nova_float_arg(x))); }
 int64_t nova_rt_sqrt(int64_t x)  { return f2i(sqrt(nova_float_arg(x))); }
+/* pow(b, e) is registered float, float -> float and its result is typed float, so it always
+   answers a double. C-01 §8.52: it used to guess each operand's kind from its bits (a pattern
+   below 2^52 "is an int") and answer nova_rt_int_pow's raw INT for two such operands, which the
+   float-typed result then printed as a denormal (pow(2, 10) gave 5.06e-321), and a float beside
+   an int read the int's bits as a double (pow(2.0, 3) gave 1.0). The call edge now converts an
+   int argument to a double (@bpflt@), so both arguments are float bits or a box. `**` keeps an
+   exact int for two ints: the compiler lowers it to nova_rt_int_pow, or nova_rt_pow_any below. */
 int64_t nova_rt_pow(int64_t x, int64_t y) {
     x = nova_null0(x); y = nova_null0(y);   /* 1.6: absence coerces to zero */
-    int x_box = nova_is_box(x), y_box = nova_is_box(y);
-    if (!x_box && !y_box) {
-        uint64_t ux = (uint64_t)x, uy = (uint64_t)y;
-        int x_is_int = (ux < 0x0010000000000000ULL) || (ux > 0xFFF0000000000000ULL);
-        int y_is_int = (uy < 0x0010000000000000ULL) || (uy > 0xFFF0000000000000ULL);
-        if (x_is_int && y_is_int) return nova_rt_int_pow(x, y);
-    }
     return f2i(pow(nova_float_arg(x), nova_float_arg(y)));
 }
 int64_t nova_rt_sinh(int64_t x)  { return f2i(sinh(nova_float_arg(x))); }
@@ -34165,9 +34186,10 @@ int64_t nova_rt_list_chunk_by(int64_t handle, int64_t closure) {
     int64_t out = nova_rt_list_create();
     int64_t chunk = nova_rt_list_create();
     nova_rt_list_append(chunk, l->data[0]);
-    int64_t prev_key = fn(closure, l->data[0]);
+    /* C-01 §8.52: keys through nova_cb_key, as group_by's (§8.44): a bool box keys as its 0/1. */
+    int64_t prev_key = nova_cb_key(fn(closure, l->data[0]));
     for (int64_t i = 1; i < l->size; i++) {
-        int64_t key = fn(closure, l->data[i]);
+        int64_t key = nova_cb_key(fn(closure, l->data[i]));
         if (nova_rt_eq(key, prev_key)) {
             nova_rt_list_append(chunk, l->data[i]);
         } else {

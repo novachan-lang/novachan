@@ -12207,10 +12207,11 @@ fn ir_resolve_op_overload(b: IrBuilder, op: string, left_expr: Expr) -> string
     else if op == ">="
         method = "ge"
     else if op == "**"
-        let pt = ir_expr_struct_type(b, left_expr)
-        if pt == "int"
-            return "nova_rt_int_pow"
-        return "nova_rt_pow"
+        // C-01 §8.52: one lowering; ir_infer_one picks the form from both operands' kinds (int **
+        // int an exact int, a float on either side a float, a uniform operand the runtime's choice).
+        // Choosing here by the LEFT operand alone sent `2 ** 0.5` to the int power with a box as its
+        // exponent, and `x ** y` of two `any` values to the float-typed nova_rt_pow.
+        return "nova_rt_pow_any"
     if method == ""
         return ""
     let recv = ir_expr_struct_type(b, left_expr)
@@ -14485,7 +14486,7 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                         else if name == "%="
                             ir_emit_inst(b, "mod", result, ir_type_int(), [lhs_val, rhs_val], "%", 0)
                         else if name == "**="
-                            ir_emit_side(b, "call", result, ir_type_int(), [lhs_val, rhs_val], "nova_rt_int_pow", 0)
+                            ir_emit_side(b, "call", result, ir_type_any(), [lhs_val, rhs_val], "nova_rt_pow_any", 0)   // §8.52, as `**`
                         else
                             ir_emit_inst(b, "div", result, ir_type_int(), [lhs_val, rhs_val], "/", 0)
                         if lhs_mv
@@ -14504,7 +14505,7 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                         else if name == "%="
                             ir_emit_inst(b, "mod", result, ir_type_int(), [lhs_val, rhs_val], "%", 0)
                         else if name == "**="
-                            ir_emit_side(b, "call", result, ir_type_int(), [lhs_val, rhs_val], "nova_rt_int_pow", 0)
+                            ir_emit_side(b, "call", result, ir_type_any(), [lhs_val, rhs_val], "nova_rt_pow_any", 0)   // §8.52, as `**`
                         else
                             ir_emit_inst(b, "div", result, ir_type_int(), [lhs_val, rhs_val], "/", 0)
                         ir_lower_assign_target(b, lhs_expr, result)
@@ -23592,6 +23593,27 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                         if dest != ""
                             rt[dest] = "float"
                         return IrInst(op, dest, ir_type_float(), args, fv, num, effect, line)
+                // C-01 §8.52: `a ** b` (lowered to nova_rt_pow_any) by its operands' kinds. Two
+                // ints: the exact int power. Ints and floats: the float power, typed float (the
+                // call edge converts an int operand, @bpflt@nova_rt_pow). Anything else: the
+                // runtime decides by the values' kinds and answers a uniform int or float box.
+                if value == "nova_rt_pow_any" and len(args) == 2
+                    let _plt = ir_reg_type(rt, args[0])
+                    let _prt = ir_reg_type(rt, args[1])
+                    let _pk = "any"
+                    let _pfn = value
+                    let _pty = ir_type_any()
+                    if _plt == "int" and _prt == "int"
+                        _pk = "int"
+                        _pfn = "nova_rt_int_pow"
+                        _pty = ir_type_int()
+                    else if (_plt == "int" or _plt == "float") and (_prt == "int" or _prt == "float")
+                        _pk = "float"
+                        _pfn = "nova_rt_pow"
+                        _pty = ir_type_float()
+                    if dest != ""
+                        rt[dest] = _pk
+                    return IrInst(op, dest, _pty, args, _pfn, num, effect, line)
                 // Scalar max/min/abs over FLOAT operands must use the float-aware
                 // runtime variants — nova_rt_max/min compare raw i64 bits (wrong for
                 // negative floats) and nova_rt_abs is integer abs; both also mistype
@@ -24117,13 +24139,15 @@ fn ir_builtin_any_param(name: string, idx: int) -> int
     // The sized conversions u8()..i64() run their argument through nova_rt_to_int, the any-ABI
     // int(x) (a string parses, a box unboxes, an odd value decodes as a tag), so a typed int is
     // tagged on the way in (C-01 §8.38c): raw, u8(255) read the odd 255 as the tag of 127.
-    let p0g = "|nova_rt_type_name|nova_rt_exit_reason|nova_rt_pid_send|nova_rt_mailbox_of|nova_rt_mailbox_len|nova_rt_sha256_of_bytes|nova_rt_sha256_bytes|nova_rt_term_encode|nova_rt_term_decode|nova_rt_sched_spawn|nova_rt_at_exit|nova_rt_build_toml_format|nova_rt_build_changed_sources|nova_rt_doc_to_markdown|nova_rt_doc_to_html|nova_rt_doc_entry_count|nova_rt_ws_spawn|nova_rt_json_encode|nova_rt_deploy_validate|nova_rt_float_to_bits|nova_rt_to_float|nova_rt_to_f32|nova_rt_to_f64|nova_rt_to_u8|nova_rt_to_u16|nova_rt_to_u32|nova_rt_to_u64|nova_rt_to_i8|nova_rt_to_i16|nova_rt_to_i32|nova_rt_to_i64|nova_rt_pkg_resolve|nova_rt_from_json|nova_rt_form_as|"
+    // nova_rt_pow_any (C-01 §8.52) is not registered: it is the lowering of `**` when an operand is
+    // not a proven int or float, and reads both operands uniform (here and in p1).
+    let p0g = "|nova_rt_type_name|nova_rt_exit_reason|nova_rt_pid_send|nova_rt_mailbox_of|nova_rt_mailbox_len|nova_rt_sha256_of_bytes|nova_rt_sha256_bytes|nova_rt_term_encode|nova_rt_term_decode|nova_rt_sched_spawn|nova_rt_at_exit|nova_rt_build_toml_format|nova_rt_build_changed_sources|nova_rt_doc_to_markdown|nova_rt_doc_to_html|nova_rt_doc_entry_count|nova_rt_ws_spawn|nova_rt_json_encode|nova_rt_deploy_validate|nova_rt_float_to_bits|nova_rt_to_float|nova_rt_to_f32|nova_rt_to_f64|nova_rt_to_u8|nova_rt_to_u16|nova_rt_to_u32|nova_rt_to_u64|nova_rt_to_i8|nova_rt_to_i16|nova_rt_to_i32|nova_rt_to_i64|nova_rt_pkg_resolve|nova_rt_from_json|nova_rt_form_as|nova_rt_pow_any|"
     if idx == 0 and (find(p0a, "|" + name + "|") != -1 or find(p0b, "|" + name + "|") != -1 or find(p0c, "|" + name + "|") != -1 or find(p0d, "|" + name + "|") != -1 or find(p0e, "|" + name + "|") != -1 or find(p0f, "|" + name + "|") != -1 or find(p0g, "|" + name + "|") != -1)
         return 1
     // idx 1 -- second-position `any` params (a genuine mix: some of these ALSO have
     // an idx-0 `any` param above, e.g. tensor_add(a, b); others are idx-1-only, e.g.
     // write_bytes(path: string, data: any)).
-    let p1 = "|nova_rt_channel_send|nova_rt_channel_send_move|nova_rt_write_bytes|nova_rt_str_to_float_or|nova_rt_dict_reduce|nova_rt_dict_merge_with|nova_rt_bytes_equal|nova_rt_bytes_concat|nova_rt_bytes_append_str|nova_rt_pid_send|nova_rt_sched_spawn_on|nova_rt_tcp_send_bytes|nova_rt_tensor_add|nova_rt_tensor_mul|nova_rt_tensor_scale|nova_rt_tensor_matmul|nova_rt_tensor_sub|nova_rt_tensor_div|nova_rt_tensor_add_bias|nova_rt_result_map|nova_rt_result_map_err|nova_rt_result_and_then|nova_rt_result_or_else|nova_rt_iter_map|nova_rt_iter_filter|nova_rt_iter_zip|nova_rt_iter_chain|nova_rt_iter_flat_map|nova_rt_iter_reduce|nova_rt_iter_for_each|nova_rt_iter_any|nova_rt_iter_all|nova_rt_iter_find|nova_rt_assert_eq|nova_rt_assert_ne|nova_rt_test_run|nova_rt_lockfile_write|nova_rt_pkg_resolve|nova_rt_deque_push_back|nova_rt_deque_push_front|nova_rt_lru_get|nova_rt_lru_has|nova_rt_lru_put|nova_rt_counter_inc|nova_rt_counter_add|nova_rt_counter_get|nova_rt_ringbuf_push|nova_rt_log_trace|nova_rt_log_debug|nova_rt_log_info|nova_rt_log_warn|nova_rt_log_error|nova_rt_log_fatal|nova_rt_assert_contains|nova_rt_test_run_tap|nova_rt_process_link|nova_rt_process_monitor|nova_rt_process_exit_notify|nova_rt_ptr_write|nova_rt_ptr_diff|nova_rt_memcpy_unsafe|nova_rt_tls_send_bytes|nova_rt_bench_run|nova_rt_node_send|nova_rt_hot_call1|nova_rt_hot_call2|nova_rt_hot_call3|"
+    let p1 = "|nova_rt_channel_send|nova_rt_channel_send_move|nova_rt_write_bytes|nova_rt_str_to_float_or|nova_rt_dict_reduce|nova_rt_dict_merge_with|nova_rt_bytes_equal|nova_rt_bytes_concat|nova_rt_bytes_append_str|nova_rt_pid_send|nova_rt_sched_spawn_on|nova_rt_tcp_send_bytes|nova_rt_tensor_add|nova_rt_tensor_mul|nova_rt_tensor_scale|nova_rt_tensor_matmul|nova_rt_tensor_sub|nova_rt_tensor_div|nova_rt_tensor_add_bias|nova_rt_result_map|nova_rt_result_map_err|nova_rt_result_and_then|nova_rt_result_or_else|nova_rt_iter_map|nova_rt_iter_filter|nova_rt_iter_zip|nova_rt_iter_chain|nova_rt_iter_flat_map|nova_rt_iter_reduce|nova_rt_iter_for_each|nova_rt_iter_any|nova_rt_iter_all|nova_rt_iter_find|nova_rt_assert_eq|nova_rt_assert_ne|nova_rt_test_run|nova_rt_lockfile_write|nova_rt_pkg_resolve|nova_rt_deque_push_back|nova_rt_deque_push_front|nova_rt_lru_get|nova_rt_lru_has|nova_rt_lru_put|nova_rt_counter_inc|nova_rt_counter_add|nova_rt_counter_get|nova_rt_ringbuf_push|nova_rt_log_trace|nova_rt_log_debug|nova_rt_log_info|nova_rt_log_warn|nova_rt_log_error|nova_rt_log_fatal|nova_rt_assert_contains|nova_rt_test_run_tap|nova_rt_process_link|nova_rt_process_monitor|nova_rt_process_exit_notify|nova_rt_ptr_write|nova_rt_ptr_diff|nova_rt_memcpy_unsafe|nova_rt_tls_send_bytes|nova_rt_bench_run|nova_rt_node_send|nova_rt_hot_call1|nova_rt_hot_call2|nova_rt_hot_call3|nova_rt_pow_any|"
     if idx == 1 and find(p1, "|" + name + "|") != -1
         return 1
     // idx 2 -- third-position `any` params.
@@ -24304,6 +24328,33 @@ fn ir_box_float_call(rt: dict, new_insts: list, a: string, line: int) -> string
     rt[bfr] = "any"
     bfr
 
+// C-01 §8.52: an argument for a float parameter, converted to a double by `cvfn`
+// (nova_rt_int_to_float for a typed int, nova_rt_uniform_to_float for a uniform value). A builtin
+// that does not read its float arguments with nova_float_arg (ir_builtin_raw_float_safe) gets
+// the double boxed, as the float row above boxes a float register for it.
+fn ir_float_arg_call(rt: dict, new_insts: list, a: string, cvfn: string, callee: string, line: int) -> string
+    let itfc = 0
+    if contains(rt, "@wbox@")
+        itfc = rt["@wbox@"]
+    let itfr = "%witof" + str(itfc)
+    rt["@wbox@"] = itfc + 1
+    push(new_insts, IrInst("call", itfr, ir_type_any(), [a], cvfn, 0, "pure", line))
+    rt[itfr] = "float"
+    if starts_with(callee, "nova_rt_") and ir_builtin_raw_float_safe(callee) == 0
+        return ir_box_float_call(rt, new_insts, itfr, line)
+    itfr
+
+// C-01 §8.52: does the builtin `callee`, called with `n` arguments, have a registered float param
+// (@bpflt@, ir_seed_builtin_int_abi)?
+fn ir_builtin_has_float_param(frt: dict, callee: string, n: int) -> bool
+    let i = 0
+    while i < n
+        let fkey = "@bpflt@" + callee + "#" + str(i)
+        if contains(frt, fkey) and frt[fkey] == str(n)
+            return true
+        i = i + 1
+    false
+
 // ── C-01 PRODUCER helper: tag a statically-proven `int` register for an `any` slot ─────────────
 // `call @nova_rt_tag_int(a)` encodes (n<<1)|1 when |a| < 2^62 and boxes (NOVA_BOX_INT)
 // otherwise (NOVA_DESIGN/C01_TAGGED_VALUES_MIGRATION_PLAN.md §3). Every IR-level producer row
@@ -24405,8 +24456,13 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                             // FFI no-tag list keeps is_null's parameter untagged), so a raw 1 is not null.
                             push(new_insts, IrInst(op, dest, typ, args, "nova_rt_is_null_u", num, effect, line))
                             handled = true
-                        else if op == "call" and contains(fpt, value) and len(args) > 0 and value != "nova_rt_format_one" and value != "nova_rt_ok" and value != "nova_rt_err" and value != "nova_rt_some"
-                            let pm = fpt[value]
+                        else if op == "call" and (contains(fpt, value) or ir_builtin_has_float_param(frt, value, len(args))) and len(args) > 0 and value != "nova_rt_format_one" and value != "nova_rt_ok" and value != "nova_rt_err" and value != "nova_rt_some"
+                            // §8.52: a builtin with a registered float param is visited even when
+                            // fpt has no entry for it (no argument was typed), so a uniform
+                            // argument still reaches the float edge below.
+                            let pm = {}
+                            if contains(fpt, value)
+                                pm = fpt[value]
                             let new_args = []
                             let ai = 0
                             // §8.36: which of the first two arguments were typed int/bool registers
@@ -24416,6 +24472,16 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 let do_box = false
                                 let do_itof = false
                                 let do_tag = false
+                                // C-01 §8.52: a builtin param registered plain nt_float() is read as
+                                // a double (nova_float_arg). The type checker lets an int reach it
+                                // (sqrt(16), pow(2, 10)), and the call passed the int's bits, which
+                                // read as a denormal: sqrt(16) printed 8.9e-162 in both modes. A typed
+                                // int is converted (do_itof), a uniform value by its kind (do_ufloat:
+                                // a float box gives its value, an int, tagged or raw, its number).
+                                let fkey = "@bpflt@" + value + "#" + str(ai)
+                                // A declared extern keeps the ABI its declaration states (§8.49).
+                                let to_float = contains(frt, fkey) and frt[fkey] == str(len(args)) and not contains(frt, "@extern@" + value)
+                                let do_ufloat = false
                                 if ir_reg_type(rt, a) == "float"
                                     let akey = str(ai)
                                     if starts_with(value, "nova_rt_")
@@ -24425,8 +24491,10 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                         do_box = true
                                     else if pm[akey] == "any" or pm[akey] == "val"
                                         do_box = true
-                                else if ir_reg_type(rt, a) == "int" and contains(pm, "d" + str(ai))
+                                else if ir_reg_type(rt, a) == "int" and (contains(pm, "d" + str(ai)) or to_float)
                                     do_itof = true
+                                else if to_float and contains(rt, a) and (rt[a] == "any" or rt[a] == "val")
+                                    do_ufloat = true
                                 else if ir_reg_type(rt, a) == "bool" and nova_emit_tags_active() and not starts_with(value, "nova_rt_") and not contains(frt, "@extern@" + value) and not contains(frt, "@pdecl@" + value + "#" + str(ai)) and (not contains(pm, str(ai)) or pm[str(ai)] == "any" or pm[str(ai)] == "val")
                                     // C-01 §8.21: a raw bool passed to a user fn's UNIFORM param. Gate off it
                                     // is the int 0/1 there (it prints 1, compares equal to 1); raw, a `true`
@@ -24500,7 +24568,7 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 // A builtin's int param is the same edge (§8.15): its registration
                                 // says nt_int(), and the call must have the registered arity.
                                 let do_untag = false
-                                if nova_emit_tags_active() and not do_box and not do_itof and not do_tag
+                                if nova_emit_tags_active() and not do_box and not do_itof and not do_tag and not do_ufloat
                                     if contains(rt, a) and (rt[a] == "any" or rt[a] == "val")
                                         // §8.49: a declared extern (forge's `extern fn nova_rt_os_random(n: int)`
                                         // too) is called with the ABI its declaration states, so it
@@ -24540,7 +24608,7 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 // nova_rt_list_append wants a BOXED float so the list stays
                                 // heterogeneous-safe. Unboxing there stores raw double bits where a box
                                 // belongs. Do not "simplify" this condition.
-                                if not do_box and not do_itof and not do_tag and not do_untag and not starts_with(value, "nova_rt_")
+                                if not do_box and not do_itof and not do_tag and not do_untag and not do_ufloat and not starts_with(value, "nova_rt_")
                                     // PROOF-GATE. Normalising an argument that is ALREADY raw is pure
                                     // overhead, and it is the difference between a win and a loss:
                                     // axpy(a, acc, 0.5) has three float args, all provably raw, so
@@ -24561,15 +24629,11 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                     rt["@wbox@"] = bxc + 1
                                     push(new_insts, IrInst("call", bxr, ir_type_any(), [a], "nova_rt_box_float", 0, "pure", line))
                                     push(new_args, bxr)
-                                else if do_itof
-                                    let itfc = 0
-                                    if contains(rt, "@wbox@")
-                                        itfc = rt["@wbox@"]
-                                    let itfr = "%witof" + str(itfc)
-                                    rt["@wbox@"] = itfc + 1
-                                    push(new_insts, IrInst("call", itfr, ir_type_any(), [a], "nova_rt_int_to_float", 0, "pure", line))
-                                    rt[itfr] = "float"
-                                    push(new_args, itfr)
+                                else if do_itof or do_ufloat
+                                    let cvfn = "nova_rt_int_to_float"
+                                    if do_ufloat
+                                        cvfn = "nova_rt_uniform_to_float"
+                                    push(new_args, ir_float_arg_call(rt, new_insts, a, cvfn, value, line))
                                 else if do_norm
                                     let nmc = 0
                                     if contains(rt, "@wbox@")
@@ -29332,13 +29396,19 @@ fn compile_ir_core(source: string, base_dir: string) -> string
 // site also requires the call's argument count to equal that count, so a call built with another
 // layout is left alone. `x[a:b]` lowers straight to nova_rt_slice_any (no registration) and reads
 // both bounds raw.
-fn ir_seed_builtin_abi(frt: dict, tags: bool)
-    let reg = ti_build_stdlib()
+//
+// C-01 §8.52, the FLOAT PARAMETER EDGE: the same walk seeds @bpflt@<sym>#<i> = the registered
+// parameter count for every parameter registered plain nt_float(), in BOTH modes. The type checker lets an int reach a float
+// parameter (sqrt(16), pow(2, 10)), and the runtime reads the slot as a double (nova_float_arg),
+// so the call edge converts an int argument there (ir_infer_block). Same agreement rule.
+fn ir_seed_builtin_abi(frt: dict, tags: bool)    let reg = ti_build_stdlib()
     let verdict = {}
     let arity = {}
     let pverdict = {}
+    let fverdict = {}
     for bname in keys(reg)
         let kinds = []
+        let fkinds = []
         let rbool = false
         match reg[bname]
             NTypeScheme(bq, bbody) =>
@@ -29347,6 +29417,7 @@ fn ir_seed_builtin_abi(frt: dict, tags: bool)
                         if bk == "fn"
                             for bp in bps
                                 push(kinds, ir_ntype_plain_int(bp))
+                                push(fkinds, ir_ntype_plain_float(bp))
                             rbool = len(bps) > 0 and ir_ntype_plain_bool(bps[len(bps) - 1])
         let sym = resolve_runtime_fn(bname)
         let npar = len(kinds) - 1
@@ -29371,7 +29442,15 @@ fn ir_seed_builtin_abi(frt: dict, tags: bool)
                 pverdict[pkey] = "x"
             else if not contains(pverdict, pkey)
                 pverdict[pkey] = "int"
+            if not fkinds[pi]
+                fverdict[pkey] = "x"
+            else if not contains(fverdict, pkey)
+                fverdict[pkey] = "float"
             pi = pi + 1
+    for pkey in keys(fverdict)
+        let fsym = split(pkey, "#")[0]
+        if fverdict[pkey] == "float" and arity[fsym] >= 0
+            frt["@bpflt@" + pkey] = str(arity[fsym])
     for sym in keys(verdict)
         if verdict[sym] != "x"
             frt["@bret@" + sym] = verdict[sym]
@@ -29435,6 +29514,13 @@ fn ir_ntype_plain_int(t: NType) -> bool
 // §8.22: a builtin registered as returning plain nt_bool() hands back a raw C 0/1, so its result is
 // typed as that raw int (gate on only, like the int verdict above) and tagged where it enters a
 // uniform slot.
+// C-01 §8.52: a parameter registered plain nt_float() (not a list of floats, not f32).
+fn ir_ntype_plain_float(t: NType) -> bool
+    match t
+        NType(k, n, ps, id) =>
+            return k == "float" and n == ""
+    false
+
 fn ir_ntype_plain_bool(t: NType) -> bool
     match t
         NType(k, n, ps, id) =>
@@ -30705,6 +30791,8 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     ire_line(e, "declare i64 @nova_rt_floor(i64) nounwind readonly")
     ire_line(e, "declare i64 @nova_rt_ceil(i64) nounwind readonly")
     ire_line(e, "declare i64 @nova_rt_pow(i64, i64) nounwind readonly")
+    ire_line(e, "declare i64 @nova_rt_pow_any(i64, i64) nounwind")
+    ire_line(e, "declare i64 @nova_rt_uniform_to_float(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_round(i64) nounwind readonly")
     ire_line(e, "declare i64 @nova_rt_sin(i64) nounwind readonly")
     ire_line(e, "declare i64 @nova_rt_cos(i64) nounwind readonly")
