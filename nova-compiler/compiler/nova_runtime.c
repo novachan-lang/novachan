@@ -15857,8 +15857,19 @@ int64_t nova_rt_pmap(int64_t handle, int64_t closure) {
     int64_t result = nova_rt_list_create();
     NovaList* res = (NovaList*)(uintptr_t)result;
     if (n > res->cap) {
+        /* Roadmap 4.6: grow through nova_back_grow like every list, never a bare realloc. Under an
+           active arena (arena_enter, Forge's per-request arena) list_create bumped res->data into
+           the arena, and realloc on arena memory is undefined (glibc aborted with "realloc():
+           invalid pointer"). Cap is committed only once the grow succeeded (R-04). */
+        int64_t* nd = (int64_t*)nova_back_grow((void*)res,
+            (size_t)res->cap * sizeof(int64_t), (size_t)n * sizeof(int64_t), res->data);
+        if (!nd) {
+            nova_set_error("pmap: out of memory");
+            free(output); free(tasks);
+            return result;
+        }
         res->cap = n;
-        res->data = (int64_t*)realloc(res->data, (size_t)n * sizeof(int64_t));
+        res->data = nd;
     }
     memcpy(res->data, output, (size_t)n * sizeof(int64_t));
     res->size = n;
@@ -17279,8 +17290,105 @@ static int nova_debug_was_freed(void* p) {
    failed with an undefined reference, and a wasm link under --allow-undefined made it a host import. */
 int64_t nova_rt_weak_invalidate(int64_t obj_handle);  /* forward */
 static void nova_coll_release(void* p);               /* forward: C-01 §8.64, collections section */
+
+/* ── L10 Drop: running a user destructor (`fn T.drop(self)`), roadmap 4.6 ─────────────────
+   The refcount is PINNED while the destructor runs: it is ordinary NOVA code that may take and
+   release references to self, and without the pin the matching rc_dec would drive the count back
+   to 0 and re-enter rc_free on an object already being destroyed.
+   The pin used to be 0x40000000, which IS NOVA_RC_ARENA_BIT: rc_inc/rc_dec took the object for
+   arena-owned (immortal) for the whole destructor, so `push(keep, self)` did not count and the
+   object was freed while `keep` still held it. NOVA_RC_DROP_PIN is an ordinary count instead:
+   below the arena bit (and below the 0x3FFFFFFF immortal-literal count), >= 1 so find_tag still
+   accepts self, with room for 2^28 references taken inside one destructor.
+   RESURRECTION: if the count is above the pin when the destructor returns, it stored self
+   somewhere, and the object stays alive with exactly those references as its count.
+   AT MOST ONCE (Python's rule for __del__, PEP 442, taken as the conservative choice): a
+   resurrected object is recorded in g_drop_done, and when it dies again its destructor is not
+   run a second time; it is just released. Resurrection is rare, so the record is a small list
+   scanned only while it is non-empty (the same linear style as the weak-ref list). */
+#define NOVA_RC_DROP_PIN 0x10000000
+static void**  g_drop_done      = NULL;
+static volatile int64_t g_drop_done_n = 0;   /* read unlocked only as an is-empty hint */
+static int64_t g_drop_done_cap  = 0;
+static volatile long g_drop_done_spin = 0;
+static void nova_drop_done_lock(void) {
+#ifdef _WIN32
+    while (InterlockedCompareExchange(&g_drop_done_spin, 1, 0) != 0) { Sleep(0); }
+#else
+    while (__atomic_exchange_n(&g_drop_done_spin, 1L, __ATOMIC_ACQUIRE)) { sched_yield(); }
+#endif
+}
+static void nova_drop_done_unlock(void) {
+#ifdef _WIN32
+    InterlockedExchange(&g_drop_done_spin, 0);
+#else
+    __atomic_store_n(&g_drop_done_spin, 0L, __ATOMIC_RELEASE);
+#endif
+}
+/* Record `ptr` as finalised. 0 when the record cannot grow (out of memory). */
+static int nova_drop_done_add(void* ptr) {
+    int ok = 1;
+    nova_drop_done_lock();
+    if (g_drop_done_n == g_drop_done_cap) {
+        int64_t ncap = g_drop_done_cap ? g_drop_done_cap * 2 : 16;
+        void** nt = (void**)realloc(g_drop_done, (size_t)ncap * sizeof(void*));
+        if (nt) { g_drop_done = nt; g_drop_done_cap = ncap; } else ok = 0;
+    }
+    if (ok) g_drop_done[g_drop_done_n++] = ptr;
+    nova_drop_done_unlock();
+    return ok;
+}
+/* 1 (and forget it) when `ptr` was recorded: its destructor already ran. */
+static int nova_drop_done_take(void* ptr) {
+    if (g_drop_done_n == 0) return 0;   /* the common case: nothing was ever resurrected */
+    int found = 0;
+    nova_drop_done_lock();
+    for (int64_t i = 0; i < g_drop_done_n; i++)
+        if (g_drop_done[i] == ptr) { g_drop_done[i] = g_drop_done[--g_drop_done_n]; found = 1; break; }
+    nova_drop_done_unlock();
+    return found;
+}
+/* Run the destructor of a hashed struct whose count reached 0 (or that the cycle collector is
+   releasing). Returns 1 when the destructor resurrected it: the caller must then leave it alone. */
+static int nova_rc_run_drop(void* ptr) {
+    int64_t _dropfn = nova_struct_meta_drop(((int64_t*)ptr)[0]);
+    if (!_dropfn) return 0;
+    if (nova_drop_done_take(ptr)) return 0;   /* finalised once already: release, no second run */
+    int32_t _saved_rc = NOVA_RC_COUNT(ptr);
+    NOVA_RC_COUNT(ptr) = NOVA_RC_DROP_PIN;
+    ((void (*)(int64_t))(uintptr_t)_dropfn)((int64_t)(uintptr_t)ptr);
+    if (NOVA_RC_COUNT(ptr) <= NOVA_RC_DROP_PIN) {   /* not stored anywhere: free it as before */
+        NOVA_RC_COUNT(ptr) = _saved_rc;
+        return 0;
+    }
+    /* Resurrected. Record it BEFORE dropping the pin, so a holder on another thread that
+       releases it the moment the pin is gone already finds it finalised. If the record cannot
+       grow, keep the pin: the object then lives for good (a leak), which is still at most once. */
+    if (!nova_drop_done_add(ptr)) return 1;
+    int32_t left;
+    if (nova_is_multithreaded) {
+#ifdef _WIN32
+        left = (int32_t)InterlockedExchangeAdd((volatile LONG*)&NOVA_RC_COUNT(ptr), -(LONG)NOVA_RC_DROP_PIN) - NOVA_RC_DROP_PIN;
+#else
+        left = __sync_sub_and_fetch(&NOVA_RC_COUNT(ptr), NOVA_RC_DROP_PIN);
+#endif
+    } else {
+        left = (NOVA_RC_COUNT(ptr) -= NOVA_RC_DROP_PIN);
+    }
+    if (left > 0) return 1;
+    /* Every reference stored by the destructor was already released on another thread:
+       nothing holds it any more, so it is freed now (and forgotten as finalised). */
+    nova_drop_done_take(ptr);
+    NOVA_RC_COUNT(ptr) = _saved_rc;
+    return 0;
+}
+
 static void nova_rc_free(void* ptr) {
     NovaMemTag tag = NOVA_RC_TAG(ptr);
+    /* L10 Drop runs FIRST, before any teardown (weak refs, cycle registry, live count), so a
+       destructor that resurrects the object leaves it exactly as it was, as Python does: the
+       finaliser runs before weak references are cleared. */
+    if ((tag & 0x7) == NOVA_MEM_STRUCT && NOVA_STRUCT_HASHED(ptr) && nova_rc_run_drop(ptr)) return;
     NOVA_MEM_LIVE_ADD(-1);
     NOVA_CYC_HOOK(nova_cyc_untrack(ptr));
     /* Auto-invalidate any weak refs pointing to this object (soundness:
@@ -17308,21 +17416,9 @@ static void nova_rc_free(void* ptr) {
         if (NOVA_STRUCT_HASHED(ptr)) {
             int64_t nslots = NOVA_STRUCT_NSLOTS(ptr);
             int64_t* slots = (int64_t*)ptr;
-            /* L10 Drop: run the user destructor BEFORE releasing the fields, so it can
-               still read them. The refcount is PINNED across the call: the destructor is
-               ordinary NOVA code that may take and release transient references to self,
-               and without the pin the matching rc_dec would drive the count back to 0 and
-               re-enter rc_free on an object already being destroyed. Restored to 0
-               afterwards so the field release and the free below proceed normally. */
-            {
-                int64_t _dropfn = nova_struct_meta_drop(slots[0]);
-                if (_dropfn) {
-                    int32_t _saved_rc = NOVA_RC_COUNT(ptr);
-                    NOVA_RC_COUNT(ptr) = 0x40000000;
-                    ((void (*)(int64_t))(uintptr_t)_dropfn)((int64_t)(uintptr_t)ptr);
-                    NOVA_RC_COUNT(ptr) = _saved_rc;
-                }
-            }
+            /* The user destructor (L10 Drop) already ran at the top of nova_rc_free
+               (nova_rc_run_drop), before the fields are released here, so it could still
+               read them. */
             uint64_t mask = nova_struct_bitmap_for_hash(slots[0]);
             if (mask) {
                 int64_t lim = nslots < 64 ? nslots : 64;   /* bitmap caps at 64 slots */
@@ -28271,11 +28367,21 @@ static NovaArenaChunk* nova_arena_new_chunk(size_t cap) {
 
 /* Bump-pointer allocation into the transparent arena (used by nova_heap_alloc when
    a scope is active). Returns a zero-initialized block (matches the calloc/struct
-   path of the normal heap allocator). No realloc/free: arenas are freed wholesale. */
+   path of the normal heap allocator). No realloc/free: arenas are freed wholesale.
+   Roadmap 4.6 bounds checks: a size no allocator could serve -- above NOVA_ARENA_MAX_BLOCK,
+   which is where a negative int64 cast to size_t or an overflowed `count * 8` lands -- fails
+   with NULL exactly as nova_oa_alloc does for the heap path, and every caller already reports
+   that as out of memory. The cap also keeps `size + 7`, the chunk header + cap in
+   nova_arena_new_chunk and the object space's own rounding from wrapping (a wrapped `size + 7`
+   used to hand out a 0-byte block for a request near SIZE_MAX). The room test is written as
+   `sz > cap - used` (used <= cap always), because `used + sz > cap` wraps for a huge sz and then
+   handed out memory past the chunk's end. */
+#define NOVA_ARENA_MAX_BLOCK (((size_t)-1) >> 2)
 static void* nova_arena_bump(NovaArena* a, size_t size) {
     if (!a) return NULL;
+    if (size > NOVA_ARENA_MAX_BLOCK) return NULL;
     size_t sz = (size + 7) & ~(size_t)7;   /* 8-byte align */
-    if (!a->current || a->current->used + sz > a->current->cap) {
+    if (!a->current || sz > a->current->cap - a->current->used) {
         size_t new_cap = sz > 65536 ? sz : 65536;
         NovaArenaChunk* c = nova_arena_new_chunk(new_cap);
         if (!c) return NULL;
@@ -28300,18 +28406,11 @@ int64_t nova_rt_arena_create(void) {
 int64_t nova_rt_arena_alloc(int64_t handle, int64_t size) {
     NovaArena* a = (NovaArena*)(uintptr_t)handle;
     if (!a || size <= 0) return 0;
-    size_t sz = ((size_t)size + 7) & ~7u; /* 8-byte align */
-    if (!a->current || a->current->used + sz > a->current->cap) {
-        size_t new_cap = sz > 65536 ? sz : 65536;
-        NovaArenaChunk* c = nova_arena_new_chunk(new_cap);
-        if (!c) return 0;
-        c->next = a->all; a->all = c; a->current = c;
-    }
-    void* ptr = a->current->data + a->current->used;
-    a->current->used += sz;
-    a->total         += sz;
-    memset(ptr, 0, sz);
-    return (int64_t)(uintptr_t)ptr;
+    /* Roadmap 4.6: this was a second copy of nova_arena_bump whose mask `~7u` is a 32-bit
+       unsigned int, so it zero-extended and cut the size to its low 32 bits: arena_alloc(a, 2^32)
+       returned a non-null block of 0 bytes, and the caller then wrote past the chunk's end. The
+       one bounds-checked bump serves both; 0 is still this builtin's failure value. */
+    return (int64_t)(uintptr_t)nova_arena_bump(a, (size_t)size);
 }
 
 int64_t nova_rt_arena_reset(int64_t handle) {
