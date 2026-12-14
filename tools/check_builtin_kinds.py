@@ -12,7 +12,10 @@ hand-kept kinds are the commented exceptions in ir_builtin_kind_exception. This 
   3. a runtime body disagrees with its registration: a symbol registered bool returns something
      other than a 0/1 form, or one registered int returns a box or raw double bits (f2i), unless
      the exception table gives that symbol another kind;
-  4. a symbol registered int or bool (and not lowered elsewhere) has no definition in the runtime.
+  4. a symbol registered int or bool (and not lowered elsewhere) has no definition in the runtime;
+  5. (C-01 §8.69) a runtime nova_rt_ function makes a handle with nova_coll_alloc (a kinded object
+     nova_rc_free releases) but is not on the compiler's fresh-handle list (_wb6_is_fresh_handle),
+     so compiled code would never drop what it returns, or a name on that list has no definition.
 
 Usage: python3 tools/check_builtin_kinds.py [--compiler-src F] [--runtime F]
 Prints one line per problem and PASS / FAIL. Exit 0 on PASS, 1 on FAIL.
@@ -232,6 +235,19 @@ def check(src, rt):
                 problems.append(f"BOOLRET {sym}: registered bool, returns `{r}` (not a 0/1 form)")
             if kind == "int" and NON_INT.search(r):
                 problems.append(f"INTRET {sym}: registered int, returns `{r}` (a box or raw double bits)")
+
+    # 5. handle constructors against the compiler's fresh-handle list
+    fresh_fn = fn_text(src, "_wb6_is_fresh_handle")
+    fresh = set(re.findall(r"\b(nova_rt_\w+)\b", fresh_fn))
+    if not fresh:
+        problems.append("PARSER: _wb6_is_fresh_handle not found or empty")
+    for sym in sorted(fresh):
+        if sym not in bodies:
+            problems.append(f"NOBODY {sym}: on _wb6_is_fresh_handle but no runtime definition")
+    for sym in sorted(bodies):
+        if sym.startswith("nova_rt_") and "nova_coll_alloc(" in bodies[sym] and sym not in fresh:
+            problems.append(f"NOTFRESH {sym}: returns a nova_coll_alloc handle but is not on "
+                            "_wb6_is_fresh_handle, so compiled code never drops it")
     return problems, len(regs), sum(1 for k in verdict.values() if k in ("int", "bool")), len(exc)
 
 

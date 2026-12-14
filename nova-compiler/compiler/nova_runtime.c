@@ -1443,8 +1443,9 @@ static pthread_mutex_t g_future_slot_lock = PTHREAD_MUTEX_INITIALIZER;
 #define NOVA_STRUCT_HASHED_BIT 0x10000
 #define NOVA_STRUCT_HASHED(ptr) ((((const uint32_t*)(ptr))[-1] & 0x10000u) != 0u)
 /* C-01 §8.64: the same bit on a RAW object (a string never sets it) marks a collection handle
-   (pq, deque, smap, lru, ringbuf) whose first word is its §8.55 kind word and which owns buffers
-   that nova_rc_free must release (nova_coll_release). Set only by nova_coll_alloc. */
+   (pq, deque, smap, lru, ringbuf; the string buffer since §8.69) whose first word is its §8.55 kind
+   word and which owns buffers that nova_rc_free must release (nova_coll_release). Set only by
+   nova_coll_alloc. */
 #define NOVA_RAW_KINDED_BIT NOVA_STRUCT_HASHED_BIT
 #define NOVA_RAW_KINDED(ptr) NOVA_STRUCT_HASHED(ptr)
 /* CORE_GAP 0.8: per-type managed-slot bitmap lookup, consumed by nova_rc_free (above its
@@ -17509,18 +17510,26 @@ static inline int nova_rc_is_managed(void* ptr) {
     return nova_mem_find_tag(ptr) == (NovaMemTag)-1 ? 0 : 1;
 }
 
+/* Does nova_rc_inc / nova_rc_dec act on val? Only a live, non-arena NOVA heap object outside the
+   immortal JSON oddball singletons (never rc'd, never freed: the range fast-rejects, inverted [-1,0]
+   until oddballs_init -> inert in Stage 0; the exact match never skips RC on an unrelated object
+   inside the window, since the 3 cells may be non-contiguous; a shared singleton's rc must never
+   move -- the int32-rc-overflow-UAF mitigation). C-01 §8.69: one test for rc_inc, rc_dec and
+   weak_create (nova_rt_weak_upgrade counts exactly the referents rc_dec would release). The caller
+   checks nova_arena_mode, which weak_create must not. */
+static inline int nova_rc_counted(int64_t val) {
+    if ((uint64_t)val < 0x10000ULL) return 0;
+    if ((uintptr_t)val >= g_oddball_lo && (uintptr_t)val <= g_oddball_hi &&
+        (val == g_null_box || val == g_true_box || val == g_false_box)) return 0;
+    void* ptr = (void*)(uintptr_t)val;
+    if (!nova_rc_is_managed(ptr)) return 0;
+    return (NOVA_RC_COUNT(ptr) & NOVA_RC_ARENA_BIT) ? 0 : 1;   /* arena-owned: immortal, freed wholesale */
+}
+
 void nova_rc_inc(int64_t val) {
     if (nova_arena_mode) return;
-    if ((uint64_t)val < 0x10000ULL) return;
-    /* Pin the immortal JSON oddball singletons: never rc'd, never freed. Range fast-rejects
-       (inverted [-1,0] until oddballs_init -> inert in Stage 0); exact match guarantees we never
-       skip RC on an unrelated object inside the window (the 3 cells may be non-contiguous). */
-    if ((uintptr_t)val >= g_oddball_lo && (uintptr_t)val <= g_oddball_hi &&
-        (val == g_null_box || val == g_true_box || val == g_false_box)) return;
+    if (!nova_rc_counted(val)) return;
     void* ptr = (void*)(uintptr_t)val;
-    int kind = nova_rc_is_managed(ptr);
-    if (kind == 0) return;
-    if (NOVA_RC_COUNT(ptr) & NOVA_RC_ARENA_BIT) return;   /* arena-owned: immortal, freed wholesale */
     if (g_carrier_count <= 1) nova_rc_inc_count++;   /* 0D: debug-only stat -> skip at N>1 (was a racy, unread count) */
     if (nova_is_multithreaded) {
 #ifdef _WIN32
@@ -17533,17 +17542,27 @@ void nova_rc_inc(int64_t val) {
     }
 }
 
+/* C-01 §8.69: one more count on val, whose header is known to be readable (nova_rt_weak_upgrade,
+   under the weak registry lock while the weak ref is alive), unless the count is already 0. Returns
+   1 when the count was taken, 0 for an object whose count reached 0: its nova_rc_free is under way
+   and waits on that lock to invalidate, so incrementing from 0 would revive an object about to be
+   freed. A compare-and-swap loop, atomic in every mode: the referent may be shared with another
+   thread whatever nova_is_multithreaded says. Taken even in arena mode, where the drop is a no-op:
+   that leaks the object rather than letting a later drop outside arena mode free it early. */
+static int nova_rc_retain_live(int64_t val) {
+    int32_t* cnt = &NOVA_RC_COUNT((void*)(uintptr_t)val);
+    int32_t c = __atomic_load_n(cnt, __ATOMIC_ACQUIRE);
+    while (c > 0) {
+        if (__atomic_compare_exchange_n(cnt, &c, c + 1, 1, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return 1;
+    }
+    return 0;
+}
+
 static void nova_rc_dec_internal(int64_t val) {
     if (nova_arena_mode) return;
-    if ((uint64_t)val < 0x10000ULL) return;
-    /* Pin the immortal JSON oddball singletons (see nova_rc_inc): never decremented, never freed.
-       This is the int32-rc-overflow-UAF mitigation -- a shared singleton's rc must never move. */
-    if ((uintptr_t)val >= g_oddball_lo && (uintptr_t)val <= g_oddball_hi &&
-        (val == g_null_box || val == g_true_box || val == g_false_box)) return;
+    if (!nova_rc_counted(val)) return;
     void* ptr = (void*)(uintptr_t)val;
-    int kind = nova_rc_is_managed(ptr);
-    if (kind == 0) return;
-    if (NOVA_RC_COUNT(ptr) & NOVA_RC_ARENA_BIT) return;   /* arena-owned: immortal, freed wholesale */
     int32_t new_count;
     if (nova_is_multithreaded) {
 #ifdef _WIN32
@@ -26743,10 +26762,16 @@ int64_t nova_rt_is_arena_mode(void) {
    ═════════════════════════════════════════════════════════════════════════ */
 
 typedef struct {
-    char*   data;
-    int64_t len;
-    int64_t cap;
+    uint64_t hk;  /* kind word NOVA_HK_BUFFER, FIRST (C-01 §8.69, as the §8.55 collections) */
+    char*    data;
+    int64_t  len;
+    int64_t  cap;
 } NovaBuffer;
+/* C-01 §8.69: a buffer is a KINDED raw object made by nova_coll_alloc, so nova_rc_free frees its
+   data through nova_coll_release when the handle dies; before, a buffer dropped without buf_to_str
+   leaked its data block. */
+#define NOVA_HK_BUFFER 0x4E564B4246000006ULL
+static void* nova_coll_alloc(size_t size, uint64_t kind);   /* forward: collections section */
 
 static void nova_buffer_grow(NovaBuffer* buf, int64_t needed) {
     /* C-01 §8.48: buf_to_str consumes the buffer (cap 0), and doubling 0 looped forever on the next
@@ -26763,7 +26788,7 @@ static void nova_buffer_grow(NovaBuffer* buf, int64_t needed) {
 }
 
 int64_t nova_rt_buffer_create(void) {
-    NovaBuffer* buf = (NovaBuffer*)nova_heap_alloc(sizeof(NovaBuffer), NOVA_MEM_RAW);
+    NovaBuffer* buf = (NovaBuffer*)nova_coll_alloc(sizeof(NovaBuffer), NOVA_HK_BUFFER);
     if (!buf) return 0;
     buf->cap = 256;
     buf->len = 0;
@@ -26775,7 +26800,7 @@ int64_t nova_rt_buffer_create(void) {
 
 int64_t nova_rt_buffer_create_cap(int64_t cap) {
     if (cap < 64) cap = 64;
-    NovaBuffer* buf = (NovaBuffer*)nova_heap_alloc(sizeof(NovaBuffer), NOVA_MEM_RAW);
+    NovaBuffer* buf = (NovaBuffer*)nova_coll_alloc(sizeof(NovaBuffer), NOVA_HK_BUFFER);
     if (!buf) return 0;
     buf->cap = cap;
     buf->len = 0;
@@ -27825,7 +27850,8 @@ static void nova_coll_free_words(int64_t** data) {
 
 /* C-01 §8.64: release what a collection handle owns, from nova_rc_free when its count reaches 0
    (an arena-owned handle never gets here: the arena frees wholesale). The elements are raw words
-   or borrowed handles that the collection never counted, so only its own buffers go. An lru's
+   or borrowed handles that the collection never counted, so only its own buffers go (a string
+   buffer's data block since §8.69; buf_to_str already freed it and left NULL when it ran). An lru's
    nodes hold two counts, their allocation's and the dict's: the walk drops the first, and dropping
    the dict drops the second, which frees each node. Each pointer is cleared after its free. */
 static void nova_coll_release(void* p) {
@@ -27835,6 +27861,7 @@ static void nova_coll_release(void* p) {
         case NOVA_HK_PQ:      nova_coll_free_words(&((NovaPQ*)p)->data); break;
         case NOVA_HK_DEQUE:   nova_coll_free_words(&((NovaDeque*)p)->data); break;
         case NOVA_HK_RINGBUF: nova_coll_free_words(&((NovaRingBuf*)p)->data); break;
+        case NOVA_HK_BUFFER:  free(((NovaBuffer*)p)->data); ((NovaBuffer*)p)->data = NULL; break;
         case NOVA_HK_SMAP: {
             NovaSortedMap* m = (NovaSortedMap*)p;
             free(m->keys); m->keys = NULL;
@@ -28137,6 +28164,7 @@ int64_t nova_rt_checked_mul(int64_t a, int64_t b) {
 typedef struct {
     int64_t  obj_handle;
     int      alive;
+    int      heap_obj;   /* C-01 §8.69: the referent was a counted NOVA heap object at weak_create */
 } NovaWeakRef;
 
 typedef struct NovaWeakNode {
@@ -28184,6 +28212,7 @@ int64_t nova_rt_weak_create(int64_t obj_handle) {
     if (!wr) return 0;
     wr->obj_handle = obj_handle;
     wr->alive      = obj_handle != 0 ? 1 : 0;
+    wr->heap_obj   = nova_rc_counted(obj_handle);
     NovaWeakNode* node = (NovaWeakNode*)malloc(sizeof(NovaWeakNode));
     if (node) {
         nova_weak_lock();
@@ -28200,23 +28229,37 @@ int64_t nova_rt_weak_create(int64_t obj_handle) {
    dereferenced: weak_alive(5) read address 5. Linear in the number of weak refs.
    C-01 §8.64: `alive` is read under the lock too, since nova_rt_weak_invalidate writes it under
    the lock from whichever thread frees the object. */
-static int64_t nova_weak_live_obj(int64_t h) {
+static int64_t nova_weak_live_obj(int64_t h, int retain) {
     if (!h) return 0;
     ensure_weak_init();
     int64_t obj = 0;
     nova_weak_lock();
     for (NovaWeakNode* n = g_weak_list; n; n = n->next)
-        if ((int64_t)(uintptr_t)n->ref == h) { if (n->ref->alive) obj = n->ref->obj_handle; break; }
+        if ((int64_t)(uintptr_t)n->ref == h) {
+            NovaWeakRef* wr = n->ref;
+            if (wr->alive && (!retain || !wr->heap_obj || nova_rc_retain_live(wr->obj_handle)))
+                obj = wr->obj_handle;
+            break;
+        }
     nova_weak_unlock();
     return obj;
 }
 
+/* C-01 §8.69: the referent with a count the caller owns (the compiler drops it like a fresh value,
+   _wb6_is_fresh_handle), or 0 when it is dead or dying. The count is taken under the registry lock
+   while `alive` is set. nova_rc_free invalidates under the same lock before it releases anything,
+   so the header is still there to read; an object whose count already reached 0 (its free waits on
+   this lock) is refused rather than revived. Before, upgrade returned the object uncounted, and a
+   free on another thread right after the check left the caller a dangling pointer. The lock stays
+   a leaf: nova_rc_retain_live only reads and swaps the count. A referent that was not a counted
+   heap object at weak_create (an int, a static string, an oddball box) is returned as it is, and
+   nova_rc_dec ignores it. */
 int64_t nova_rt_weak_upgrade(int64_t weak_handle) {
-    return nova_weak_live_obj(weak_handle);
+    return nova_weak_live_obj(weak_handle, 1);
 }
 
 int64_t nova_rt_weak_alive(int64_t weak_handle) {
-    return nova_weak_live_obj(weak_handle) != 0 ? 1 : 0;
+    return nova_weak_live_obj(weak_handle, 0) != 0 ? 1 : 0;
 }
 
 /* Called by nova_rc_free on EVERY free (and by the weak_invalidate builtin).
