@@ -257,12 +257,12 @@ For SHA-256, AES, or other cryptographic primitives, use the `sentinel` framewor
 
 | Function | Signature | Description |
 |---|---|---|
-| `regex_match(s, pat)` | `string, string -> bool` | Whole-string match. |
+| `regex_match(s, pat)` | `string, string -> bool` | True if the pattern matches anywhere in `s` (search). Anchor with `^...$` for a whole-string match. |
 | `regex_find(s, pat)` | `string, string -> string` | First match (empty if none). |
-| `regex_replace(s, pat, rep)` | `string, string, string -> string` | Replace all matches. |
+| `regex_replace(s, pat, rep)` | `string, string, string -> string` | Replace the first match. |
 | `regex_split(s, pat)` | `string, string -> list<string>` | Split on pattern. |
 
-Pattern syntax: a subset of PCRE — `.`, `*`, `+`, `?`, `[...]`, `^`, `$`, `\d`, `\w`, `\s`, `|`, `(...)`.
+Pattern syntax: a subset of PCRE — `.`, `*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}`, lazy forms (`*?` etc.), `[...]`, `^`, `$`, `\d`, `\w`, `\s`, `|`, `(...)`, `(?:...)`, `(?<name>...)`. Quantifiers apply to whole groups, and matching takes linear time (a Pike VM, 2026-12-15). Lookaround is not supported and is an invalid pattern.
 
 ## JSON
 

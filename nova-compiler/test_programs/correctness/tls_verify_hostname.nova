@@ -1,0 +1,50 @@
+// tls_connect / tls_connect_alpn verify the chain AND the name. tls_verify_hostname.setup makes a
+// throwaway CA and two leaves it signs: "good" (DNS:localhost, IP:127.0.0.1) and "bad"
+// (DNS:other.invalid, IP:10.9.9.9). The CA is trusted through SSL_CERT_FILE, OpenSSL's own
+// override that the system trust store load honours (the runtime adds no setting of its own).
+// A trusted chain for the right name or IP connects; the same trusted chain for another name or
+// IP is refused with an error naming the mismatch; tls_connect_insecure still ignores it.
+fn serve(port: int, cert: string, key: string, n: int)
+    let srv = tls_listen(port, cert, key)
+    let i = 0
+    while i < n
+        let conn = tls_accept(srv)
+        if conn != 0
+            tls_recv(conn, 1024)
+            tls_send(conn, "ok")
+            tls_close(conn)
+        i = i + 1
+
+fn try_conn(label: string, c: int)
+    if c == 0
+        print(label + ": refused")
+    else
+        tls_send(c, "hi")
+        let r = tls_recv(c, 1024)
+        print(label + ": connected (" + r + ")")
+        tls_close(c)
+
+fn main()
+    set_env("SSL_CERT_FILE", "tca_ca.pem")
+    spawn fn()
+        serve(18449, "tca_good.pem", "tca_good.key", 3)
+    spawn fn()
+        serve(18450, "tca_bad.pem", "tca_bad.key", 4)
+    sleep(500)
+    try_conn("trusted, IP 127.0.0.1", tls_connect("127.0.0.1", 18449))
+    try_conn("trusted, name localhost", tls_connect("localhost", 18449))
+    try_conn("alpn, trusted", tls_connect_alpn("127.0.0.1", 18449, "http/1.1"))
+    // A refusal names the verification error (nova_set_error, read here with catch).
+    let m1 = tls_connect("localhost", 18450) catch e
+        print("name mismatch: " + e)
+        0
+    try_conn("name mismatch", m1)
+    let m2 = tls_connect("127.0.0.1", 18450) catch e
+        print("IP mismatch: " + e)
+        0
+    try_conn("IP mismatch", m2)
+    let m3 = tls_connect_alpn("localhost", 18450, "http/1.1") catch e
+        print("alpn, name mismatch: " + e)
+        0
+    try_conn("alpn, name mismatch", m3)
+    try_conn("insecure, name mismatch", tls_connect_insecure("localhost", 18450))

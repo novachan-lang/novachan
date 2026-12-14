@@ -3209,3 +3209,20 @@ returning garbage, so KATs must assert VALUES; (b) `NOVA_NO_CACHE=1` is mandator
 `forge_*` edit or the module cache silently tests the OLD code (this produced a false green);
 (c) the KATs found 5 bugs the adversary missed and the adversary found 6 the KATs missed — neither
 alone was sufficient.
+
+## Worker 2 log (second worker, branch `claude/w2-runtime-tooling`; Claims row in COORDINATION.md)
+
+- 2026-12-15: roadmap 0.3 rows fixed (runtime only, compiler untouched):
+  - **Regex** (`regex_group_star`, `regex_group_plus`, `regex_backtrack` -> pass; 5 new rows): the engine
+    in nova_runtime.c is now a parser plus Pike VM. Quantifiers (`* + ? {n,m}`, lazy forms) apply to
+    whole groups, `(?:...)` is non-capturing, bytes >= 0x80 match, empty-loop repeats end like Perl,
+    and cost is O(text x program). Odd patterns (lookaround, a quantifier with nothing before it) are
+    now "regex: invalid pattern". `regex_match` keeps its search semantics. Evidence:
+    `tools/regex_stress.py` 100,000 random cases vs Python `re` (Perl breaks ties), 0 mismatches.
+  - **TLS** (`tls_verify` -> pass; new rows `tls_insecure_optout`, `tls_verify_hostname`): with OpenSSL,
+    `tls_connect` and `tls_connect_alpn` verify the chain (system store, `SSL_CERT_FILE`/`SSL_CERT_DIR`)
+    and the host name or IP; `tls_connect_insecure` is the explicit opt-out. `tls_server_test` uses it.
+- 1.7 (wasm runtime symbols) was also done by Account B (C-01 §8.46, `tools/check_wasm_symbols.py`),
+  so Worker 2's duplicate was dropped. Worker 2's real libm port (musl 1.2.4, <=1 ulp for the 27
+  functions that trap on wasm today) is offered to Account B, see COORDINATION.md.
+

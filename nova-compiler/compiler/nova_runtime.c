@@ -18704,6 +18704,53 @@ static int nova_tls_handshake(SSL* ssl, int fd, int server) {
         if (!nova_tls_retry_after(ssl, fd, rc, NULL)) return rc;
     }
 }
+
+/* ---- CLIENT CERTIFICATE VERIFICATION: the ONE setup every verifying OpenSSL client uses --------
+   http_get/http_post, tls_connect, tls_connect_alpn and tls_upgrade(verify=1) all go through these
+   three helpers, so "TLS verifies by default" means the same check everywhere.
+
+   Trust store: SSL_CTX_set_default_verify_paths, i.e. the system store. OpenSSL itself honours the
+   standard SSL_CERT_FILE / SSL_CERT_DIR environment variables there (read at the call), which is
+   the only CA override this runtime has -- no NOVA-specific setting is added.
+
+   SSL_VERIFY_PEER validates the CHAIN but NOT the name, so the peer is also pinned to the host we
+   asked for. An IP LITERAL (v4 or v6) is pinned as an IP, matched against the certificate's IP SAN;
+   handing it to the hostname setter would compare it with the DNS names and reject every
+   certificate.
+
+   ⛔ GO THROUGH X509_VERIFY_PARAM, NOT SSL_set1_*. There is NO `SSL_set1_ip_asc` in OpenSSL -- only
+   the X509_VERIFY_PARAM form. Calling it was once an IMPLICIT FUNCTION DECLARATION (a hard error in
+   modern clang) that broke every POSIX build while Windows, which never compiles this block, stayed
+   green. Both setters use the param API, present since 1.0.2. */
+static void nova_tls_client_verify_ctx(SSL_CTX* ctx) {
+    SSL_CTX_set_default_verify_paths(ctx);
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+}
+
+/* Returns 1 when the name is set. 0 (an empty or unusable host) must fail the connection: verifying
+   a chain without a name would accept any CA-issued certificate. */
+static int nova_tls_client_pin_host(SSL* ssl, const char* host) {
+    if (!host || !host[0]) return 0;
+    X509_VERIFY_PARAM* vp = SSL_get0_param(ssl);
+    unsigned char ip_probe[16];
+    if (inet_pton(AF_INET, host, ip_probe) == 1 || inet_pton(AF_INET6, host, ip_probe) == 1)
+        return X509_VERIFY_PARAM_set1_ip_asc(vp, host) == 1;
+    return X509_VERIFY_PARAM_set1_host(vp, host, 0) == 1;
+}
+
+/* After a failed client handshake: name the verification error when that is what failed
+   ("tls_connect: certificate verification failed: self-signed certificate"), else a plain
+   handshake failure. SSL_get_verify_result stays X509_V_OK when verification never ran. */
+static void nova_tls_client_fail(SSL* ssl, const char* who) {
+    char msg[384];
+    long vr = ssl ? SSL_get_verify_result(ssl) : X509_V_OK;
+    if (vr != X509_V_OK)
+        snprintf(msg, sizeof(msg), "%s: certificate verification failed: %s", who,
+                 X509_verify_cert_error_string(vr));
+    else
+        snprintf(msg, sizeof(msg), "%s: TLS handshake failed", who);
+    nova_set_error(msg);
+}
 #endif /* NOVA_HAVE_OPENSSL */
 
 /* Read/write that use TLS when an SSL* is present, else the raw socket fd. */
@@ -18781,33 +18828,18 @@ static int64_t http_request(const char* url, const char* method,
         if (!ssl_inited) { SSL_library_init(); SSL_load_error_strings(); ssl_inited = 1; }
         ctx = SSL_CTX_new(TLS_client_method());
         if (!ctx) { close(fd); nova_set_error("http: SSL_CTX_new failed"); return nova_http_empty(); }
-        SSL_CTX_set_default_verify_paths(ctx);
-        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+        nova_tls_client_verify_ctx(ctx);       /* system trust store + SSL_VERIFY_PEER */
         SSL* ssl = SSL_new(ctx);
         if (!ssl) { SSL_CTX_free(ctx); close(fd); nova_set_error("http: SSL_new failed"); return nova_http_empty(); }
         SSL_set_fd(ssl, fd);
         SSL_set_tlsext_host_name(ssl, host);   /* SNI: which vhost/cert the server should present */
-        /* SSL_VERIFY_PEER validates the CHAIN but NOT the hostname. Without this, a certificate
+        /* SSL_VERIFY_PEER validates the CHAIN but NOT the hostname. Without the pin, a certificate
            that is perfectly valid for ANY other domain satisfied the check -- i.e. http_get was
-           MITM-able by anyone holding any CA-issued cert. Bind the name we actually asked for.
-
-           An IPv4 LITERAL must be pinned as an IP instead: a bare address is matched against the
-           certificate's IP SAN, and handing it to the hostname setter would compare it to the DNS
-           names and reject every certificate -- swapping a too-weak check for a too-strong one. (IPv6 literals cannot arrive here at all: the URL parser above ends the host at the
-           first ':', so a bracketed authority was never supported. Pre-existing, not introduced
-           here.)
-
-           ⛔ GO THROUGH X509_VERIFY_PARAM, NOT SSL_set1_*. `SSL_set1_host` exists, but there is NO
-           `SSL_set1_ip_asc` in OpenSSL -- only the X509_VERIFY_PARAM form. Calling the former was
-           an IMPLICIT FUNCTION DECLARATION, which modern clang treats as a hard ERROR, so the
-           runtime failed to compile on every POSIX platform while Windows stayed green because it
-           builds SChannel with NOVA_HAVE_OPENSSL undefined and never sees this block at all.
-           Both calls use the param API so the pair is uniform and provably present since 1.0.2. */
-        struct in_addr ip4_probe;
-        X509_VERIFY_PARAM* vp = SSL_get0_param(ssl);
-        if (inet_pton(AF_INET, host, &ip4_probe) == 1) X509_VERIFY_PARAM_set1_ip_asc(vp, host);
-        else                                           X509_VERIFY_PARAM_set1_host(vp, host, 0);
-        if (nova_tls_handshake(ssl, fd, 0) != 1) { SSL_free(ssl); SSL_CTX_free(ctx); close(fd); nova_set_error("http: TLS handshake/verification failed"); return nova_http_empty(); }
+           MITM-able by anyone holding any CA-issued cert. (IPv6 literals cannot arrive here: the
+           URL parser above ends the host at the first ':', so a bracketed authority was never
+           supported. Pre-existing, not introduced here.) */
+        if (!nova_tls_client_pin_host(ssl, host)) { SSL_free(ssl); SSL_CTX_free(ctx); close(fd); nova_set_error("http: cannot verify TLS for an empty or invalid host name"); return nova_http_empty(); }
+        if (nova_tls_handshake(ssl, fd, 0) != 1) { nova_tls_client_fail(ssl, "http"); SSL_free(ssl); SSL_CTX_free(ctx); close(fd); return nova_http_empty(); }
         sslp = ssl;
     }
 #endif
@@ -18927,37 +18959,84 @@ int64_t nova_rt_assert(int64_t cond, int64_t msg) {
     return 0;
 }
 
-/* ── Regex Engine (compact NFA, cross-platform) ───────────────────────────── */
+/* ── Regex Engine (parser + Pike VM, cross-platform) ──────────────────────────
+   A pattern is parsed to a small tree, compiled to NFA instructions, and run by a Pike VM: every
+   live thread advances one text position per step, each matcher state holds at most one thread per
+   step, and threads keep the priority order a backtracking engine would try them in. So matching is
+   leftmost-first with backtracking's captures, its cost is O(text length * program states) whatever
+   the pattern ((a|aa)*c, (a+)+ and friends cannot blow up), and quantifiers apply to whole groups.
+
+   Syntax (unchanged from the old single-instruction engine unless noted):
+     literals; .  (any byte but \n); ^ $ (start/end of the text handed to the matcher);
+     \d \D \w \W \s \S; \x for any other x is the literal x (so \n is 'n');
+     [...] [^...]: the raw text between the brackets, with a-z ranges (re_class_match);
+     | alternation; (...) capturing group; (?<name>...) named capturing group;
+     (?:...) non-capturing group (NEW: before, "(?:" was a group whose '?' applied to nothing);
+     * + ? {n} {n,} {n,m} (n, m <= 1000) on any atom or group, each with a lazy form *? +? ?? {..}?
+     (NEW: lazy forms were accepted but ran greedy); a '{' that does not start a valid counter, or
+     that has nothing before it, is a literal '{'.
+   Rejected (re_compile returns -1, so the builtins set "regex: invalid pattern"): a quantifier with
+   nothing before it in its sequence, an unmatched ')', a trailing '\', an unterminated '[', a
+   quantifier bound over 1000 or {n,m} with m < n, nesting deeper than 64, lookaround and any other
+   "(?" form, and a program over RE_MAX_INST instructions or RE_MAX_STATES matcher states. A '('
+   left open at the end of the pattern is accepted as before (its group never records a close, so
+   it reports "").
+   Repeats follow Perl/Python on empty iterations: once the minimum count is reached, an iteration
+   that matched empty ends the repeat (keeping that iteration's captures), so (a*)*, ()* and (|a)*
+   terminate, and (a||b)* on "ab" matches "a" as Python does. A group's capture is the one from its
+   last iteration that took part (an inner group keeps an earlier iteration's capture when the last
+   iteration skipped it, as in Perl and Python). Bytes are compared unsigned (NEW: a literal or class
+   byte >= 0x80 never matched on x86, where char is signed).
+
+   How the empty-iteration rule stays linear: a thread is (pc, e), where e counts the innermost
+   enclosing repeats (of bodies that can match empty) whose current iteration began at the current
+   text position. Those repeats always form an innermost run (an outer iteration that began here
+   contains an inner one that also began here), so e alone says, at a RE_CHECK, whether the iteration
+   was empty. RE_MARK does e+1, a consumed byte resets e to 0, and the VM keeps at most one thread per
+   (pc, e) per position: cost O(text * program * (repeat nesting + 1)). */
 
 typedef enum {
     RE_LIT, RE_DOT, RE_CLASS, RE_NCLASS,
     RE_DIGIT, RE_WORD, RE_SPACE,
     RE_NDIGIT, RE_NWORD, RE_NSPACE,
     RE_START, RE_END,
-    RE_SPLIT, RE_JMP, RE_MATCH, RE_SAVE
+    RE_SPLIT, RE_JMP, RE_MATCH, RE_SAVE,
+    RE_MARK,   /* a repeat's iteration starts here (its body can match empty) */
+    RE_CHECK   /* that iteration ends here: if it matched empty, go to x (end the repeat) */
 } ReOp;
 
 typedef struct {
     ReOp op;
     int c;
     int x, y;
-    char* cls;
+    const char* cls;   /* class text: points into ReProg.pat (not owned) */
     int cls_len;
 } ReInst;
 
-#define RE_MAX_INST 1024
+#define RE_MAX_INST 8192    /* instruction cap; the program grows on the heap up to this */
+#define RE_MAX_STATES 65536 /* cap on instructions * (edepth + 1): bounds the matcher's memory */
 #define RE_MAX_SAVE 20
 #define RE_MAX_NAMES 10
 #define RE_NAME_MAXLEN 48
+#define RE_MAX_DEPTH 64     /* group / stacked-quantifier nesting */
+#define RE_MAX_REP 1000     /* largest {n,m} bound */
 
 typedef struct { char name[RE_NAME_MAXLEN]; int group; } ReName;
 
+typedef struct ReVM ReVM;
+
 typedef struct {
-    ReInst code[RE_MAX_INST];
+    ReInst* code;  /* heap; freed by re_free */
     int len;
+    int cap;
     int ngroups;   /* number of capture groups; group g uses save slots 2g (open) and 2g+1 (close) */
     ReName names[RE_MAX_NAMES];   /* (?<name>...) named-group table: name -> group index */
     int nnames;
+    int edepth;    /* deepest nesting of RE_MARK repeats (e ranges over 0..edepth) */
+    char* pat;     /* copy of the pattern; class instructions point into it */
+    int anchored;  /* every match starts at position 0 (the program starts with ^) */
+    int first_pc;  /* >= 0: a consuming instruction every match starts with (scan prefilter) */
+    ReVM* vm;      /* matcher scratch, made by re_exec on first use, reused, freed by re_free */
 } ReProg;
 
 static int re_class_match(const char* cls, int cls_len, int c) {
@@ -18978,431 +19057,548 @@ static int re_is_digit(int c) { return c >= '0' && c <= '9'; }
 static int re_is_word(int c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }
 static int re_is_space(int c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'; }
 
-/* When alternation inserts a SPLIT at index `threshold`, every instruction in
-   [from,to) shifted right by 1 must have its absolute jump targets (RE_SPLIT.x/y,
-   RE_JMP.x) bumped by 1 if they point at or past the insertion point. RE_SAVE's
-   x is a capture-slot number (never a jump index), so it is left alone — do NOT
-   generalize this to a "bump every x >= threshold" pass, or it would corrupt slots. */
-static void re_bump(ReProg* prog, int from, int to, int threshold) {
-    for (int k = from; k < to; k++) {
-        ReInst* in = &prog->code[k];
-        if (in->op == RE_SPLIT) {
-            if (in->x >= threshold) in->x++;
-            if (in->y >= threshold) in->y++;
-        } else if (in->op == RE_JMP) {
-            if (in->x >= threshold) in->x++;
-        }
+/* Does the consuming instruction accept byte c (1..255)? */
+static int re_inst_test(const ReInst* in, int c) {
+    switch (in->op) {
+    case RE_LIT:    return c == in->c;
+    case RE_DOT:    return c != '\n';
+    case RE_CLASS:  return re_class_match(in->cls, in->cls_len, c);
+    case RE_NCLASS: return !re_class_match(in->cls, in->cls_len, c);
+    case RE_DIGIT:  return re_is_digit(c);
+    case RE_NDIGIT: return !re_is_digit(c);
+    case RE_WORD:   return re_is_word(c);
+    case RE_NWORD:  return !re_is_word(c);
+    case RE_SPACE:  return re_is_space(c);
+    case RE_NSPACE: return !re_is_space(c);
+    default:        return 0;
     }
 }
 
-static int re_compile(const char* pattern, ReProg* prog) {
-    int pc = 0;
-    int len = (int)strlen(pattern);
-    int pstack[64];
-    int gstack[64];        /* capture-group id for each currently-open paren */
-    int pstack_top = 0;
-    int group_count = 0;   /* capture-group counter (pre-order, 1-based) */
-    int i = 0;
+/* ---- parse: pattern -> tree ---- */
 
-    /* Alternation state, indexed by group depth (pstack_top). alt_start[d] is the
-       start pc of the current alternative in the group at depth d; alt_jmp[d][*]
-       are the indices of the per-alternative JMPs awaiting backpatch to that
-       group's END (the ')' or end-of-pattern). */
-    #define RE_MAX_ALT 64
-    int alt_start[66];
-    int alt_jmp[66][RE_MAX_ALT];
-    int alt_njmp[66];
-    for (int z = 0; z < 66; z++) { alt_start[z] = 0; alt_njmp[z] = 0; }
+enum { RN_INST, RN_CAT, RN_ALT, RN_GROUP, RN_REP };
 
-    #define EMIT(OP) do { if (pc >= RE_MAX_INST-2) return -1; prog->code[pc].op = (OP); prog->code[pc].cls = NULL; prog->code[pc].cls_len = 0; pc++; } while(0)
+typedef struct {
+    int type;
+    int kid, next;     /* first child, next sibling (-1 = none) */
+    int a, b;          /* GROUP: group index (0 = non-capturing), closed; REP: min, max (-1 = no max) */
+    int greedy;        /* REP */
+    ReInst inst;       /* INST */
+} ReNode;
 
-    while (i < len) {
-        char c = pattern[i];
+typedef struct {
+    const char* p;
+    int len, i;
+    ReNode* n;
+    int nn, ncap;
+    ReProg* prog;
+    int groups;
+    int edepth;    /* codegen: RE_MARK repeats open around the code being generated */
+} ReParser;
+
+static int re_node(ReParser* P, int type) {
+    if (P->nn >= P->ncap) {
+        int nc = P->ncap ? P->ncap * 2 : 64;
+        ReNode* nb = (ReNode*)realloc(P->n, (size_t)nc * sizeof(ReNode));
+        if (!nb) return -1;
+        P->n = nb; P->ncap = nc;
+    }
+    ReNode* d = &P->n[P->nn];
+    memset(d, 0, sizeof(*d));
+    d->type = type; d->kid = -1; d->next = -1;
+    return P->nn++;
+}
+
+static void re_add_kid(ReParser* P, int parent, int* last, int kid) {
+    if (*last < 0) P->n[parent].kid = kid; else P->n[*last].next = kid;
+    *last = kid;
+}
+
+static int re_parse_alt(ReParser* P, int depth);
+
+static int re_inst_node(ReParser* P, ReOp op, int c) {
+    int k = re_node(P, RN_INST);
+    if (k < 0) return -1;
+    P->n[k].inst.op = op;
+    P->n[k].inst.c = c;
+    return k;
+}
+
+/* One alternative: a sequence of atoms, each optionally quantified. Stops at '|', ')' or the end. */
+static int re_parse_seq(ReParser* P, int depth) {
+    int cat = re_node(P, RN_CAT);
+    if (cat < 0) return -1;
+    int last = -1;      /* last item of the sequence (a quantifier applies to it) */
+    int last_rep = 0;   /* how many quantifiers are stacked on it (a** = (a*)*) */
+    while (P->i < P->len) {
+        char c = P->p[P->i];
+        if (c == '|' || c == ')') break;
+        int item = -1;
+        if (c == '*' || c == '+' || c == '?' || c == '{') {
+            int mn, mx, j = P->i + 1;
+            if (c == '{') {
+                int vn = 0, has_n = 0, vcomma = 0, vm = 0, has_m = 0;
+                while (j < P->len && P->p[j] >= '0' && P->p[j] <= '9') { if (vn < 100000) vn = vn*10 + (P->p[j]-'0'); has_n = 1; j++; }
+                if (j < P->len && P->p[j] == ',') { vcomma = 1; j++;
+                    while (j < P->len && P->p[j] >= '0' && P->p[j] <= '9') { if (vm < 100000) vm = vm*10 + (P->p[j]-'0'); has_m = 1; j++; }
+                }
+                if (last < 0 || !has_n || j >= P->len || P->p[j] != '}') {
+                    /* not a counter: a literal '{' */
+                    item = re_inst_node(P, RE_LIT, '{');
+                    if (item < 0) return -1;
+                    P->i++;
+                    goto append;
+                }
+                mn = vn; mx = vcomma ? (has_m ? vm : -1) : vn;
+                if (mn > RE_MAX_REP || (mx >= 0 && (mx > RE_MAX_REP || mx < mn))) return -1;
+                j++;   /* past '}' */
+            } else {
+                if (last < 0) return -1;   /* nothing to repeat */
+                mn = (c == '+') ? 1 : 0;
+                mx = (c == '?') ? 1 : -1;
+            }
+            int greedy = 1;
+            if (j < P->len && P->p[j] == '?') { greedy = 0; j++; }
+            P->i = j;
+            if (depth + last_rep + 1 > RE_MAX_DEPTH) return -1;
+            /* wrap `last` in a REP node, in place in the sibling chain */
+            int rep = re_node(P, RN_REP);
+            if (rep < 0) return -1;
+            ReNode* L = &P->n[last];
+            int moved = re_node(P, L->type);   /* copy `last` to a fresh slot; `last` becomes the REP */
+            if (moved < 0) return -1;
+            L = &P->n[last];
+            P->n[moved] = *L;
+            P->n[moved].next = -1;
+            int keep_next = L->next;
+            P->n[last] = P->n[rep];
+            P->n[last].kid = moved;
+            P->n[last].next = keep_next;
+            P->n[last].a = mn; P->n[last].b = mx; P->n[last].greedy = greedy;
+            last_rep++;
+            continue;
+        }
         switch (c) {
-        case '.':
-            EMIT(RE_DOT);
-            i++;
-            break;
-        case '^':
-            EMIT(RE_START);
-            i++;
-            break;
-        case '$':
-            EMIT(RE_END);
-            i++;
-            break;
-        case '\\':
-            i++;
-            if (i >= len) return -1;
-            switch (pattern[i]) {
-            case 'd': EMIT(RE_DIGIT); break;
-            case 'D': EMIT(RE_NDIGIT); break;
-            case 'w': EMIT(RE_WORD); break;
-            case 'W': EMIT(RE_NWORD); break;
-            case 's': EMIT(RE_SPACE); break;
-            case 'S': EMIT(RE_NSPACE); break;
-            default:
-                EMIT(RE_LIT);
-                prog->code[pc-1].c = (unsigned char)pattern[i];
-                break;
+        case '.': item = re_inst_node(P, RE_DOT, 0); P->i++; break;
+        case '^': item = re_inst_node(P, RE_START, 0); P->i++; break;
+        case '$': item = re_inst_node(P, RE_END, 0); P->i++; break;
+        case '\\': {
+            P->i++;
+            if (P->i >= P->len) return -1;
+            ReOp op = RE_LIT;
+            switch (P->p[P->i]) {
+            case 'd': op = RE_DIGIT; break;
+            case 'D': op = RE_NDIGIT; break;
+            case 'w': op = RE_WORD; break;
+            case 'W': op = RE_NWORD; break;
+            case 's': op = RE_SPACE; break;
+            case 'S': op = RE_NSPACE; break;
+            default: break;
             }
-            i++;
-            break;
-        case '[': {
-            i++;
-            int negate = 0;
-            if (i < len && pattern[i] == '^') { negate = 1; i++; }
-            int cls_start = i;
-            while (i < len && pattern[i] != ']') {
-                if (pattern[i] == '\\') i++;
-                i++;
-            }
-            if (i >= len) return -1;
-            int cls_len = i - cls_start;
-            char* cls = (char*)malloc(cls_len + 1);
-            if (!cls) return -1;
-            memcpy(cls, pattern + cls_start, cls_len);
-            cls[cls_len] = 0;
-            EMIT(negate ? RE_NCLASS : RE_CLASS);
-            prog->code[pc-1].cls = cls;
-            prog->code[pc-1].cls_len = cls_len;
-            i++;
+            item = re_inst_node(P, op, (unsigned char)P->p[P->i]);
+            P->i++;
             break;
         }
-        case '|': {
-            /* Alternation A|B : turn the current alternative A (the code in
-               [as,pc)) into  SPLIT(A, B); A; JMP(END)  by inserting a SPLIT at
-               `as` and appending a JMP. END is backpatched at ')' / end-of-pattern.
-               Inserting shifts A right by one slot, so all absolute targets inside
-               A are bumped (re_bump). Right-nesting falls out: the previous SPLIT's
-               y already points at `as`, which now holds this new SPLIT. */
-            int as = alt_start[pstack_top];
-            if (pc + 2 >= RE_MAX_INST) return -1;
-            if (alt_njmp[pstack_top] >= RE_MAX_ALT) return -1;
-            memmove(&prog->code[as+1], &prog->code[as], (size_t)(pc - as) * sizeof(ReInst));
-            pc++;
-            re_bump(prog, as+1, pc, as);
-            prog->code[as].op = RE_SPLIT;
-            prog->code[as].cls = NULL;        /* the moved copy at as+1 owns any cls */
-            prog->code[as].cls_len = 0;
-            prog->code[as].x = as + 1;        /* left alternative starts right after */
-            int jidx = pc;
-            EMIT(RE_JMP);                     /* JMP END after the left alternative */
-            prog->code[jidx].x = -1;          /* backpatched later */
-            alt_jmp[pstack_top][alt_njmp[pstack_top]++] = jidx;
-            prog->code[as].y = pc;            /* right alternative begins here */
-            alt_start[pstack_top] = pc;
-            i++;
+        case '[': {
+            P->i++;
+            int negate = 0;
+            if (P->i < P->len && P->p[P->i] == '^') { negate = 1; P->i++; }
+            int cs = P->i;
+            while (P->i < P->len && P->p[P->i] != ']') {
+                if (P->p[P->i] == '\\') P->i++;
+                P->i++;
+            }
+            if (P->i >= P->len) return -1;
+            item = re_inst_node(P, negate ? RE_NCLASS : RE_CLASS, 0);
+            if (item < 0) return -1;
+            P->n[item].inst.cls = P->prog->pat + cs;
+            P->n[item].inst.cls_len = P->i - cs;
+            P->i++;
             break;
         }
         case '(': {
-            if (pstack_top >= 64) return -1;
-            group_count++;
-            int g = group_count;
-            gstack[pstack_top] = g;
-            pstack[pstack_top++] = pc;
-            EMIT(RE_SAVE);
-            prog->code[pc-1].x = 2 * g;         /* group g open slot (was -1 sentinel) */
-            /* a fresh alternation scope for this group, starting after the SAVE */
-            alt_start[pstack_top] = pc;
-            alt_njmp[pstack_top] = 0;
-            i++;   /* consume '(' */
-            /* named group (?<name>...) : record name -> group g (still a numbered group too) */
-            if (i + 1 < len && pattern[i] == '?' && pattern[i+1] == '<') {
-                i += 2;   /* consume "?<" */
-                int nstart = i;
-                while (i < len && pattern[i] != '>') i++;
-                int nlen = i - nstart;
-                if (i < len && nlen > 0 && nlen < RE_NAME_MAXLEN && prog->nnames < RE_MAX_NAMES) {
-                    memcpy(prog->names[prog->nnames].name, pattern + nstart, (size_t)nlen);
-                    prog->names[prog->nnames].name[nlen] = 0;
-                    prog->names[prog->nnames].group = g;
-                    prog->nnames++;
-                }
-                if (i < len) i++;   /* consume '>' */
-            }
-            break;
-        }
-        case ')': {
-            if (pstack_top <= 0) return -1;
-            /* converge this group's alternatives at END = here (before the close
-               SAVE), so every branch flows through the closing SAVE. */
-            for (int z = 0; z < alt_njmp[pstack_top]; z++)
-                prog->code[ alt_jmp[pstack_top][z] ].x = pc;
-            alt_njmp[pstack_top] = 0;
-            pstack_top--;
-            EMIT(RE_SAVE);
-            prog->code[pc-1].x = 2 * gstack[pstack_top] + 1;   /* group's close slot (was -2 sentinel) */
-            i++;
-            break;
-        }
-        case '*': case '+': case '?': {
-            if (pc == 0) return -1;
-            int atom_start = pc - 1;
-            if (c == '*') {
-                /* SPLIT(atom, after) ... JMP(atom) */
-                /* Shift atom right by 1, insert SPLIT before */
-                if (pc + 2 >= RE_MAX_INST) return -1;
-                memmove(&prog->code[atom_start+1], &prog->code[atom_start], (pc - atom_start) * sizeof(ReInst));
-                pc++;
-                prog->code[atom_start].op = RE_SPLIT;
-                prog->code[atom_start].x = atom_start + 1;
-                prog->code[atom_start].y = pc + 1;
-                prog->code[atom_start].cls = NULL;
-                EMIT(RE_JMP);
-                prog->code[pc-1].x = atom_start;
-            } else if (c == '+') {
-                /* atom ... SPLIT(atom, after) */
-                EMIT(RE_SPLIT);
-                prog->code[pc-1].x = atom_start;
-                prog->code[pc-1].y = pc;
-            } else { /* ? */
-                if (pc + 1 >= RE_MAX_INST) return -1;
-                memmove(&prog->code[atom_start+1], &prog->code[atom_start], (pc - atom_start) * sizeof(ReInst));
-                pc++;
-                prog->code[atom_start].op = RE_SPLIT;
-                prog->code[atom_start].x = atom_start + 1;
-                prog->code[atom_start].y = pc;
-                prog->code[atom_start].cls = NULL;
-            }
-            i++;
-            if (i < len && pattern[i] == '?') i++; /* non-greedy marker, skip */
-            break;
-        }
-        case '{': {
-            /* Counted quantifier: {n} exact, {n,m} range, {n,} at-least-n.
-               Operates on the single-instruction atom at pc-1 (same scope as * + ?).
-               Lookahead-validate first; a malformed '{' is treated as a literal. */
-            int j = i + 1, vn = 0, has_n = 0, vcomma = 0, vm = -1, has_m = 0;
-            while (j < len && pattern[j] >= '0' && pattern[j] <= '9') { vn = vn*10 + (pattern[j]-'0'); has_n = 1; j++; }
-            if (j < len && pattern[j] == ',') { vcomma = 1; j++;
-                while (j < len && pattern[j] >= '0' && pattern[j] <= '9') { vm = (has_m ? vm : 0); vm = vm*10 + (pattern[j]-'0'); has_m = 1; j++; }
-            }
-            if (pc == 0 || !has_n || j >= len || pattern[j] != '}') {
-                EMIT(RE_LIT); prog->code[pc-1].c = (unsigned char)'{'; i++; break;
-            }
-            int rn = vn;
-            int rm = vcomma ? (has_m ? vm : -1) : vn;   /* -1 == unbounded ({n,}) */
-            i = j + 1;   /* consume through '}' */
-            if (rn < 0 || rn > 1000 || (rm >= 0 && (rm > 1000 || rm < rn))) return -1;
-            int atom = pc - 1;
-            /* Snapshot the atom; deep-copy its class set so duplicates never alias
-               the same malloc'd buffer (re_free frees cls per-instruction). */
-            ReInst tmpl = prog->code[atom];
-            char* tmpl_cls = NULL;
-            if (tmpl.cls && tmpl.cls_len > 0) {
-                tmpl_cls = (char*)malloc((size_t)tmpl.cls_len + 1);
-                if (!tmpl_cls) return -1;
-                memcpy(tmpl_cls, tmpl.cls, (size_t)tmpl.cls_len + 1);
-            }
-            /* Remove the original atom (free its cls) and rebuild from the template. */
-            if (prog->code[atom].cls) { free(prog->code[atom].cls); prog->code[atom].cls = NULL; }
-            pc = atom;
-            #define EMIT_ATOM() do { \
-                if (pc >= RE_MAX_INST - 3) { if (tmpl_cls) free(tmpl_cls); return -1; } \
-                prog->code[pc] = tmpl; \
-                if (tmpl_cls) { char* _d = (char*)malloc((size_t)tmpl.cls_len + 1); \
-                    if (!_d) { if (tmpl_cls) free(tmpl_cls); return -1; } \
-                    memcpy(_d, tmpl_cls, (size_t)tmpl.cls_len + 1); prog->code[pc].cls = _d; } \
-                else { prog->code[pc].cls = NULL; } \
-                pc++; } while(0)
-            /* rn required copies */
-            for (int k = 0; k < rn; k++) EMIT_ATOM();
-            if (rm < 0) {
-                /* {n,}: append atom*  ->  SPLIT(body, end); body; JMP(split) */
-                if (pc >= RE_MAX_INST - 3) { if (tmpl_cls) free(tmpl_cls); return -1; }
-                int s = pc;
-                prog->code[pc].op = RE_SPLIT; prog->code[pc].cls = NULL; prog->code[pc].cls_len = 0; pc++;
-                EMIT_ATOM();
-                prog->code[pc].op = RE_JMP; prog->code[pc].cls = NULL; prog->code[pc].cls_len = 0; prog->code[pc].x = s; pc++;
-                prog->code[s].x = s + 1; prog->code[s].y = pc;
-            } else {
-                /* {n,m}: (m-n) greedy-optional copies -> each SPLIT(body, skip); body */
-                for (int k = rn; k < rm; k++) {
-                    if (pc >= RE_MAX_INST - 3) { if (tmpl_cls) free(tmpl_cls); return -1; }
-                    int s = pc;
-                    prog->code[pc].op = RE_SPLIT; prog->code[pc].cls = NULL; prog->code[pc].cls_len = 0; pc++;
-                    EMIT_ATOM();
-                    prog->code[s].x = s + 1; prog->code[s].y = pc;
+            if (depth + 1 > RE_MAX_DEPTH) return -1;
+            P->i++;
+            int capturing = 1;
+            const char* nm = NULL; int nlen = 0;
+            if (P->i < P->len && P->p[P->i] == '?') {
+                if (P->i + 1 < P->len && P->p[P->i+1] == ':') {
+                    capturing = 0; P->i += 2;
+                } else if (P->i + 1 < P->len && P->p[P->i+1] == '<' &&
+                           !(P->i + 2 < P->len && (P->p[P->i+2] == '=' || P->p[P->i+2] == '!'))) {
+                    /* (?<name>...): a numbered group whose name is also recorded */
+                    P->i += 2;
+                    int ns = P->i;
+                    while (P->i < P->len && P->p[P->i] != '>') P->i++;
+                    if (P->i < P->len) { nm = P->p + ns; nlen = P->i - ns; P->i++; }
+                } else {
+                    return -1;   /* lookaround, inline flags, ...: not supported */
                 }
             }
-            #undef EMIT_ATOM
-            if (tmpl_cls) free(tmpl_cls);
-            if (i < len && pattern[i] == '?') i++;   /* tolerate non-greedy marker */
+            int g = 0;
+            if (capturing) {
+                g = ++P->groups;
+                if (nm && nlen > 0 && nlen < RE_NAME_MAXLEN && P->prog->nnames < RE_MAX_NAMES) {
+                    memcpy(P->prog->names[P->prog->nnames].name, nm, (size_t)nlen);
+                    P->prog->names[P->prog->nnames].name[nlen] = 0;
+                    P->prog->names[P->prog->nnames].group = g;
+                    P->prog->nnames++;
+                }
+            }
+            int body = re_parse_alt(P, depth + 1);
+            if (body < 0) return -1;
+            int closed = 0;
+            if (P->i < P->len) { closed = 1; P->i++; }   /* re_parse_alt stops only at ')' or the end */
+            item = re_node(P, RN_GROUP);
+            if (item < 0) return -1;
+            P->n[item].kid = body; P->n[item].a = g; P->n[item].b = closed;
             break;
         }
         default:
-            EMIT(RE_LIT);
-            prog->code[pc-1].c = (unsigned char)c;
-            i++;
+            item = re_inst_node(P, RE_LIT, (unsigned char)c);
+            P->i++;
             break;
         }
+append:
+        if (item < 0) return -1;
+        re_add_kid(P, cat, &last, item);
+        last_rep = 0;
     }
-    /* top-level alternatives converge at the final MATCH */
-    for (int z = 0; z < alt_njmp[0]; z++)
-        prog->code[ alt_jmp[0][z] ].x = pc;
-    EMIT(RE_MATCH);
-    prog->len = pc;
-    prog->ngroups = group_count;
-    #undef EMIT
-    #undef RE_MAX_ALT
+    return cat;
+}
+
+static int re_parse_alt(ReParser* P, int depth) {
+    int first = re_parse_seq(P, depth);
+    if (first < 0) return -1;
+    if (P->i >= P->len || P->p[P->i] != '|') return first;
+    int alt = re_node(P, RN_ALT);
+    if (alt < 0) return -1;
+    int last = -1;
+    re_add_kid(P, alt, &last, first);
+    while (P->i < P->len && P->p[P->i] == '|') {
+        P->i++;
+        int s = re_parse_seq(P, depth);
+        if (s < 0) return -1;
+        re_add_kid(P, alt, &last, s);
+    }
+    return alt;
+}
+
+/* ---- compile: tree -> instructions ---- */
+
+static int re_emit(ReProg* prog, ReOp op) {
+    if (prog->len >= RE_MAX_INST) return -1;
+    if (prog->len >= prog->cap) {
+        int nc = prog->cap ? prog->cap * 2 : 64;
+        if (nc > RE_MAX_INST) nc = RE_MAX_INST;
+        ReInst* nb = (ReInst*)realloc(prog->code, (size_t)nc * sizeof(ReInst));
+        if (!nb) return -1;
+        prog->code = nb; prog->cap = nc;
+    }
+    ReInst* in = &prog->code[prog->len];
+    memset(in, 0, sizeof(*in));
+    in->op = op;
+    return prog->len++;
+}
+
+/* Can node k match the empty string? */
+static int re_nullable(ReParser* P, int k) {
+    ReNode* n = &P->n[k];
+    switch (n->type) {
+    case RN_INST: return n->inst.op == RE_START || n->inst.op == RE_END;
+    case RN_CAT:
+        for (int c = n->kid; c >= 0; c = P->n[c].next) if (!re_nullable(P, c)) return 0;
+        return 1;
+    case RN_ALT:
+        for (int c = n->kid; c >= 0; c = P->n[c].next) if (re_nullable(P, c)) return 1;
+        return 0;
+    case RN_GROUP: return re_nullable(P, n->kid);
+    case RN_REP: return n->a == 0 || re_nullable(P, n->kid);
+    }
     return 0;
 }
 
-typedef struct {
-    int pc;
-    const char* saves[RE_MAX_SAVE];
-} ReThread;
+static int re_gen(ReParser* P, int k) {
+    ReProg* prog = P->prog;
+    ReNode* n = &P->n[k];
+    switch (n->type) {
+    case RN_INST: {
+        int pc = re_emit(prog, n->inst.op);
+        if (pc < 0) return -1;
+        prog->code[pc] = n->inst;
+        return 0;
+    }
+    case RN_CAT:
+        for (int c = n->kid; c >= 0; c = P->n[c].next)
+            if (re_gen(P, c) < 0) return -1;
+        return 0;
+    case RN_ALT: {
+        /* SPLIT(A, rest) A JMP(end) SPLIT(B, rest) B JMP(end) ... Z  end: -- left alternative first */
+        int jmps = -1;   /* chain of JMPs to patch, linked through their x */
+        for (int c = n->kid; c >= 0; c = P->n[c].next) {
+            int s = -1;
+            if (P->n[c].next >= 0) {
+                s = re_emit(prog, RE_SPLIT);
+                if (s < 0) return -1;
+                prog->code[s].x = s + 1;
+            }
+            if (re_gen(P, c) < 0) return -1;
+            if (s >= 0) {
+                int j = re_emit(prog, RE_JMP);
+                if (j < 0) return -1;
+                prog->code[j].x = jmps; jmps = j;
+                prog->code[s].y = prog->len;
+            }
+        }
+        while (jmps >= 0) { int nx = prog->code[jmps].x; prog->code[jmps].x = prog->len; jmps = nx; }
+        return 0;
+    }
+    case RN_GROUP: {
+        int g = n->a, closed = n->b, body = n->kid;
+        if (g) { int s = re_emit(prog, RE_SAVE); if (s < 0) return -1; prog->code[s].x = 2 * g; }
+        if (re_gen(P, body) < 0) return -1;
+        if (g && closed) { int s = re_emit(prog, RE_SAVE); if (s < 0) return -1; prog->code[s].x = 2 * g + 1; }
+        return 0;
+    }
+    case RN_REP: {
+        int mn = n->a, mx = n->b, greedy = n->greedy, body = n->kid;
+        int chk = re_nullable(P, body);   /* iterations can be empty: bracket them with MARK/CHECK */
+        int chain = -1;                   /* CHECKs to patch to the end, linked through x */
+        #define RE_ITER(WITHCHK) do { \
+            if (WITHCHK) { if (re_emit(prog, RE_MARK) < 0) return -1; \
+                if (++P->edepth > prog->edepth) prog->edepth = P->edepth; } \
+            if (re_gen(P, body) < 0) return -1; \
+            if (WITHCHK) { P->edepth--; int ck_ = re_emit(prog, RE_CHECK); if (ck_ < 0) return -1; \
+                prog->code[ck_].x = chain; chain = ck_; } \
+        } while (0)
+        if (mx < 0) {
+            /* x{n,} = x{n-1} (x+)  and  x* = (x+)?  where  x+ = L: x SPLIT(L, out) */
+            int s1 = -1;
+            if (mn == 0) { s1 = re_emit(prog, RE_SPLIT); if (s1 < 0) return -1; }
+            for (int r = 1; r < mn; r++) RE_ITER(0);
+            int L = prog->len;
+            RE_ITER(chk);
+            int lp = re_emit(prog, RE_SPLIT);
+            if (lp < 0) return -1;
+            int out = prog->len;
+            prog->code[lp].x = greedy ? L : out;
+            prog->code[lp].y = greedy ? out : L;
+            if (s1 >= 0) { prog->code[s1].x = greedy ? s1 + 1 : out; prog->code[s1].y = greedy ? out : s1 + 1; }
+        } else {
+            /* x{n,m} = x{n} then m-n nested optional copies: SPLIT(x SPLIT(x ...), end). The n-th
+               copy and the optional ones end the repeat when they match empty (Python's rule). */
+            for (int r = 0; r < mn; r++) RE_ITER(chk && r == mn - 1);
+            int splits = -1;   /* chain through y */
+            for (int r = mn; r < mx; r++) {
+                int s = re_emit(prog, RE_SPLIT);
+                if (s < 0) return -1;
+                prog->code[s].x = s + 1; prog->code[s].y = splits; splits = s;
+                RE_ITER(chk);
+            }
+            int end = prog->len;
+            while (splits >= 0) {
+                int nx = prog->code[splits].y;
+                prog->code[splits].x = greedy ? splits + 1 : end;
+                prog->code[splits].y = greedy ? end : splits + 1;
+                splits = nx;
+            }
+        }
+        #undef RE_ITER
+        while (chain >= 0) { int nx = prog->code[chain].x; prog->code[chain].x = prog->len; chain = nx; }
+        return 0;
+    }
+    }
+    return -1;
+}
 
+static int re_compile(const char* pattern, ReProg* prog) {
+    /* prog arrives zeroed (callers memset it), so re_free is safe after any failure here */
+    prog->first_pc = -1;
+    size_t plen = strlen(pattern);
+    prog->pat = (char*)malloc(plen + 1);
+    if (!prog->pat) return -1;
+    memcpy(prog->pat, pattern, plen + 1);
+    ReParser P;
+    memset(&P, 0, sizeof(P));
+    P.p = prog->pat; P.len = (int)plen; P.prog = prog;
+    int root = re_parse_alt(&P, 0);
+    int rc = -1;
+    if (root >= 0 && P.i >= P.len) {   /* stopped early: an unmatched ')' */
+        prog->ngroups = P.groups;
+        if (re_gen(&P, root) == 0 && re_emit(prog, RE_MATCH) >= 0) rc = 0;
+    }
+    free(P.n);
+    if (rc != 0) return -1;
+    if ((long)prog->len * (prog->edepth + 1) > RE_MAX_STATES) return -1;
+    /* match-start facts, following the leading SAVEs */
+    int pc = 0;
+    while (pc < prog->len && prog->code[pc].op == RE_SAVE) pc++;
+    if (pc < prog->len) {
+        ReOp op = prog->code[pc].op;
+        if (op == RE_START) prog->anchored = 1;
+        else if (op != RE_SPLIT && op != RE_JMP && op != RE_MARK && op != RE_CHECK && op != RE_END && op != RE_MATCH)
+            prog->first_pc = pc;
+    }
+    return 0;
+}
+
+/* ---- match: Pike VM ---- */
+
+typedef struct { int pc, e, slot; const char* old; } ReJob;   /* slot < 0: visit (pc, e); else restore */
+
+struct ReVM {
+    int nstate, nslot;          /* states: (pc, e) as pc * (edepth+1) + e */
+    unsigned gen;               /* visit generation: one per text position (per thread list) */
+    unsigned* mark;             /* mark[state] == gen: state already reached at this position */
+    int* st[2];                 /* thread lists: states, and their captures (nslot each) */
+    const char** caps[2];
+    ReJob* stack;
+    const char** scratch;
+    const char** best;
+};
+
+static void re_vm_free(ReVM* vm) {
+    if (!vm) return;
+    free(vm->mark); free(vm->st[0]); free(vm->st[1]);
+    free(vm->caps[0]); free(vm->caps[1]); free(vm->stack); free(vm->scratch); free(vm->best);
+    free(vm);
+}
+
+static ReVM* re_vm_get(ReProg* prog, int nslot) {
+    ReVM* vm = prog->vm;
+    if (vm && vm->nslot >= nslot) return vm;
+    re_vm_free(vm);
+    prog->vm = NULL;
+    vm = (ReVM*)calloc(1, sizeof(ReVM));
+    if (!vm) return NULL;
+    size_t n = (size_t)prog->len * (size_t)(prog->edepth + 1), ns = nslot > 0 ? (size_t)nslot : 1;
+    vm->nstate = (int)n; vm->nslot = nslot;
+    vm->mark = (unsigned*)calloc(n, sizeof(unsigned));
+    vm->st[0] = (int*)malloc(n * sizeof(int));
+    vm->st[1] = (int*)malloc(n * sizeof(int));
+    vm->caps[0] = (const char**)malloc(n * ns * sizeof(const char*));
+    vm->caps[1] = (const char**)malloc(n * ns * sizeof(const char*));
+    vm->stack = (ReJob*)malloc((2 * n + 8) * sizeof(ReJob));
+    vm->scratch = (const char**)malloc(ns * sizeof(const char*));
+    vm->best = (const char**)malloc(ns * sizeof(const char*));
+    if (!vm->mark || !vm->st[0] || !vm->st[1] || !vm->caps[0] || !vm->caps[1] || !vm->stack ||
+        !vm->scratch || !vm->best) { re_vm_free(vm); return NULL; }
+    prog->vm = vm;
+    return vm;
+}
+
+/* Follow the non-consuming instructions from (pc0, e0) at text position pos, in priority order,
+   appending each consuming / MATCH state reached to list l (count *ln), with the captures of the
+   path that reached it first. src: the captures to start from (nslot entries). Every (pc, e) is
+   reached at most once per position (mark == gen), which also ends any loop that matches empty.
+   Returns 1 if a MATCH was added. */
+static int re_addthread(ReProg* prog, ReVM* vm, int l, int* ln, unsigned gen, int pc0, int e0,
+                        const char* text, int pos, const char** src) {
+    int ns = vm->nslot, sp = 0, hit = 0, E = prog->edepth + 1;
+    const char** cap = vm->scratch;
+    for (int s = 0; s < ns; s++) cap[s] = src[s];
+    ReJob* st = vm->stack;
+    #define RE_PUSH(PC, EE) do { st[sp].pc = (PC); st[sp].e = (EE); st[sp].slot = -1; sp++; } while (0)
+    RE_PUSH(pc0, e0);
+    while (sp > 0) {
+        ReJob j = st[--sp];
+        if (j.slot >= 0) { cap[j.slot] = j.old; continue; }
+        int pc = j.pc, e = j.e, state = pc * E + e;
+        if (vm->mark[state] == gen) continue;
+        vm->mark[state] = gen;
+        ReInst* in = &prog->code[pc];
+        switch (in->op) {
+        case RE_JMP: RE_PUSH(in->x, e); break;
+        case RE_SPLIT: RE_PUSH(in->y, e); RE_PUSH(in->x, e); break;
+        case RE_MARK: RE_PUSH(pc + 1, e + 1); break;   /* this iteration begins here */
+        case RE_CHECK:
+            if (e > 0) RE_PUSH(in->x, e - 1);   /* it matched empty: the repeat is over */
+            else RE_PUSH(pc + 1, 0);
+            break;
+        case RE_SAVE:
+            if (in->x >= 0 && in->x < ns) {
+                st[sp].slot = in->x; st[sp].old = cap[in->x]; st[sp].pc = 0; st[sp].e = 0; sp++;
+                cap[in->x] = text + pos;
+            }
+            RE_PUSH(pc + 1, e);
+            break;
+        case RE_START: if (pos == 0) RE_PUSH(pc + 1, e); break;
+        case RE_END: if (text[pos] == 0) RE_PUSH(pc + 1, e); break;
+        default: {   /* consuming instruction or MATCH: a thread */
+            int t = (*ln)++;
+            vm->st[l][t] = state;
+            if (ns) memcpy(&vm->caps[l][(size_t)t * ns], cap, (size_t)ns * sizeof(const char*));
+            if (in->op == RE_MATCH) hit = 1;
+            break;
+        }
+        }
+    }
+    #undef RE_PUSH
+    return hit;
+}
+
+/* Leftmost-first search of text. saves (nsaves slots, may be NULL): on a match, [0] and [1] are the
+   match bounds and [2g], [2g+1] group g's last capture (NULL if it did not take part). Returns 1 on a
+   match, 0 otherwise (also when out of memory). With saves NULL it stops at the first match found. */
 static int re_exec(ReProg* prog, const char* text, const char** saves, int nsaves) {
-    /* Simple recursive backtracking VM — adequate for patterns < 1000 chars */
-    int text_len = (int)strlen(text);
-
-    /* Try matching at each position (for unanchored match) */
-    int anchored = (prog->len > 0 && prog->code[0].op == RE_START);
-
-    /* Capture-save backtracking trail. Snapshotting the whole saves[] per SPLIT
-       would blow the 32KB fiber stack, so we heap-trail (slot, old_value) pairs
-       and unwind them on backtrack. Only allocated when captures are requested. */
-    int use_trail = (saves && nsaves > 2);
-    int trail_cap = 8192;
-    int* trail_slot = NULL;
-    const char** trail_old = NULL;
-    int* mark_stack = NULL;
-    if (use_trail) {
-        trail_slot = (int*)malloc((size_t)trail_cap * sizeof(int));
-        trail_old  = (const char**)malloc((size_t)trail_cap * sizeof(const char*));
-        mark_stack = (int*)malloc((size_t)RE_MAX_INST * sizeof(int));
-        if (!trail_slot || !trail_old || !mark_stack) {
-            free(trail_slot); free(trail_old); free(mark_stack);
-            trail_slot = NULL; trail_old = NULL; mark_stack = NULL; use_trail = 0;
+    int ns = (saves && nsaves > 0) ? (nsaves < RE_MAX_SAVE ? nsaves : RE_MAX_SAVE) : 0;
+    ReVM* vm = re_vm_get(prog, ns);
+    if (!vm) return 0;
+    const char* fresh[RE_MAX_SAVE];
+    for (int s = 0; s < ns; s++) fresh[s] = NULL;
+    int any = (saves == NULL);
+    int E = prog->edepth + 1;
+    unsigned gen = vm->gen;
+    #define RE_NEXTGEN() do { if (++gen == 0) { memset(vm->mark, 0, (size_t)vm->nstate * sizeof(unsigned)); gen = 1; } } while (0)
+    RE_NEXTGEN();
+    int cl = 0, cn = 0, matched = 0;
+    const ReInst* first = prog->first_pc >= 0 ? &prog->code[prog->first_pc] : NULL;
+    for (int pos = 0;; pos++) {
+        if (cn == 0) {
+            if (matched || (prog->anchored && pos > 0)) break;
+            if (first) {   /* no live thread: skip to where the first byte can match */
+                while (text[pos] && !re_inst_test(first, (unsigned char)text[pos])) pos++;
+                if (!text[pos]) break;
+                RE_NEXTGEN();
+            }
         }
-    }
-    int re_result = 0;
-
-    for (int start = 0; start <= text_len; start++) {
-        /* Recursive backtracking */
-        int sp_stack[RE_MAX_INST];
-        int tp_stack[RE_MAX_INST];
-        int stack_top = 0;
-        int trail_top = 0;
-        int pc = 0, tp = start;
-        int matched = 0;
-
-        if (saves && nsaves > 0) saves[0] = text + start;
-        /* reset group slots for this start attempt (a group that does not
-           participate stays NULL -> reported as "") */
-        if (saves) { for (int _s = 2; _s < nsaves; _s++) saves[_s] = NULL; }
-
-        while (1) {
-            if (pc >= prog->len) break;
-            ReInst* inst = &prog->code[pc];
-            switch (inst->op) {
-            case RE_LIT:
-                if (tp >= text_len || text[tp] != inst->c) goto backtrack;
-                tp++; pc++;
-                break;
-            case RE_DOT:
-                if (tp >= text_len || text[tp] == '\n') goto backtrack;
-                tp++; pc++;
-                break;
-            case RE_DIGIT:
-                if (tp >= text_len || !re_is_digit(text[tp])) goto backtrack;
-                tp++; pc++;
-                break;
-            case RE_NDIGIT:
-                if (tp >= text_len || re_is_digit(text[tp])) goto backtrack;
-                tp++; pc++;
-                break;
-            case RE_WORD:
-                if (tp >= text_len || !re_is_word(text[tp])) goto backtrack;
-                tp++; pc++;
-                break;
-            case RE_NWORD:
-                if (tp >= text_len || re_is_word(text[tp])) goto backtrack;
-                tp++; pc++;
-                break;
-            case RE_SPACE:
-                if (tp >= text_len || !re_is_space(text[tp])) goto backtrack;
-                tp++; pc++;
-                break;
-            case RE_NSPACE:
-                if (tp >= text_len || re_is_space(text[tp])) goto backtrack;
-                tp++; pc++;
-                break;
-            case RE_CLASS:
-                if (tp >= text_len || !re_class_match(inst->cls, inst->cls_len, text[tp])) goto backtrack;
-                tp++; pc++;
-                break;
-            case RE_NCLASS:
-                if (tp >= text_len || re_class_match(inst->cls, inst->cls_len, text[tp])) goto backtrack;
-                tp++; pc++;
-                break;
-            case RE_START:
-                if (tp != 0) goto backtrack;
-                pc++;
-                break;
-            case RE_END:
-                if (tp != text_len) goto backtrack;
-                pc++;
-                break;
-            case RE_SPLIT:
-                /* Try x first, save y for backtrack */
-                if (stack_top >= RE_MAX_INST) goto backtrack;
-                sp_stack[stack_top] = inst->y;
-                tp_stack[stack_top] = tp;
-                if (use_trail) mark_stack[stack_top] = trail_top;
-                stack_top++;
-                pc = inst->x;
-                break;
-            case RE_JMP:
-                pc = inst->x;
-                break;
-            case RE_SAVE:
-                /* Write the capture slot (open=2g, close=2g+1) ONLY when we can also trail the
-                   old value — otherwise a later backtrack could not undo the write, leaving a
-                   stale/wrong capture. On trail overflow we skip the write, which keeps captures
-                   internally consistent (memory-safe either way). */
-                if (use_trail && inst->x >= 0 && inst->x < nsaves && inst->x < RE_MAX_SAVE) {
-                    if (trail_top < trail_cap) {
-                        trail_slot[trail_top] = inst->x;
-                        trail_old[trail_top] = saves[inst->x];
-                        trail_top++;
-                        saves[inst->x] = text + tp;
-                    }
-                }
-                pc++;
-                break;
-            case RE_MATCH:
-                if (saves && nsaves > 1) saves[1] = text + tp;
+        if (!matched && (!prog->anchored || pos == 0)) {   /* a match starting here: lowest priority */
+            if (ns) fresh[0] = text + pos;
+            if (re_addthread(prog, vm, cl, &cn, gen, 0, 0, text, pos, fresh) && any) { matched = 1; break; }
+        }
+        RE_NEXTGEN();
+        int nl = 1 - cl, nn = 0;
+        int c = (unsigned char)text[pos];
+        for (int t = 0; t < cn; t++) {
+            int pc = vm->st[cl][t] / E;
+            const ReInst* in = &prog->code[pc];
+            const char** tc = ns ? &vm->caps[cl][(size_t)t * ns] : fresh;
+            if (in->op == RE_MATCH) {
                 matched = 1;
-                goto done;
-            }
-            continue;
-backtrack:
-            if (stack_top == 0) goto done;
-            stack_top--;
-            pc = sp_stack[stack_top];
-            tp = tp_stack[stack_top];
-            if (use_trail) {
-                while (trail_top > mark_stack[stack_top]) {
-                    trail_top--;
-                    saves[trail_slot[trail_top]] = trail_old[trail_top];
+                if (ns) {
+                    memcpy(vm->best, tc, (size_t)ns * sizeof(const char*));
+                    if (ns > 1) vm->best[1] = text + pos;
                 }
+                break;   /* lower-priority threads lose to this match */
             }
+            if (c && re_inst_test(in, c) &&
+                re_addthread(prog, vm, nl, &nn, gen, pc + 1, 0, text, pos + 1, tc) && any) { matched = 1; goto out; }
         }
-done:
-        if (matched) { re_result = 1; break; }
-        if (anchored) break;
+        if (!c) break;
+        cl = nl; cn = nn;
     }
-    free(trail_slot); free(trail_old); free(mark_stack);
-    return re_result;
+out:
+    #undef RE_NEXTGEN
+    vm->gen = gen;
+    if (matched && ns) for (int s = 0; s < ns; s++) saves[s] = vm->best[s];
+    return matched;
 }
 
 static void re_free(ReProg* prog) {
-    for (int i = 0; i < prog->len; i++) {
-        if (prog->code[i].cls) { free(prog->code[i].cls); prog->code[i].cls = NULL; }
-    }
+    free(prog->code); prog->code = NULL;
+    free(prog->pat); prog->pat = NULL;
+    re_vm_free(prog->vm); prog->vm = NULL;
+    prog->len = prog->cap = 0;
 }
 
 /* text matches "pattern" — returns 1 if pattern matches anywhere in text */
@@ -30403,46 +30599,35 @@ int64_t nova_rt_tls_accept(int64_t listen_handle) {
     return (int64_t)(uintptr_t)C;
 }
 
-int64_t nova_rt_tls_connect(int64_t host_val, int64_t port_val) {
+/* One OpenSSL client connect for tls_connect, tls_connect_alpn and tls_connect_insecure.
+   verify=1 (tls_connect, tls_connect_alpn: the default) checks the peer chain against the system
+   trust store and pins the host name / IP literal -- the same setup http_get uses, see
+   nova_tls_client_verify_ctx. A failed check returns 0 with an error naming the verification
+   error. verify=0 is tls_connect_insecure only: the explicit opt-out (`curl -k`) for self-signed
+   or local test servers, matching the SChannel build's SCH_CRED_MANUAL_CRED_VALIDATION.
+   SNI is sent either way: it tells the server which certificate to present, it is not the check.
+   protos: comma-separated ALPN offer (e.g. "h2,http/1.1"), NULL/"" for none; OpenSSL wants the
+   bare wire list ([len][bytes]...). A malformed offer falls back to no ALPN. */
+static int64_t nova_tls_client_open(int64_t host_val, int64_t port_val, const char* protos,
+                                    int verify, const char* who) {
+    char msg[128];
     nova_ssl_init_once();
-    int64_t fd = nova_rt_tcp_connect(host_val, port_val);
-    if ((int)fd < 0) { nova_set_error("tls_connect: tcp connect failed"); return 0; }
-    SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
-    if (!ctx) { NOVA_CLOSE_SOCKET((NOVA_SOCKET)fd); nova_set_error("tls_connect: SSL_CTX_new failed"); return 0; }
-    /* Raw TLS primitive: no peer verification by default (works against self-signed
-       endpoints). http_get does full cert verification for calling real APIs. */
-    SSL* ssl = SSL_new(ctx);
-    if (!ssl) { SSL_CTX_free(ctx); NOVA_CLOSE_SOCKET((NOVA_SOCKET)fd); return 0; }
-    SSL_set_fd(ssl, (int)fd);
     const char* host = (const char*)(uintptr_t)host_val;
-    if (host) SSL_set_tlsext_host_name(ssl, host);
-    nova_rt_io_set_nonblocking(fd);             /* green handshake: park on WANT_*, never pin the carrier */
-    if (nova_tls_handshake(ssl, (int)fd, 0) != 1) { SSL_free(ssl); SSL_CTX_free(ctx); NOVA_CLOSE_SOCKET((NOVA_SOCKET)fd); nova_set_error("tls_connect: handshake failed"); return 0; }
-    NovaTls* C = (NovaTls*)calloc(1, sizeof(NovaTls));
-    if (!C) { SSL_free(ssl); SSL_CTX_free(ctx); NOVA_CLOSE_SOCKET((NOVA_SOCKET)fd); return 0; }
-    C->fd = (int)fd; C->ssl = ssl; C->ctx = ctx; C->own_ctx = 1;
-    return (int64_t)(uintptr_t)C;
-}
-
-/* OpenSSL tls_connect already does NO peer verification (see above), so insecure == the same. */
-int64_t nova_rt_tls_connect_insecure(int64_t host_val, int64_t port_val) {
-    return nova_rt_tls_connect(host_val, port_val);
-}
-
-/* nova_rt_tls_connect_alpn (OpenSSL): like tls_connect but offers ALPN protocols (comma-separated,
-   e.g. "h2,http/1.1"). OpenSSL wants the bare wire list ([len][bytes]...); query with nova_rt_tls_alpn. */
-int64_t nova_rt_tls_connect_alpn(int64_t host_val, int64_t port_val, int64_t protos_val) {
-    nova_ssl_init_once();
-    const char* protos = (const char*)(uintptr_t)protos_val;
     int64_t fd = nova_rt_tcp_connect(host_val, port_val);
-    if ((int)fd < 0) { nova_set_error("tls_connect_alpn: tcp connect failed"); return 0; }
+    if ((int)fd < 0) { snprintf(msg, sizeof(msg), "%s: tcp connect failed", who); nova_set_error(msg); return 0; }
     SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
-    if (!ctx) { NOVA_CLOSE_SOCKET((NOVA_SOCKET)fd); nova_set_error("tls_connect_alpn: SSL_CTX_new failed"); return 0; }
+    if (!ctx) { NOVA_CLOSE_SOCKET((NOVA_SOCKET)fd); snprintf(msg, sizeof(msg), "%s: SSL_CTX_new failed", who); nova_set_error(msg); return 0; }
+    if (verify) nova_tls_client_verify_ctx(ctx);
     SSL* ssl = SSL_new(ctx);
-    if (!ssl) { SSL_CTX_free(ctx); NOVA_CLOSE_SOCKET((NOVA_SOCKET)fd); return 0; }
+    if (!ssl) { SSL_CTX_free(ctx); NOVA_CLOSE_SOCKET((NOVA_SOCKET)fd); snprintf(msg, sizeof(msg), "%s: SSL_new failed", who); nova_set_error(msg); return 0; }
     SSL_set_fd(ssl, (int)fd);
-    const char* host = (const char*)(uintptr_t)host_val;
-    if (host) SSL_set_tlsext_host_name(ssl, host);
+    if (host && host[0]) SSL_set_tlsext_host_name(ssl, host);
+    if (verify && !nova_tls_client_pin_host(ssl, host)) {
+        SSL_free(ssl); SSL_CTX_free(ctx); NOVA_CLOSE_SOCKET((NOVA_SOCKET)fd);
+        snprintf(msg, sizeof(msg), "%s: cannot verify TLS for an empty or invalid host name", who);
+        nova_set_error(msg);
+        return 0;
+    }
     if (protos && *protos) {
         unsigned char wire[110]; int wl = 0; int ok = 1; const char* p = protos;
         while (*p) {
@@ -30457,11 +30642,32 @@ int64_t nova_rt_tls_connect_alpn(int64_t host_val, int64_t port_val, int64_t pro
         if (ok && wl > 0) SSL_set_alpn_protos(ssl, wire, (unsigned int)wl); /* returns 0 on success (OpenSSL quirk) */
     }
     nova_rt_io_set_nonblocking(fd);             /* green handshake: park on WANT_*, never pin the carrier */
-    if (nova_tls_handshake(ssl, (int)fd, 0) != 1) { SSL_free(ssl); SSL_CTX_free(ctx); NOVA_CLOSE_SOCKET((NOVA_SOCKET)fd); nova_set_error("tls_connect_alpn: handshake failed"); return 0; }
+    if (nova_tls_handshake(ssl, (int)fd, 0) != 1) {
+        nova_tls_client_fail(ssl, who);
+        SSL_free(ssl); SSL_CTX_free(ctx); NOVA_CLOSE_SOCKET((NOVA_SOCKET)fd);
+        return 0;
+    }
     NovaTls* C = (NovaTls*)calloc(1, sizeof(NovaTls));
     if (!C) { SSL_free(ssl); SSL_CTX_free(ctx); NOVA_CLOSE_SOCKET((NOVA_SOCKET)fd); return 0; }
     C->fd = (int)fd; C->ssl = ssl; C->ctx = ctx; C->own_ctx = 1;
     return (int64_t)(uintptr_t)C;
+}
+
+/* tls_connect verifies the server's certificate and name (stdlib gate: TLS verifies by default). */
+int64_t nova_rt_tls_connect(int64_t host_val, int64_t port_val) {
+    return nova_tls_client_open(host_val, port_val, NULL, 1, "tls_connect");
+}
+
+/* tls_connect_insecure: the explicit opt-out -- NO certificate or name check. Only for self-signed
+   or local test servers on a trusted network. */
+int64_t nova_rt_tls_connect_insecure(int64_t host_val, int64_t port_val) {
+    return nova_tls_client_open(host_val, port_val, NULL, 0, "tls_connect_insecure");
+}
+
+/* nova_rt_tls_connect_alpn (OpenSSL): like tls_connect (verifying) but offers ALPN protocols
+   (comma-separated, e.g. "h2,http/1.1"); query the result with nova_rt_tls_alpn. */
+int64_t nova_rt_tls_connect_alpn(int64_t host_val, int64_t port_val, int64_t protos_val) {
+    return nova_tls_client_open(host_val, port_val, (const char*)(uintptr_t)protos_val, 1, "tls_connect_alpn");
 }
 
 /* nova_rt_tls_alpn (OpenSSL): the negotiated ALPN protocol ("" if none). */
@@ -30540,11 +30746,7 @@ int64_t nova_rt_tls_upgrade(int64_t sock_val, int64_t host_val, int64_t verify_v
     nova_rt_io_set_nonblocking((int64_t)fd);   /* green handshake: park on WANT_*, never pin the carrier */
     SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
     if (!ctx) return 0;
-    if (verify) {
-        /* verify-full: load the system trust store, require a valid chain, AND check the hostname. */
-        SSL_CTX_set_default_verify_paths(ctx);
-        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
-    }
+    if (verify) nova_tls_client_verify_ctx(ctx);   /* verify-full: system trust store + valid chain (+ name below) */
     SSL* ssl = SSL_new(ctx);
     if (!ssl) { SSL_CTX_free(ctx); return 0; }
     /* SNI IS NOT CONDITIONAL ON VERIFICATION -- they answer different questions.
@@ -30558,10 +30760,15 @@ int64_t nova_rt_tls_upgrade(int64_t sock_val, int64_t host_val, int64_t verify_v
        set it unconditionally; this one was the outlier. */
     if (host && host[0]) {
         SSL_set_tlsext_host_name(ssl, host);         /* SNI: which vhost/cert to serve */
-        if (verify) SSL_set1_host(ssl, host);        /* hostname match (OpenSSL 1.1+), verify-full only */
+        if (verify) nova_tls_client_pin_host(ssl, host);   /* name or IP-literal match, verify-full only */
     }
     SSL_set_fd(ssl, fd);                 /* wrap the EXISTING connected fd */
-    if (nova_tls_handshake(ssl, fd, 0) != 1) { SSL_free(ssl); SSL_CTX_free(ctx); return 0; }
+    if (nova_tls_handshake(ssl, fd, 0) != 1) {
+        /* Under SSL_VERIFY_PEER a failed check aborts the handshake here, so this is where the
+           verification error is named; a plain handshake failure stays as silent as before. */
+        if (verify && SSL_get_verify_result(ssl) != X509_V_OK) nova_tls_client_fail(ssl, "tls_upgrade");
+        SSL_free(ssl); SSL_CTX_free(ctx); return 0;
+    }
     if (verify && SSL_get_verify_result(ssl) != X509_V_OK) {
         nova_set_error("tls_upgrade: certificate verification failed (verify-full)");
         SSL_free(ssl); SSL_CTX_free(ctx); return 0;

@@ -175,6 +175,7 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 | Roadmap phase order written into this file and the tracker (docs only) | Account B | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-13 16:42 |
 | Phase 0 items 0.1-0.7, plus the faster test loop the owner approved (quick tier, unchanged-IR skip, all cores), plus 0.0 Windows built from source in CI (owner, 2026-12-13) | Account B | `claude/c01-gap2-untag-pass` | **in progress: 0.0 pushed and run (default mode green); 0.4, 0.5 and the test loop tool pushed; next: 0.1, 0.3, 0.6, 0.7** | 2026-12-13 20:20 |
 | Phase 0 item 0.8, compiler fuzzing (tools/fuzz/, nightly workflow) and fixes for what it finds (compiler `ir_finish_block`, `parse_pattern`, `arms_end`, constructor-vs-scalar check, duplicate extern; runtime `nova_oa_reserve`, `nova_rt_range*`) | Account B | `claude/c01-gap2-untag-pass` | **in progress: tools and nightly pushed, 7 fixes found by it or near it; runs for a week before ticking** | 2026-12-14 04:55 |
+| Second worker (own machine): runtime/stdlib xfail rows in the 0.3 suite (regex done, TLS verify done); 0.8 nightly fuzz triage (runtime fixes mine, compiler findings handed to Account B here); Phase 4 `step(i)?` loop memory if runtime-only; test/CI tooling. 1.7 dropped (Account B did it). Does NOT edit nova_compiler.nova or runtime tag/decode paths; same file touched by both -> Account B owns it | Worker 2 (Duet thread "second NOVA worker") | `claude/w2-runtime-tooling` (off master) | **in progress: regex + TLS pushed, waiting on CI** | 2026-12-15 02:45 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 | Study: NOVA vs C, C++, Rust, Go, Java, JS, Python + 7 standards (docs only, no code) | unknown account (Duet deep-study thread) | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-12 21:51 |
 | PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | **paused** by the owner (work moved to the compiler); MD.1-MD.14 + ORM gate done, MD.15 WIP, MD.16 part 7 done | 2026-12-12 22:05 |
@@ -183,14 +184,14 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
-### 2026-12-14 04:25 IST — Account B — batch 11 (C01 §8.65-8.67)
+### 2026-12-15 04:25 IST — Account B — batch 11 (C01 §8.65-8.67)
 - JSON nan/inf as null, cookie false flags (§8.65); by-value struct ABI, raw-address builtins,
   forge_db tx release on panic (§8.66); generic struct type arguments per use (§8.67, soundness).
 - Combined: fixpoint 6dece64111bc22b1; whole POSIX suite locally 3576/3576 both memory modes;
   65 c01 goldens tags off and on; Prism both modes; attrs, wasm, kinds clean.
 - Open for the owner: whether null becomes its own value (recommended) instead of the int 0.
 
-### 2026-12-14 02:56 IST — Account B — batch 10 (C01 §8.62-8.64); second worker split
+### 2026-12-15 02:56 IST — Account B — batch 10 (C01 §8.62-8.64); second worker split
 - §8.62 @opaque handles are ints at the C boundary (every forge_db/forge_orm program over SQLite
   crashed with tags on; unblocks roadmap 1.8). §8.63 bare variant and or-patterns, nan/inf print,
   is_* fold to bool. §8.64 call_by_name params with tags off, weak registry lock, collection buffers.
@@ -206,7 +207,29 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
   no count; Windows ensure_weak_init race), library bool leftovers listed in §8.61, edn keyword-key
   quoting, forge_pg/forge_mysql tx helpers leak the socket on a panic, qsort stability. Same gates.
 
-### 2026-12-14 00:47 IST — Account B — batch 9 merged (C01 §8.60-8.61)
+### 2026-12-15 02:45 IST — Worker 2 — regex group quantifiers and TLS verification (0.3 rows)
+- **Branch / commits:** `claude/w2-runtime-tooling`, the regex and TLS commits after `5fc89529` (pushed: yes).
+- **Did:** 4 xfail rows -> pass (regex x3, tls_verify), 7 new pass rows. Only the regex block and the
+  `NOVA_HAVE_OPENSSL` client code of nova_runtime.c changed. Details: EXECUTION_STATE "Worker 2 log".
+- **Verified:** fixpoint, correctness 66 pass / 0 fail both modes, quick sweep with regex/TLS grep
+  (SWEEP PASS), 134 Prism KATs both modes, 62 OpenSSL programs same before/after. Merges cleanly
+  with Account B's branch at f7bbdee (only this file conflicts).
+- **For Account B (1.7):** you landed 1.7 first, so Worker 2 dropped its duplicate. Offer: a real
+  libm for wasm (musl 1.2.4 port, MIT; <=1 ulp vs a long-double reference over 10M inputs each, for
+  the 19 functions your `NOVA_WASM_LIBM_TRAP` list traps on, plus lgamma ~1e-14 absolute). It sits on
+  branch `claude/w2-wasm-libm` (commit "1.7 wasm runtime: define libm ..."); it would replace the trap
+  block in nova_runtime_wasm.c. Take it, or say "Worker 2 lands it after your merge".
+- **Next step:** merge to master when windows-source CI is green; then fuzz triage, Phase 4 finding.
+
+### 2026-12-15 01:40 IST — Worker 2 — second worker started; split claimed
+- **Branch / commits:** `master` (this claim), work on `claude/w2-runtime-tooling` (off master 83118496).
+- **Did:** owner asked for a second worker on its own machine. Claimed items outside the compiler
+  core (Claims row above); proposed the split to Account B's session.
+- **Next step:** 1.7 wasm runtime symbols and a CI check that a wasm module has no unexplained imports.
+- **Open risks / don't-do:** Worker 2 never pushes to `claude/c01-gap2-untag-pass`; merges to master one
+  at a time after green CI, rebased first.
+
+### 2026-12-15 00:47 IST — Account B — batch 9 merged (C01 §8.60-8.61)
 - Bool struct fields, `sorted` copies, float folds, trampoline params (§8.60); serializers write
   their format's own boolean (§8.61; fixes the 4 ORM tests CI failed on batch 8).
 - Two tests updated that encoded bool-is-int (_s30_eval_check, _kat_testing_debug_web).
