@@ -1933,6 +1933,34 @@ static int nova_is_box(int64_t handle) {
     if (a & 7) return 0;
     return nova_mem_find_tag((void*)a) == NOVA_MEM_BOX;
 }
+static inline double i2f(int64_t v) { double d; memcpy(&d, &v, 8); return d; }
+static inline int64_t f2i(double d)  { int64_t v; memcpy(&v, &d, 8); return v; }
+
+/* A float argument of a builtin: raw float bits (a proven-raw register, ir_builtin_raw_float_safe)
+   or a NovaBox (every other float the call edge widens with nova_rt_box_float, and any float read
+   from a uniform slot). Box check first; fallback = bitcast.
+   C-01 §8.47: defined here, ahead of every reader, because the builtins written before the math
+   block (math_lerp, lerp_float, clamp_float, math_abs_float, math_round_to, simd_scale) could not
+   call it and memcpy'd their argument instead: a box's ADDRESS read as a double (about 1e-309),
+   so lerp_float(1.0, 3.0, 0.25) gave 1.0 and math_round_to(2.345, 1) gave 0.0 in both modes. */
+static inline double nova_float_arg(int64_t x) {
+    if (nova_is_box(x)) {
+        NovaBox* bx = (NovaBox*)(uintptr_t)x;
+        if (bx->kind == NOVA_BOX_FLOAT) { double d; memcpy(&d, &bx->payload, 8); return d; }
+        return (double)bx->payload;
+    }
+    return i2f(x);
+}
+
+/* C-01 §8.47: a double to an int64 the way llvm.fptosi.sat does (the floor/ceil inline emits that
+   intrinsic): NaN gives 0 and a value past either end gives that end. A plain (int64_t) cast of an
+   out-of-range double is undefined in C, and the inline and the runtime must answer alike. */
+static inline int64_t nova_f2i_sat(double d) {
+    if (d != d) return 0;
+    if (d >= 9223372036854775808.0) return INT64_MAX;
+    if (d < -9223372036854775808.0) return INT64_MIN;
+    return (int64_t)d;
+}
 /* If handle points to a box, return its raw payload; otherwise pass through. */
 /* 3.1 — INLINABLE FAST REJECT for the unbox pair.
    These are the hottest guards in float code: every declared-`float` parameter is unboxed
@@ -4586,15 +4614,11 @@ int64_t nova_rt_math_clamp(int64_t val, int64_t lo, int64_t hi) {
     return val;
 }
 
+/* math_lerp and lerp_float are one builtin under two names (C-01 §8.47: both read their
+   arguments with nova_float_arg; see nova_rt_lerp_float). */
+int64_t nova_rt_lerp_float(int64_t a, int64_t b, int64_t t);
 int64_t nova_rt_math_lerp(int64_t a_val, int64_t b_val, int64_t t_val) {
-    double a, b, t;
-    memcpy(&a, &a_val, sizeof(double));
-    memcpy(&b, &b_val, sizeof(double));
-    memcpy(&t, &t_val, sizeof(double));
-    double result = a + (b - a) * t;
-    int64_t out;
-    memcpy(&out, &result, sizeof(int64_t));
-    return out;
+    return nova_rt_lerp_float(a_val, b_val, t_val);
 }
 
 /* R-24: was O(n^2) -- for each element, rescan the OUTPUT so far via nova_rt_eq. Now backed
@@ -5437,19 +5461,17 @@ int64_t nova_rt_list_product(int64_t handle) {
     return prod;
 }
 
+/* C-01 §8.47: arguments through nova_float_arg (raw bits or a box), result raw double bits. */
 int64_t nova_rt_clamp_float(int64_t val, int64_t lo, int64_t hi) {
-    double v, l, h;
-    memcpy(&v, &val, 8); memcpy(&l, &lo, 8); memcpy(&h, &hi, 8);
+    double v = nova_float_arg(val), l = nova_float_arg(lo), h = nova_float_arg(hi);
     if (v < l) v = l;
     if (v > h) v = h;
-    int64_t r; memcpy(&r, &v, 8); return r;
+    return f2i(v);
 }
 
 int64_t nova_rt_lerp_float(int64_t a, int64_t b, int64_t t) {
-    double da, db, dt;
-    memcpy(&da, &a, 8); memcpy(&db, &b, 8); memcpy(&dt, &t, 8);
-    double result = da + (db - da) * dt;
-    int64_t r; memcpy(&r, &result, 8); return r;
+    double da = nova_float_arg(a), db = nova_float_arg(b), dt = nova_float_arg(t);
+    return f2i(da + (db - da) * dt);
 }
 
 int64_t nova_rt_random_int(int64_t min, int64_t max);  /* forward decl: defined below (random(min,max)) */
@@ -5873,13 +5895,26 @@ int64_t nova_rt_list_min_by(int64_t handle, int64_t closure) { return nova_list_
 
 int64_t nova_rt_list_max_by(int64_t handle, int64_t closure) { return nova_list_extreme_by(handle, closure, 1); }
 
+/* C-01 §8.47: the sum of the callback's results, as a UNIFORM value (the result is registered
+   `U`, the callback's own result type, so the call is typed val): the int sum (wrapping) encoded
+   when every result is an int, else the double sum of all of them in a float box -- the rule
+   nova_rt_sum_any follows for a list. The results are uniform (§8.44): a float comes back as a
+   box, and summing them as ints added the boxes' addresses in both modes. A bool box counts as
+   its 0/1 (nova_cb_key). */
 int64_t nova_rt_list_sum_by(int64_t handle, int64_t closure) {
     nova_list_deopt(handle);  /* C-01 gap 2 M2 §8.6: uniform storage on entry (kind 1 and kind 2) */
-    if (nova_mem_find_tag((void*)(uintptr_t)handle) != NOVA_MEM_LIST) return 0;
+    if (nova_mem_find_tag((void*)(uintptr_t)handle) != NOVA_MEM_LIST) return nova_int_to_uniform(0);
     NovaList* l = (NovaList*)(uintptr_t)handle;
     int64_t total = 0;
-    for (int64_t i = 0; i < l->size; i++) total = (int64_t)((uint64_t)total + (uint64_t)nova_uniform_to_int(nova_clo1(closure, l->data[i])));
-    return total;
+    double ftotal = 0.0;
+    int any_float = 0;
+    for (int64_t i = 0; i < l->size; i++) {
+        int64_t r = nova_cb_key(nova_clo1(closure, l->data[i]));
+        if (nova_elem_is_float(r)) any_float = 1;
+        else total = (int64_t)((uint64_t)total + (uint64_t)nova_uniform_to_int(r));
+        ftotal += nova_elem_to_double(r);
+    }
+    return any_float ? nova_rt_box_float(f2i(ftotal)) : nova_int_to_uniform(total);
 }
 
 int64_t nova_rt_str_word_count(int64_t s) {
@@ -9624,9 +9659,7 @@ int64_t nova_rt_eq(int64_t a, int64_t b) {
         if (_both_scalar && (uint64_t)_ov > 0x10000 &&
             nova_is_readable_str((void*)(uintptr_t)_ov)) _both_scalar = 0;
         if (_both_scalar) {
-        /* memcpy inline rather than i2f(): that helper is defined ~5000 lines BELOW this
-           function, and calling it here is an implicit declaration (caught loudly by the
-           build, which is the good failure mode). */
+        /* the raw bits of a float operand, the same bitcast i2f() does */
             double _da, _db;
             if (_af) memcpy(&_da, &a, sizeof(double)); else _da = (double)a;
             if (_bf) memcpy(&_db, &b, sizeof(double)); else _db = (double)b;
@@ -15809,19 +15842,7 @@ int64_t nova_rt_int_pow(int64_t base, int64_t exp) {
 
 /* ── Math stdlib ──────────────────────────────────────────────────────────── */
 
-static inline double i2f(int64_t v) { double d; memcpy(&d, &v, 8); return d; }
-static inline int64_t f2i(double d)  { int64_t v; memcpy(&v, &d, 8); return v; }
-
-/* Accept both raw float bits (from typed codegen) and boxed NovaBox floats
-   (from nova_rt_add/mul/etc. returns).  Box check first; fallback = bitcast. */
-static inline double nova_float_arg(int64_t x) {
-    if (nova_is_box(x)) {
-        NovaBox* bx = (NovaBox*)(uintptr_t)x;
-        if (bx->kind == NOVA_BOX_FLOAT) { double d; memcpy(&d, &bx->payload, 8); return d; }
-        return (double)bx->payload;
-    }
-    return i2f(x);
-}
+/* i2f / f2i and nova_float_arg are defined beside nova_is_box (C-01 §8.47). */
 
 int64_t nova_rt_sin(int64_t x)   { return f2i(sin(nova_float_arg(x))); }
 int64_t nova_rt_cos(int64_t x)   { return f2i(cos(nova_float_arg(x))); }
@@ -15836,7 +15857,7 @@ int64_t nova_rt_log10(int64_t x) { return f2i(log10(nova_float_arg(x))); }
 int64_t nova_rt_exp(int64_t x)   { return f2i(exp(nova_float_arg(x))); }
 int64_t nova_rt_fabs(int64_t x)  { return f2i(fabs(nova_float_arg(x))); }
 int64_t nova_rt_fmod(int64_t x, int64_t y) { return f2i(fmod(nova_float_arg(x), nova_float_arg(y))); }
-int64_t nova_rt_round(int64_t x) { return (int64_t)round(nova_float_arg(x)); }
+int64_t nova_rt_round(int64_t x) { return nova_f2i_sat(round(nova_float_arg(x))); }
 int64_t nova_rt_sqrt(int64_t x)  { return f2i(sqrt(nova_float_arg(x))); }
 int64_t nova_rt_pow(int64_t x, int64_t y) {
     x = nova_null0(x); y = nova_null0(y);   /* 1.6: absence coerces to zero */
@@ -16809,8 +16830,9 @@ int64_t nova_rt_is_valid_utf8(int64_t s_val) {
     while (i < len) { size_t j = i; int64_t cp = nova_utf8_decode(s, len, &j); if (cp < 0) return 0; i = j; }
     return 1;
 }
-int64_t nova_rt_floor(int64_t x) { return (int64_t)floor(nova_float_arg(x)); }
-int64_t nova_rt_ceil(int64_t x)  { return (int64_t)ceil(nova_float_arg(x)); }
+/* C-01 §8.47: saturating like the llvm.fptosi.sat the floor/ceil inline emits (nova_f2i_sat). */
+int64_t nova_rt_floor(int64_t x) { return nova_f2i_sat(floor(nova_float_arg(x))); }
+int64_t nova_rt_ceil(int64_t x)  { return nova_f2i_sat(ceil(nova_float_arg(x))); }
 /* C-01 §8.30: abs of a value the compiler has PROVEN to be a raw int (a typed `int`). nova_rt_abs
    is the generic `T -> T` entry: with tags on it decodes an odd argument as a tagged int and
    returns a tagged result, so a raw -5 came back as tag(3) == 7. A raw int needs none of the
@@ -17455,7 +17477,7 @@ int64_t nova_rt_simd_scale(int64_t ah, int64_t kbits) {
     int64_t na = 0;
     const double* a = nova_simd_view(ah, &na);
     if (!a) return nova_rt_list_create();
-    double k; memcpy(&k, &kbits, 8);
+    double k = nova_float_arg(kbits);   /* C-01 §8.47: the factor arrives boxed or raw */
     double* out = NULL;
     int64_t h = nova_simd_new(na, &out);
     if (!out) return h;
@@ -35009,30 +35031,23 @@ int64_t nova_rt_list_adjacent_pairs(int64_t handle) {
 
 /* nova_rt_dict_sorted_by_value: return keys list sorted by their values (ascending) */
 /* nova_rt_math_abs_float: absolute value of float */
+/* C-01 §8.47: the argument through nova_float_arg (raw bits or a box). */
 int64_t nova_rt_math_abs_float(int64_t val) {
-    double d;
-    memcpy(&d, &val, sizeof(double));
-    if (d < 0.0) d = -d;
-    int64_t result;
-    memcpy(&result, &d, sizeof(int64_t));
-    return result;
+    return f2i(fabs(nova_float_arg(val)));
 }
 
-/* nova_rt_list_product_float: product of float list (bit-pattern i64s) */
+/* nova_rt_list_product_float: product of a float list, as raw double bits. C-01 §8.47: after the
+   deopt every element is a uniform value (a float BOX, a tagged or raw int), so each is read with
+   nova_elem_to_double as list_sum_float does; reading the words as doubles multiplied box
+   addresses, and [1.5, 2.0] gave 0.0 in both modes. */
 int64_t nova_rt_list_product_float(int64_t handle) {
     nova_list_deopt(handle);  /* C-01 gap 2 M2 §8.6: uniform storage on entry (kind 1 and kind 2) */
     NovaList* l = nova_as_list(handle);
     double prod = 1.0;
-    if (l && l->size > 0) {
-        for (int64_t i = 0; i < l->size; i++) {
-            double v;
-            memcpy(&v, &l->data[i], sizeof(double));
-            prod *= v;
-        }
+    if (l) {
+        for (int64_t i = 0; i < l->size; i++) prod *= nova_elem_to_double(l->data[i]);
     }
-    int64_t result;
-    memcpy(&result, &prod, sizeof(int64_t));
-    return result;
+    return f2i(prod);
 }
 
 /* nova_rt_dict_keys_count: count of keys in dict (same as dict_size but named for clarity) */
@@ -35221,16 +35236,18 @@ int64_t nova_rt_list_split_at(int64_t handle, int64_t idx) {
 }
 
 /* nova_rt_math_round_to: round float to n decimal places */
+/* nova_rt_math_round_to: round a float to `places` decimal places (0..15), half away from zero
+   (C round()). C-01 §8.47: the value through nova_float_arg (it arrives boxed, so 2.345 read as a
+   box address gave 0.0); round() in place of `(int64_t)(x + 0.5)`, which is undefined past the
+   int64 range and rounds 0.49999999999999994 up. NaN and infinities come back unchanged. */
 int64_t nova_rt_math_round_to(int64_t val, int64_t places) {
-    double d;
-    memcpy(&d, &val, sizeof(double));
+    double d = nova_float_arg(val);
     double factor = 1.0;
     int64_t p = places < 0 ? 0 : (places > 15 ? 15 : places);
     for (int64_t i = 0; i < p; i++) factor *= 10.0;
-    d = (double)((int64_t)(d * factor + (d >= 0 ? 0.5 : -0.5))) / factor;
-    int64_t result;
-    memcpy(&result, &d, sizeof(int64_t));
-    return result;
+    double scaled = d * factor;
+    if (isfinite(scaled)) d = round(scaled) / factor;
+    return f2i(d);
 }
 
 /* nova_rt_str_remove_prefix_all: remove all leading occurrences of prefix */

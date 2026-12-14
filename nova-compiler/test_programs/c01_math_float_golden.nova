@@ -1,0 +1,85 @@
+// Golden for the float math builtins (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.47). Each answer was
+// wrong in BOTH tag modes, so the wants below are the mathematically correct answers:
+//  - floor/ceil of a proven float: the intrinsic inline bitcast the double and marked it float,
+//    while the builtins return an int, so floor(sqrt(16.0)) printed 4616189618054758400;
+//  - math_lerp, lerp_float, clamp_float, math_abs_float, math_round_to and simd_scale read their
+//    float arguments as raw bits, but the call edge passes a BOX, so they computed on the box's
+//    address (lerp_float(1.0, 3.0, 0.25) gave 1.0, math_round_to(2.345, 1) gave 0.0);
+//  - list_product_float read deopted elements (boxes) as doubles ([1.5, 2.0] gave 0.0);
+//  - list_sum_by summed a float callback's result boxes as ints (their addresses);
+//  - offheap_get_f64's raw double result was not typed float, so it printed the bits.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 27
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+fn half(x: int) -> float
+    return x * 0.5
+
+fn dbl(x: int) -> int
+    return x * 2
+
+// A typed float parameter (a raw register) and an untyped one (a shared value) reach the builtins.
+fn lerp_typed(a: float, b: float, t: float) -> float
+    return lerp_float(a, b, t)
+
+fn lerp_shared(a, b, t)
+    return math_lerp(a, b, t)
+
+fn main()
+    // floor / ceil of a proven float are ints.
+    check("floor sqrt", str(floor(sqrt(16.0))), "4")
+    check("ceil sqrt", str(ceil(sqrt(15.0))), "4")
+    check("floor const + 1", str(floor(2.7) + 1), "3")
+    check("ceil negative", str(ceil(0.0 - 2.5)), "-2")
+    check("floor negative", str(floor(0.0 - 2.5)), "-3")
+    check("round sqrt", str(round(sqrt(6.25))), "3")
+    // lerp under both names, from literals and from both parameter kinds.
+    check("math_lerp", str(math_lerp(1.0, 3.0, 0.5)), "2.0")
+    check("lerp_float", str(lerp_float(1.0, 3.0, 0.25)), "1.5")
+    check("lerp typed params", str(lerp_typed(2.0, 4.0, 0.5) + 0.5), "3.5")
+    check("lerp shared params", str(lerp_shared(0.0, 10.0, 0.75)), "7.5")
+    // round_to rounds half away from zero (C round()).
+    check("round_to 1 place", str(math_round_to(2.345, 1)), "2.3")
+    check("round_to half up", str(math_round_to(2.5, 0)), "3.0")
+    check("round_to half negative", str(math_round_to(0.0 - 2.5, 0)), "-3.0")
+    check("round_to 2 places", str(math_round_to(3.14159, 2)), "3.14")
+    // clamp_float / math_abs_float.
+    check("clamp_float high", str(clamp_float(5.5, 1.0, 3.0)), "3.0")
+    check("clamp_float low", str(clamp_float(0.0 - 1.0, 0.5, 2.0)), "0.5")
+    check("clamp_float inside", str(clamp_float(1.25, 1.0, 3.0)), "1.25")
+    check("math_abs_float", str(math_abs_float(0.0 - 2.5)), "2.5")
+    // list_product_float over a float literal list (deopted boxes).
+    check("product_float", str(list_product_float([1.5, 2.0])), "3.0")
+    check("product_float empty", str(list_product_float([])), "1.0")
+    // list_sum_by: a float callback sums as a float, an int callback as an int.
+    let xs = [1, 2, 3]
+    check("sum_by float cb", str(list_sum_by(xs, half)), "3.0")
+    check("sum_by float lambda", str(list_sum_by(xs, fn(x) x * 1.5) + 1.0), "10.0")
+    check("sum_by int cb", str(list_sum_by(xs, dbl) + 1), "13")
+    // offheap f64 round trip, and simd_scale's factor over a raw float list.
+    let h = offheap_create(16)
+    offheap_set_f64(h, 8, 1.25)
+    check("offheap f64", str(offheap_get_f64(h, 8)), "1.25")
+    let a = []
+    a.push(1.0)
+    a.push(2.0)
+    check("simd_scale", str(simd_sum(simd_scale(a, 2.0))), "6.0")
+    // Negative controls: a different value must still compare unequal.
+    check("unequal lerp", str(math_lerp(1.0, 3.0, 0.5) == 1.0), "false")
+    check("unequal floor", str(floor(sqrt(16.0)) == 5), "false")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)
