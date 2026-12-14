@@ -4208,7 +4208,7 @@ int64_t nova_rt_list_print(int64_t handle) {
     printf("[");
     for (int64_t i = 0; i < list->size; i++) {
         if (i > 0) printf(", ");
-        printf("%lld", (long long)list->data[i]);
+        printf("%lld", (long long)nova_list_int_at(list, i));
     }
     printf("]\n");
     return 0;
@@ -16799,6 +16799,14 @@ int64_t nova_rt_is_valid_utf8(int64_t s_val) {
 }
 int64_t nova_rt_floor(int64_t x) { return (int64_t)floor(nova_float_arg(x)); }
 int64_t nova_rt_ceil(int64_t x)  { return (int64_t)ceil(nova_float_arg(x)); }
+/* C-01 §8.30: abs of a value the compiler has PROVEN to be a raw int (a typed `int`). nova_rt_abs
+   is the generic `T -> T` entry: with tags on it decodes an odd argument as a tagged int and
+   returns a tagged result, so a raw -5 came back as tag(3) == 7. A raw int needs none of the
+   tag, box or float checks. Negation goes through uint64_t so INT64_MIN wraps instead of being
+   signed-overflow UB (it stays INT64_MIN, as the generic entry's `-x` gave in practice). */
+int64_t nova_rt_abs_i(int64_t x) {
+    return x < 0 ? (int64_t)(0 - (uint64_t)x) : x;
+}
 int64_t nova_rt_abs(int64_t x) {
     /* C-01-S2-RT: a tagged int must be decoded, negated, and RE-TAGGED -- not negated on its
        raw bit pattern. tag(n) = 2n+1, so -tag(n) = -2n-1, but tag(-n) = -2n+1: off by exactly
@@ -25684,21 +25692,51 @@ static const NovaFaceReadset* nova_face_readset_for_id(int64_t face_id, int64_t 
 static const char* g_fn_names[NOVA_MAX_FNS];
 static void*       g_fn_ptrs[NOVA_MAX_FNS];
 static int         g_fn_arities[NOVA_MAX_FNS];
+/* C-01 §8.31: how each function takes its arguments and gives its result with tags on (the
+   compiler's ir_byname_abi): two bits per parameter -- 1 raw int (decode the uniform element),
+   2 uniform (pass it as it is), 0 anything else (unbox, as before) -- and at bit 32 the result:
+   1 raw int (tag; tags on only), 2 raw 0/1 bool (box), 3 raw double (box). The caller reads the
+   result as a shared value, where a bool or a float is a box in both modes. */
+static int64_t     g_fn_abi[NOVA_MAX_FNS];
 static int         g_fn_count = 0;
-void nova_rt_register_fn(int64_t name_val, int64_t fn_ptr, int64_t arity) {
+void nova_rt_register_fn(int64_t name_val, int64_t fn_ptr, int64_t arity, int64_t abi) {
     if (g_fn_count >= NOVA_MAX_FNS) return;          /* generous cap; silently full */
     const char* name = (const char*)(uintptr_t)name_val;
     if (!name) return;
     g_fn_names[g_fn_count]   = name;
     g_fn_ptrs[g_fn_count]    = (void*)(uintptr_t)fn_ptr;
     g_fn_arities[g_fn_count] = (int)arity;
+    g_fn_abi[g_fn_count]     = abi;
     g_fn_count++;
+}
+/* C-01 §8.31: argument k of a call_by_name, in the form the callee reads it. With tags on the list
+   element is first read uniform (a kind-1 int list stores raw ints; kind 2 was deopted to boxes
+   by the caller), then converted by the parameter's code. Tags off: the old unbox, unchanged. */
+static int64_t nova_byname_arg(const NovaList* args, int k, int64_t abi) {
+    if (!NOVA_TAGS_ACTIVE) return nova_rt_unbox(args->data[k]);
+    int64_t v = nova_list_uniform_at(args, k);
+    switch ((abi >> (2 * k)) & 3) {
+        case 1:  return nova_rt_untag_int(v);
+        case 2:  return v;
+        default: return nova_rt_unbox(v);
+    }
+}
+/* C-01 §8.31: the callee's result as a shared value (the caller of call_by_name reads it so). A
+   `-> bool` function can already hand back a bool box (a dynamic field read); only a raw 0/1 is
+   boxed. nova_rt_box_float passes a box through. */
+static int64_t nova_byname_result(int64_t r, int64_t abi) {
+    switch ((abi >> 32) & 3) {
+        case 1:  return NOVA_TAGS_ACTIVE ? nova_rt_tag_int(r) : r;
+        case 2:  return (r == 0 || r == 1) ? nova_rt_box_bool(r) : r;
+        case 3:  return nova_rt_box_float(r);
+        default: return r;
+    }
 }
 /* Resolve a function by name and apply it to the elements of a NOVA list.
    Returns the function's result, or 0 with an error set if the name is unknown,
-   the arity does not match len(args), or arity > 8. Each argument is unboxed
-   (nova_rt_unbox: box->payload, raw passes through) so a JSON-decoded list of
-   ints applies correctly to an int-parameter function. The all-i64 calling
+   the arity does not match len(args), or arity > 8. Each argument is converted to
+   the form its parameter is read in (nova_byname_arg, C-01 §8.31), so a JSON-decoded
+   list of ints applies correctly to an int-parameter function. The all-i64 calling
    convention lets us cast the registered pointer to the matching arity. */
 /* Chained int64_t-list macros so the arity-cast type lists below cannot miscount: each
    builds on the previous, so NOVA_IN expands to exactly N comma-separated int64_t. */
@@ -25726,7 +25764,6 @@ int64_t nova_rt_call_by_name(int64_t name_val, int64_t args_handle) {
     int n = args ? (int)args->size : 0;
     if (n > 16) { nova_set_error("call_by_name: more than 16 arguments not supported"); return 0; }
     int64_t ua[16];
-    for (int k = 0; k < n; k++) ua[k] = nova_rt_unbox(args->data[k]);
     for (int i = 0; i < g_fn_count; i++) {
         if (strcmp(g_fn_names[i], name) != 0) continue;
         if (g_fn_arities[i] != n) {
@@ -25734,25 +25771,29 @@ int64_t nova_rt_call_by_name(int64_t name_val, int64_t args_handle) {
             return 0;
         }
         void* f = g_fn_ptrs[i];
+        int64_t abi = g_fn_abi[i];
+        for (int k = 0; k < n; k++) ua[k] = nova_byname_arg(args, k, abi);
+        int64_t r = 0;
         switch (n) {
-            case 0:  return ((int64_t(*)(void))f)();
-            case 1:  return ((int64_t(*)(NOVA_I1 ))f)(ua[0]);
-            case 2:  return ((int64_t(*)(NOVA_I2 ))f)(ua[0],ua[1]);
-            case 3:  return ((int64_t(*)(NOVA_I3 ))f)(ua[0],ua[1],ua[2]);
-            case 4:  return ((int64_t(*)(NOVA_I4 ))f)(ua[0],ua[1],ua[2],ua[3]);
-            case 5:  return ((int64_t(*)(NOVA_I5 ))f)(ua[0],ua[1],ua[2],ua[3],ua[4]);
-            case 6:  return ((int64_t(*)(NOVA_I6 ))f)(ua[0],ua[1],ua[2],ua[3],ua[4],ua[5]);
-            case 7:  return ((int64_t(*)(NOVA_I7 ))f)(ua[0],ua[1],ua[2],ua[3],ua[4],ua[5],ua[6]);
-            case 8:  return ((int64_t(*)(NOVA_I8 ))f)(ua[0],ua[1],ua[2],ua[3],ua[4],ua[5],ua[6],ua[7]);
-            case 9:  return ((int64_t(*)(NOVA_I9 ))f)(ua[0],ua[1],ua[2],ua[3],ua[4],ua[5],ua[6],ua[7],ua[8]);
-            case 10: return ((int64_t(*)(NOVA_I10))f)(ua[0],ua[1],ua[2],ua[3],ua[4],ua[5],ua[6],ua[7],ua[8],ua[9]);
-            case 11: return ((int64_t(*)(NOVA_I11))f)(ua[0],ua[1],ua[2],ua[3],ua[4],ua[5],ua[6],ua[7],ua[8],ua[9],ua[10]);
-            case 12: return ((int64_t(*)(NOVA_I12))f)(ua[0],ua[1],ua[2],ua[3],ua[4],ua[5],ua[6],ua[7],ua[8],ua[9],ua[10],ua[11]);
-            case 13: return ((int64_t(*)(NOVA_I13))f)(ua[0],ua[1],ua[2],ua[3],ua[4],ua[5],ua[6],ua[7],ua[8],ua[9],ua[10],ua[11],ua[12]);
-            case 14: return ((int64_t(*)(NOVA_I14))f)(ua[0],ua[1],ua[2],ua[3],ua[4],ua[5],ua[6],ua[7],ua[8],ua[9],ua[10],ua[11],ua[12],ua[13]);
-            case 15: return ((int64_t(*)(NOVA_I15))f)(ua[0],ua[1],ua[2],ua[3],ua[4],ua[5],ua[6],ua[7],ua[8],ua[9],ua[10],ua[11],ua[12],ua[13],ua[14]);
-            case 16: return ((int64_t(*)(NOVA_I16))f)(ua[0],ua[1],ua[2],ua[3],ua[4],ua[5],ua[6],ua[7],ua[8],ua[9],ua[10],ua[11],ua[12],ua[13],ua[14],ua[15]);
+            case 0:  r = ((int64_t(*)(void))f)(); break;
+            case 1:  r = ((int64_t(*)(NOVA_I1 ))f)(ua[0]); break;
+            case 2:  r = ((int64_t(*)(NOVA_I2 ))f)(ua[0],ua[1]); break;
+            case 3:  r = ((int64_t(*)(NOVA_I3 ))f)(ua[0],ua[1],ua[2]); break;
+            case 4:  r = ((int64_t(*)(NOVA_I4 ))f)(ua[0],ua[1],ua[2],ua[3]); break;
+            case 5:  r = ((int64_t(*)(NOVA_I5 ))f)(ua[0],ua[1],ua[2],ua[3],ua[4]); break;
+            case 6:  r = ((int64_t(*)(NOVA_I6 ))f)(ua[0],ua[1],ua[2],ua[3],ua[4],ua[5]); break;
+            case 7:  r = ((int64_t(*)(NOVA_I7 ))f)(ua[0],ua[1],ua[2],ua[3],ua[4],ua[5],ua[6]); break;
+            case 8:  r = ((int64_t(*)(NOVA_I8 ))f)(ua[0],ua[1],ua[2],ua[3],ua[4],ua[5],ua[6],ua[7]); break;
+            case 9:  r = ((int64_t(*)(NOVA_I9 ))f)(ua[0],ua[1],ua[2],ua[3],ua[4],ua[5],ua[6],ua[7],ua[8]); break;
+            case 10: r = ((int64_t(*)(NOVA_I10))f)(ua[0],ua[1],ua[2],ua[3],ua[4],ua[5],ua[6],ua[7],ua[8],ua[9]); break;
+            case 11: r = ((int64_t(*)(NOVA_I11))f)(ua[0],ua[1],ua[2],ua[3],ua[4],ua[5],ua[6],ua[7],ua[8],ua[9],ua[10]); break;
+            case 12: r = ((int64_t(*)(NOVA_I12))f)(ua[0],ua[1],ua[2],ua[3],ua[4],ua[5],ua[6],ua[7],ua[8],ua[9],ua[10],ua[11]); break;
+            case 13: r = ((int64_t(*)(NOVA_I13))f)(ua[0],ua[1],ua[2],ua[3],ua[4],ua[5],ua[6],ua[7],ua[8],ua[9],ua[10],ua[11],ua[12]); break;
+            case 14: r = ((int64_t(*)(NOVA_I14))f)(ua[0],ua[1],ua[2],ua[3],ua[4],ua[5],ua[6],ua[7],ua[8],ua[9],ua[10],ua[11],ua[12],ua[13]); break;
+            case 15: r = ((int64_t(*)(NOVA_I15))f)(ua[0],ua[1],ua[2],ua[3],ua[4],ua[5],ua[6],ua[7],ua[8],ua[9],ua[10],ua[11],ua[12],ua[13],ua[14]); break;
+            case 16: r = ((int64_t(*)(NOVA_I16))f)(ua[0],ua[1],ua[2],ua[3],ua[4],ua[5],ua[6],ua[7],ua[8],ua[9],ua[10],ua[11],ua[12],ua[13],ua[14],ua[15]); break;
         }
+        return nova_byname_result(r, abi);
     }
     nova_set_error("call_by_name: unknown function name");
     return 0;
@@ -36724,19 +36765,22 @@ int64_t nova_rt_str_mask_middle(int64_t str_handle, int64_t keep) {
 /* nova_rt_list_chunk_by_sum: split list into chunks where each chunk sum <= limit */
 int64_t nova_rt_list_chunk_by_sum(int64_t handle, int64_t limit) {
     nova_list_deopt(handle);  /* C-01 gap 2 M2 §8.6: uniform storage on entry (kind 1 and kind 2) */
+    /* C-01 §8.32: the compiler tags this bound (ir_builtin_int_param_read_uniform), and the
+       elements are read decoded below, so decode the bound too. Identity gate off. */
+    limit = nova_uniform_to_int(limit);
     NovaList* l = nova_as_list(handle);
     int64_t out = (int64_t)(uintptr_t)nova_rt_list_create();
     if (!l || l->size == 0) return out;
     int64_t chunk = (int64_t)(uintptr_t)nova_rt_list_create();
     int64_t chunk_sum = 0;
     for (int64_t i = 0; i < l->size; i++) {
-        if (chunk_sum + l->data[i] > limit && (nova_as_list(chunk))->size > 0) {
+        if (chunk_sum + nova_list_int_at(l, i) > limit && (nova_as_list(chunk))->size > 0) {
             nova_rt_list_append(out, chunk);
             chunk = (int64_t)(uintptr_t)nova_rt_list_create();
             chunk_sum = 0;
         }
         nova_rt_list_append(chunk, l->data[i]);
-        chunk_sum += l->data[i];
+        chunk_sum += nova_list_int_at(l, i);
     }
     if ((nova_as_list(chunk))->size > 0) nova_rt_list_append(out, chunk);
     return out;
@@ -37133,11 +37177,14 @@ int64_t nova_rt_list_dedup_stable(int64_t handle) {
 /* nova_rt_list_indices_where_gt: list of indices where element > threshold */
 int64_t nova_rt_list_indices_where_gt(int64_t handle, int64_t threshold) {
     nova_list_deopt(handle);  /* C-01 gap 2 M2 §8.6: uniform storage on entry (kind 1 and kind 2) */
+    /* C-01 §8.32: the compiler tags this bound (ir_builtin_int_param_read_uniform), and the
+       elements are read decoded below, so decode the bound too. Identity gate off. */
+    threshold = nova_uniform_to_int(threshold);
     NovaList* l = nova_as_list(handle);
     int64_t out = (int64_t)(uintptr_t)nova_rt_list_create();
     if (!l) return out;
     for (int64_t i = 0; i < l->size; i++)
-        if (l->data[i] > threshold) nova_rt_list_append(out, nova_int_to_uniform(i));
+        if (nova_list_int_at(l, i) > threshold) nova_rt_list_append(out, nova_int_to_uniform(i));
     return out;
 }
 
@@ -37373,11 +37420,14 @@ int64_t nova_rt_str_remove_prefix_if(int64_t str_handle, int64_t prefix_handle) 
 /* nova_rt_list_count_where_gt: count elements greater than threshold */
 int64_t nova_rt_list_count_where_gt(int64_t handle, int64_t threshold) {
     nova_list_deopt(handle);  /* C-01 gap 2 M2 §8.6: uniform storage on entry (kind 1 and kind 2) */
+    /* C-01 §8.32: the compiler tags this bound (ir_builtin_int_param_read_uniform), and the
+       elements are read decoded below, so decode the bound too. Identity gate off. */
+    threshold = nova_uniform_to_int(threshold);
     NovaList* l = nova_as_list(handle);
     if (!l) return 0;
     int64_t count = 0;
     for (int64_t i = 0; i < l->size; i++)
-        if (l->data[i] > threshold) count++;
+        if (nova_list_int_at(l, i) > threshold) count++;
     return count;
 }
 
@@ -37640,11 +37690,14 @@ int64_t nova_rt_list_find_all_indices(int64_t handle, int64_t target) {
 /* nova_rt_list_count_where_lt: count elements less than threshold */
 int64_t nova_rt_list_count_where_lt(int64_t handle, int64_t threshold) {
     nova_list_deopt(handle);  /* C-01 gap 2 M2 §8.6: uniform storage on entry (kind 1 and kind 2) */
+    /* C-01 §8.32: the compiler tags this bound (ir_builtin_int_param_read_uniform), and the
+       elements are read decoded below, so decode the bound too. Identity gate off. */
+    threshold = nova_uniform_to_int(threshold);
     NovaList* l = nova_as_list(handle);
     if (!l) return 0;
     int64_t count = 0;
     for (int64_t i = 0; i < l->size; i++)
-        if (l->data[i] < threshold) count++;
+        if (nova_list_int_at(l, i) < threshold) count++;
     return count;
 }
 
@@ -37832,7 +37885,7 @@ int64_t nova_rt_list_to_string_join(int64_t handle, int64_t sep_handle) {
     size_t total = 0;
     for (int64_t i = 0; i < l->size; i++) {
         char buf[32];
-        snprintf(buf, sizeof(buf), "%lld", (long long)l->data[i]);
+        snprintf(buf, sizeof(buf), "%lld", (long long)nova_list_int_at(l, i));
         total += strlen(buf);
         if (i > 0) total += seplen;
     }
@@ -37842,7 +37895,7 @@ int64_t nova_rt_list_to_string_join(int64_t handle, int64_t sep_handle) {
     for (int64_t i = 0; i < l->size; i++) {
         if (i > 0) { memcpy(out + pos, sep, seplen); pos += seplen; }
         char buf[32];
-        int n = snprintf(buf, sizeof(buf), "%lld", (long long)l->data[i]);
+        int n = snprintf(buf, sizeof(buf), "%lld", (long long)nova_list_int_at(l, i));
         memcpy(out + pos, buf, (size_t)n);
         pos += (size_t)n;
     }
@@ -37972,7 +38025,7 @@ int64_t nova_rt_dict_to_query_string(int64_t handle) {
         const char* k = nova_str_safe(d->keys[i]);
         if (!k) continue;
         char vbuf[32];
-        snprintf(vbuf, sizeof(vbuf), "%lld", (long long)d->vals[i]);
+        snprintf(vbuf, sizeof(vbuf), "%lld", (long long)nova_uniform_to_int(d->vals[i]));  /* C-01 §8.32: a uniform value */
         size_t klen = strlen(k), vlen = strlen(vbuf);
         /* The old loop guard bounded only the cursor START (pos < 4000); the
            memcpy lengths were unbounded, so one long key overran the 4096-byte
@@ -38014,7 +38067,7 @@ int64_t nova_rt_list_group_by_mod(int64_t handle, int64_t n) {
     int64_t out = (int64_t)(uintptr_t)nova_rt_dict_create();
     if (!l || n <= 0) return out;
     for (int64_t i = 0; i < l->size; i++) {
-        int64_t mod = ((l->data[i] % n) + n) % n;
+        int64_t mod = ((nova_list_int_at(l, i) % n) + n) % n;
         char key[32];
         snprintf(key, sizeof(key), "%lld", (long long)mod);
         int64_t key_s = nova_rt_create_string(key);
@@ -38201,7 +38254,7 @@ int64_t nova_rt_list_partition_even_odd(int64_t handle) {
     int64_t odds = (int64_t)(uintptr_t)nova_rt_list_create();
     if (l) {
         for (int64_t i = 0; i < l->size; i++) {
-            if ((l->data[i] % 2 + 2) % 2 == 0) nova_rt_list_append(evens, l->data[i]);
+            if ((nova_list_int_at(l, i) % 2 + 2) % 2 == 0) nova_rt_list_append(evens, l->data[i]);
             else nova_rt_list_append(odds, l->data[i]);
         }
     }

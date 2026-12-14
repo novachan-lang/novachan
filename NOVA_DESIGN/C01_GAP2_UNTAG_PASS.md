@@ -1491,3 +1491,94 @@ checksums, hashes and crypto that use `~` are exact with tags on.
 **Feeds and limits later phases.** One more 1.8 blocker cleared. A sized `~` (u8, u16) still uses a
 full-width `xor -1`; whether it wraps at the width is checked with the u8/u16 conversion group
 (`_kat_l7_annwidth`, `_l7_conv_test`) under 1.3.
+
+### 8.30 `abs` of a proven int decoded it as a tag (Phase 1, 2026-12-14)
+
+**Found by** `_absfloat_test` in the census: with tags on, `abs(0 - 5)` printed 7.
+
+**Cause.** `nova_rt_abs` is the generic `T -> T` builtin: it reads its argument as a shared value.
+With tags on it decodes an odd word as a tagged int, so a raw int from a typed register was halved
+or shifted (-5 is odd: read as tag, decoded, then the raw result came back).
+
+**Fix.** When the IR proves the argument is a plain int (typed `int`, no width), the call is
+rewritten to a new `nova_rt_abs_i(int64)`, declared `readnone`, typed int. It negates through
+`uint64_t`, so `abs(INT64_MIN)` wraps to itself instead of being undefined, which matches the
+wrap-on-overflow rule for all NOVA ints. Every other argument (a float, a shared value) keeps the
+generic builtin, which reads it correctly.
+
+**Evidence.** New `c01_abs_golden` (6 checks: a negative literal, a positive one, a loop sum of a
+typed `dist`, a shared list element, a float, and a typed result stored in a dict). Old compiler,
+tags on: 3 fail (7 for 5, 14 for 10, 9 for 7). New: 6/6 tags off and on, at -O0 and -O2, in the
+second memory mode and under ASan+UBSan (baseline only). `_absfloat_test` passes.
+
+**Effect on speed, memory and safety.** Faster in both modes: a typed `abs` is now one inlined
+branch-free helper with no shared-value checks, and LLVM can fold it (`readnone`). Memory: none.
+Safety: `abs` of the most negative int is defined.
+
+**Feeds and limits later phases.** The same pattern (a typed fast form beside the generic one) is
+how the other `T -> T` numeric builtins should be handled if the census finds them; none other has
+shown up so far. 2.x number work can lean on `abs` being a plain int op.
+
+### 8.31 `call_by_name` passed and returned values in the wrong form (Phase 1, 2026-12-14)
+
+**Found by** `call_by_name_test` in the census: `call_by_name("add", [3, 4])` gave 5 with tags on.
+
+**Cause.** The runtime unboxed every list element and called the function, then handed back what
+it returned. With tags on, an int element is tagged in a shared list, and the callee may read its
+parameter raw (a declared `int`) or shared (an untyped one); unboxing gave neither for a tagged
+value. The result was returned raw, but the caller of `call_by_name` reads it as a shared value, so
+an odd int was decoded. With tags off, a `-> bool` function's 0/1 printed as 1/0 numbers and a
+`-> float` result printed as its bits, because the caller had no way to know what it got back.
+
+**Fix.** Each registered function now carries a small ABI word, computed by the compiler from the
+same facts the direct call edge uses (`ir_byname_abi`): two bits per parameter (with tags on: 1 =
+read raw, so decode; 2 = read shared, so pass as is; 0 = unbox) and two bits for the return kind
+(int, bool, float). `nova_rt_register_fn` takes the word as a fourth argument. The runtime reads each
+argument with `nova_list_uniform_at` and converts it by its code (`nova_byname_arg`), and converts
+the result to a shared value (`nova_byname_result`: tag an int with tags on, box a raw bool, box a
+float). Tags off, arguments are unboxed as before. A function with more than 16 parameters keeps the
+old unbox for the rest (call_by_name allows 8).
+
+**Evidence.** New `c01_byname_golden` (8 checks: int params declared and untyped, a typed callee
+mixed with a direct call, a no-argument call, bool and float results, a string-and-int callee, and
+a result used in arithmetic). Old compiler: tags on 5 fail, tags off 2 fail (the bool and the
+float). New: 8/8 both modes, -O0 and -O2, second memory mode, ASan+UBSan baseline only.
+`call_by_name_test` passes in both modes.
+
+**Effect on speed, memory and safety.** One shift and switch per argument and one for the result on
+a by-name call, which already does a name lookup; direct calls are unchanged. Memory: 8 bytes per
+registered function; a bool or float result is now a box. Safety: by-name calls (RPC handlers,
+`remote_spawn`, plugin tables) get the value the function returned, in both modes.
+
+**Feeds and limits later phases.** `remote_spawn` and Phase 4 distribution dispatch by name, so they
+inherit the right argument and result forms. The ABI word is the start of a per-function calling
+signature in the binary; Phase 5's dynamic loading can reuse it.
+
+### 8.32 List and dict builtins read tagged elements as raw ints (Phase 1, 2026-12-14)
+
+**Found by** `_kat_batch25_26` (`dict_to_query_string` gave `a=3&b=5`) and `_kat_batch27_28`
+(`list_group_by_mod`) in the census, and `list_to_string_join` printing "3-5-7" for [1, 2, 3].
+
+**Cause.** These builtins make the list's storage uniform on entry (§8.6) and then read
+`l->data[i]` as an int, which with tags on is `2n + 1`. `join` printed it, `group_by_mod` and
+`partition_even_odd` took its remainder (every element looked odd), `chunk_by_sum` added it, and
+`dict_to_query_string` printed a dict value the same way. The threshold builtins (`count_where_gt`,
+`count_where_lt`, `indices_where_gt`, `chunk_by_sum`) get their bound tagged by the compiler
+(`ir_builtin_int_param_read_uniform`), which kept a plain compare right but not a sum.
+
+**Fix.** Each of the eight readers now reads an element with `nova_list_int_at` (raw for a kind-1
+int list, decoded otherwise), and the four bounds and the query-string value are decoded with
+`nova_uniform_to_int`, which is the identity with tags off. Builtins that only compare two elements
+of the same list (min, max, sort, is_sorted, argmax) are left alone: tagging keeps the order.
+
+**Evidence.** New `c01_list_int_builtin_golden` (8 checks, one per builtin). Old runtime, tags on:
+5 fail. New: 8/8 both modes, -O0 and -O2, second memory mode, ASan+UBSan baseline only.
+`_kat_batch25_26` and `_kat_batch27_28` pass both modes.
+
+**Effect on speed, memory and safety.** One branch per element read (the kind check in
+`nova_list_int_at`), cheaper than the box read it replaces for a deopted list. Memory: none.
+Safety: these builtins return the right numbers with tags on.
+
+**Feeds and limits later phases.** The remaining runtime readers of `l->data[i]` as an int should go
+through the same helper; the census will show any that matter. Phase 2's typed int lists (2.x) skip
+the deopt for kind-1 lists, and `nova_list_int_at` already reads those raw.
