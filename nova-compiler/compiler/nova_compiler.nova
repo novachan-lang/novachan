@@ -11899,9 +11899,13 @@ type IrBuilder
     // strings compiling (`"{a.b}"` in a JSON or template string is not an error, see W1002), so
     // the "no type declares this field" error is not raised for a part whose root is not a local.
     ir_in_interp: int
+    // C-01 §8.44: parameters the SOURCE declared `bool`, keyed "<emit_name>#<index>". The IR lowers a
+    // bool param to an int (source_type_to_ir), so this is the only record that one reads a raw 0/1;
+    // the trampoline emitter decodes them.
+    ir_bool_params: dict
 
 fn new_ir_builder() -> IrBuilder
-    IrBuilder([], 0, [], "entry", {}, [], {}, 0, [], {}, {}, {}, {}, "", "", [], 0, {}, {}, [], {}, {}, {}, {}, [], {}, {}, 0, {}, {}, {}, {}, {}, {}, [], {}, {}, "", "", {}, {}, {}, [], {}, {}, {}, {}, {}, {}, {}, {}, {}, 0)
+    IrBuilder([], 0, [], "entry", {}, [], {}, 0, [], {}, {}, {}, {}, "", "", [], 0, {}, {}, [], {}, {}, {}, {}, [], {}, {}, 0, {}, {}, {}, {}, {}, {}, [], {}, {}, "", "", {}, {}, {}, [], {}, {}, {}, {}, {}, {}, {}, {}, {}, 0, {})
 
 // When `match r { Ok(s) => s.field }` runs and `r` was bound `let r: Result<Struct> = ...`, the Ok
 // payload IS that struct -- but the binding defaulted to `any`, so a FLOAT field read via str()/arith
@@ -15737,6 +15741,8 @@ fn ir_lower_function(b: IrBuilder, stmt: Stmt) -> IrFunction
                         // promise the parameter is polymorphic, absence of an annotation is not.
                         if ptype == "any"
                             b.ir_any_params[_fnkey + "#" + str(_pidx)] = 1
+                        else if ptype == "bool"
+                            b.ir_bool_params[_fnkey + "#" + str(_pidx)] = 1
                         if ptype != "" and (contains(b.ir_sdefs, ptype) or _is_builtin_type_name(ptype))
                             b.ir_locals[pname] = ptype
                         else if _pidx < len(_inf_pst) and contains(b.ir_sdefs, _inf_pst[_pidx])
@@ -32087,7 +32093,14 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
             if first_arg == 0
                 call_str = call_str + ", "
             let tp_arg = "%p" + str(pi2)
-            if nova_emit_tags_active() and ir_tramp_param_raw(frt, fpt, target, ncap + pi2)
+            // C-01 §8.44: a param declared `bool` reads a raw 0/1, but a HOF hands it a uniform
+            // element, and an element of a bool literal list is a bool BOX: `filter(bs, not_b)` with
+            // `fn not_b(b: bool)` negated the box's address and kept nothing, tags on or off. It takes
+            // the truth of the argument, nova_rt_truthy: a tagged 0/1 decodes, a box gives its payload.
+            if contains(b.ir_bool_params, target + "#" + str(ncap + pi2))
+                tp_arg = "%u" + str(pi2)
+                ire_indent(e, tp_arg + " = call i64 @nova_rt_truthy(i64 %p" + str(pi2) + ")")
+            else if nova_emit_tags_active() and ir_tramp_param_raw(frt, fpt, target, ncap + pi2)
                 tp_arg = "%u" + str(pi2)
                 ire_indent(e, tp_arg + " = call i64 @nova_rt_untag_int(i64 %p" + str(pi2) + ")")
             call_str = call_str + "i64 " + tp_arg

@@ -2285,10 +2285,28 @@ static inline int64_t nova_uniform_to_int(int64_t v) {
 }
 /* C-01 §8.22 T3: the truth of a CALLBACK result. Every closure result leaves its trampoline uniform
    (an int or bool return is tagged there), so a predicate's false is a tagged 0, the odd pattern 1:
-   tested raw, filter kept everything and all/any answered true. Gate off this is `x != 0`, as before. */
+   tested raw, filter kept everything and all/any answered true.
+   C-01 §8.44 (roadmap 1.4): the truth of a callback result is the truth of the same value in an
+   `if`, nova_rt_truthy. A callback hands back a bool BOX when it reads a bool field dynamically
+   (`fn pok(p: Pt) -> bool  return p.ok`) or returns an element of a bool literal list as it is
+   (`filter(bs, fn(b) b)`); `x != 0` read every such box as true, so filter kept a boxed false and
+   any/count counted it, in both modes (§8.43 closed the same hole in `if`). A float box answers its
+   value and a null box false, as in `if`; a tagged int its decoded value; anything else `x != 0`.
+   The first two tests are nova_rt_truthy's own fast paths, inline: a predicate's result is almost
+   always a tagged or raw 0/1, and only a value inside the heap reservation can be a box. */
+int64_t nova_rt_truthy(int64_t v);
 static inline int nova_cb_truth(int64_t x) {
-    return (NOVA_TAGS_ACTIVE && (x & 1)) ? nova_tag_decode(x) != 0 : x != 0;
+    if (NOVA_TAGS_ACTIVE && (x & 1)) return nova_tag_decode(x) != 0;
+    if (nova_unbox_cannot_be_box(x)) return x != 0;
+    return nova_rt_truthy(x) != 0;
 }
+/* C-01 §8.44: a callback result used as a KEY (a group, a dict key, a sort or min/max score) in
+   its value form: a bool box becomes the uniform int 0/1 it is in any slot (nova_rt_unbox_elem),
+   so `group_by(ps, pok)` groups under 1 and 0, not under the two boxes' addresses. Everything
+   else passes through. Keys are compared with nova_cb_key_cmp (defined beside the sort code). */
+int64_t nova_rt_unbox_elem(int64_t handle);
+static inline int64_t nova_cb_key(int64_t r) { return nova_rt_unbox_elem(r); }
+static int nova_cb_key_cmp(int64_t a, int64_t b);
 /* Call a NOVA closure value. A closure is a record whose slot 0 is the code pointer, and the code
    takes the record itself (its environment) as the first argument, then the user's arguments.
    Every higher-order builtin calls through these: casting the record itself to a function
@@ -4848,7 +4866,7 @@ int64_t nova_rt_list_group_by(int64_t handle, int64_t closure) {
     if (nova_mem_find_tag((void*)(uintptr_t)handle) != NOVA_MEM_LIST) return out;
     NovaList* l = (NovaList*)(uintptr_t)handle;
     for (int64_t i = 0; i < l->size; i++) {
-        int64_t key = nova_clo1(closure, l->data[i]);
+        int64_t key = nova_cb_key(nova_clo1(closure, l->data[i]));   /* C-01 §8.44: a bool box groups as 0/1 */
         int64_t existing = nova_rt_dict_get(out, key);
         if (existing == 0 && nova_mem_find_tag((void*)(uintptr_t)existing) != NOVA_MEM_LIST) {
             int64_t group = nova_rt_list_create();
@@ -5231,48 +5249,11 @@ int64_t nova_rt_str_count_lines(int64_t s) {
     return count;
 }
 
-/* R-24: sort key + original index + item, decorated so qsort (below) can replace the old
-   O(n^2) insertion sort while staying STABLE -- qsort is NOT guaranteed stable by the C
-   standard, so ties are broken on `idx` to reproduce the insertion sort's exact tie order
-   (equal-key elements keep their original relative order, byte-for-byte identical result). */
-typedef struct { int64_t key; int64_t idx; int64_t item; } NovaSortByEntry;
-
-static int nova_cmp_sort_by_entry(const void* a, const void* b) {
-    const NovaSortByEntry* ea = (const NovaSortByEntry*)a;
-    const NovaSortByEntry* eb = (const NovaSortByEntry*)b;
-    if (ea->key < eb->key) return -1;   /* ascending by key, matching the old `kvals[j] > kv` shift */
-    if (ea->key > eb->key) return 1;
-    if (ea->idx < eb->idx) return -1;   /* stability tie-break */
-    if (ea->idx > eb->idx) return 1;
-    return 0;
-}
-
+/* C-01 §8.44: one stable key sort, nova_rt_sort_by (defined with the other sorts). This was its
+   own qsort on the RAW keys, so string, float and boxed-int keys sorted by address. */
+int64_t nova_rt_sort_by(int64_t handle, int64_t closure);
 int64_t nova_rt_list_sorted_by(int64_t handle, int64_t closure) {
-    nova_list_deopt(handle);  /* C-01 gap 2 M2 §8.6: uniform storage on entry (kind 1 and kind 2) */
-    if (nova_mem_find_tag((void*)(uintptr_t)handle) != NOVA_MEM_LIST) return nova_rt_list_create();
-    NovaList* l = (NovaList*)(uintptr_t)handle;
-    int64_t sz = l->size;
-    if (sz <= 1) {
-        int64_t r = nova_rt_list_create();
-        for (int64_t i = 0; i < sz; i++) nova_rt_list_append(r, l->data[i]);
-        return r;
-    }
-    int64_t* rec = (int64_t*)(uintptr_t)closure;
-    typedef int64_t (*nova_fn1)(int64_t, int64_t);
-    nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
-    /* R-24: was O(n^2) insertion sort; qsort is O(n log n), same result (see stability note above). */
-    NovaSortByEntry* entries = (NovaSortByEntry*)malloc((size_t)sz * sizeof(NovaSortByEntry));
-    if (!entries) return nova_rt_list_create();
-    for (int64_t i = 0; i < sz; i++) {
-        entries[i].item = l->data[i];
-        entries[i].key = fn(closure, l->data[i]);
-        entries[i].idx = i;
-    }
-    qsort(entries, (size_t)sz, sizeof(NovaSortByEntry), nova_cmp_sort_by_entry);
-    int64_t result = nova_rt_list_create();
-    for (int64_t i = 0; i < sz; i++) nova_rt_list_append(result, entries[i].item);
-    free(entries);
-    return result;
+    return nova_rt_sort_by(handle, closure);
 }
 
 int64_t nova_rt_list_transpose(int64_t handle) {
@@ -5307,7 +5288,7 @@ int64_t nova_rt_dict_map_keys(int64_t handle, int64_t closure) {
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
     int64_t result = nova_rt_dict_create();
     for (int64_t j = 0; j < d->size; j++) {
-        int64_t new_key = fn(closure, d->keys[j]);
+        int64_t new_key = nova_cb_key(fn(closure, d->keys[j]));   /* C-01 §8.44: a bool box keys as 0/1 */
         nova_rt_dict_set(result, new_key, d->vals[j]);
     }
     return result;
@@ -5871,33 +5852,26 @@ int64_t nova_rt_html_unescape(int64_t s) {
     return (int64_t)(uintptr_t)out;
 }
 
-int64_t nova_rt_list_min_by(int64_t handle, int64_t closure) {
-    nova_list_deopt(handle);  /* C-01 gap 2 M2 §8.6: uniform storage on entry (kind 1 and kind 2) */
+/* C-01 §8.44: the element whose key callback scores lowest (want -1) or highest (want 1), the first
+   one on a tie. One body for list_min_by / list_max_by and their _key forms: min_by/max_by read the
+   score as a decoded int and the _key forms as the raw word, so string and float scores (and boxed
+   big ints with tags on) were compared by address. */
+static int64_t nova_list_extreme_by(int64_t handle, int64_t closure, int want) {
     if (nova_mem_find_tag((void*)(uintptr_t)handle) != NOVA_MEM_LIST) return 0;
+    nova_list_deopt(handle);  /* C-01 gap 2 M2 §8.6: uniform storage on entry (kind 1 and kind 2) */
     NovaList* l = (NovaList*)(uintptr_t)handle;
     if (l->size == 0) return 0;
     int64_t best = l->data[0];
-    int64_t best_key = nova_uniform_to_int(nova_clo1(closure, best));
+    int64_t best_key = nova_cb_key(nova_clo1(closure, best));
     for (int64_t i = 1; i < l->size; i++) {
-        int64_t key = nova_uniform_to_int(nova_clo1(closure, l->data[i]));
-        if (key < best_key) { best = l->data[i]; best_key = key; }
+        int64_t key = nova_cb_key(nova_clo1(closure, l->data[i]));
+        if (want * nova_cb_key_cmp(key, best_key) > 0) { best = l->data[i]; best_key = key; }
     }
     return best;
 }
+int64_t nova_rt_list_min_by(int64_t handle, int64_t closure) { return nova_list_extreme_by(handle, closure, -1); }
 
-int64_t nova_rt_list_max_by(int64_t handle, int64_t closure) {
-    nova_list_deopt(handle);  /* C-01 gap 2 M2 §8.6: uniform storage on entry (kind 1 and kind 2) */
-    if (nova_mem_find_tag((void*)(uintptr_t)handle) != NOVA_MEM_LIST) return 0;
-    NovaList* l = (NovaList*)(uintptr_t)handle;
-    if (l->size == 0) return 0;
-    int64_t best = l->data[0];
-    int64_t best_key = nova_uniform_to_int(nova_clo1(closure, best));
-    for (int64_t i = 1; i < l->size; i++) {
-        int64_t key = nova_uniform_to_int(nova_clo1(closure, l->data[i]));
-        if (key > best_key) { best = l->data[i]; best_key = key; }
-    }
-    return best;
-}
+int64_t nova_rt_list_max_by(int64_t handle, int64_t closure) { return nova_list_extreme_by(handle, closure, 1); }
 
 int64_t nova_rt_list_sum_by(int64_t handle, int64_t closure) {
     nova_list_deopt(handle);  /* C-01 gap 2 M2 §8.6: uniform storage on entry (kind 1 and kind 2) */
@@ -21106,7 +21080,11 @@ static int nova_sort_by_kind_g;   /* 0=int 1=float 2=string; set before the OOM 
 /* Compare two precomputed sort_by KEYS by kind, mirroring nova_rt_list_sort's element
    comparators: 2=string (lexicographic by content -- was pointer-address = silent-wrong),
    1=float (numeric via nova_elem_to_double -- was raw-bits/boxed-pointer order = garbage),
-   0=exact int64 (unchanged; preserves precise order for ints >= 2^53 doubles can't hold). */
+   0=exact int64 (unchanged; preserves precise order for ints >= 2^53 doubles can't hold).
+   C-01 §8.44: kind 0 compares the DECODED ints. A key leaves its callback uniform: a tagged int
+   is monotonic only inside the tag range, and an int past it is a NOVA_BOX_INT whose address
+   sorted it among the small ints (`sorted_by([2^62, -2^62-1, 3], fn(v) v)` put 3 first with tags
+   on). nova_uniform_to_int is the identity with the gate off. */
 static int nova_sortby_key_cmp(int64_t ka, int64_t kb, int kind) {
     if (kind == 2) {
         const char* sa = (const char*)(uintptr_t)ka;
@@ -21120,15 +21098,29 @@ static int nova_sortby_key_cmp(int64_t ka, int64_t kb, int kind) {
         double db = nova_elem_to_double(kb);
         return (da > db) - (da < db);
     }
-    return (ka > kb) - (ka < kb);
+    /* Two tagged ints compare as their tags do ((n<<1)|1 is monotonic), so only a mixed or boxed
+       pair pays for the decode. */
+    if (!NOVA_TAGS_ACTIVE || (ka & kb & 1)) return (ka > kb) - (ka < kb);
+    int64_t ia = nova_uniform_to_int(ka), ib = nova_uniform_to_int(kb);
+    return (ia > ib) - (ia < ib);
+}
+/* C-01 §8.44: compare two callback KEY results (already through nova_cb_key) one pair at a time,
+   for min_by / max_by and their dict and _key forms: two strings by content, a float on either
+   side by value, else as decoded ints. These compared the raw words before, which ordered string
+   and float keys by address in both modes, and boxed big ints by address with tags on. */
+static int nova_cb_key_cmp(int64_t a, int64_t b) {
+    if (NOVA_TAGS_ACTIVE && (a & b & 1)) return (a > b) - (a < b);   /* two tagged ints */
+    int kind = (nova_elem_is_str(a) && nova_elem_is_str(b)) ? 2
+             : ((nova_elem_is_float(a) || nova_elem_is_float(b)) ? 1 : 0);
+    return nova_sortby_key_cmp(a, b, kind);
 }
 static int nova_sort_by_cmp(const void* a, const void* b) {
     int64_t va = *(const int64_t*)a;
     int64_t vb = *(const int64_t*)b;
     int64_t* rec = (int64_t*)(uintptr_t)nova_sort_by_closure;
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
-    int64_t ka = fn(nova_sort_by_closure, va);
-    int64_t kb = fn(nova_sort_by_closure, vb);
+    int64_t ka = nova_cb_key(fn(nova_sort_by_closure, va));
+    int64_t kb = nova_cb_key(fn(nova_sort_by_closure, vb));
     return nova_sortby_key_cmp(ka, kb, nova_sort_by_kind_g);
 }
 
@@ -21155,12 +21147,20 @@ static void nova_stable_msort_kv(int64_t* v, int64_t* k, int64_t* tv, int64_t* t
     for (int64_t x = lo; x < hi; x++) { v[x] = tv[x]; k[x] = tk[x]; }
 }
 
+/* The one stable sort by a key callback: sort_by, list_sorted_by and list_sort_by (C-01 §8.44: the
+   last two were their own copies -- a qsort on raw keys and an O(n^2) bubble sort on raw keys that
+   returned an EMPTY list for one element -- and ordered string, float and boxed-int keys by
+   address). Always a fresh list: one element used to come back as the argument itself. */
 int64_t nova_rt_sort_by(int64_t handle, int64_t closure) {
+    if (nova_mem_find_tag((void*)(uintptr_t)handle) != NOVA_MEM_LIST) return nova_rt_list_create();
     nova_list_deopt(handle);  /* C-01 gap 2 M2 §8.6: uniform storage on entry (kind 1 and kind 2) */
     NovaList* l = (NovaList*)(uintptr_t)handle;
-    if (!l || l->size <= 1) return handle;
     int64_t n = l->size;
     int64_t new_list = nova_rt_list_create();
+    if (n <= 1) {
+        if (n == 1) nova_rt_list_append(new_list, l->data[0]);
+        return new_list;
+    }
     NovaList* result = (NovaList*)(uintptr_t)new_list;
     /* R-04 (found auditing the same bug class elsewhere in this file): the old code committed
        result->cap = n and then unconditionally memcpy'd into result->data with NO null check --
@@ -21187,12 +21187,12 @@ int64_t nova_rt_sort_by(int64_t handle, int64_t closure) {
         nova_sort_by_closure = closure;
         /* kind from the first element's key (the keyfn is homogeneous) so the fallback also
            compares string/float keys correctly, not as raw i64. */
-        int64_t k0 = fn(closure, result->data[0]);
+        int64_t k0 = nova_cb_key(fn(closure, result->data[0]));
         nova_sort_by_kind_g = nova_elem_is_str(k0) ? 2 : (nova_elem_is_float(k0) ? 1 : 0);
         qsort(result->data, (size_t)n, sizeof(int64_t), nova_sort_by_cmp);
         return new_list;
     }
-    for (int64_t i = 0; i < n; i++) keys[i] = fn(closure, result->data[i]);
+    for (int64_t i = 0; i < n; i++) keys[i] = nova_cb_key(fn(closure, result->data[i]));
     /* Select comparison by key kind (mirror nova_rt_list_sort): any string key -> lexicographic,
        else any float key -> numeric, else exact int64. Was: always raw-i64 = silent-wrong for
        string (pointer order) and float (boxed-pointer/bits order) keys. */
@@ -32430,38 +32430,10 @@ int64_t nova_rt_dict_to_pairs(int64_t handle) {
 }
 
 /* nova_rt_list_max_by: find element with max value returned by key fn */
-int64_t nova_rt_list_max_by_key(int64_t handle, int64_t closure) {
-    nova_list_deopt(handle);  /* C-01 gap 2 M2 §8.6: uniform storage on entry (kind 1 and kind 2) */
-    NovaList* l = nova_as_list(handle);
-    if (!l || l->size == 0) return 0;
-    int64_t* rec = (int64_t*)(uintptr_t)closure;
-    typedef int64_t (*nova_fn1)(int64_t, int64_t);
-    nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
-    int64_t best = l->data[0];
-    int64_t best_key = fn(closure, l->data[0]);
-    for (int64_t i = 1; i < l->size; i++) {
-        int64_t k = fn(closure, l->data[i]);
-        if (k > best_key) { best_key = k; best = l->data[i]; }
-    }
-    return best;
-}
+int64_t nova_rt_list_max_by_key(int64_t handle, int64_t closure) { return nova_list_extreme_by(handle, closure, 1); }
 
 /* nova_rt_list_min_by_key: find element with min value returned by key fn */
-int64_t nova_rt_list_min_by_key(int64_t handle, int64_t closure) {
-    nova_list_deopt(handle);  /* C-01 gap 2 M2 §8.6: uniform storage on entry (kind 1 and kind 2) */
-    NovaList* l = nova_as_list(handle);
-    if (!l || l->size == 0) return 0;
-    int64_t* rec = (int64_t*)(uintptr_t)closure;
-    typedef int64_t (*nova_fn1)(int64_t, int64_t);
-    nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
-    int64_t best = l->data[0];
-    int64_t best_key = fn(closure, l->data[0]);
-    for (int64_t i = 1; i < l->size; i++) {
-        int64_t k = fn(closure, l->data[i]);
-        if (k < best_key) { best_key = k; best = l->data[i]; }
-    }
-    return best;
-}
+int64_t nova_rt_list_min_by_key(int64_t handle, int64_t closure) { return nova_list_extreme_by(handle, closure, -1); }
 
 /* nova_rt_list_take_last: take last n elements */
 int64_t nova_rt_list_take_last(int64_t handle, int64_t n) {
@@ -33955,25 +33927,10 @@ int64_t nova_rt_str_codepoint_at(int64_t val, int64_t idx) {
     return -1;
 }
 
+/* C-01 §8.44: the same stable key sort as sort_by. This was an O(n^2) bubble sort on the RAW keys
+   that returned an empty list for a one-element list. */
 int64_t nova_rt_list_sort_by(int64_t handle, int64_t closure) {
-    nova_list_deopt(handle);  /* C-01 gap 2 M2 §8.6: uniform storage on entry (kind 1 and kind 2) */
-    NovaList* l = nova_as_list(handle);
-    if (!l || l->size <= 1) return nova_rt_list_create();
-    int64_t out = nova_rt_list_create();
-    NovaList* ol = nova_as_list(out);
-    for (int64_t i = 0; i < l->size; i++) nova_rt_list_append(out, l->data[i]);
-    ol = nova_as_list(out);
-    int64_t* rec = (int64_t*)(uintptr_t)closure;
-    typedef int64_t (*nova_fn1)(int64_t, int64_t);
-    nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
-    for (int64_t i = 0; i < ol->size - 1; i++) {
-        for (int64_t j = 0; j < ol->size - 1 - i; j++) {
-            int64_t ka = fn(closure, ol->data[j]);
-            int64_t kb = fn(closure, ol->data[j+1]);
-            if (ka > kb) { int64_t t = ol->data[j]; ol->data[j] = ol->data[j+1]; ol->data[j+1] = t; }
-        }
-    }
-    return out;
+    return nova_rt_sort_by(handle, closure);
 }
 
 /* --- Batch 2: format, enumerate, chunk, mode, dict-predicate, bytes-size --- */
@@ -34045,7 +34002,7 @@ int64_t nova_rt_dict_group_by(int64_t handle, int64_t closure) {
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
     int64_t out = nova_rt_dict_create();
     for (int64_t i = 0; i < l->size; i++) {
-        int64_t key = fn(closure, l->data[i]);
+        int64_t key = nova_cb_key(fn(closure, l->data[i]));   /* C-01 §8.44: a bool box groups as 0/1 */
         int64_t existing = nova_rt_dict_get(out, key);
         if (existing == 0) {
             int64_t group = nova_rt_list_create();
@@ -34423,45 +34380,23 @@ int64_t nova_rt_str_char_frequency(int64_t val) {
     return out;
 }
 
-int64_t nova_rt_dict_min_by(int64_t handle, int64_t closure) {
+/* C-01 §8.44: the key of the entry whose callback(key, value) scores lowest (want -1) or highest
+   (want 1), the first on a tie. dict_min_by / dict_max_by compared the raw score words, so string
+   and float scores (and boxed big ints with tags on) were compared by address. */
+static int64_t nova_dict_extreme_by(int64_t handle, int64_t closure, int want) {
     NovaDict* d = nova_as_dict(handle);
     if (!d || d->size == 0) return 0;
-    int64_t* rec = (int64_t*)(uintptr_t)closure;
-    typedef int64_t (*nova_fn2)(int64_t, int64_t, int64_t);
-    nova_fn2 fn = (nova_fn2)(uintptr_t)rec[0];
-    int64_t best_key = 0;
-    int64_t best_score = 0;
-    int first = 1;
-    for (int64_t i = 0; i < d->size; i++) {
-        int64_t score = fn(closure, d->keys[i], d->vals[i]);
-        if (first || score < best_score) {
-            best_key = d->keys[i];
-            best_score = score;
-            first = 0;
-        }
+    int64_t best_key = d->keys[0];
+    int64_t best_score = nova_cb_key(nova_clo2(closure, d->keys[0], d->vals[0]));
+    for (int64_t i = 1; i < d->size; i++) {
+        int64_t score = nova_cb_key(nova_clo2(closure, d->keys[i], d->vals[i]));
+        if (want * nova_cb_key_cmp(score, best_score) > 0) { best_key = d->keys[i]; best_score = score; }
     }
     return best_key;
 }
+int64_t nova_rt_dict_min_by(int64_t handle, int64_t closure) { return nova_dict_extreme_by(handle, closure, -1); }
 
-int64_t nova_rt_dict_max_by(int64_t handle, int64_t closure) {
-    NovaDict* d = nova_as_dict(handle);
-    if (!d || d->size == 0) return 0;
-    int64_t* rec = (int64_t*)(uintptr_t)closure;
-    typedef int64_t (*nova_fn2)(int64_t, int64_t, int64_t);
-    nova_fn2 fn = (nova_fn2)(uintptr_t)rec[0];
-    int64_t best_key = 0;
-    int64_t best_score = 0;
-    int first = 1;
-    for (int64_t i = 0; i < d->size; i++) {
-        int64_t score = fn(closure, d->keys[i], d->vals[i]);
-        if (first || score > best_score) {
-            best_key = d->keys[i];
-            best_score = score;
-            first = 0;
-        }
-    }
-    return best_key;
-}
+int64_t nova_rt_dict_max_by(int64_t handle, int64_t closure) { return nova_dict_extreme_by(handle, closure, 1); }
 
 int64_t nova_rt_list_sliding_pairs(int64_t handle) {
     nova_list_deopt(handle);  /* C-01 gap 2 M2 §8.6: uniform storage on entry (kind 1 and kind 2) */
