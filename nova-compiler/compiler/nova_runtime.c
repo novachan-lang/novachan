@@ -9332,10 +9332,12 @@ int64_t nova_rt_div(int64_t a, int64_t b) {
     a = nova_int_box_val(a); b = nova_int_box_val(b);   /* C-01-OVERFLOW: see nova_rt_add */
     if (nova_is_likely_float(a) || nova_is_likely_float(b))
         return nova_rt_box_float(nova_from_double(nova_to_double_dec(a) / nova_to_double_dec(b)));
-    if (b == 0) return 0;                                 /* CORE_GAP 0.2: x/0 is defined 0, never UB */
-    if (b == -1) return (int64_t)(0ULL - (uint64_t)a);    /* CORE_GAP 0.2: INT64_MIN/-1 wraps (no sdiv overflow UB) */
     {
-        int64_t q = a / b;
+        /* CORE_GAP 0.2: x/0 is defined 0, never UB; INT64_MIN/-1 wraps (no sdiv overflow UB).
+           C-01 §8.41d: both edge answers go through the same re-tag as the quotient. Returned
+           raw, `x / -1` gave back -x untagged, which a uniform slot read as the tag of a different
+           int (forge_intmatrix's Bareiss step divides by a pivot of -1: -5 / -1 read back as 2). */
+        int64_t q = b == 0 ? 0 : b == -1 ? (int64_t)(0ULL - (uint64_t)a) : a / b;
         /* C-01-S2-RT: same shape as nova_rt_add's tail above -- re-tag/box the pure-int
            result (gated dead code while NOVA_TAGS_ACTIVE==0). */
         if (NOVA_TAGS_ACTIVE) return nova_tag_or_box(q);
@@ -9356,10 +9358,10 @@ int64_t nova_rt_mod(int64_t a, int64_t b) {
     a = nova_int_box_val(a); b = nova_int_box_val(b);   /* C-01-OVERFLOW: see nova_rt_add */
     if (nova_is_likely_float(a) || nova_is_likely_float(b))
         return nova_rt_box_float(nova_from_double(fmod(nova_to_double_dec(a), nova_to_double_dec(b))));
-    if (b == 0) return 0;
-    if (b == -1) return 0;                                /* a % -1 == 0 for all a (avoids INT64_MIN%-1 UB) */
     {
-        int64_t r = a % b;
+        /* x % 0 is 0, and a % -1 == 0 for all a (avoids INT64_MIN%-1 UB). C-01 §8.41d: both are
+           re-tagged below like any remainder; a raw 0 in a uniform slot is none, not the int 0. */
+        int64_t r = (b == 0 || b == -1) ? 0 : a % b;
         /* C-01-S2-RT: same shape as nova_rt_add's tail above -- re-tag/box the pure-int
            result (gated dead code while NOVA_TAGS_ACTIVE==0). */
         if (NOVA_TAGS_ACTIVE) return nova_tag_or_box(r);
@@ -27881,6 +27883,15 @@ int64_t nova_rt_is_null(int64_t ptr) {
     if (ptr == 0) return 1;
     if (g_null_box != 0 && ptr == g_null_box) return 1;
     return 0;
+}
+/* C-01 §8.41c: is_null of a UNIFORM value (the compiler emits it, with NOVA_EMIT_TAGS=1 only, when
+   the argument is typed any). Gate off null is the int 0, so is_null(0) is true; under the gate the
+   int 0 in a uniform slot is the tag pattern 1, which the raw-address test above reports as not
+   null. Matches the tag of 0 too, as nova_rt_eq_null does for `x == null`. Gate off it is
+   nova_rt_is_null exactly. */
+int64_t nova_rt_is_null_u(int64_t v) {
+    if (NOVA_TAGS_ACTIVE && v == nova_int_to_uniform(0)) return 1;
+    return nova_rt_is_null(v);
 }
 
 /* nova_rt_ptr_read: Read i64 from arbitrary pointer */

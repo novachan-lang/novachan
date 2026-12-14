@@ -24157,7 +24157,17 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                 let handled = false
                 match ti
                     IrInst(op, dest, typ, args, value, num, effect, line) =>
-                        if op == "call" and contains(fpt, value) and len(args) > 0 and value != "nova_rt_format_one" and value != "nova_rt_ok" and value != "nova_rt_err" and value != "nova_rt_some"
+                        if op == "call" and value == "nova_rt_is_null" and len(args) == 1 and nova_emit_tags_active() and contains(rt, args[0]) and (rt[args[0]] == "any" or rt[args[0]] == "val")
+                            // C-01 §8.41c: is_null of a UNIFORM value. Gate off null is the int 0, so
+                            // is_null(0) is true; a uniform 0 is the tag pattern 1, which the raw-address
+                            // test in nova_rt_is_null reports as not null (std validate's v_required(0) and
+                            // v_required(null): a null argument is tagged at the call edge). The _u form
+                            // also matches the tag of 0, as `x == null` (nova_rt_eq_null) already does.
+                            // A typed int, bool or pointer argument keeps nova_rt_is_null: it is raw (the
+                            // FFI no-tag list keeps is_null's parameter untagged), so a raw 1 is not null.
+                            push(new_insts, IrInst(op, dest, typ, args, "nova_rt_is_null_u", num, effect, line))
+                            handled = true
+                        else if op == "call" and contains(fpt, value) and len(args) > 0 and value != "nova_rt_format_one" and value != "nova_rt_ok" and value != "nova_rt_err" and value != "nova_rt_some"
                             let pm = fpt[value]
                             let new_args = []
                             let ai = 0
@@ -25261,8 +25271,8 @@ fn ir_return_type_of(blocks: list, st: dict, frt: dict) -> string
     // C-01 §8.33: the same holds for a FIRST plain `return 0` (typed int) with tags on. When any
     // later return is a pointer kind, the function is uniform: typed int, a caller tagged the
     // string, list or dict the other paths return (std defaultdict's `_dd_default` gave a
-    // corrupted "" to `dd_get`). Only pointer kinds widen here; a later dynamic or float return
-    // keeps the old int answer, so the S4 float fixpoint the note above warns about is untouched.
+    // corrupted "" to `dd_get`). A later float return keeps the old int answer, so the S4 float
+    // fixpoint the note above warns about is untouched; a later dynamic return widens (§8.41b).
     // A FIRST dynamic return (a uniform parameter or element) left frt unset, and with it the
     // return edge, so a later typed-int return left raw while every caller read the call as a
     // uniform value (std siphash's `_sip_rotl64`: `return x` then `return (x << r) | ...`). A later
@@ -25297,7 +25307,13 @@ fn ir_return_type_of(blocks: list, st: dict, frt: dict) -> string
                                     if rt[rv] != tlist_first and not contains(rt, "@null@" + rv)
                                         return "list"
                                 else if int_first
-                                    if ir_ret_kind_pointer(rt[rv], frt)
+                                    // C-01 §8.41b: a later DYNAMIC return (a uniform parameter, a
+                                    // dict value or list element) is uniform too, as it is after a
+                                    // first null. Typed int, its return edge decoded the dict a trie
+                                    // walk returned (`return 0` ... `node`) and every caller re-tagged
+                                    // that pointer into a uniform slot, so a prefix search lost its
+                                    // words (triex). A later float keeps the old int answer.
+                                    if ir_ret_kind_pointer(rt[rv], frt) or ((rt[rv] == "any" or rt[rv] == "val") and not contains(rt, "@null@" + rv))
                                         return "@uniform@"
                                 else if dyn_first
                                     if rt[rv] == "int" and not contains(rt, "@null@" + rv)
@@ -29079,6 +29095,8 @@ fn ir_seed_builtin_int_abi(frt: dict)
         let psym = split(pkey, "#")[0]
         if pverdict[pkey] == "int" and arity[psym] >= 0 and not ir_builtin_int_param_read_uniform(pkey) and not ir_builtin_int_param_pass_raw(pkey)
             frt["@bpint@" + pkey] = str(arity[psym])
+    // §8.41c: is_null's uniform form (ir_infer_block's rewrite), a raw C 0/1 like is_null's bool.
+    frt["@bret@nova_rt_is_null_u"] = "int"
     frt["@bpint@nova_rt_slice_any#1"] = "3"
     frt["@bpint@nova_rt_slice_any#2"] = "3"
     // `a..b` lowers straight to nova_rt_range_from_to, which the stdlib registry does not name, and
@@ -29589,6 +29607,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
         ire_line(e, "declare i64 @nova_rt_index_get_r_abs(i64, i64) nounwind")
         ire_line(e, "declare i64 @nova_rt_index_set_r(i64, i64, i64) nounwind")
         ire_line(e, "declare i64 @nova_rt_eq_null(i64) nounwind")
+        ire_line(e, "declare i64 @nova_rt_is_null_u(i64) nounwind")
         ire_line(e, "declare i64 @nova_rt_neq_null(i64) nounwind")
         ire_line(e, "declare i64 @nova_rt_eq_int(i64, i64) nounwind")
         ire_line(e, "declare i64 @nova_rt_neq_int(i64, i64) nounwind")
