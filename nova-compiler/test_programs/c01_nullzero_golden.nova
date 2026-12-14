@@ -1,0 +1,83 @@
+// Golden for serializers that wrote a value in a form no reader accepts (NOVA_DESIGN/
+// C01_GAP2_UNTAG_PASS.md §8.65). ck_serialize wrote `; Httponly=false` for a flag that is off,
+// where a cookie spells "off" by leaving the flag out. json_encode / json_stringify_pretty wrote
+// a NaN or an infinity as bare nan / inf / -nan, which is not JSON; it now writes null, as
+// JavaScript's JSON.stringify does. buf_append_float wrote a negative NaN as "-nan" where str()
+// writes "nan". Each shape is checked at top level and through a function, with the values made
+// at run time as well as from literals. (`0 == null` -- null and 0 share one bit pattern with
+// tags off -- is a language decision reported in §8.65, not checked here.)
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+import std/net/cookie
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 17
+
+type Reading
+    value: float
+    count: int
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+// Untyped on purpose: the value reaches json_encode as a shared (uniform) value.
+fn enc(v) -> string
+    json_encode(v)
+
+fn session_cookie(secure, http_only) -> string
+    ck_serialize("sid", "xyz", {"path": "/", "secure": secure, "httponly": http_only})
+
+fn buf_floats(xs: list) -> string
+    let b = buffer()
+    let i = 0
+    for x in xs
+        if i > 0
+            buf_append(b, " ")
+        buf_append_float(b, x)
+        i = i + 1
+    buf_to_str(b)
+
+fn main()
+    // Run-time zero: 0.0/0.0 computed by the CPU is the x86 default NaN, whose sign bit is set.
+    let zero = float(len(""))
+    let rnan = zero / zero
+    let lnan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+
+    // Cookie flags that are off are left out.
+    check("cookie bool false", ck_serialize("a", "b", {"httponly": false, "path": "/"}), "a=b; Path=/")
+    check("cookie string false", ck_serialize("a", "b", {"secure": "false"}), "a=b")
+    check("cookie true kept", ck_serialize("a", "b", {"httponly": true}), "a=b; Httponly")
+    check("cookie fn mixed", session_cookie(false, true), "sid=xyz; Httponly; Path=/")
+    let off = len("") > 0
+    check("cookie run-time false", session_cookie(off, off), "sid=xyz; Path=/")
+
+    // JSON has no NaN or infinity: each is written as null.
+    check("json list", json_encode([lnan, inf, -inf, 1.5]), "[null,null,null,1.5]")
+    check("json dict", json_encode({"x": rnan, "y": -inf}), "\{\"x\":null,\"y\":null}")
+    check("json float scalar", json_encode(rnan), "null")
+    check("json inf scalar", json_encode(inf), "null")
+    check("json via fn", enc(rnan) + enc(-inf) + enc(2.5), "nullnull2.5")
+    check("json struct field", json_encode(Reading(rnan, 3)), "\{\"value\":null,\"count\":3}")
+    check("json pretty", replace(json_stringify_pretty({"x": inf}), "\n", ""), "\{  \"x\": null}")
+    check("json finite kept", json_encode([0.1, -2.0, 1e300]), "[0.1,-2,1e+300]")
+
+    // buf_append_float spells a non-finite value as str() does.
+    let b = buffer()
+    buf_append_float(b, rnan)
+    check("buffer run-time nan", buf_to_str(b), str(rnan))
+    check("buffer nan in fn", buf_floats([rnan, -rnan, lnan]), "nan nan nan")
+    check("buffer inf in fn", buf_floats([inf, -inf]), "inf -inf")
+    check("buffer finite", buf_floats([2.5, -0.125]), "2.5 -0.125")
+
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

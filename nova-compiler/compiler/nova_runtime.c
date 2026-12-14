@@ -4510,6 +4510,16 @@ int64_t nova_rt_int_to_str(int64_t v) {
     return (int64_t)(uintptr_t)result;
 }
 
+/* C-01 §8.63/§8.65: the one spelling of a non-finite double -- nan / inf / -inf -- for every
+   writer that turns a float into text (str(), buffer_append_float). Spelled here rather than by
+   printf, so a NaN's sign bit (0.0/0.0 is "-nan" on x86 glibc) and a platform's own spelling do
+   not reach the output. Returns the length written to out, or -1 when v is finite. */
+static int nova_spell_nonfinite(double v, char* out, size_t cap) {
+    if (isnan(v)) return snprintf(out, cap, "nan");
+    if (isinf(v)) return snprintf(out, cap, "%s", v < 0 ? "-inf" : "inf");
+    return -1;
+}
+
 int64_t nova_rt_float_to_str(int64_t bits) {
     if (nova_is_box(bits)) {
         NovaBox* bx = (NovaBox*)(uintptr_t)bits;
@@ -4520,12 +4530,9 @@ int64_t nova_rt_float_to_str(int64_t bits) {
     char tmp[64];
     int len;
     /* C-01 §8.63: a non-finite value is spelled nan / inf / -inf, never "nan.0" or "inf.0" (the
-       ".0" marks a finite float that %.15g wrote without a point). Spelled here rather than by
-       printf, so a NaN's sign bit (0.0/0.0 is "-nan" on x86 glibc) and a platform's own spelling
-       do not reach the output. */
-    if (isnan(v)) len = snprintf(tmp, sizeof(tmp), "nan");
-    else if (isinf(v)) len = snprintf(tmp, sizeof(tmp), "%s", v < 0 ? "-inf" : "inf");
-    else {
+       ".0" marks a finite float that %.15g wrote without a point). */
+    len = nova_spell_nonfinite(v, tmp, sizeof(tmp));
+    if (len < 0) {
         len = snprintf(tmp, sizeof(tmp), "%.15g", v);
         if (len > 0 && len < (int)sizeof(tmp) - 2 && !strchr(tmp, '.') && !strchr(tmp, 'e') && !strchr(tmp, 'E')) {
             tmp[len++] = '.';
@@ -8303,6 +8310,21 @@ static void jbuf_append(JsonBuf* b, const char* s, int64_t n) {
 
 static void jbuf_char(JsonBuf* b, char c) { jbuf_append(b, &c, 1); }
 
+/* C-01 §8.65: every JSON number the runtime writes goes through here. JSON has no spelling for
+   NaN or an infinity (bare nan/inf is not JSON, and no parser reads it back), so a non-finite
+   double is written as null, as JavaScript's JSON.stringify does. prec is the %g precision the
+   caller used before (15 for NOVA floats, 17 for typed-array elements). Returns the length
+   written, clamped to the buffer. */
+static int json_fmt_double(char* out, size_t cap, double d, int prec) {
+    int n = isfinite(d) ? snprintf(out, cap, "%.*g", prec, d) : snprintf(out, cap, "null");
+    if (n < 0) return 0;
+    return n >= (int)cap ? (int)cap - 1 : n;
+}
+static void jbuf_double(JsonBuf* b, double d, int prec) {
+    char nb[40];
+    jbuf_append(b, nb, (int64_t)json_fmt_double(nb, sizeof(nb), d, prec));
+}
+
 /* Struct RTTI accessors (the hash-keyed metadata table is defined later, beside the
    struct-name registry). Prototyped here -- with no struct type in their signatures --
    so json_stringify_value / show can render a struct's fields through the `any` boundary
@@ -8365,13 +8387,13 @@ static int json_write_raw_field(JsonBuf* b, const char* ft, int64_t fv) {
     int is_float = strcmp(ft, "float") == 0;
     if (!is_float && strcmp(ft, "int") != 0) return 0;
     if (nova_mem_find_tag((void*)(uintptr_t)fv) == NOVA_MEM_BOX) return 0;
-    char nb[40];
     if (is_float) {
         double dv; memcpy(&dv, &fv, sizeof(dv));
-        snprintf(nb, sizeof(nb), "%.15g", dv);
-    } else {
-        snprintf(nb, sizeof(nb), "%lld", (long long)fv);
+        jbuf_double(b, dv, 15);
+        return 1;
     }
+    char nb[40];
+    snprintf(nb, sizeof(nb), "%lld", (long long)fv);
     jbuf_append(b, nb, (int64_t)strlen(nb));
     return 1;
 }
@@ -8411,8 +8433,7 @@ static void json_stringify_value(JsonBuf* b, int64_t val, int depth) {
             jbuf_append(b, nb2, (int64_t)strlen(nb2));
         } else { /* NOVA_BOX_FLOAT */
             double dv; memcpy(&dv, &bx->payload, sizeof(dv));
-            char fb[40]; snprintf(fb, sizeof(fb), "%.15g", dv);
-            jbuf_append(b, fb, (int64_t)strlen(fb));
+            jbuf_double(b, dv, 15);
         }
         return;
     }
@@ -8457,16 +8478,15 @@ static void json_stringify_value(JsonBuf* b, int64_t val, int depth) {
         jbuf_append(b, "[", 1);
         for (int64_t i = 0; i < ta->size; i++) {
             if (i > 0) jbuf_append(b, ",", 1);
-            char tmp[64];
-            int n;
             if (nova_ta_is_float(ta->kind)) {
                 int64_t bits = nova_rt_tarray_get(h, i);
                 double d; memcpy(&d, &bits, 8);
-                n = snprintf(tmp, sizeof(tmp), "%.17g", d);
+                jbuf_double(b, d, 17);
             } else {
-                n = snprintf(tmp, sizeof(tmp), "%lld", (long long)nova_rt_tarray_get(h, i));
+                char tmp[32];
+                int n = snprintf(tmp, sizeof(tmp), "%lld", (long long)nova_rt_tarray_get(h, i));
+                jbuf_append(b, tmp, (int64_t)n);
             }
-            jbuf_append(b, tmp, (int64_t)n);
         }
         jbuf_append(b, "]", 1);
         return;
@@ -8582,8 +8602,7 @@ static void json_pretty_value(JsonBuf* b, int64_t val, int depth, int indent) {
             jbuf_append(b, nb2, (int64_t)strlen(nb2));
         } else {
             double dv; memcpy(&dv, &bx->payload, sizeof(dv));
-            char fb[40]; snprintf(fb, sizeof(fb), "%.15g", dv);
-            jbuf_append(b, fb, (int64_t)strlen(fb));
+            jbuf_double(b, dv, 15);
         }
         return;
     }
@@ -26813,7 +26832,9 @@ int64_t nova_rt_buffer_append_float(int64_t handle, int64_t val) {
     NovaBuffer* buf = (NovaBuffer*)(uintptr_t)handle;
     double d = nova_float_arg(val);
     char tmp[64];
-    int n = snprintf(tmp, sizeof(tmp), "%.15g", d);
+    /* C-01 §8.65: nan / inf / -inf as str() spells them (never printf's "-nan"). */
+    int n = nova_spell_nonfinite(d, tmp, sizeof(tmp));
+    if (n < 0) n = snprintf(tmp, sizeof(tmp), "%.15g", d);
     if (n <= 0) return 0;
     int64_t needed = buf->len + n + 1;
     if (needed > buf->cap) nova_buffer_grow(buf, needed);
@@ -31799,7 +31820,7 @@ int64_t nova_rt_json_encode_float(int64_t bits) {
     double d = nova_float_arg(bits);
     /* %.15g matches str()/float_to_str (was %g = 6 sig figs, silently truncating
        precision so json round-trip lost data). */
-    char buf[40]; snprintf(buf, sizeof(buf), "%.15g", d);
+    char buf[40]; json_fmt_double(buf, sizeof(buf), d, 15);  /* C-01 §8.65: NaN/inf -> null */
     return nova_rt_create_string((void*)buf);
 }
 int64_t nova_rt_json_encode_bool(int64_t v) {
