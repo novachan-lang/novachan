@@ -16260,10 +16260,14 @@ type NTypeScheme
     quantified: list
     body: NType
 
+// C-01 §8.67: `in_fn` is the function whose code made the constraint. Constraints are solved in
+// batches, and top-level code before a function was solved by that function's ti_solve, so its
+// errors named the wrong function; ti_solve reports each one under the function that made it.
 type NConstraint
     a: NType
     b: NType
     line: int
+    in_fn: string
 
 type TiState
     ti_next_id: int
@@ -16619,7 +16623,7 @@ fn ti_occurs(st: TiState, vid: int, t: NType) -> bool
 // ── Constraint & error management ────────────────────────────────────────────
 
 fn ti_constrain(st: TiState, a: NType, b: NType, line: int)
-    push(st.ti_constraints, NConstraint(a, b, line))
+    push(st.ti_constraints, NConstraint(a, b, line, st.ti_in_fn))
 
 // TIER 1: return-position handling. A function WITH a concrete return annotation (is_open=false)
 // is STRICT — a `-> int` that returns a string must error, so we add the normal constraint.
@@ -16880,7 +16884,12 @@ fn ti_type_str(t: NType) -> string
             if kind == "channel" and len(params) > 0
                 return "Channel<" + ti_type_str(params[0]) + ">"
             if kind == "struct"
-                return name
+                if len(params) == 0
+                    return name
+                let sa = []
+                for p in params
+                    push(sa, ti_type_str(p))
+                return name + "<" + join(sa, ", ") + ">"
             if kind == "sum" and len(params) >= 2
                 return ti_type_str(params[0]) + " | " + ti_type_str(params[1])
             if kind == "tuple"
@@ -17165,13 +17174,16 @@ fn ti_solve(st: TiState)
     if st.ti_strict
         st.ti_budget_reported = false
     let total = len(st.ti_constraints)
+    let solving_fn = st.ti_in_fn
     let i = 0
     while i < total
         let c = st.ti_constraints[i]
         match c
-            NConstraint(ca, cb, cline) =>
+            NConstraint(ca, cb, cline, cfn) =>
+                st.ti_in_fn = cfn
                 ti_unify(st, ca, cb, cline)
         i = i + 1
+    st.ti_in_fn = solving_fn
     st.ti_constraints = []
 
 // ── Stdlib type registry ─────────────────────────────────────────────────────
@@ -18764,6 +18776,70 @@ fn ti_has_name(st: TiState, vname: string) -> int
 fn ti_register_struct_decl(st: TiState, name: string, gnames: list, params: list, result_name: string)
     st.ti_struct_decls[name] = [gnames, params, result_name]
 
+// C-01 §8.67: a generic struct is a type SCHEME, instantiated at each use. Its type used to be the
+// bare name (`Box<int>` and `Box<string>` were both `Box`) and every field read returned the field
+// type made ONCE at the declaration, so one type variable T stood for every Box in the program:
+// `fn fi(a: Box<int>) -> int  a.v + 1` then `fn fs(b: Box<string>) -> string  b.v + "x"` was a
+// false error (T was already int), while `let n: int = b.v` for a Box<string> bound T and passed.
+// Now a struct type carries its type arguments, one per generic name in declaration order (the
+// constructor, a literal and an annotation `Box<int>` all give them), and a field read or a
+// positional pattern makes the field types from the declaration with those arguments. A bare
+// `Box` (an annotation without arguments, a method's `self`) carries none and gets fresh
+// variables per use; ti_unify_d compares arguments only when both sides carry them.
+fn ti_struct_of(name: string, gnames: list, gmap: dict) -> NType
+    let args = []
+    for gn in gnames
+        push(args, gmap[gn])
+    NType("struct", name, args, 0)
+
+// The generic names of one use mapped to that use's type arguments: `args` when it has one per
+// name, else a fresh variable each (the use carries none).
+fn ti_struct_gmap(st: TiState, gnames: list, args: list) -> dict
+    let gmap = {}
+    let i = 0
+    while i < len(gnames)
+        if len(args) == len(gnames)
+            gmap[gnames[i]] = args[i]
+        else
+            gmap[gnames[i]] = ti_fresh(st)
+        i = i + 1
+    gmap
+
+// The type arguments of `t` when it is a use of the struct (or enum) `result_name`, else none.
+fn ti_struct_args(st: TiState, t: NType, result_name: string) -> list
+    match ti_walk(st, t)
+        NType(k, n, ps, _i) =>
+            if k == "struct" and n == result_name
+                return ps
+    []
+
+// Declare a struct or enum variant `name` whose values have type `result_name`: its field map and
+// declaration, and the constructor type, `(fields) -> result_name<generics>` (the caller
+// generalizes it when the declaration is generic).
+fn ti_declare_struct(st: TiState, name: string, gnames: list, params: list, result_name: string) -> NType
+    let gmap = ti_struct_gmap(st, gnames, [])
+    let fmap = {}
+    let ftypes = []
+    for p in params
+        match p
+            Param(pn, pt, _pd) =>
+                let ft = ti_ann_to_type_g(st, pt, gmap)
+                fmap[pn] = ft
+                push(ftypes, ft)
+    st.ti_structs[name] = fmap
+    ti_register_struct_decl(st, name, gnames, params, result_name)
+    nt_fn(ftypes, ti_struct_of(result_name, gnames, gmap))
+
+// The type of field `fname` read from a value of type `sname<args>` (see ti_struct_of).
+fn ti_field_type(st: TiState, sname: string, args: list, fname: string) -> NType
+    let decl = st.ti_struct_decls[sname]
+    for p in decl[1]
+        match p
+            Param(pn, pt, _pd) =>
+                if pn == fname
+                    return ti_ann_to_type_g(st, pt, ti_struct_gmap(st, decl[0], args))
+    nt_any()
+
 // C-01 §8.59: a struct literal `S { f: e, ...base }`. The checker had no rule for it, so every
 // literal was `any` and its field expressions were never inferred: `Pt { x: undefined_var, y: 2 }`
 // compiled (the IR read the unknown name as 0), a misspelled or extra field was dropped, a missing
@@ -18791,9 +18867,7 @@ fn ti_infer_struct_init(st: TiState, sname: string, items: list, line: int) -> N
             ti_error_full(st, "E1002", _um, line, "declare it with `type " + sname + "` and its fields, or import the module that defines it")
         return nt_any()
     let decl = st.ti_struct_decls[sname]
-    let gmap = {}
-    for gn in decl[0]
-        gmap[gn] = ti_fresh(st)
+    let gmap = ti_struct_gmap(st, decl[0], [])
     let ftypes = {}
     let order = []
     for p in decl[1]
@@ -18801,7 +18875,7 @@ fn ti_infer_struct_init(st: TiState, sname: string, items: list, line: int) -> N
             Param(pn, pt, pd) =>
                 ftypes[pn] = ti_ann_to_type_g(st, pt, gmap)
                 push(order, pn)
-    let res = nt_struct(decl[2])
+    let res = ti_struct_of(decl[2], decl[0], gmap)
     let seen = {}
     let has_base = false
     for it in items
@@ -19007,28 +19081,17 @@ fn ti_ann_to_type_g(st: TiState, ann: string, gmap: dict) -> NType
         if len(args) >= 1
             return nt_channel(ti_ann_to_type_g(st, args[0], gmap))
         return nt_channel(nt_any())
-    // LOCK-10 CONST GENERICS: a user generic struct's arguments were DROPPED here (`Vec<3>` became
-    // a bare nt_struct("Vec")), which is why a size mismatch could never be detected — there was
-    // nothing left to compare.
-    // Carry the arguments ONLY when at least one is a const generic. Doing it for every generic
-    // struct would switch `Box<int>` etc. from erased to structurally-checked across 1830+ stdlib
-    // modules in one step — a much wider behavioural change than this item calls for. Scoping it
-    // to const args gives shape checking exactly where it is wanted and leaves every existing
-    // generic struct byte-identical.
-    let _cg_any = false
-    let _cg_i = 0
-    while _cg_i < len(args)
-        if _is_const_generic_arg(args[_cg_i])
-            _cg_any = true
-        _cg_i = _cg_i + 1
-    if _cg_any
-        let _cg_ps = []
-        let _cg_j = 0
-        while _cg_j < len(args)
-            push(_cg_ps, ti_ann_to_type_g(st, args[_cg_j], gmap))
-            _cg_j = _cg_j + 1
-        return NType("struct", base, _cg_ps, 0)
-    ti_ann_to_type(base)
+    // A user generic struct keeps its arguments: `Box<int>` is struct Box [int] and `Vec<3>` is
+    // struct Vec [3] (LOCK-10 const generics, which first carried them, for const arguments only).
+    // C-01 §8.67: dropping the type arguments is what let one Box's field type stand for every
+    // Box (see ti_struct_of). A base that is not a struct (an alias target, `fn`) stays as it was.
+    let bt = ti_ann_to_type(base)
+    if nt_get_kind(bt) != "struct"
+        return bt
+    let ps = []
+    for a in args
+        push(ps, ti_ann_to_type_g(st, a, gmap))
+    NType("struct", base, ps, 0)
 
 fn ti_extract_generics(annotations: list) -> list
     for a in annotations
@@ -19768,6 +19831,13 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                 if len(children) > 0
                     let obj_t = ti_infer_expr(st, children[0])
                     let walked = ti_walk(st, obj_t)
+                    // C-01 §8.67: a local's type is often still a variable here (`let b = Box("s")`
+                    // binds b through a deferred constraint), and a field read of a variable was
+                    // `any`: `let n: int = b.v` compiled and printed garbage. Resolve the deferred
+                    // constraints first, as `match` does for its subject.
+                    if nt_get_kind(walked) == "var"
+                        ti_solve(st)
+                        walked = ti_walk(st, obj_t)
                     match walked
                         NType(wk, wn, wp, wi) =>
                             if wk == "struct" and wn != "" and contains(st.ti_structs, wn)
@@ -19775,7 +19845,7 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                                 if not contains(fields, value)
                                     ti_error(st, "struct " + ti_type_str(walked) + " has no field '" + value + "'", eline)
                                 else
-                                    return fields[value]
+                                    return ti_field_type(st, wn, wp, value)
                             else if wk == "int" or wk == "float" or wk == "bool" or wk == "range"
                                 ti_error(st, "type " + ti_type_str(walked) + " has no field '" + value + "' (field access requires a struct)", eline)
                 return nt_any()
@@ -20326,23 +20396,7 @@ fn ti_infer_stmt_inner(st: TiState, stmt: Stmt) -> NType
                 // Aliases are registered in the pre-scan; nothing to infer here.
                 return nt_unit()
             if tag == "type"
-                let tgnames = ti_extract_generics(annotations)
-                let tgmap = {}
-                for tgn in tgnames
-                    tgmap[tgn] = ti_fresh(st)
-                let field_map = {}
-                for p in params
-                    match p
-                        Param(pname, ptype, pdefault) =>
-                            field_map[pname] = ti_ann_to_type_g(st, ptype, tgmap)
-                st.ti_structs[name] = field_map
-                ti_register_struct_decl(st, name, tgnames, params, name)
-                let field_types = []
-                for p in params
-                    match p
-                        Param(pname, ptype, pdefault) =>
-                            push(field_types, ti_ann_to_type_g(st, ptype, tgmap))
-                let ctor_type = nt_fn(field_types, nt_struct(name))
+                let ctor_type = ti_declare_struct(st, name, ti_extract_generics(annotations), params, name)
                 ti_solve(st)
                 let resolved_ctor = ti_zonk(st, ctor_type)
                 ti_define(st, name, ti_generalize(st, resolved_ctor))
@@ -20361,18 +20415,6 @@ fn ti_infer_stmt_inner(st: TiState, stmt: Stmt) -> NType
                     match variant
                         Stmt(vtag, vname, vexpr, vbody, vparams, velse, vann, vln) =>
                             if vtag == "type"
-                                let vfield_map = {}
-                                for vp in vparams
-                                    match vp
-                                        Param(vpname, vptype, vpdefault) =>
-                                            vfield_map[vpname] = ti_ann_to_type_g(st, vptype, {})
-                                st.ti_structs[vname] = vfield_map
-                                ti_register_struct_decl(st, vname, ti_extract_generics(annotations), vparams, name)
-                                let vfield_types = []
-                                for vp in vparams
-                                    match vp
-                                        Param(vpname, vptype, vpdefault) =>
-                                            push(vfield_types, ti_ann_to_type_g(st, vptype, {}))
                                 // AN ENUM VARIANT IS A VALUE OF ITS ENUM.
                                 //
                                 // This constructor used to be typed `-> nt_struct(<variant name>)`,
@@ -20398,7 +20440,7 @@ fn ti_infer_stmt_inner(st: TiState, stmt: Stmt) -> NType
                                 // ti_variant_ptypes. The variant's own field map remains registered
                                 // under its own name (st.ti_structs[vname] above), so field access
                                 // is unchanged. `name` here is the enclosing enum's name.
-                                let vctor_type = nt_fn(vfield_types, nt_struct(name))
+                                let vctor_type = ti_declare_struct(st, vname, ti_extract_generics(annotations), vparams, name)
                                 ti_define(st, vname, ti_mono(vctor_type))
                 return nt_unit()
             if tag == "assign"
@@ -20838,11 +20880,20 @@ fn ti_infer_pattern(st: TiState, pat: Expr, expected: NType)
                             if pwk == "int" or pwk == "float" or pwk == "bool" or pwk == "string" or pwk == "range" or pwk == "list" or pwk == "dict"
                                 ti_error(st, "cannot match constructor '" + value + "' against a value of type " + ti_type_str(pc_w), eline)
                     // enum payload typing: bind each positional payload binder to the variant's DECLARED field
-                    // type (so payload misuse is caught) rather than a fresh var. Conservative — concrete types
-                    // only; an empty/generic/unresolved annotation (kind "var") falls back to fresh (no regression).
+                    // type (so payload misuse is caught) rather than a fresh var; an empty annotation binds
+                    // a fresh var. C-01 §8.67: a struct's positional pattern (`Box(v)`) does the same, and a
+                    // generic field's type is made with the subject's own type arguments (ti_struct_of).
                     let _pl_types = []
+                    let _pl_gmap = {}
                     if contains(st.ti_variant_ptypes, value)
                         _pl_types = st.ti_variant_ptypes[value]
+                    else if contains(st.ti_struct_decls, value)
+                        let _pl_decl = st.ti_struct_decls[value]
+                        for _pl_p in _pl_decl[1]
+                            match _pl_p
+                                Param(_pl_pn, _pl_pt, _pl_pd) =>
+                                    push(_pl_types, _pl_pt)
+                        _pl_gmap = ti_struct_gmap(st, _pl_decl[0], ti_struct_args(st, pc_w, _pl_decl[2]))
                     let _pl_i = 0
                     for child in children
                         match child
@@ -20850,11 +20901,7 @@ fn ti_infer_pattern(st: TiState, pat: Expr, expected: NType)
                                 if ct == "pat_var" and not contains(st.ti_variant_enum, cv)
                                     let _bind_t = ti_fresh(st)
                                     if _pl_i < len(_pl_types) and _pl_types[_pl_i] != ""
-                                        let _decl_t = ti_ann_to_type_g(st, _pl_types[_pl_i], {})
-                                        match _decl_t
-                                            NType(_dk, _dn, _dp, _di) =>
-                                                if _dk != "var"
-                                                    _bind_t = _decl_t
+                                        _bind_t = ti_ann_to_type_g(st, _pl_types[_pl_i], _pl_gmap)
                                     // C-22: user-enum-variant payload binder, e.g. `x` in `Circle(x) =>`.
                                     ti_define_at(st, cv, ti_mono(_bind_t), cln)
                                     push(st.ti_hover_log, [cln, cv, _bind_t, cln])
@@ -20867,7 +20914,7 @@ fn ti_infer_pattern(st: TiState, pat: Expr, expected: NType)
                                     // the parser rather than merely being unsupported downstream.
                                     let _nest_t = nt_any()
                                     if _pl_i < len(_pl_types) and _pl_types[_pl_i] != ""
-                                        _nest_t = ti_ann_to_type_g(st, _pl_types[_pl_i], {})
+                                        _nest_t = ti_ann_to_type_g(st, _pl_types[_pl_i], _pl_gmap)
                                     ti_infer_pattern(st, child, _nest_t)
                         _pl_i = _pl_i + 1
 
@@ -21541,20 +21588,7 @@ fn ti_infer_program_named(stmts: list, source_lines: list, filename: string, mod
                                                                     Param(_ie_vpn, _ie_vpt, _ie_vpd) =>
                                                                         push(_ie_vpts, _ie_vpt)
                                                             st.ti_variant_ptypes[_ievn] = _ie_vpts
-                                                            let _ie_vfm = {}
-                                                            for _ie_vfp in _ievp
-                                                                match _ie_vfp
-                                                                    Param(_ie_vfn, _ie_vft, _ie_vfd) =>
-                                                                        _ie_vfm[_ie_vfn] = ti_ann_to_type_g(st, _ie_vft, {})
-                                                            st.ti_structs[_ievn] = _ie_vfm
-                                                            ti_register_struct_decl(st, _ievn, ti_extract_generics(man), _ievp, mname)
-                                                            let _ie_vftypes = []
-                                                            for _ie_vctp in _ievp
-                                                                match _ie_vctp
-                                                                    Param(_ie_vcn, _ie_vct, _ie_vcd) =>
-                                                                        push(_ie_vftypes, ti_ann_to_type_g(st, _ie_vct, {}))
-                                                            let _ie_vctor = nt_fn(_ie_vftypes, nt_struct(mname))
-                                                            ti_define(st, _ievn, ti_mono(_ie_vctor))
+                                                            ti_define(st, _ievn, ti_mono(ti_declare_struct(st, _ievn, ti_extract_generics(man), _ievp, mname)))
                                             st.ti_enum_variants[mname] = _ie_vnames
                                         if mtag == "type" and len(mname) > 0 and mname[0] != "_"
                                             // Generic imported struct (`type Box<T>`): map each type
@@ -21563,16 +21597,6 @@ fn ti_infer_program_named(stmts: list, source_lines: list, filename: string, mod
                                             // path above. A non-generic struct gets an empty map and
                                             // stays monomorphic.
                                             let _is_gnames = ti_extract_generics(man)
-                                            let _is_gmap = {}
-                                            for _is_gn in _is_gnames
-                                                _is_gmap[_is_gn] = ti_fresh(st)
-                                            let _is_fmap = {}
-                                            for _is_p in mparams
-                                                match _is_p
-                                                    Param(_is_pn, _is_pt, _is_pd) =>
-                                                        _is_fmap[_is_pn] = ti_ann_to_type_g(st, _is_pt, _is_gmap)
-                                            st.ti_structs[mname] = _is_fmap
-                                            ti_register_struct_decl(st, mname, _is_gnames, mparams, mname)
                                             // 1.2b: also DEFINE the positional constructor. The same-file
                                             // `tag == "type"` handler (~18590) does BOTH of these; this
                                             // branch previously did only the field map, so an imported
@@ -21581,12 +21605,7 @@ fn ti_infer_program_named(stmts: list, source_lines: list, filename: string, mod
                                             // hand-written wrapper fn per constructor. Enum VARIANT ctors
                                             // are registered in the `mtag == "enum"` branch above; this is
                                             // the plain-struct half of the same gap.
-                                            let _is_ftypes = []
-                                            for _is_cp in mparams
-                                                match _is_cp
-                                                    Param(_is_cpn, _is_cpt, _is_cpd) =>
-                                                        push(_is_ftypes, ti_ann_to_type_g(st, _is_cpt, _is_gmap))
-                                            let _is_ctor = nt_fn(_is_ftypes, nt_struct(mname))
+                                            let _is_ctor = ti_declare_struct(st, mname, _is_gnames, mparams, mname)
                                             if len(_is_gnames) > 0
                                                 ti_define(st, mname, ti_generalize(st, ti_zonk(st, _is_ctor)))
                                             else
@@ -22018,39 +22037,11 @@ fn _ic_register_module(st: TiState, mod_path: string, visited: dict)
                                             Param(_icr_vpn, _icr_vpt, _icr_vpd) =>
                                                 push(_icr_vptypes, _icr_vpt)
                                     st.ti_variant_ptypes[_icr_vname] = _icr_vptypes
-                                    let _icr_vfmap = {}
-                                    for _icr_vp2 in _icr_vparams
-                                        match _icr_vp2
-                                            Param(_icr_vpn2, _icr_vpt2, _icr_vpd2) =>
-                                                _icr_vfmap[_icr_vpn2] = ti_ann_to_type_g(st, _icr_vpt2, {})
-                                    st.ti_structs[_icr_vname] = _icr_vfmap
-                                    ti_register_struct_decl(st, _icr_vname, ti_extract_generics(_icr_man), _icr_vparams, _icr_mname)
-                                    let _icr_vftypes = []
-                                    for _icr_vp3 in _icr_vparams
-                                        match _icr_vp3
-                                            Param(_icr_vpn3, _icr_vpt3, _icr_vpd3) =>
-                                                push(_icr_vftypes, ti_ann_to_type_g(st, _icr_vpt3, {}))
-                                    let _icr_vctor = nt_fn(_icr_vftypes, nt_struct(_icr_mname))
-                                    ti_define(st, _icr_vname, ti_mono(_icr_vctor))
+                                    ti_define(st, _icr_vname, ti_mono(ti_declare_struct(st, _icr_vname, ti_extract_generics(_icr_man), _icr_vparams, _icr_mname)))
                     st.ti_enum_variants[_icr_mname] = _icr_vnames
                 if _icr_mtag == "type" and len(_icr_mname) > 0
                     let _icr_gnames2 = ti_extract_generics(_icr_man)
-                    let _icr_gmap2 = {}
-                    for _icr_gn2 in _icr_gnames2
-                        _icr_gmap2[_icr_gn2] = ti_fresh(st)
-                    let _icr_fmap = {}
-                    for _icr_p2 in _icr_mparams
-                        match _icr_p2
-                            Param(_icr_pn2, _icr_pt2, _icr_pd2) =>
-                                _icr_fmap[_icr_pn2] = ti_ann_to_type_g(st, _icr_pt2, _icr_gmap2)
-                    st.ti_structs[_icr_mname] = _icr_fmap
-                    ti_register_struct_decl(st, _icr_mname, _icr_gnames2, _icr_mparams, _icr_mname)
-                    let _icr_ftypes2 = []
-                    for _icr_p3 in _icr_mparams
-                        match _icr_p3
-                            Param(_icr_pn3, _icr_pt3, _icr_pd3) =>
-                                push(_icr_ftypes2, ti_ann_to_type_g(st, _icr_pt3, _icr_gmap2))
-                    let _icr_ctor = nt_fn(_icr_ftypes2, nt_struct(_icr_mname))
+                    let _icr_ctor = ti_declare_struct(st, _icr_mname, _icr_gnames2, _icr_mparams, _icr_mname)
                     if len(_icr_gnames2) > 0
                         ti_define(st, _icr_mname, ti_generalize(st, ti_zonk(st, _icr_ctor)))
                     else
