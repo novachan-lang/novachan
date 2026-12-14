@@ -34384,16 +34384,9 @@ int64_t nova_rt_bytes_to_list(int64_t handle) {
     return out;
 }
 
-int64_t nova_rt_math_pow_int(int64_t base, int64_t exp) {
-    if (exp < 0) return 0;
-    int64_t r = 1;
-    while (exp > 0) {
-        if (exp & 1) r *= base;
-        base *= base;
-        exp >>= 1;
-    }
-    return r;
-}
+/* C-01 §8.54: the same wrapping power as `**` on two ints. This was its own loop multiplying
+   int64_t values, and signed overflow is undefined in C (math_pow_int(3, 40) overflows). */
+int64_t nova_rt_math_pow_int(int64_t base, int64_t exp) { return nova_rt_int_pow(base, exp); }
 
 int64_t nova_rt_list_symmetric_difference(int64_t a, int64_t b) {
     nova_list_deopt(a); nova_list_deopt(b);  /* C-01 gap 2 M2 §8.6: uniform storage on entry (kind 1 and kind 2) */

@@ -5850,6 +5850,14 @@ fn inject_event(stmts: list) -> list
         push(out, g)
     out
 
+// An int literal as the float literal of the same value (any other expression unchanged).
+fn _int_literal_as_float(e: Expr) -> Expr
+    match e
+        Expr(t, v, n, ch, f, ln) =>
+            if t == "int"
+                return Expr("float", str(n) + ".0", 0, [], [], ln)
+    e
+
 fn _is_scalar_literal(e: Expr) -> int
     match e
         Expr(t, v, n, ch, f, ln) =>
@@ -6041,6 +6049,12 @@ fn _module_const_map(stmts: list) -> list
                     // initializer folds to itself, so existing behaviour is bit-for-bit unchanged.
                     // A reassigned name never enters cmap, so nothing folds through its first value.
                     let _imc_folded = _fold_module_scalar(expr, cmap)
+                    // C-01 §8.54: `let G: float = 4` is propagated as the float it holds, 4.0.
+                    if len(params) > 0
+                        match params[0]
+                            Param(_imc_pn, _imc_pt, _imc_pd) =>
+                                if ir_ann_bind_kind(_imc_pt) == "float"
+                                    _imc_folded = _int_literal_as_float(_imc_folded)
                     if _is_scalar_literal(_imc_folded) == 1
                         if not contains(cmap, name)
                             cmap[name] = _imc_folded
@@ -14250,6 +14264,33 @@ fn _s1_body_returns_ok(stmts: list, sname: string) -> bool
                         return false
     return true
 
+// C-01 §8.54: the kind an annotated binding converts its value to at the store. "float" for a
+// float annotation (`let f: float = 4` holds 4.0; int, float and bool unify in the checker, so an
+// int reaches it), "any" for `any` (the value is held in the uniform form, as an `any` parameter
+// or field holds it, not as a typed int). "" for every other annotation, and for none.
+fn ir_ann_bind_kind(t: string) -> string
+    if t == "float" or t == "Float" or t == "f64"
+        return "float"
+    if t == "any" or t == "Any"
+        return "any"
+    ""
+
+// The slot_store type that carries an annotation kind to ir_infer_one/ir_infer_block (a store's
+// type is otherwise void, and the emitter does not read it).
+fn ir_ann_store_type(k: string) -> IrType
+    if k == "float"
+        return ir_type_float()
+    if k == "any"
+        return ir_type_any()
+    ir_type_void()
+
+// The annotation kind of the local `name`'s latest `let` in this scope ("" if none or unannotated).
+fn ir_local_ann(b: IrBuilder, name: string) -> string
+    let k = "@ann@" + name
+    if contains(b.ir_locals, k)
+        return b.ir_locals[k]
+    ""
+
 fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
     match stmt
         Stmt(tag, name, expr, body, params, else_body, annotations, sline) =>
@@ -14275,6 +14316,7 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                 ir_mvar_store(b, name, ir_lower_expr(b, expr))
             else if tag == "let"
                 let val = ir_lower_expr(b, expr)
+                b.ir_locals["@ann@" + name] = ""
                 ir_emit_inst(b, "slot_store", "", ir_type_void(), [val], name, 0)
                 let let_stype = ir_expr_struct_type(b, expr)
                 if let_stype != ""
@@ -14398,11 +14440,14 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                 // and the slot_store hook below records it on the slot.
                 let _annw = ""
                 let _annbool = false
+                // C-01 §8.54: "float" or "any" when the binding is annotated so (ir_ann_bind_kind).
+                let _annk = ""
                 if len(params) > 0
                     match params[0]
                         Param(_aw_n, _aw_t, _aw_d) =>
                             _annw = _lock4_ann_width(_aw_t)
                             _annbool = _aw_t == "bool"
+                            _annk = ir_ann_bind_kind(_aw_t)
                 let val = val0
                 if _annbool
                     // C-01 §8.53: `let b: bool = <uniform value>` holds the raw 0/1, as a bool-typed
@@ -14422,13 +14467,20 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                         ir_emit_inst(b, "copy", _awreg, ir_type_int_w(_annw), [val0], "", 0)
                     val = _awreg
                 if name != "" and b.ir_top == 1 and ir_is_mvar(b, name)
-                    // A top-level `let` of a module variable writes its cell (§8.45).
+                    // A top-level `let` of a module variable writes its cell (§8.45). The cell is
+                    // uniform, so `let G: float = 4` converts here, as float(4) does (§8.54).
+                    if _annk == "float"
+                        let _mvf = ir_fresh_reg(b)
+                        ir_emit_inst(b, "call", _mvf, ir_type_any(), [val], "nova_rt_to_float", 0)
+                        val = _mvf
                     ir_mvar_store(b, name, val)
                 else if name != ""
                     // `let x = ...` in a function is always a fresh LOCAL declaration (shadows a
                     // same-named module var). Top-level baked lets never reach here (removed from
-                    // top_stmts).
-                    ir_emit_inst(b, "slot_store", "", ir_type_void(), [val], name, 0)
+                    // top_stmts). §8.54: the store carries the annotation's kind, and the name keeps
+                    // it for later `x = e` stores, until a new `let x` replaces it.
+                    b.ir_locals["@ann@" + name] = _annk
+                    ir_emit_inst(b, "slot_store", "", ir_ann_store_type(_annk), [val], name, 0)
                     if fj_result_inner != ""
                         b.ir_result_elem_stype[name] = fj_result_inner
                     if fj_list_elem != ""
@@ -14488,7 +14540,7 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                             // here has bound writes its cell, in a function as at the top level.
                             ir_mvar_store(b, a0_ident_name, val)
                         else
-                            ir_emit_inst(b, "slot_store", "", ir_type_void(), [val], a0_ident_name, 0)
+                            ir_emit_inst(b, "slot_store", "", ir_ann_store_type(ir_local_ann(b, a0_ident_name)), [val], a0_ident_name, 0)
                             let ann_stype = ir_expr_struct_type(b, expr)
                             if ann_stype != ""
                                 b.ir_locals[a0_ident_name] = ann_stype
@@ -14526,7 +14578,7 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                         if lhs_mv
                             ir_mvar_store(b, lhs_name, result)
                         else
-                            ir_emit_inst(b, "slot_store", "", ir_type_void(), [result], lhs_name, 0)
+                            ir_emit_inst(b, "slot_store", "", ir_ann_store_type(ir_local_ann(b, lhs_name)), [result], lhs_name, 0)
                     else
                         let lhs_val = ir_lower_expr(b, lhs_expr)
                         let result = ir_fresh_reg(b)
@@ -18558,7 +18610,9 @@ fn ti_ann_to_type(ann: string) -> NType
     if ann == "list" or ann == "List"
         return nt_list(nt_any())
     if ann == "dict" or ann == "Dict" or ann == "Map"
-        return nt_dict(nt_string(), nt_any())
+        // C-01 §8.54: a bare `dict` names any dict, whatever its keys (an int-keyed literal is
+        // dict<int, any>, and `-> dict` returning one, or `d: dict` indexed by an int, was rejected).
+        return nt_dict(nt_any(), nt_any())
     if ann == "channel" or ann == "Channel"
         return nt_channel(nt_any())
     if ann == "" or ann == "any" or ann == "Any"
@@ -18653,7 +18707,9 @@ fn ti_ann_to_type_g(st: TiState, ann: string, gmap: dict) -> NType
     if base == "Map" or base == "dict" or base == "Dict"
         if len(args) >= 2
             return nt_dict(ti_ann_to_type_g(st, args[0], gmap), ti_ann_to_type_g(st, args[1], gmap))
-        return nt_dict(nt_string(), nt_any())
+        // C-01 §8.54: a bare `dict` names any dict, whatever its keys (an int-keyed literal is
+        // dict<int, any>, and `-> dict` returning one, or `d: dict` indexed by an int, was rejected).
+        return nt_dict(nt_any(), nt_any())
     if base == "Option"
         if len(args) >= 1
             return ti_ann_to_type_g(st, args[0], gmap)
@@ -19326,7 +19382,35 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                     ci = ci + 1
                 return nt_list(nt_any())
             if tag == "dict"
-                return nt_dict(nt_string(), nt_any())
+                // C-01 §8.54: the key type comes from the keys. Every literal was typed
+                // dict<string, any>, so `{1: "a"}[1]` and `{}` indexed by an int were rejected
+                // (E1000, "dict has key type string") although the runtime keys a dict by any
+                // value. All-int keys give dict<int, any>, all-string keys dict<string, any>; an
+                // empty literal or mixed or not-yet-known keys give an `any` key. Values stay
+                // `any` (a literal may mix them), and each entry is inferred, as a list literal's
+                // elements are, so an error inside one is reported.
+                let dk_kind = ""
+                for dent in children
+                    match dent
+                        Expr(dpt, dpv, dpn, dpc, dpf, dpl) =>
+                            if dpt == "pair" and len(dpc) == 2
+                                let dkt = ti_walk(st, ti_infer_expr(st, dpc[0]))
+                                ti_infer_expr(st, dpc[1])
+                                let dkk = ""
+                                match dkt
+                                    NType(dtk, dtn, dtp, dti) =>
+                                        dkk = dtk
+                                if dkk != "int" and dkk != "string"
+                                    dkk = "any"
+                                if dk_kind == ""
+                                    dk_kind = dkk
+                                else if dk_kind != dkk
+                                    dk_kind = "any"
+                if dk_kind == "int"
+                    return nt_dict(nt_int(), nt_any())
+                if dk_kind == "string"
+                    return nt_dict(nt_string(), nt_any())
+                return nt_dict(nt_any(), nt_any())
             if tag == "tuple"
                 let elem_types = []
                 for c in children
@@ -22481,6 +22565,11 @@ fn ir_const_fold(func: IrFunction) -> IrFunction
                                     else if op == "slot_store"
                                         slot_last[value] = args[0]
                                         slot_invalid[value] = 0
+                                        // C-01 §8.54: an annotated store (ir_ann_store_type) holds the
+                                        // value converted at inference (`let f: float = 4` holds 4.0),
+                                        // not the register stored, so a load is not forwarded to it.
+                                        if typ.kind == "float" or typ.kind == "any"
+                                            slot_invalid[value] = 1
                                         push(new_insts, inst)
                                     else if op == "slot_addr"
                                         addr_regs[dest] = value
@@ -23280,6 +23369,18 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                 return IrInst(op, dest, IrType(stype, "", [], 0), args, value, num, effect, line)
             else if op == "slot_store"
                 let val_type = ir_reg_type(rt, args[0])
+                // C-01 §8.54: an annotated binding's store (ir_ann_store_type). A `float` one holds
+                // the double ir_infer_block converts an int or uniform value to; an `any` one of an
+                // int or a float makes the slot uniform ("val"), so the generic-slot row there tags
+                // the int and boxes the float. Other kinds are already uniform (a pointer) or keep their
+                // typed slot: a bool stays the bool `str()` prints as true/false.
+                if typ.kind == "float" and (val_type == "int" or val_type == "any" or val_type == "val") and contains(rt, args[0])
+                    val_type = "float"
+                else if typ.kind == "any" and (val_type == "int" or val_type == "float")
+                    // "val", the label of a known uniform value: an "any" slot reads as untyped, and
+                    // a call's parameter kinds (fpt) skip an untyped argument, so `show(a)` beside
+                    // `show(true)` typed show's parameter bool and printed 9 as true.
+                    val_type = "val"
                 rt["@slot@" + args[0]] = value
                 if contains(st, value)
                     if st[value] != val_type
@@ -24406,6 +24507,13 @@ fn ir_box_float_call(rt: dict, new_insts: list, a: string, line: int) -> string
 // that does not read its float arguments with nova_float_arg (ir_builtin_raw_float_safe) gets
 // the double boxed, as the float row above boxes a float register for it.
 fn ir_float_arg_call(rt: dict, new_insts: list, a: string, cvfn: string, callee: string, line: int) -> string
+    let itfr = ir_to_double_call(rt, new_insts, a, cvfn, line)
+    if starts_with(callee, "nova_rt_") and ir_builtin_raw_float_safe(callee) == 0
+        return ir_box_float_call(rt, new_insts, itfr, line)
+    itfr
+
+// `call @<cvfn>(a)` (nova_rt_int_to_float or nova_rt_uniform_to_float): a raw double, typed float.
+fn ir_to_double_call(rt: dict, new_insts: list, a: string, cvfn: string, line: int) -> string
     let itfc = 0
     if contains(rt, "@wbox@")
         itfc = rt["@wbox@"]
@@ -24413,8 +24521,6 @@ fn ir_float_arg_call(rt: dict, new_insts: list, a: string, cvfn: string, callee:
     rt["@wbox@"] = itfc + 1
     push(new_insts, IrInst("call", itfr, ir_type_any(), [a], cvfn, 0, "pure", line))
     rt[itfr] = "float"
-    if starts_with(callee, "nova_rt_") and ir_builtin_raw_float_safe(callee) == 0
-        return ir_box_float_call(rt, new_insts, itfr, line)
     itfr
 
 // C-01 §8.53: does the user fn `callee`, called with `n` arguments, have a param declared `bool`?
@@ -24425,6 +24531,41 @@ fn ir_fn_has_bool_param(frt: dict, callee: string, n: int) -> bool
             return true
         i = i + 1
     false
+
+// True when ir_float_dest_conv would convert `a`.
+fn ir_float_dest_conv_kind(rt: dict, a: string) -> bool
+    contains(rt, a) and (rt[a] == "int" or rt[a] == "any" or rt[a] == "val")
+
+// A float struct field's write (make_struct, field_set): ir_float_dest_conv, and a register with no
+// type yet keeps the defensive nova_rt_unbox_float these writes always gave it (a box is unboxed, a
+// raw double passes through).
+fn ir_float_field_conv_kind(rt: dict, a: string) -> bool
+    not contains(rt, a) or ir_float_dest_conv_kind(rt, a)
+
+fn ir_float_field_conv(rt: dict, new_insts: list, a: string, line: int) -> string
+    if contains(rt, a)
+        return ir_float_dest_conv(rt, new_insts, a, line)
+    let nbc = 0
+    if contains(rt, "@wbox@")
+        nbc = rt["@wbox@"]
+    let nbr = "%wbox" + str(nbc)
+    rt["@wbox@"] = nbc + 1
+    push(new_insts, IrInst("call", nbr, ir_type_float(), [a], "nova_rt_unbox_float", 0, "pure", line))
+    nbr
+
+// C-01 §8.54: a value bound for a FLOAT destination (a `let x: float` slot, a float struct field,
+// the return of a `-> float` function) read as the double it means. The type checker lets an int
+// reach a float (int, float and bool unify), and the store kept the int: `let f: float = 4` printed
+// 4 and `f / 3` was integer division; a float field read the int's bits as a denormal. A typed int
+// goes through nova_rt_int_to_float, a uniform value (a box, or an int raw or tagged) through
+// nova_rt_uniform_to_float, in both modes. Any other register (float, or not typed) is returned
+// unchanged, so a float source costs nothing.
+fn ir_float_dest_conv(rt: dict, new_insts: list, a: string, line: int) -> string
+    if not ir_float_dest_conv_kind(rt, a)
+        return a
+    if rt[a] == "int"
+        return ir_to_double_call(rt, new_insts, a, "nova_rt_int_to_float", line)
+    ir_to_double_call(rt, new_insts, a, "nova_rt_uniform_to_float", line)
 
 // C-01 §8.52: does the builtin `callee`, called with `n` arguments, have a registered float param
 // (@bpflt@, ir_seed_builtin_int_abi)?
@@ -24983,6 +25124,15 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                         push(a_args, aa)
                                 push(new_insts, IrInst(op, dest, typ, a_args, value, num, effect, line))
                                 handled = true
+                        else if op == "slot_store" and len(args) == 1 and typ.kind == "float" and ir_float_dest_conv_kind(rt, args[0])
+                            // C-01 §8.54: `let f: float = 4` (and a later `f = 3`) stores the double.
+                            // If the slot is uniform anyway (another store disagreed), it gets the
+                            // box every float in a generic slot gets (the row below).
+                            let ssf = ir_float_dest_conv(rt, new_insts, args[0], line)
+                            if contains(st, value) and (st[value] == "any" or st[value] == "val")
+                                ssf = ir_box_float_call(rt, new_insts, ssf, line)
+                            push(new_insts, IrInst(op, dest, typ, [ssf], value, num, effect, line))
+                            handled = true
                         else if op == "slot_store" and len(args) == 1 and contains(st, value) and (st[value] == "any" or st[value] == "val")
                             // Storing a RAW float into a GENERIC slot (e.g. a loop-
                             // carried accumulator that widened to "any", or an explicit
@@ -25043,7 +25193,7 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                             let mk_ck = 0
                             for mk_ca in args
                                 if mk_ck < len(mk_kinds)
-                                    if mk_kinds[mk_ck] == "f" and (ir_reg_type(rt, mk_ca) == "any" or ir_reg_type(rt, mk_ca) == "val")
+                                    if mk_kinds[mk_ck] == "f" and ir_float_field_conv_kind(rt, mk_ca)
                                         mk_need = true
                                     else if (mk_kinds[mk_ck] == "a" or mk_kinds[mk_ck] == ".") and (ir_reg_type(rt, mk_ca) == "int" or ir_reg_type(rt, mk_ca) == "bool") and nova_emit_tags_active()
                                         mk_need = true
@@ -25061,7 +25211,7 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                     let mk_do_untag = false
                                     let mk_do_box = false
                                     if mk_i < len(mk_kinds)
-                                        if mk_kinds[mk_i] == "f" and (ir_reg_type(rt, mk_a) == "any" or ir_reg_type(rt, mk_a) == "val")
+                                        if mk_kinds[mk_i] == "f" and ir_float_field_conv_kind(rt, mk_a)
                                             mk_do = true
                                         else if (mk_kinds[mk_i] == "a" or mk_kinds[mk_i] == ".") and ir_reg_type(rt, mk_a) == "float"
                                             // C-01 §8.37: an `any` field, a type-parameter field or an
@@ -25080,13 +25230,9 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                             // a non-int value passes through nova_rt_untag_int as is.
                                             mk_do_untag = true
                                     if mk_do
-                                        let nbc = 0
-                                        if contains(rt, "@wbox@")
-                                            nbc = rt["@wbox@"]
-                                        let nbr = "%wbox" + str(nbc)
-                                        rt["@wbox@"] = nbc + 1
-                                        push(new_insts, IrInst("call", nbr, ir_type_float(), [mk_a], "nova_rt_unbox_float", 0, "pure", line))
-                                        push(mk_new, nbr)
+                                        // C-01 §8.54: an int (`P { w: 3 }`) or a uniform int (a dict
+                                        // value) is converted to its double, a float box unboxed.
+                                        push(mk_new, ir_float_field_conv(rt, new_insts, mk_a, line))
                                     else if mk_do_tag
                                         let mk_tagged = ir_tag_int_call(rt, new_insts, mk_a, line)
                                         push(mk_new, mk_tagged)
@@ -25108,13 +25254,9 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 let fs_key = "@sf@" + fs_sty + "." + value
                                 if contains(frt, fs_key)
                                     fs_ft = frt[fs_key]
-                            if fs_ft == "float" and (ir_reg_type(rt, args[1]) == "any" or ir_reg_type(rt, args[1]) == "val")
-                                let fbc = 0
-                                if contains(rt, "@wbox@")
-                                    fbc = rt["@wbox@"]
-                                let fbr = "%wbox" + str(fbc)
-                                rt["@wbox@"] = fbc + 1
-                                push(new_insts, IrInst("call", fbr, ir_type_float(), [args[1]], "nova_rt_unbox_float", 0, "pure", line))
+                            if fs_ft == "float" and ir_float_field_conv_kind(rt, args[1])
+                                // C-01 §8.54: `p.w = 3` and a uniform int convert, as in make_struct.
+                                let fbr = ir_float_field_conv(rt, new_insts, args[1], line)
                                 push(new_insts, IrInst(op, dest, typ, [args[0], fbr], value, num, effect, line))
                                 handled = true
                             else if fs_ft != "" and fs_ft != "float" and fs_ft != "int" and fs_ft != "string" and fs_ft != "str" and ir_reg_type(rt, args[1]) == "float"
@@ -25348,6 +25490,7 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                     //   frt any/val, register bool     -> tagged as the int 0/1 it is gate off (§8.22 B2).
                     //   frt bool,    register any/val  -> its raw 0/1 via nova_rt_to_bool, both modes (§8.22 R, §8.53).
                     //   frt any/val/none, register float -> boxed, in both modes (§8.37).
+                    //   frt float,   register int/any/val -> its double, in both modes (§8.54).
                     // Skipped for @export/@cdecl fns (a C host reads raw). Lambdas are NOT skipped
                     // (§8.22 T2): every callback result now leaves its trampoline uniform, and the
                     // runtime HOFs test it with nova_cb_truth, so a tagged 0 is false there. Address-
@@ -25371,6 +25514,11 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 // 4614253070214989087) and, with tags on, an odd pattern read as a
                                 // tagged int. nova_rt_box_float leaves a box unchanged.
                                 rnew = ir_box_float_call(rt, new_insts, rarg, btline)
+                            else if rkind == "float" and ir_float_dest_conv_kind(rt, rarg)
+                                // C-01 §8.54: frt float means callers read a double, so an int
+                                // (`-> float` with `return 7`) or a uniform value returned raw
+                                // read as its bits; `ret() / 2` was integer division. Both modes.
+                                rnew = ir_float_dest_conv(rt, new_insts, rarg, btline)
                             else if rtags and rkind == "int" and (rregk == "any" or rregk == "val")
                                 rnew = ir_untag_int_reg(rt, new_insts, rarg, btline)
                             else if rtags and (rkind == "any" or rkind == "val") and (rregk == "int" or rregk == "bool")
@@ -32028,6 +32176,14 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     // for an explicit "any", while every caller reads the call as a uniform value either way, so an
     // absent entry let std pack's `_unpack_one` (`-> any`, `return unpack_u8(b, off)`) hand callers
     // a raw 42 that compared unequal to 42 (C-01 §8.38d). One file already had the entry, from TI.
+    // C-01 §8.54: a DECLARED `-> float` that returns an int (`return 7`) or a shared value
+    // (`return xs[0]`) is still a float function. The return-type analysis reads the returned
+    // register and concluded "int" (callers did integer arithmetic on the result) or, tags off,
+    // "val"; it stays "float" and the return edge converts the value (ir_float_dest_conv).
+    let _decl_float = {}
+    for _fr_fn in keys(b.ir_fn_returns)
+        if ir_ann_bind_kind(b.ir_fn_returns[_fr_fn]) == "float"
+            _decl_float[_fr_fn] = 1
     for _ar_fn in keys(b.ir_fn_returns)
         if b.ir_fn_returns[_ar_fn] == "any"
             _decl_bool[_ar_fn] = 1
@@ -32237,6 +32393,8 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                     if contains(frt, fname)
                         old_type = frt[fname]
                     let new_type = ir_analyze_return_type(ir_fn, frt, fpt, _at_esc, _icache)
+                    if contains(_decl_float, fname) and (new_type == "int" or new_type == "any" or new_type == "val" or new_type == "@uniform@")
+                        new_type = "float"
                     // C-01 §8.21: "@uniform@" (null first, a pointer or uniform return later) is
                     // `any`, and it may replace a narrower kind an earlier pass concluded while the
                     // later return was still untyped. Gate on only (ir_analyze_return_type).
