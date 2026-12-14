@@ -1,0 +1,71 @@
+// Golden for a function value reaching a parameter its other callers pass an int
+// (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.39). A parameter with no written type takes the kind its
+// callers pass, and arguments of no known kind are skipped. A function value had no kind, so
+// `put(kind, 0, n)` made `fnval` a raw int while another caller passed a closure through it. With
+// tags on the closure was then tagged when stored in a dict ((p<<1)|1) and calling it crashed
+// (std/stream/pipeline, std/pipeline/transform). A parameter that is `any` because its callers
+// disagree was skipped the same way when forwarded, so a float box went through a raw-int slot.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 7
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+// Untyped on purpose: callers pass a closure, a named function or the int 0 as `fnval`.
+fn put(kind, fnval, n)
+    let d = {}
+    d["kind"] = kind
+    d["fn"] = fnval
+    d["n"] = n
+    return d
+
+fn run(d, x)
+    if d["kind"] == "map"
+        let f = d["fn"]
+        return f(x)
+    return x + d["n"]
+
+// Forwards its own untyped parameter: the closure reaches `put` through `f`.
+fn put_map(f)
+    put("map", f, 0)
+
+fn put_add(n)
+    put("add", 0, n)
+
+fn triple(x)
+    x * 3
+
+fn via_local()
+    let g = fn(x) x - 1
+    put("map", g, 0)
+
+// `keep` is `any`: one caller passes an int and one a float. It forwards to `wrap`, whose
+// other caller passes an int, so `wrap` must not read its parameter as a raw int.
+fn wrap(v)
+    [v]
+
+fn keep(v)
+    wrap(v)
+
+fn main()
+    check("int beside closure", str(run(put_add(5), 1)), "6")
+    check("forwarded lambda", str(run(put_map(fn(x) x * 2), 4)), "8")
+    check("forwarded named fn", str(run(put_map(triple), 4)), "12")
+    check("direct lambda", str(run(put("map", fn(x) x + 100, 0), 1)), "101")
+    check("lambda via local", str(run(via_local(), 10)), "9")
+    check("int forwarded", str(keep(7)[0] + wrap(1)[0]), "8")
+    check("float forwarded", str(keep(2.5)[0]), "2.5")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

@@ -23810,6 +23810,15 @@ fn ir_tag_addr_param_unsafe(name: string, idx: int) -> int
     let a0s = "|nova_rt_remote_accept|nova_rt_remote_send|nova_rt_remote_recv|nova_rt_remote_close|nova_rt_remote_spawn|"
     if idx == 0 and find(a0s, "|" + name + "|") != -1
         return 1
+    // Tier A.4 (single-handle opaque ADTs, C-01 §8.39b): param 0 is the address of a runtime object
+    // (NovaFiber*, NovaTypedArray*, NovaArena*, NovaWeakRef*, the rng state) that the body casts
+    // straight to its struct. A handle reaches a typed int register only through a slot the author
+    // typed `int` (std/util/coro's `Gen.fib: int`), where it is held raw, so tagging it there gave
+    // fiber_resume (p<<1)|1 and it crashed. Not gen_yield (a yielded VALUE, §8.36) or
+    // fiber_create/weak_create/weak_invalidate (a closure, a referent object).
+    let a0h = "|nova_rt_tarray_get|nova_rt_tarray_getf|nova_rt_tarray_setf|nova_rt_tarray_pushf|nova_rt_tarray_set|nova_rt_tarray_push|nova_rt_tarray_len|nova_rt_tarray_kind|nova_rt_tarray_fill|nova_rt_tarray_bytes|nova_rt_rng_next|nova_rt_rng_int|nova_rt_rng_float|nova_rt_fiber_resume|nova_rt_fiber_is_done|nova_rt_gen_next|nova_rt_gen_value|nova_rt_gen_collect|nova_rt_weak_upgrade|nova_rt_weak_alive|nova_rt_arena_alloc|nova_rt_arena_reset|nova_rt_arena_free|nova_rt_arena_used|"
+    if idx == 0 and find(a0h, "|" + name + "|") != -1
+        return 1
     // param 1 is ALSO a raw address/payload for exactly these four. ptr_write's value
     // arg (M3 in the FFI doc) is a genuine arithmetic int, but it is written as a raw
     // byte payload into foreign memory -- tag(42)=85 written where 42 was asked for --
@@ -23876,7 +23885,7 @@ fn ir_builtin_any_param(name: string, idx: int) -> int
     // idx 0 -- single-handle opaque-ADT accessors (tarray/rng/fiber/gen/weak/arena). gen_yield is
     // not a handle: its param is the YIELDED value, which gen_value hands to a `for` variable or
     // gen_collect's list as a uniform value, so a typed int is tagged here (C-01 §8.36).
-    let p0b = "|nova_rt_tarray_get|nova_rt_tarray_getf|nova_rt_tarray_setf|nova_rt_tarray_pushf|nova_rt_tarray_set|nova_rt_tarray_push|nova_rt_tarray_len|nova_rt_tarray_kind|nova_rt_tarray_fill|nova_rt_tarray_bytes|nova_rt_rng_next|nova_rt_rng_int|nova_rt_rng_float|nova_rt_fiber_create|nova_rt_fiber_resume|nova_rt_fiber_is_done|nova_rt_gen_next|nova_rt_gen_value|nova_rt_gen_collect|nova_rt_gen_yield|nova_rt_weak_create|nova_rt_weak_upgrade|nova_rt_weak_alive|nova_rt_weak_invalidate|nova_rt_arena_alloc|nova_rt_arena_reset|nova_rt_arena_free|nova_rt_arena_used|"
+    let p0b = "|nova_rt_tarray_get|nova_rt_tarray_getf|nova_rt_tarray_setf|nova_rt_tarray_pushf|nova_rt_tarray_set|nova_rt_tarray_push|nova_rt_tarray_len|nova_rt_tarray_kind|nova_rt_tarray_fill|nova_rt_tarray_bytes|nova_rt_rng_next|nova_rt_rng_int|nova_rt_rng_float|nova_rt_fiber_create|nova_rt_fiber_resume|nova_rt_fiber_is_done|nova_rt_gen_next|nova_rt_gen_value|nova_rt_gen_collect|nova_rt_gen_yield|nova_rt_weak_create|nova_rt_weak_upgrade|nova_rt_weak_alive|nova_rt_arena_alloc|nova_rt_arena_reset|nova_rt_arena_free|nova_rt_arena_used|"
     // idx 0 -- collection-ADT handles (pq/deque/smap/lru/counter/ringbuf).
     let p0c = "|nova_rt_pq_push|nova_rt_pq_pop|nova_rt_pq_peek|nova_rt_pq_peek_priority|nova_rt_pq_len|nova_rt_pq_is_empty|nova_rt_deque_push_back|nova_rt_deque_push_front|nova_rt_deque_pop_front|nova_rt_deque_pop_back|nova_rt_deque_front|nova_rt_deque_back|nova_rt_deque_get|nova_rt_deque_len|nova_rt_deque_is_empty|nova_rt_deque_to_list|nova_rt_smap_set|nova_rt_smap_get|nova_rt_smap_has|nova_rt_smap_del|nova_rt_smap_len|nova_rt_smap_keys|nova_rt_smap_values|nova_rt_smap_range|nova_rt_lru_get|nova_rt_lru_has|nova_rt_lru_put|nova_rt_lru_len|nova_rt_lru_hits|nova_rt_lru_misses|nova_rt_lru_cap|nova_rt_counter_inc|nova_rt_counter_add|nova_rt_counter_get|nova_rt_counter_total|nova_rt_counter_most_common|nova_rt_ringbuf_push|nova_rt_ringbuf_pop|nova_rt_ringbuf_len|nova_rt_ringbuf_cap|nova_rt_ringbuf_is_full|"
     // idx 0 -- mmap/offheap/atomic/remote/set/process handles.
@@ -25499,11 +25508,33 @@ fn ir_pt_kinds_seen(h: dict, noun: string) -> string
 //   ["call", callee]                      a call: callee gets an fpt entry even with no typed argument
 //   ["arg", callee, param, kind, line]    a typed argument at that call
 //   ["lambda", lambda, slot, kind, line]  #14: an inline map/filter lambda's element kind
+// C-01 §8.39: the registers of one function that hold a function value: a make_closure result, or
+// a load of a local slot that some path stores one into (`let g = fn(x) ...` then `put(k, g, 0)`).
+// rt gives these no kind. Two rounds so a load placed before its store (a loop) is found too.
+fn ir_pt_fn_values(blocks: list) -> dict
+    let fnv = {}
+    let fslots = {}
+    for _round in 0..2
+        for block in blocks
+            match block
+                IrBlock(label, insts, terminator) =>
+                    for inst in insts
+                        match inst
+                            IrInst(iop, idest, ityp, iargs, ival, inum, ieff, iline) =>
+                                if iop == "make_closure"
+                                    fnv[idest] = 1
+                                else if iop == "slot_store" and len(iargs) == 1 and contains(fnv, iargs[0])
+                                    fslots[ival] = 1
+                                else if iop == "slot_load" and contains(fslots, ival)
+                                    fnv[idest] = 1
+    fnv
+
 fn ir_pt_harvest(rt: dict, blocks: list, frt: dict, tramp_map: dict) -> list
     let ev = []
     // #14 (S5 HOF mono): closure_reg -> trampoline name, so a map/filter call site can route the
     // list's element type to the lambda body. Empty tramp_map (NOVA_S5_HOF off) => no HOF harvest.
     let mc_def = {}
+    let fnv = ir_pt_fn_values(blocks)
     for block in blocks
         match block
             IrBlock(label, insts, terminator) =>
@@ -25520,6 +25551,16 @@ fn ir_pt_harvest(rt: dict, blocks: list, frt: dict, tramp_map: dict) -> list
                                     let atype = "any"
                                     if contains(rt, iargs[ai])
                                         atype = rt[iargs[ai]]
+                                    if atype == "any" and contains(fnv, iargs[ai])
+                                        // C-01 §8.39: a function value is a pointer, never an int, but
+                                        // rt has no kind for it, so it was skipped like an unknown
+                                        // register. `_sp_with_op(s, "take", 0, n)` then made `fnval` a
+                                        // raw int while `sp_filter` passed a closure through it: the call
+                                        // edge decoded the closure (no change) and `{"fn": fnval}` tagged
+                                        // it, so the stored closure was (p<<1)|1 and calling it crashed.
+                                        // Observed as a generic value ("val"), it collapses an int
+                                        // beside it to `any` (ir_pt_merge).
+                                        atype = "val"
                                     let akey = str(ai)
                                     // A parameter the author WROTE as `any` is never
                                     // narrowed from call sites. Doing so is unsound in
@@ -25752,6 +25793,18 @@ fn ir_collect_param_types(all_fns: list, frt: dict, tramp_map: dict, prev_fpt: d
                                             let _sk = str(_spi)
                                             if contains(prev_fpt[fname], _sk)
                                                 st[pname] = prev_fpt[fname][_sk]
+                                                // C-01 §8.39: a param that is `any` because its callers
+                                                // disagree (or pass a function value) holds shared values
+                                                // at run time. Seeded "any" it looked like an unknown
+                                                // register and was skipped when forwarded, so the next
+                                                // callee was still typed by its other callers alone: with
+                                                // tags on an int param re-tagged a forwarded pointer, and in
+                                                // both modes an int list stored a forwarded float box as
+                                                // its address. "val" (a generic value) is observed, so the
+                                                // next callee becomes `any` too. Local to this harvest:
+                                                // codegen seeds params from fpt itself.
+                                                if st[pname] == "any"
+                                                    st[pname] = "val"
                                             else
                                                 st[pname] = "any"
                                         else

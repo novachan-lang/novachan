@@ -8825,6 +8825,7 @@ int64_t nova_rt_term_decode(int64_t bytes) {
 
 int64_t nova_rt_create_string(void* cstr_ptr); /* forward decl (defined later) */
 static int64_t nova_struct_to_str(int64_t val); /* RTTI struct show, defined below */
+static int64_t nova_field_slot_uniform(const char* ft, int64_t fv); /* defined with the field reads below */
 int64_t nova_rt_any_to_str(int64_t val) {
     if (val == 0) return nova_rt_int_to_str(0);
     /* C-01-S1: a confirmed tagged int renders straight from its decoded value, skipping
@@ -8963,7 +8964,10 @@ static int64_t nova_struct_to_str(int64_t val) {
                 nova_mem_find_tag((void*)(uintptr_t)fv) != NOVA_MEM_BOX) {
                 fs = nova_rt_float_to_str(fv);
             } else {
-                fs = nova_rt_elem_to_str(fv);
+                /* C-01 §8.39c: an int slot holds a raw int (decision T); elem_to_str reads a stored
+                   value, where an odd int is a tag, so id 7 printed 3. Through the by-name read's
+                   rule (tagged under the gate, unchanged gate off) it renders as the int it is. */
+                fs = nova_rt_elem_to_str(nova_field_slot_uniform(ft, fv));
             }
             const char* fss = (const char*)(uintptr_t)fs;
             if (fss) jbuf_append(&b, fss, (int64_t)strlen(fss));
