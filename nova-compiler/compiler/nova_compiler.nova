@@ -13168,13 +13168,7 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                         print("  --> <source>")
                         print("compilation failed: 1 error(s)")
                         exit(1)
-                    let ft = b.ir_field_types[ftkey]
-                    if ft == "float"
-                        fld_type = ir_type_float()
-                    else if ft == "int"
-                        fld_type = ir_type_int()
-                    else if ft == "string"
-                        fld_type = ir_type_str()
+                    fld_type = ir_type_of_field_decl(b.ir_field_types[ftkey])
                 let obj = ir_lower_expr(b, children[0])
                 // 1.4: AMBIGUOUS FIELD NAME + UN-INFERRABLE RECEIVER -> resolve BY NAME at runtime.
                 // ir_fmap is a flat field_name -> slot map (last writer wins), so when recv_stype is
@@ -13223,6 +13217,11 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                 // first: a compare per declaring type (usually one), no call on the success path.
                 if recv_stype == "" or not contains(b.ir_sdefs, recv_stype)
                     ir_guard_field_owner(b, obj, value)
+                    // C01 §8.25: past the guard the receiver IS one of the declaring types, so when
+                    // they all declare the field with one scalar type the read has that type. Typed
+                    // `any`, a raw int field (`find_user(1)?.age`) reached uniform consumers untagged
+                    // and decoded wrong with tags on (31 -> 15).
+                    fld_type = ir_type_of_field_decl(ir_field_owners_type(b, value))
                 let dest = ir_fresh_reg(b)
                 ir_emit_inst(b, "field_get", dest, fld_type, [obj], value, fi)
                 return dest
@@ -13583,6 +13582,28 @@ fn ir_field_owners(b: IrBuilder, name: string) -> list
                         if spn == name
                             push(owners, sname)
     owners
+
+// C01 §8.25: the declared type every owner of field `name` gives it, or "" when the owners
+// disagree (or there are none). Same owner set the 3.6 guard checks the receiver against.
+fn ir_field_owners_type(b: IrBuilder, name: string) -> string
+    let owners = ir_field_owners(b, name)
+    if len(owners) == 0
+        return ""
+    let ft = b.ir_field_types[owners[0] + "." + name]
+    for o in owners
+        if b.ir_field_types[o + "." + name] != ft
+            return ""
+    ft
+
+// The IR type of a field whose declared type string is `ft`: the scalars, else `any`.
+fn ir_type_of_field_decl(ft: string) -> IrType
+    if ft == "float"
+        return ir_type_float()
+    if ft == "int"
+        return ir_type_int()
+    if ft == "string"
+        return ir_type_str()
+    ir_type_any()
 
 // 3.6: before reading field `name` from `obj` at its flat-map slot, check that obj's type hash
 // is one of the types declaring `name`; otherwise stop with a message naming the field and the
@@ -23801,11 +23822,12 @@ fn ir_builtin_elem_param(name: string, idx: int) -> int
 // with a proven odd int in both tag modes: json_stringify and json_stringify_pretty (the value is
 // serialized as a uniform value, so 7 printed as 3), copy (deep_copy returns its operand, which
 // came back decoded) and get(dict, key, default)'s default (nova_rt_dict_get_default).
+// §8.25: and unwrap_or's default (what `x else d` lowers to), read only on the error path.
 fn ir_builtin_tvar_param(name: string, idx: int) -> int
     let t0 = "|nova_rt_list_repeat_val|nova_rt_list_filled|nova_rt_hash|nova_rt_json_stringify|nova_rt_json_stringify_pretty|nova_rt_deep_copy|"
     if idx == 0 and find(t0, "|" + name + "|") != -1
         return 1
-    let t1 = "|nova_rt_list_reduce|nova_rt_list_reduce_right|nova_rt_list_scan|nova_rt_list_scan_left|nova_rt_list_create_filled|nova_rt_dict_count_values|nova_rt_dict_key_of_value|nova_rt_dict_has_value|nova_rt_dict_filter_values|nova_rt_dict_keys_with_value|nova_rt_set_add|nova_rt_set_has|nova_rt_set_remove|nova_rt_task_on_exit_send|nova_rt_task_cancel_exit_val|nova_rt_remote_send|"
+    let t1 = "|nova_rt_unwrap_or|nova_rt_list_reduce|nova_rt_list_reduce_right|nova_rt_list_scan|nova_rt_list_scan_left|nova_rt_list_create_filled|nova_rt_dict_count_values|nova_rt_dict_key_of_value|nova_rt_dict_has_value|nova_rt_dict_filter_values|nova_rt_dict_keys_with_value|nova_rt_set_add|nova_rt_set_has|nova_rt_set_remove|nova_rt_task_on_exit_send|nova_rt_task_cancel_exit_val|nova_rt_remote_send|"
     if idx == 1 and find(t1, "|" + name + "|") != -1
         return 1
     let t2 = "|nova_rt_reduce|nova_rt_dict_get_or|nova_rt_dict_get_default|"

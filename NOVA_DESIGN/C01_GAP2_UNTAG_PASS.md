@@ -1287,3 +1287,47 @@ systems.
 Until then the empirical probe (every bare type-variable position, odd int, both modes) is the check
 to rerun whenever a builtin with a type-variable parameter is added. Phase 3.4 (overflow) and
 Phase 4 (exact RC) are not affected: no arithmetic or ownership changes here.
+
+### 8.25 The `else` default, and fields read through an optional chain (Phase 1, 2026-12-14)
+
+**Found by** the 1.3 census: with tags on, `_kat_else_fallback` and `_opt_chain_test` printed wrong
+numbers. `bump(ctr) else 43` gave 21, `unwrap_or(r, 45)` gave 22, and `find_user(1)?.age ?? -1`
+gave 15 for an age of 31. Tags off was right in every case.
+
+**Two causes, both fixed.**
+
+1. *`else` / `unwrap_or` default.* `x else d` lowers to `unwrap_or(x, d)`, registered as
+   `(Result<RT, RE>, RT) -> RT`. The default sits in a bare type-variable slot that the runtime
+   returns as a uniform value, but it was missing from `ir_builtin_tvar_param`, so a proven int
+   went in raw. The §8.24 probe did not catch it because the default is read only on the error
+   path. `nova_rt_unwrap_or` joins the index-1 list.
+2. *Field read through an untyped receiver.* When the receiver's struct type is not known at
+   compile time (the `?.` desugar binds the unwrapped value to a fresh name with no struct type),
+   the 3.6 guard already checks at run time that the receiver is one of the types declaring the
+   field. But the read was still typed `any`, so a raw int field went on to `some(...)` untagged.
+   Past the guard the receiver is one of those owners, so when every owner declares the field with
+   the same scalar type (`int`, `float`, `string`) the read now has that type, exactly as the typed
+   path does. When the owners disagree it stays `any`. The scalar mapping is now one function,
+   `ir_type_of_field_decl`, shared with the typed path instead of written twice.
+
+**Evidence.** The golden grew from 35 to 40 checks (`else` default, `unwrap_or` default, an
+optional-chain int field, the missing case, and arithmetic on the chained field). Old compiler,
+tags on: 4 of the 5 fail (21, 22, 15, 16). New compiler: 40/40 in both modes at -O0 and -O2,
+in the second memory mode, and clean under ASan and UBSan with tags on. Sweep of the 79 nearby
+programs (quick tier plus every program using `?.`, `??`, `unwrap_or` or `else`), old vs new,
+programs run with tags off too: tags off same output everywhere; tags on SAMEOUT 73, FIXED 4
+(`_kat_else_fallback`, `_opt_chain_test`, `typed_result_test`, the golden), none worse.
+Fixpoint 8b000285cf3ace40.
+
+**Effect on speed, memory and safety.** Gate off: the `unwrap_or` row is consulted only inside the
+gated tagging row, so its IR is unchanged. A field read through an untyped receiver whose owners
+agree now carries `int`, `float` or `string`, so later arithmetic and printing use the direct path
+instead of the uniform one: the same or faster, never slower. A float field read this way no longer
+reaches `str()` or arithmetic as raw bits. Gate on: one inlined tag per default. Memory: none.
+Safety: removes silent wrong numbers from the two most common "value or fallback" idioms.
+
+**Feeds and limits later phases.** Phase 2 (monomorphization) makes `unwrap_or` per type, so its
+row in the list goes away. The field typing is the same fact Phase 2 needs anyway (the receiver's
+possible types); Phase 3 exhaustive ADTs can then type the `?.` binding directly and skip the
+guard. Phase 3.4 (overflow) and Phase 4 (exact RC) are unaffected: a `string` field read is still
+a borrowed read, as on the typed path.

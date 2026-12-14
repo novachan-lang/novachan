@@ -363,6 +363,10 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
   - [x] 1.1 true/false tagged values (C01 §8.21-8.22): pushed 2026-12-13; two independent reviews and a re-review; the missing `nova_ci.ps1` run is now CI's full regression in both memory modes plus the nova_ci sub-gates, green on a3529a4e (run 49177664329), 2026-12-14
   - [x] 1.2 land §8.15-8.21 with the null edge fixed: same evidence as 1.1
   - [ ] 1.3 container egress: int list items, struct fields, dict values read back typed
+    2026-12-14 (C01 §8.25): with tags on, `f() else 43` gave 21 and `find_user(1)?.age ?? -1` gave 15
+    for 31. `unwrap_or`'s default joins the tagged-argument list, and a field read through a receiver
+    of unknown type is typed by its declaring types when they all agree (the 3.6 guard already
+    proves the receiver is one of them). Golden 35 -> 40 checks; fixpoint 8b000285cf3ace40.
     2026-12-14 (C01 §8.24): with tags on, `to_json` printed a struct's int field 7 as 3. Four builtin
     positions with a bare type variable were missing from the tagged-argument list (`json_stringify`,
     `json_stringify_pretty`, `copy`, `get`'s default; found by calling all 28 with an odd int in both

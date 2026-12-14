@@ -183,6 +183,14 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-14 12:07 IST — Account B — 1.3: `else` default and `?.` field reads (C01 §8.25)
+- With tags on, `f() else 43` gave 21 and `find_user(1)?.age ?? -1` gave 15. `nova_rt_unwrap_or`'s
+  default joins `ir_builtin_tvar_param`; a field read through an untyped receiver is typed by its
+  owners' declared type when they agree (`ir_field_owners_type`, `ir_type_of_field_decl`).
+- Golden `c01_tvar_param_golden` 35 -> 40 (old compiler fails 4 of the 5 with tags on). Sweep of 79
+  nearby programs: tags off same output, tags on FIXED 4 (`_kat_else_fallback`, `_opt_chain_test`,
+  `typed_result_test`, the golden), none worse. Fixpoint 8b000285cf3ace40.
+
 ### 2026-12-14 11:45 IST — Account B — fuzz finding fixed; 1.3 struct int fields in JSON (C01 §8.24)
 - Nightly fuzz (run 49220300820) mutation finding: a function that fell off its end returned 0, and
   `unwrap` read through NULL. Runtime: the 11 Result/Option accessors now panic by name on a 0
