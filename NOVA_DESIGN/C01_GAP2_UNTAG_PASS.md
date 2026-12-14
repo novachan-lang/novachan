@@ -4514,3 +4514,374 @@ loss), and a bool no longer encodes as an unrelated type.
   boundary still tagged. About 35 of the 103 importers are affected; with tags off they run.
   `_kat_tx_panic` also exits 1 with tags off before and after. These belong to the FFI/untag work,
   not to the libraries.
+
+### 8.62 An @opaque handle is an int at the C boundary: decoded into an opaque param, tagged out of an opaque return, re-tagged after an out<> write into a shared slot (Phase 1, 2026-12-14)
+
+**Found by** roadmap item 1.8 (tags on by default): every program that uses forge_db or forge_orm
+over SQLite crashed with tags on (forge_orm_test, _orm_fetch_test, _orm_zero_test, the _kat_orm_*
+KATs, forge_admin*, showcase_taskflow_test, ...); tags off all pass. gdb (-O0 -g):
+`sqlite3SafetyCheckOk` <- `sqlite3_prepare_v2` <- `nova_ffi_sqlite3_prepare_v2` <- `db_write` <-
+`_orm_sqlite_exec`, with `rdi = 0xffffe0009b51`: the connection pointer 0x7ffff0004da8 tagged,
+(p<<1)|1.
+
+**Cause.** The type checker gives an @opaque handle the plain `int` type: an extern's opaque
+param and return are `nt_int()` (ti, extern registration), and the variable an `out<Handle>` param
+writes is an int variable (`let db = 0`). So with tags on the handle is tagged wherever it enters a
+uniform slot, like any int. forge_db's pool does exactly that: `pool_open` sends each `db_open(path)`
+into a channel, `pool_acquire_to` returns `ok(r[1])` from `select_timeout`, `unwrap` hands the
+tagged value to `db_write(c, ...)`, whose `db` parameter is shared. The consumer side never matched:
+§8.49 seeded `@pdecl@` for extern params as `int` only for the C integer types
+(`ir_ffi_int_type`); an opaque param got "ffi" and took its argument as it was, so C received the
+tag. Two more holes of the same kind:
+- an opaque RETURN had no `frt` kind, so its result was an unproven register: stored raw into a
+  list, dict or channel, then decoded on the way into C. `strchr(s, 'e')` points one byte into an
+  aligned buffer, an odd address, which the decode halves.
+- an `out<T>` write (T a C integer or a handle) goes straight into the variable's slot. When
+  inference made that slot uniform (`let end = d["x"]`), C's raw value sat in a shared slot
+  untagged; an odd end pointer from `strtol` was decoded to half and crashed.
+
+**Fix.** One rule: an @opaque handle is a NOVA int at the C boundary.
+- `ir_ffi_int_like(b, t)` = `ir_ffi_int_type(t)` or `t` is an @opaque type (`b.ir_opaque_types`,
+  which includes imported modules' types).
+- The extern param seeding (§8.49) uses it: an opaque param's `@pdecl@` is `int`, so the call edge
+  decodes a shared argument into it (tags on `nova_rt_untag_int`; tags off `nova_rt_bool_raw`, the
+  §8.58 rule, which leaves a handle as it is). A typed handle is unchanged.
+- The extern return seeding (§8.36) uses it: an opaque return is `frt` "int" (raw), so it is
+  tagged where it widens and decoded where it narrows, exactly like a `-> int` pointer such as
+  `sqlite3_column_text`.
+- `@pout@<fn>#<i>` (both spellings, the wrapper's too) marks an `out<T>` param with T int-like.
+  `ir_out_slot_retag`, run by `ir_infer_block` after each call, finds such an argument's
+  `slot_addr`; when the slot is uniform (`any`/`val`) it emits `slot_load`, `nova_rt_tag_int`,
+  `slot_store` right after the call. A typed int slot (the usual `let db = 0`) needs nothing.
+  Gate on only: with tags off the raw int is the uniform form.
+Chosen default: model "handle = int" (tag in shared slots, decode at C) rather than "handle = raw
+address in every slot", because the type checker already types handles `int`, and a raw odd
+address in a shared slot is indistinguishable from a tagged int (§2): only the int model is
+consistent. The `@pdecl@`/return seeding runs in both modes like the rest of §8.49/§8.58.
+
+**Evidence.** New golden `c01_ffi_ptr_golden.nova` (15 checks, libc only, no sqlite): an odd
+`strchr` pointer typed and through a list, a dict, a channel, a Result, an Option, an untyped param
+with a typed and a shared caller, `via_list(t) == t`; `strtol`'s end pointer through `out<CStr>`
+into a typed slot, returned and queued in a channel (the forge_db pool shape), and into a shared
+slot with an odd and an even end; `qsort` calling back a `@cdecl` function whose `fn_ptr` and buffer
+went through lists. Old build (rc_e92 + rt67): tags off 15/15; tags on (both memory modes) 10 pass
+then segfault at the channel-queued out pointer. With only the param/return half of the fix the
+shared-slot out checks still crash. New: 15/15 tags off and on, at -O0, -O1, -O2, and with
+NOVA_NO_FULLRC=1. All 63 `c01_*` goldens exit 0 tags off, on and on+NO_FULLRC.
+Targets (every test that names forge_db, forge_orm, sqlitex or sqlite3_; 62): tags on now prints
+what tags off prints in both memory modes for all of them, except output that varies run to run
+(PG/MySQL connection-failure stack-trace addresses in _bdiag, _copybench, _mydiag, _myzero,
+_nulldrop, _orm_probe2; a ms timing in _kat_orm_batch) and the two negative-type tests that must
+not compile. Fixpoint aa47894287bfc5dd. Sweep (quick tier + `(?m)forge_db|forge_orm|sqlite|extern`,
+229 of 229 attempted, linked with -lsqlite3 -lssl -lcrypto through a cc wrapper): tags off
+OFF-SAMEOUT 200, FAILSAME 21, OFF-CHANGED 8 in each memory mode, all 8 identical after masking
+addresses and ms timings (the 7 above plus `_f31_scalar_det`, §8.22 open list); tags on SAMEOUT 146,
+FIXED 35 (33 forge_db/forge_orm/sqlite programs, the golden, and `_mn_churn`, whose tags-on IR is
+byte-identical old vs new: a scheduler-timing flake), BOTHWRONG 8 (the same 8), SKIP 40 (wasm, the
+nova_compiler_* sources, negative tests, and six FFI programs with a C companion). Those six were
+linked by hand with their companion (ffi_test, ffi_full_test with ffi_helper.c; ffi_byval_abi_test;
+ffi_linksrc_test; _kat_ffi_float_ret; _ffi_byval): tags on matches tags off and tags-off output is
+unchanged, old and new. Gate-off IR: unchanged for programs without an opaque type (e.g.
+_avltree_test byte-identical); forge programs gain one `nova_rt_bool_raw` per shared handle
+argument (forge_orm_test: 6 call sites).
+
+**Effect on speed, memory and safety.** Tags on: one `nova_rt_untag_int` per shared handle
+argument into C, one `nova_rt_tag_int` per opaque result that enters a shared slot, and a
+load/tag/store after an out<> call only when its slot is shared. Tags off: two pointer compares per
+shared handle argument. Memory: none. Safety: C never receives a tagged handle (a wild pointer into
+sqlite, a wrong fd or length), and a raw C pointer no longer sits untagged in a shared slot where a
+later decode would halve it.
+
+**Feeds and limits later phases.** Phase 2 typed handles: a handle is still an `int` to NOVA, so it
+pays a tag/decode in shared slots; a real handle kind (never tagged, never arithmetic) would remove
+both and let the checker reject `db + 1`. The builtin raw-address family (`ptr_*`, `free_raw`,
+`is_null`, `str_from_cstr`; FFI no-tag list) still takes a shared argument as it is, so an opaque
+handle passed through a container and then to `ptr_read` would arrive tagged; no program does this
+today (no file uses both an @opaque type and a ptr_* builtin). A `@cdecl` callback's params arrive raw
+from C; the golden's typed one and an untyped one that reads bytes with `ptr_read_u8` both work. Found, not fixed: `_kat_tx_panic`
+fails tags off in the old and the new build (a panicking transaction's connection goes back to the
+pool); `_ffi_byval` prints `pair_diff(10, 3) = 70368744187808 (expect 7)` in every build and mode.
+
+### 8.63 Bare unit-variant patterns and or-patterns test the tag; NaN and infinities print without ".0"; type predicates box their argument and fold to a bool (Phase 1, 2026-12-14)
+
+**Found by** the §8.61 probe list (four oddities reported, not touched) and probes against the
+rc_e92 build with rt67. Each one is wrong in both tag modes, so the tags-off reference was wrong too.
+
+1. A bare unit-variant pattern (`enum Theme` with `Light`, `Dark`, `Auto`; `match t` with
+   `Light => 1` and `Dark => 2`) matched every value with its first arm: `code(Dark())` gave 1. When
+   a constructor arm sat beside a bare variant or a binder (`Wrap(..) =>` beside `Plain =>`, or
+   `Dark() =>` beside `other =>`), the emitted IR did not assemble:
+   `call i64 @nova_rt_eq(i64 , i64 %r1)` (`nova_rt_eq_int` with tags on). An or-pattern of variants
+   (`Light | Dark =>`) also matched every value.
+2. `str`, `print`, f-strings, list printing and a float in an `any` slot gave `nan.0`, `inf.0` and
+   `-inf.0`.
+3. `fn id(x)` called only with bools, then `let d = id(false)`: `is_bool(d)` was false and
+   `is_int(d)` true, while `type_of(d)` said `"bool"`. The top-level shape from the §8.61 list
+   (`let b = id(true)` as a module variable) already answers true on rc_e92 (the module store boxes
+   it, `nova_rt_mvar_set_bbox`); the same call inside a function did not.
+4. `let a: any = true; print(is_bool(a))` printed `1`, while a predicate decided at run time printed
+   `true`. Same for `is_int(5)`, `is_bool(1)` (`0`), and so on.
+
+**Cause.**
+
+1. The parser cannot know enum variants, so a bare identifier pattern is a `pat_var`. Inference
+   already treats a `pat_var` that names a variant as that variant: `ti_check_exhaustive` counts it,
+   and `ti_infer_pattern` rejects it against a scalar subject. But inference also defined it as a
+   binder, and the IR lowering (the match expression, the match statement and the returned match)
+   took it as a catch-all binder. That lowering also read the subject's type hash only when *no*
+   arm was a value pattern (literal, string, range, or-pattern or binder). So one bare variant or
+   binder beside a constructor arm left the hash register unset, and the constructor arm compared
+   against an empty operand. The or-pattern lowering, copied three times, tested only literal,
+   string and range alternatives. Any other alternative jumped straight to the arm.
+2. `nova_rt_float_to_str` appends `.0` to any `%.15g` result with no `.`, `e` or `E`. `nan`, `inf`
+   and `-inf` have none of these.
+3. `is_*` lowers to `nova_rt_type_pred(v, id)`, which classifies `v` through `nova_rt_type_of`, so
+   it reads `v` as a uniform value. Unlike `nova_rt_type_of` (§8.58), it was not in
+   `ir_builtin_any_param`, so the call edge did not box a bool register. Here `id` is only ever given
+   bools, so `id`'s parameter and result are a raw bool, and `type_pred` saw the int 0.
+4. When the argument's type is known, `_eval_type_pred` folds the predicate to a constant. That
+   constant was typed `int`. The runtime path is typed `bool` (`ir_builtin_kind_exception`, §8.51),
+   so one predicate printed in two forms depending on whether its argument's type was known.
+
+**Fix.**
+
+- `ir_resolve_pattern(b, pat)`: a `pat_var` whose name is in `b.ir_enum_variants` becomes a field-less
+  `pat_ctor`. It is applied at the three match lowerings, in `ir_destructure_ctor` (so `Wrap(Dark)`
+  tests the inner tag) and in each or-pattern alternative.
+- `ti_infer_pattern` no longer defines a binder for a variant name, at the top level or in a payload
+  position. In the arm, `Light` is still the constructor.
+- `ir_pattern_need(b, pat)` gives 1 for a value pattern, 2 for a constructor and 0 for a wildcard,
+  and an or-pattern ORs in its alternatives. A match reads the type hash unless the arms' needs OR
+  to exactly 1. Before, the hash was read only when no arm was a value pattern.
+- `ir_lower_or_pattern` replaces the three inline or-pattern loops, which were byte-for-byte the
+  same except for variable names and label prefixes. Its alternatives are literal, string, range,
+  and now constructor: the hash against `ir_ctor_expected_tag`, as a constructor arm does. A binder
+  or wildcard alternative still always holds. Label names (`mor_`/`sor_`/`ror_`) are unchanged.
+- `nova_rt_float_to_str` spells a non-finite value `nan`, `inf` or `-inf` itself. A NaN's sign bit
+  (glibc prints `-nan`) and a platform's own spelling do not reach the output. A finite value is
+  unchanged. The `.0` append is now bounds-checked against the buffer.
+- `nova_rt_type_pred` joins `nova_rt_type_of` in `ir_builtin_any_param` (idx 0). A bool register is
+  boxed at the call edge in both modes (§8.58), a typed int is tagged with tags on, and a float was
+  already boxed.
+- The folded predicate is a `bool` constant (`const_int` with `ir_type_bool()`), the kind of the
+  runtime result.
+
+**Decisions taken (owner preference: ordinary decisions made here and stated).**
+
+- A bare identifier pattern that names a user enum variant is that variant's tag test, as in Rust
+  and Swift. It was already the language's typing rule (inference and exhaustiveness); only the
+  lowering disagreed. A bare name of a variant that has a payload (`Move =>`) tests the tag and
+  ignores the payload. That is the same reading exhaustiveness gives it.
+- The `is_*` predicates print as booleans (`true`/`false`) everywhere. §8.51 already made the
+  runtime result a bool. The type registration stays `-> int`, so `is_int(x) + is_float(y)` and
+  `is_int(x) == 1` still type-check and give the same numbers (checked).
+- Non-finite floats print as Python does: `nan`, `inf`, `-inf`. The sign of a NaN is not shown.
+
+**Evidence.**
+
+- Golden `c01_unitpat_golden.nova`: 38 checks, at the top level and in functions. It covers:
+  - the return-match, match-expression and statement-match sites;
+  - a constructor arm beside a binder;
+  - a bare variant inside a payload pattern;
+  - or-patterns of bare and parenthesised variants;
+  - `str`, f-string, list and `any` printing of NaN, -NaN, inf and -inf, and a finite control;
+  - `is_bool`/`is_int`/`type_of` of a bool returned raw;
+  - folded predicates.
+
+  Results:
+  - Old build (rc_e92 + rt67): the golden does not assemble (the empty-operand `nova_rt_eq`) in
+    either mode. With the two mixed matches rewritten so it links, 23 of 34 checks fail in both
+    modes.
+  - New build: 38 of 38 pass with tags off and on, at -O0 and -O2, and with `NOVA_NO_FULLRC=1`.
+- Sweep, quick tier with a narrow grep (`^enum `, `nan`, `inf`, the `is_*` predicates, or-pattern
+  arms): 133 attempted, 133 expected.
+  - Tags on: 124 SAMEOUT, 2 FIXED, 7 SKIP. No new wrong output.
+  - Gate off: 125 and 124 OFF-SAMEOUT, 6 FAILSAME (programs that fail in both builds: `_adtexh`, `_negty_exhaustive`,
+    `_negty_nested_exhaustive` and `_enum_payload_bad_test`, which must not compile, plus `doc_sample`
+    and `err_match`), and these
+    OFF-CHANGED:
+    - `c01_unitpat_golden`: the old build did not link it.
+    - `_probe_bool_tag`: its "bare literal" line now says `is_bool=true` (was `1`), like its other
+      five lines. A correction.
+    - `_f31_scalar_det` (NO_FULLRC only): the BENCH elapsed_ms line, 32 vs 31. Timing.
+- `check_ir_attrs.py`: 0 problems. `check_wasm_symbols.py`: PASS. `check_builtin_kinds.py`: PASS.
+- Prism KATs (tags off): 134 of 134 pass, in both memory modes.
+- Fixpoint: `RECONVERGED 794cceea1b48804f`.
+
+**Effect on speed, memory and safety.**
+
+- Patterns: no new runtime work for any program that compiled before. A match reads the type hash
+  in exactly the cases that previously emitted invalid IR, and each or-pattern constructor
+  alternative is one compare.
+- `float_to_str`: two classification tests ahead of the `snprintf`.
+- Type predicates: a bool argument now costs one `nova_rt_bool_to_uniform` call (no allocation,
+  shared immortal boxes), only where the predicate cannot fold.
+- Safety: a match no longer silently takes the wrong arm. The compiler had been emitting IR that
+  did not assemble, and that is gone.
+
+**Feeds and limits later phases.**
+
+- Found, not fixed:
+  - `json_encode` of NaN or an infinity writes bare `nan`/`inf`, which is invalid JSON. It shares no
+    code with `float_to_str`, and choosing `null`, an error, or Python's `NaN` is a separate
+    decision.
+  - `buffer_append_float` uses `%.15g` without the `.0` rule, so it can write `-nan`.
+- The unreachable AST code generator (`codegen_match_stmt`, `codegen_last_as_return`: their only
+  callers are `emit_function` and `emit_nova_main`, which nothing calls) still has the old pattern
+  handling. It was not edited.
+- A program that used a capitalised binder spelled like a variant of some enum in scope now gets the
+  tag test. No program in the sweep did, and inference already refused such a binder against a
+  scalar subject.
+
+### 8.64 call_by_name parameter forms in both modes; the weak registry walk takes its lock; collection handles release their buffers (Phase 1, 2026-12-14)
+
+**Found by** the open items of §8.60 ("`call_by_name` param decoding is still tags-on only") and a
+runtime audit (weak registry lock, collection frees). Each was reproduced on the base build
+(rc_e92 + rt67) before any change.
+
+- Tags off only: `call_by_name("show", [2.5])` with `fn show(x) str(x)` printed
+  `4612811918334230528` (the double's bits), `[true]` printed `1`, and `type_of` through the same
+  parameter said `int` for both. Tags on was right, so off and on disagreed. The declared
+  int/bool/float/string parameters were right in both modes.
+- `nova_rt_weak_invalidate`, which `nova_rc_free` calls on every free, walked `g_weak_list` and
+  wrote `alive` with no lock, while `weak_create` pushes onto the list under `g_weak_mtx`.
+  TSAN on a two-thread test (one thread makes weak refs, the other frees lists) reports the race in
+  `nova_rt_weak_invalidate` against `nova_rt_weak_create`. `weak_upgrade`/`weak_alive` also read
+  `alive` after dropping the lock.
+- The five collection handles (`pq`, `deque`, `smap`, `lru`, `ringbuf`) are RAW heap objects.
+  When one's count reached 0, `nova_rc_free`'s default arm freed the header and leaked its buffers:
+  the data words of a pq, deque or ringbuf, the key and value arrays of an smap, and an lru's
+  nodes and dict.
+
+**Cause.**
+1. *call_by_name.* `ir_byname_abi` emitted the two-bit parameter codes (§8.31) only with tags on,
+   and `nova_byname_arg` with tags off ignored them and unboxed every argument. That was right
+   before §8.58. Since §8.58 a bool or a float in a shared slot is a box in both modes, so a
+   parameter the body reads uniform (code 2) must get the box. The unbox gave it the payload: the
+   double's bits or the int 0/1. It is the §8.60 trampoline class (item 4), through the runtime.
+2. *Weak registry.* The walk in `nova_rt_weak_invalidate` predates the §8.55 lock and was never
+   moved under it.
+3. *Collections.* They are tagged `NOVA_MEM_RAW`, like strings, so `nova_rc_free` could not tell a
+   collection from a string and freed both as a bare header.
+
+**Fix.**
+1. The compiler emits the parameter codes in both modes (the result code 1, tag an int, stays
+   tags-on only). `nova_byname_arg` reads the element uniform and converts it by its code in both
+   modes. Code 2 passes it as it is. Code 1 is `nova_rt_untag_int` with tags on; with tags off it
+   falls through to the old unbox, which gives a bool box's 0/1 and leaves a raw int as it is.
+   Code 0 is the old unbox. Both the compiler and the runtime change: an old binary keeps the old
+   behaviour with a new runtime, because its codes are 0 with tags off.
+2. `nova_rt_weak_invalidate` takes `g_weak_mtx`. `weak_create` publishes the list head with a
+   release store, and the invalidate starts with an acquire load: an empty list (no weak ref ever
+   made) returns before locking, so programs without weak refs pay what they paid before. A
+   non-empty list also proves `ensure_weak_init` ran (Windows critical section). `weak_upgrade` and
+   `weak_alive` now share `nova_weak_live_obj`, which reads `alive` and the object under the lock.
+   Lock order: `g_weak_mtx` is a leaf. Nothing is called while it is held (the mallocs in
+   `weak_create` come before it), so it cannot invert with any lock a freeing caller holds (a
+   channel's lock in the channel teardown, the scheduler's), and no free runs under it.
+3. A collection is made by one helper, `nova_coll_alloc(size, kind)`. It allocates the RAW object,
+   sets bit 16 of the tag word (`NOVA_RAW_KINDED_BIT`, the bit a struct uses for HASHED; a RAW
+   object never set it) and writes the §8.55 kind word. `nova_rc_free` has a `NOVA_MEM_RAW` arm:
+   a KINDED object goes to `nova_coll_release` first, then falls through to the header free as
+   before. `nova_coll_release` switches on the kind word:
+   - pq, deque and ringbuf share one helper, `nova_coll_free_words`, for their one data buffer;
+   - smap frees its key and value arrays (the keys are borrowed strings, as before);
+   - lru drops each node's allocation count while walking the list, then drops its dict. The
+     dict's count on each node is the last one, so freeing the dict frees the nodes.
+   The elements of all five are raw words or handles that the collection never counted, so
+   nothing else is released. `nova_handle_of` (§8.55) also requires the KINDED bit now. Before,
+   a one-char string in a reused block could carry a stale kind word and pass as a collection;
+   with the bit it cannot, here or in `nova_rc_free`.
+
+**Decisions (mine, per the standing owner preference).**
+- Tags off, code 1 (a raw int parameter) keeps the old unbox and does not switch to
+  `nova_rt_bool_raw`. Both give a bool box's 0/1 and leave an int alone. They differ only for a
+  float box passed to an int parameter, which is wrong in both modes. Keeping the unbox leaves
+  every other tags-off output as it was.
+- The collection mark is a header bit, not a new memory tag. A new tag (like BYTES = 8) would
+  change every `== NOVA_MEM_RAW` test in the runtime (string checks, `type_of`, `str`). The bit
+  changes nothing that reads the tag, because `NOVA_RC_TAG` masks it and `NOVA_RC_VALID` already
+  ignores it.
+- The weak walk takes the mutex rather than a reader-writer lock. Measured below, this costs
+  about 11 ns per free, and only while a weak ref exists.
+- The sweep used `--grep '(?m)weak|by_name|byname|call_by_name|pq_|deque_|smap_|lru_|ringbuf_'`.
+  The brief's `int_list|float_list|bytes` matched 471 programs, and none of the constructs
+  changed here are int/float lists or bytes. The five structs are the §8.55 collection handles.
+
+**Evidence.**
+- Golden `c01_byname_golden.nova` (from §8.31) extended from 8 to 18 checks. The 5 new failing
+  checks are a float and a bool through a shared parameter (str and type_of) and a bool test with
+  a float result. The 5 controls are a shared parameter given an int and a string, a declared int
+  parameter given a bool, a declared bool parameter, and a declared float parameter.
+  | config | old (rc_e92 + rt67) | new |
+  |---|---|---|
+  | tags off, FULLRC | 5 FAIL | 0 FAIL |
+  | tags off, NO_FULLRC | 5 FAIL | 0 FAIL |
+  | tags on, FULLRC | 0 FAIL | 0 FAIL |
+  | tags on, NO_FULLRC | 0 FAIL | 0 FAIL |
+
+  The new build passes at -O0 and -O2 in all four, with `attempted=18 expected=18` each time. The
+  old build fails with tags off, which is the wrong side here: tags on was already right.
+- Collections (`/tmp/work/h_byname/t/coll_stress.c`, a C test against the runtime, ASAN on both
+  the runtime and the test via gcc 13; clang has no ASAN runtime on this host): 3000 rounds, each
+  making the five handles, filling each past its first capacity (lru evicts and reuses nodes),
+  holding a second reference to the pq and dropping it first, then dropping all to count 0.
+  | | base rt | new rt |
+  |---|---|---|
+  | malloc bytes gained per round (rounds 500-3000) | 1920 | 0 |
+  | live NOVA objects gained (rounds 500-3000) | 12500 (5 per round: lru dict + 4 nodes) | 0 |
+  | ASAN errors (double free, use after free) | none | none |
+
+  LeakSanitizer alone does not see this leak: the freed header's slot still points at the
+  buffers. That is why the test counts the allocated bytes. Both builds report the same 136
+  bytes of runtime-start allocations, which are unrelated.
+- Weak registry (`/tmp/work/h_byname/t/weak_race.c`, gcc TSAN on the runtime and the test):
+  - TSAN reports in `nova_rt_weak_invalidate`/`nova_rt_weak_create`: 4 on base, 0 on new. The
+    other reports in both builds are `nova_heap_alloc` and start-up races from calling list_create
+    on raw pthreads that the test makes, outside the scheduler. They are unrelated.
+  - Answers: `alive_checks=6000 expected=6000` on both.
+- All 60 c01 goldens pass with tags off and on (120 runs) on the fixpointed compiler.
+- Sweep (quick tier plus the grep above): attempted 129 == expected 129.
+  - Gate off: 128 OFF-SAMEOUT in each memory mode, and 1 OFF-CHANGED, the extended golden itself.
+  - Tags on: 128 SAMEOUT and 1 BROKEN-NOISE, `_f31_scalar_det` (`elapsed_ms` 39 against 40,
+    timing only, as in §8.60). Nothing is BROKEN. The tool prints SWEEP FAIL only for these
+    explained lines.
+- Prism KATs (tags off): 134 of 134 passed in both FULLRC and NOVA_NO_FULLRC=1.
+- check_ir_attrs: 0 problems. check_wasm_symbols: PASS (1464 declared, unchanged).
+  check_builtin_kinds: PASS (1312 registrations).
+- Fixpoint: RECONVERGED c19564634d65aabd.
+
+**Effect on speed, memory and safety.**
+- call_by_name: there is one switch per argument with tags off, where there was a plain unbox
+  call. It is RPC dispatch and never a hot loop.
+- Weak lock (`/tmp/work/h_byname/t/weak_cost.c`, 2M list create+free at -O2, 3 runs):
+  - no weak ref: base 62-70 ms, new 60-67 ms (unchanged: the same one load of the list head);
+  - one weak ref alive: base 61-62 ms, new 84-86 ms, about +11 ns per free (the uncontended lock
+    and unlock).
+- Memory: a collection that dies no longer leaks its buffers (1920 bytes and 5 objects per round
+  in the stress test). Layout is unchanged except the tag-word bit.
+- Safety:
+  - removes a silent wrong answer with tags off (a heap double's bits read as an int);
+  - removes a data race on every free while weak refs exist;
+  - closes the leak;
+  - makes the §8.55 kind check structural instead of probabilistic.
+
+**Feeds and limits later phases.**
+- Compiled NOVA code does not drop a collection handle today. Even with NOVA_T8_FULLRC, a local
+  `let pq = pq_create()` gets no `rc_dec` at scope end, and the fresh-allocation list of the FULLRC
+  pre-pass does not include the five constructors. So the free path fixed here runs only when the
+  runtime drops a handle's last count. Adding the constructors to that list is the next step;
+  the free path is now correct for it.
+- Found, not fixed:
+  - `NovaBuffer` (buf_create) is also a RAW object that owns a malloc'd buffer and has no kind
+    word, so it leaks the same way when it dies without `buf_to_str`.
+  - smap keys and the values of all five are borrowed, never counted. A value kept only in a
+    collection can be freed under it; that is the §8.55 design and unchanged.
+  - `weak_upgrade` returns the object without taking a count. Across threads, another thread can
+    free the object right after the check. The weak registry never shrinks: weak refs and their
+    nodes are never freed.
+  - On Windows `ensure_weak_init` itself races between two threads' first `weak_create`. POSIX
+    uses a static initializer and is not affected.
+  - The tags-off unbox for code 1 turns a float box passed to an int parameter into the double's
+    bits. Tags on gives the box address. Both are wrong, and the checker cannot see through
+    call_by_name.

@@ -458,6 +458,12 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     (msgpack, cbor, bson, ubjson, plist, yaml, edn, influx, otel, sqlite and more) write their
     format's own boolean and decode a bool (§8.61). CI on batch 8 found two tests encoding the old
     bool-is-int output (_s30_eval_check, _kat_testing_debug_web); updated.
+    Batch 10: an @opaque handle is an int at the C boundary, fixing every forge_db/forge_orm
+    program over SQLite that crashed with tags on (§8.62, unblocks 1.8); bare unit-variant and
+    or-patterns test the tag, nan/inf print bare, is_* fold to bool (§8.63); call_by_name params
+    right with tags off, weak registry walk under its lock, collection handles free their buffers
+    (§8.64). CI's POSIX suites now rebuild the compiler from the branch source before testing
+    (they tested the checked-in seed, so behaviour changes showed only after a seed refresh).
   - [ ] 1.6 module variables phase B and C, real storage (write rule = option 1)
     2026-12-14 (C01 §8.45, MODULE_STORAGE §11): phase B (main file) done locally, waits on CI: one
     runtime cell per computed top-level variable a function names; read-before-let stops with a

@@ -183,6 +183,22 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-14 02:56 IST — Account B — batch 10 (C01 §8.62-8.64); second worker split
+- §8.62 @opaque handles are ints at the C boundary (every forge_db/forge_orm program over SQLite
+  crashed with tags on; unblocks roadmap 1.8). §8.63 bare variant and or-patterns, nan/inf print,
+  is_* fold to bool. §8.64 call_by_name params with tags off, weak registry lock, collection buffers.
+- CI: the POSIX suites now rebuild the compiler from the branch source (.github/scripts/
+  build_from_source.sh) instead of testing the checked-in seed.
+- Combined: fixpoint 56b4aa693adc9116; the whole POSIX suite run locally, 3576/3576 in both memory
+  modes; 62 c01 goldens tags off and on; Prism 134/134 both modes; attrs, wasm, kinds clean.
+- **Second worker (own machine, approved by the owner 20:02Z).** Account B keeps the compiler core
+  (nova_compiler.nova codegen/inference, tags, roadmap 1.8-1.9 and Phase 2) and owns any file both touch.
+  The second worker takes, on its own branch cut from claude/c01-gap2-untag-pass, merged by Account B
+  one at a time: runtime-only safety items (3.1 bounds errors, 3.3 division by zero, 5.1
+  multithread flag; fiber stack overflow leaves the cell RUNNING; NovaBuffer leak; weak_upgrade takes
+  no count; Windows ensure_weak_init race), library bool leftovers listed in §8.61, edn keyword-key
+  quoting, forge_pg/forge_mysql tx helpers leak the socket on a panic, qsort stability. Same gates.
+
 ### 2026-12-14 00:47 IST — Account B — batch 9 merged (C01 §8.60-8.61)
 - Bool struct fields, `sorted` copies, float folds, trampoline params (§8.60); serializers write
   their format's own boolean (§8.61; fixes the 4 ORM tests CI failed on batch 8).
