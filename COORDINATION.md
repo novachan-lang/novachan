@@ -183,6 +183,36 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-14 11:27 IST — Account B — bootstrap seeds regenerated (master cross-platform CI fix)
+- Master's Cross-Platform CI went red after the 246a4f3f merge: defer_test, _kat_defer_panic,
+  _kat_orm_phase0 and forge_db_test failed to LINK on every OS (forge_db uses `defer`).
+- Root cause: that workflow builds the compiler from the checked-in seeds
+  `nova-compiler/compiler/nova_compiler_{linux,linux_arm64,macos,macos_x64}.ll` (last regenerated
+  2026-09-02). The old seed still emits `nova_rt_defer_pop`, which the 3.7 defer rework (1a61b3a4) removed.
+- Fix: regenerated all four seeds from the current source (`nova compile --target <t>`); triples and
+  datalayouts match the old seeds. Checked: a compiler built from the new linux seed compiles the source
+  to the same IR as gen6 (only the DIFile path differs), and defer_test / _kat_defer_panic link and pass.
+- Rule for both accounts: **a runtime change that removes or renames a `nova_rt_*` symbol must
+  regenerate the four seeds in the same commit**, or cross-platform CI breaks on the next master merge.
+
+### 2026-12-14 11:05 IST — Account B — Phase 1: two wrong-answer fixes (C01 §8.23)
+- **Branch / commits:** `claude/c01-gap2-untag-pass`, this commit (WIP: compiler and runtime; pushed).
+- **Did:** with tags on, 21 builtin params registered as a bare type variable (fold seeds, fill
+  values, dict value needles, `dict_get_or` default, set members, `hash`) now get a tagged int
+  (`ir_builtin_tvar_param`); ten value searches compare with `nova_rt_eq`, so an equal string built
+  separately is found in every build. Fuzz shrinker: a failed compile no longer leaves an old `.ll`.
+- **Verified:** fixpoint c1cde51774e4b5d0; gate-off IR identical; sweeps 125 + 53 programs, 0 worse;
+  new golden `c01_tvar_param_golden` fails old, passes new in both modes; ASan/UBSan clean. CI is the full gate.
+- **Next step:** 1.3 container egress, design first. Open from this unit: none.
+
+### 2026-12-14 10:45 IST — Account B — merged into master; Phase 1 started
+
+Owner's call: merge and start Phase 1. Master is now 246a4f3f, a merge of this branch (conflicts in
+COORDINATION.md and EXECUTION_STATE.md took the branch's versions, which supersede master's
+d7524ed7). The nightly fuzz cron runs from master from tonight. Work continues on
+`claude/c01-gap2-untag-pass`; merge it into master again as each phase closes. Roadmap 1.1 and 1.2
+ticked (CI full regression and nova_ci sub-gates green on a3529a4e). Next: 1.3 container egress.
+
 ### 2026-12-14 05:06 IST — Account B — first clean fuzz run; Phase 0 waits on the nightly week
 
 CI for a3529a4e green; the fuzz run on it found nothing beyond the known gate-on class (9,425
@@ -241,7 +271,7 @@ every dropped instruction found 0 drops compiling the compiler and all 4,543 tes
 off); the same scan run again in both tag modes (logging any block closed with no label or
 started with leftover instructions) flagged only the new golden `dead_after_jump` itself. Golden `dead_after_jump` fails old, passes
 new, in default, `NOVA_NO_FULLRC=1` and gate-on. Filed: `dup_extern` (xfail). Gate-on `list_reduce`
-ignores the closure: Phase 1 item 1.4. CI run 49162817034 for a027e93a was green on all 30 jobs:
+ignores the closure (2026-12-14: it was the seed, fixed, C01 §8.23). CI run 49162817034 for a027e93a was green on all 30 jobs:
 0.3, 0.4, 0.6 ticked. Phase 0 gate: `bench/gate_selftest.py` (new CI step after the slowdown
 gate) plants a wrong checksum and a +15% slower runtime and requires both gates to fail and their
 controls to pass; locally PASSED (ratio 1.150). Side note: the old `emit`/`codegen_*` backend has no callers (dead code).

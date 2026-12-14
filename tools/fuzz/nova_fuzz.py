@@ -91,10 +91,16 @@ def compile_ll(compiler, src, ll, cwd, tags):
     env.pop("NOVA_EMIT_TAGS", None)
     if tags:
         env["NOVA_EMIT_TAGS"] = "1"
+    # The output name is reused for every candidate the reducer tries, so a stale .ll from the
+    # previous candidate must not stand in for one that failed to compile (that is how a reduced
+    # finding once ended in a `for` with an empty body, a program the compiler rejects).
+    out_path = os.path.join(cwd, ll)
+    if os.path.exists(out_path):
+        os.remove(out_path)
     st, out, err = run([compiler, src, ll], cwd, COMPILE_TIMEOUT, env)
     if st is None:
         return "compile-timeout", err[-2000:]
-    if st < 0 or st >= 128 or not os.path.exists(os.path.join(cwd, ll)):
+    if st != 0 or not os.path.exists(out_path):
         # A clean error exit is how the compiler rejects a program; a signal is a crash.
         kind = "compile-crash" if (st < 0 or st >= 128) else "compile-error"
         return kind, (out + err)[-2000:]

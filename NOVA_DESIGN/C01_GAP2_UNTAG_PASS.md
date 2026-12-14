@@ -1175,3 +1175,65 @@ listed above; the gate stays off by default.
   pointer number for the string (`EE1 ... 70368744183224`); with tags on it now prints the string.
   Recorded as a gate-off bug to fix, not a gate-on regression.
 - `counter_add` / `list_tally` sum ints with signed overflow, which is C UB (old build too).
+
+### 8.23 Builtins with a bare type-variable parameter (Phase 1, 2026-12-14)
+
+**Found by** the 0.8 fuzzer: with tags on, a generated program's checksum differed, and the
+shrunk program was `list_reduce([1, 2], 9223372036854775807, fn(acc, x) acc + x)` printing
+4611686018427387906 instead of -9223372036854775806. The same happens to any odd seed:
+`list_reduce([1, 2], 7, add)` printed 6.
+
+**Root cause.** Producer row 1 tags a proven-int argument only where the builtin's parameter is a
+literal `nt_any()` (`ir_builtin_any_param`) or a list's element type (`ir_builtin_elem_param`). A
+parameter registered as a bare type variable (`U` in `list_reduce(nt_list(T), U, ...)`) was on
+neither list, so the int reached the runtime raw. The runtime keeps it as a uniform value (the fold
+seed is handed to the closure and returned, a fill value is stored, a needle is compared with
+stored dict values), so with tags on a raw odd int was read as a tag: 7 as 3, 2^63-1 as 2^62-1.
+
+**Fix.** `ir_builtin_tvar_param`, consulted beside the other two lists at the same call edge. It
+was derived by listing every registration with a bare type-variable parameter (90 positions) and
+reading the runtime body of each one not already covered: 21 positions in 21 builtins keep the
+value uniform (`list_reduce`, `list_reduce_right`, `list_scan`, `list_scan_left`, `reduce`,
+`list_repeat_val`, `list_filled`, `list_create_filled`, `dict_count_values`, `dict_key_of_value`,
+`dict_has_value`, `dict_filter_values`, `dict_keys_with_value`, `dict_get_or`'s default,
+`set_add`, `set_has`, `set_remove`, `on_exit_send`, `cancel_on_exit_val`, `remote_send`'s
+payload, `hash`). The rest are specialized per call site (`print`, `len`, `str`, `abs`, `max`,
+`min`, the conversions) or already listed.
+
+**Tried and rejected:** making `nova_rt_hash` decode a tagged int itself. `nova_rt_unbox`, which
+`nova_rt_hash` calls first, already decodes a tag, so the extra decode ran twice and hashed 7 as 3
+(§2: decode is not idempotent). Measured in a direct C test before it was reverted.
+
+**Evidence.** Fixpoint c1cde51774e4b5d0. Gate-off IR byte-identical (the change is inside the
+gated row). Sweep of the 125 quick-tier programs that use these builtins: tags off SAME 112 and
+FAILSAME 13 in both memory modes; tags on SAMEOUT 105, SKIP 15, FIXED 5 (`set_comp_test`,
+`stdlib_test`, `cluster`, `_kat_remote_fidelity`, `_test_builtins_1092`), none worse. New golden
+`c01_tvar_param_golden.nova` (20 checks, every value odd): the old build fails 10 checks and then
+segfaults with tags on; the new build passes in both modes at -O0 and -O2, and clean under ASan and
+UBSan with tags on.
+
+**Effect on speed, memory and safety.** Gate off: none (same IR). Gate on: one inlined tag per int
+argument at these 21 positions, the same cost as every other tagged argument. Memory: none.
+Safety: removes a class of silent wrong answers from folds, fills, value searches, sets and hashes.
+
+**Second wrong answer found while reading those bodies, fixed in the same unit.** Ten value
+searches compared with C `==` on the stored bits instead of NOVA equality: `dict_count_values`,
+`dict_key_of_value`, `dict_has_value`, `dict_filter_values`, `dict_keys_with_value`,
+`list_index_of_val`, `list_last_index_of`, `list_count_eq`, `list_span_indices`,
+`list_find_all_indices`. So in EVERY build an equal string built separately was not found
+(`dict_has_value({"a": "x" + "y"}, n + "y")` gave 0), and with tags on an int of 2^62 or more
+(boxed, gap 3) was not found either; `dict_key_of_value` then returned 0 as a key and the program
+segfaulted. They now call `nova_rt_eq`, the function `==`, `contains` and `index_of` already use, so
+the searches agree with `==` (an int also matches an equal float, as `==` does). The list ones
+already deopt to uniform storage on entry, so `nova_rt_eq` sees uniform values on both sides.
+
+**Evidence for the runtime part.** Sweep of the 53 quick-tier programs that use the ten searches,
+old vs new runtime, programs run with tags off too: tags off 51 same output, 2 changed (the new
+golden, now passing, and `_f31_scalar_det`, which prints different output from run to run on
+either runtime: four runs alternated between two outputs); tags on SAMEOUT 52, FIXED 1. The golden
+grew to 27 checks: the old runtime fails 5 with tags off and segfaults with tags on; the new one
+passes in both memory modes at -O0 and -O2 and is clean under ASan and UBSan with tags on.
+
+**Effect on speed, memory and safety (runtime part).** These are linear searches; each comparison
+now costs a call to `nova_rt_eq` (a few compares for ints, a string compare for strings) instead of
+one instruction. Memory: none. Safety: equal values are found in every build.

@@ -32577,7 +32577,7 @@ int64_t nova_rt_list_index_of_val(int64_t handle, int64_t val) {
     NovaList* l = nova_as_list(handle);
     if (!l) return -1;
     for (int64_t i = 0; i < l->size; i++) {
-        if (l->data[i] == val) return i;
+        if (nova_rt_eq(l->data[i], val)) return i;
     }
     return -1;
 }
@@ -32626,7 +32626,7 @@ int64_t nova_rt_dict_count_values(int64_t handle, int64_t target) {
     if (!d) return 0;
     int64_t count = 0;
     for (int64_t i = 0; i < d->size; i++) {
-        if (d->vals[i] == target) count++;
+        if (nova_rt_eq(d->vals[i], target)) count++;
     }
     return count;
 }
@@ -32637,7 +32637,7 @@ int64_t nova_rt_list_last_index_of(int64_t handle, int64_t val) {
     NovaList* l = nova_as_list(handle);
     if (!l) return -1;
     for (int64_t i = l->size - 1; i >= 0; i--) {
-        if (l->data[i] == val) return i;
+        if (nova_rt_eq(l->data[i], val)) return i;
     }
     return -1;
 }
@@ -35191,7 +35191,7 @@ int64_t nova_rt_dict_key_of_value(int64_t handle, int64_t val) {
     NovaDict* d = nova_as_dict(handle);
     if (!d || d->size == 0) return 0;
     for (int64_t i = 0; i < d->size; i++) {
-        if (d->vals[i] == val) return d->keys[i];
+        if (nova_rt_eq(d->vals[i], val)) return d->keys[i];
     }
     return 0;
 }
@@ -35429,7 +35429,7 @@ int64_t nova_rt_list_count_eq(int64_t handle, int64_t val) {
     if (!l) return 0;
     int64_t count = 0;
     for (int64_t i = 0; i < l->size; i++) {
-        if (l->data[i] == val) count++;
+        if (nova_rt_eq(l->data[i], val)) count++;
     }
     return count;
 }
@@ -35708,7 +35708,7 @@ int64_t nova_rt_dict_has_value(int64_t handle, int64_t val) {
     NovaDict* d = nova_as_dict(handle);
     if (!d) return 0;
     for (int64_t i = 0; i < d->size; i++) {
-        if (d->vals[i] == val) return 1;
+        if (nova_rt_eq(d->vals[i], val)) return 1;
     }
     return 0;
 }
@@ -36161,7 +36161,7 @@ int64_t nova_rt_dict_filter_values(int64_t handle, int64_t target) {
     int64_t out = (int64_t)(uintptr_t)nova_rt_dict_create();
     if (!d) return out;
     for (int64_t i = 0; i < d->size; i++) {
-        if (d->vals[i] == target) {
+        if (nova_rt_eq(d->vals[i], target)) {
             nova_rt_dict_set(out, d->keys[i], d->vals[i]);
         }
     }
@@ -36592,7 +36592,7 @@ int64_t nova_rt_list_span_indices(int64_t handle, int64_t target) {
     int64_t out = (int64_t)(uintptr_t)nova_rt_list_create();
     if (!l) return out;
     for (int64_t i = 0; i < l->size; i++) {
-        if (l->data[i] == target) nova_rt_list_append(out, nova_int_to_uniform(i));
+        if (nova_rt_eq(l->data[i], target)) nova_rt_list_append(out, nova_int_to_uniform(i));
     }
     return out;
 }
@@ -37150,7 +37150,7 @@ int64_t nova_rt_dict_keys_with_value(int64_t handle, int64_t target) {
     int64_t out = (int64_t)(uintptr_t)nova_rt_list_create();
     if (!d) return out;
     for (int64_t i = 0; i < d->size; i++)
-        if (d->vals[i] == target)
+        if (nova_rt_eq(d->vals[i], target))
             nova_rt_list_append(out, d->keys[i]);
     return out;
 }
@@ -37602,7 +37602,7 @@ int64_t nova_rt_list_find_all_indices(int64_t handle, int64_t target) {
     int64_t out = (int64_t)(uintptr_t)nova_rt_list_create();
     if (!l) return out;
     for (int64_t i = 0; i < l->size; i++)
-        if (l->data[i] == target) nova_rt_list_append(out, nova_int_to_uniform(i));
+        if (nova_rt_eq(l->data[i], target)) nova_rt_list_append(out, nova_int_to_uniform(i));
     return out;
 }
 

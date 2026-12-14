@@ -198,7 +198,7 @@ Phase 0 makes CI able to fail on a wrong answer or a slowdown, which every later
 | [x] 0.6 PRISM KATs and the main `nova_ci` sub-gates run in GitHub CI on Linux (2026-12-14: all 134 Prism KATs run on Linux in both modes, `tools/run_kat_dir.py`; the 40 sub-gates are wired into a Windows job `windows-subgates`, read from nova_ci.ps1 by `_ci_subgates.ps1`; tick after its first green run) | `.github/workflows/cross-platform.yml` | 0.4 |
 | [x] 0.7 Failed link exits non-zero; `nova run` finds the runtime on Linux (done 2026-12-13; CI step in `windows-source.yml`) | `nova_link` (31,862), `compiler_main` (36,326) | Nothing |
 
-**Gate:** a planted wrong checksum and a planted 10% slowdown each turn CI red; the non-FULLRC mode shows up in the regression log; the correctness suite runs on every push with its expected-fail list. (2026-12-14: checked on every push by `bench/gate_selftest.py`, CI step "Phase 0 gate self-test". **Met** on CI run 49167969206 (1ca3f8d5, all jobs green): the planted wrong checksum failed the bench gate, the planted +15% runtime failed the slowdown gate at ratio 1.150, both controls passed; both memory modes in every gate's log; the correctness suite ran with its expected-fail rows. Phase 0 now waits only on 0.8's week of nightly runs.)
+**Gate:** a planted wrong checksum and a planted 10% slowdown each turn CI red; the non-FULLRC mode shows up in the regression log; the correctness suite runs on every push with its expected-fail list. (2026-12-14: checked on every push by `bench/gate_selftest.py`, CI step "Phase 0 gate self-test". **Met** on CI run 49167969206 (1ca3f8d5, all jobs green): the planted wrong checksum failed the bench gate, the planted +15% runtime failed the slowdown gate at ratio 1.150, both controls passed; both memory modes in every gate's log; the correctness suite ran with its expected-fail rows. Phase 0 now waits only on 0.8's week of nightly runs, which run from master since the owner's merge on 2026-12-14 (246a4f3f).)
 
 **Risks:** the real non-FULLRC run may expose failures hidden today. Contain them by recording each as expected-fail with an issue, not by blocking Phase 1. CI time grows; shard the bench job and run the full cross-language comparison nightly, the NOVA-only bench on every push.
 
@@ -207,7 +207,7 @@ Phase 0 makes CI able to fail on a wrong answer or a slowdown, which every later
 Status (2026-12-14): [~] design committed ([`FUZZ_0_8_DESIGN.md`](FUZZ_0_8_DESIGN.md)); `tools/fuzz/`
 (generator that is also the oracle, six-build runner, AST shrinker, ASan mutation mode) and
 `.github/workflows/fuzz-nightly.yml` landed. First local runs: 2,575 generated programs with every
-tags-off build right (tags-on differs, as Phase 1 expects; shrunk to `list_reduce`, item 1.4); mutation
+tags-off build right (tags-on differs, as Phase 1 expects; shrunk to `list_reduce`, whose odd seed read as a tag: fixed 2026-12-14, C01 §8.23); mutation
 found a wrong-answer bug (code after `break`/`continue`/`return` ran on the other path), fixed the same
 day, and a duplicate-extern crash, filed. Capping the fuzzer's children (a runaway mutant shut a CI
 runner down) found two more, both fixed the same day: every program crashed under an address-space
@@ -233,9 +233,9 @@ Phase 1 ends type guessing: every value in an `any` slot carries an exact tag, b
 
 | Item | Where | Waits on |
 | --- | --- | --- |
-| [~] 1.1 Land the true/false work now in progress (C01 sections 8.21 and 8.22) | other thread, same branch | In progress |
-| [~] 1.2 Re-review and land the saved sections 8.15 to 8.21; fix the null edge the fourth review rejected | `wip_c01_8_21/wip36.patch` | 1.1 |
-| [ ] 1.3 Container egress: int list items, struct fields and dict values read back typed, not as `any` | `ir_infer_one` (22,535), list and dict readers | 1.2 |
+| [x] 1.1 Land the true/false work now in progress (C01 sections 8.21 and 8.22) (2026-12-14: reviewed twice plus a re-review; CI full regression both modes and nova_ci sub-gates green on a3529a4e, run 49177664329) | other thread, same branch | Done |
+| [x] 1.2 Re-review and land the saved sections 8.15 to 8.21; fix the null edge the fourth review rejected (2026-12-14: landed with 1.1, same evidence) | `wip_c01_8_21/wip36.patch` | 1.1 |
+| [ ] 1.3 Container egress: int list items, struct fields and dict values read back typed, not as `any` (2026-12-14: on the way, builtins whose parameter is a bare type variable now get tagged ints, and ten value searches compare like `==`; C01 §8.23) | `ir_infer_one` (22,535), list and dict readers | 1.2 |
 | [ ] 1.4 Runtime higher-order egress: `map`, `filter`, `reduce` and friends hand closures decoded values | `nova_rt_list_map` (6,165) and siblings | 1.3 |
 | [ ] 1.5 Remaining consumer edges, starting with builtins that take a raw int position | gap 2 edge list | 1.3 |
 | [ ] 1.6 Module variables phase B and C (real storage), using write rule option 1 as the owner decided | `MODULE_STORAGE_2026_12_13.md` | 1.2 |
