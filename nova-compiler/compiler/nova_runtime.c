@@ -22913,7 +22913,10 @@ static NOVA_ALWAYS_INLINE int64_t nova_index_get_at(int64_t obj, NovaMemTag tag,
         return nova_rt_dict_get(obj, index);
     }
     if (tag == NOVA_MEM_BYTES) {
-        return nova_rt_bytes_get(obj, index);  /* size-bounded; else str_char_at would strlen the struct (wild read) */
+        /* size-bounded; else str_char_at would strlen the struct (wild read). The byte goes out as a
+           uniform value (C01 §8.38, the §8.19 producer rule the TARRAY arm below follows): this read
+           serves `b[i]` on an any-typed bytes, whose result every caller holds in a shared slot. */
+        return nova_int_to_uniform(nova_rt_bytes_get(obj, index));
     }
     if (tag == NOVA_MEM_TARRAY) {
         /* Element-width aware. Without this case a packed array reaching the dynamic index path
@@ -23082,7 +23085,9 @@ static NOVA_ALWAYS_INLINE int64_t nova_index_set_at(int64_t obj, NovaMemTag tag,
         return nova_rt_dict_set(obj, index, value);
     }
     if (tag == NOVA_MEM_BYTES) {
-        nova_rt_bytes_set(obj, index, value);  /* else silent no-op = data loss on any-typed bytes */
+        /* else silent no-op = data loss on any-typed bytes. `value` is the uniform form every
+           container write takes, so decode it (C01 §8.38): stored raw, a tagged 88 became 177. */
+        nova_rt_bytes_set(obj, index, nova_uniform_to_int(value));
         return 0;
     }
     if (tag == NOVA_MEM_TARRAY) {

@@ -23036,7 +23036,7 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                 // LOCK-4 inc3c-part2 — record the stored value's width on the SLOT, as a
                 // MONOTONIC lattice: absent (unknown) -> "<width>" -> "" (conflicted, absorbing).
                 // Monotonicity is what makes this terminate. ir_infer_types iterates to a fixpoint
-                // (capped at 3 passes), and a slot written with two different widths would
+                // (capped by ir_slot_rounds_cap), and a slot written with two different widths would
                 // otherwise flip-flop forever; sinking to "" on ANY disagreement means each slot
                 // changes state at most twice and the fixpoint is always reached. "" also means
                 // "unsized" downstream, i.e. plain i64 — the safe direction to fail.
@@ -23887,7 +23887,10 @@ fn ir_builtin_any_param(name: string, idx: int) -> int
     let p0f = "|nova_rt_dict_count_if|nova_rt_dict_invert_multi|nova_rt_dict_for_each|nova_rt_dict_reduce|nova_rt_dict_map_entries|nova_rt_dict_min_by|nova_rt_dict_max_by|nova_rt_dict_to_sorted_list|nova_rt_dict_keys_where|nova_rt_dict_values_where|nova_rt_dict_merge_with|nova_rt_dict_copy|nova_rt_iter_map|nova_rt_iter_filter|nova_rt_iter_take|nova_rt_iter_skip|nova_rt_iter_zip|nova_rt_iter_chain|nova_rt_iter_enumerate|nova_rt_iter_flat_map|nova_rt_iter_next|nova_rt_iter_collect|nova_rt_iter_reduce|nova_rt_iter_for_each|nova_rt_iter_count|nova_rt_iter_sum|nova_rt_iter_any|nova_rt_iter_all|nova_rt_iter_find|nova_rt_async|nova_rt_await|nova_rt_assert_eq|nova_rt_assert_ne|nova_rt_assert_true|nova_rt_assert_false|nova_rt_assert_contains|nova_rt_assert_throws|nova_rt_result_map|nova_rt_result_map_err|nova_rt_result_and_then|nova_rt_result_or_else|nova_rt_buffer_append|nova_rt_buffer_append_char|nova_rt_buffer_append_int|nova_rt_buffer_append_float|nova_rt_buffer_to_str|nova_rt_buffer_str|nova_rt_buffer_len|nova_rt_buffer_clear|"
     // idx 0 -- everything else: type/mailbox/hash/serialization/scheduling/toolchain/
     // web/numeric-conversion singletons. `from_json`/`form_as` UNVERIFIED, see doc above.
-    let p0g = "|nova_rt_type_name|nova_rt_exit_reason|nova_rt_pid_send|nova_rt_mailbox_of|nova_rt_mailbox_len|nova_rt_sha256_of_bytes|nova_rt_sha256_bytes|nova_rt_term_encode|nova_rt_term_decode|nova_rt_sched_spawn|nova_rt_at_exit|nova_rt_build_toml_format|nova_rt_build_changed_sources|nova_rt_doc_to_markdown|nova_rt_doc_to_html|nova_rt_doc_entry_count|nova_rt_ws_spawn|nova_rt_json_encode|nova_rt_deploy_validate|nova_rt_float_to_bits|nova_rt_to_float|nova_rt_to_f32|nova_rt_to_f64|nova_rt_pkg_resolve|nova_rt_from_json|nova_rt_form_as|"
+    // The sized conversions u8()..i64() run their argument through nova_rt_to_int, the any-ABI
+    // int(x) (a string parses, a box unboxes, an odd value decodes as a tag), so a typed int is
+    // tagged on the way in (C-01 §8.38c): raw, u8(255) read the odd 255 as the tag of 127.
+    let p0g = "|nova_rt_type_name|nova_rt_exit_reason|nova_rt_pid_send|nova_rt_mailbox_of|nova_rt_mailbox_len|nova_rt_sha256_of_bytes|nova_rt_sha256_bytes|nova_rt_term_encode|nova_rt_term_decode|nova_rt_sched_spawn|nova_rt_at_exit|nova_rt_build_toml_format|nova_rt_build_changed_sources|nova_rt_doc_to_markdown|nova_rt_doc_to_html|nova_rt_doc_entry_count|nova_rt_ws_spawn|nova_rt_json_encode|nova_rt_deploy_validate|nova_rt_float_to_bits|nova_rt_to_float|nova_rt_to_f32|nova_rt_to_f64|nova_rt_to_u8|nova_rt_to_u16|nova_rt_to_u32|nova_rt_to_u64|nova_rt_to_i8|nova_rt_to_i16|nova_rt_to_i32|nova_rt_to_i64|nova_rt_pkg_resolve|nova_rt_from_json|nova_rt_form_as|"
     if idx == 0 and (find(p0a, "|" + name + "|") != -1 or find(p0b, "|" + name + "|") != -1 or find(p0c, "|" + name + "|") != -1 or find(p0d, "|" + name + "|") != -1 or find(p0e, "|" + name + "|") != -1 or find(p0f, "|" + name + "|") != -1 or find(p0g, "|" + name + "|") != -1)
         return 1
     // idx 1 -- second-position `any` params (a genuine mix: some of these ALSO have
@@ -25048,6 +25051,17 @@ fn ir_st_same(st: dict, old_keys: list, old_vals: list) -> bool
         i = i + 1
     return true
 
+// C-01 §8.38b: how many rounds ir_infer_types may run before its slot types must have settled.
+// The code it emits is typed by the LAST round, so stopping before `st` stops moving emits a
+// stale slot type: in std punycode's decoder `bias` (an imported result) made `t`, then `w`, then
+// `i` uniform one round apart, and at the old cap of 3 `i += digit * w` stored the uniform sum into
+// a slot still typed raw int (tags on: ü decoded as ż). Every round that changes something moves
+// one `st` entry up a short lattice (absent, a kind, list, any; a width, then ""; a flag set), so
+// three moves per entry bound the rounds. A function that settles stops as soon as it does; the
+// bound only stops a pathological one.
+fn ir_slot_rounds_cap(st: dict) -> int
+    3 * (len(keys(st)) + 1)
+
 // Runs ir_infer_block over `blocks` for at most `max_rounds` rounds and returns the register
 // types of the last round run. It stops after the first round that leaves `st` unchanged.
 // That is exact, not a heuristic: a round's effects depend only on `st`, `frt` and the blocks
@@ -25100,7 +25114,7 @@ fn ir_infer_types(func: IrFunction, frt: dict, fpt: dict) -> IrFunction
             let pass_n = 0
             let new_blocks = []
             let converged = false
-            while not converged and pass_n < 3
+            while not converged and pass_n < ir_slot_rounds_cap(st)
                 pass_n = pass_n + 1
                 let old_keys = keys(st)
                 let old_vals = []
@@ -31401,9 +31415,16 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     // catch an inferred `any`; it is exactly the author's declaration. The cost is that a
     // genuinely-int-returning function declared `-> any` loses specialisation, which is the
     // author's choice by writing `any`.
+    // With tags on it is also SEEDED as "any" when nothing else typed it (an imported function:
+    // ti_fn_types covers only the module being inferred). The return edge tags an int return only
+    // for an explicit "any", while every caller reads the call as a uniform value either way, so an
+    // absent entry let std pack's `_unpack_one` (`-> any`, `return unpack_u8(b, off)`) hand callers
+    // a raw 42 that compared unequal to 42 (C-01 §8.38d). One file already had the entry, from TI.
     for _ar_fn in keys(b.ir_fn_returns)
         if b.ir_fn_returns[_ar_fn] == "any"
             _decl_bool[_ar_fn] = 1
+            if nova_emit_tags_active() and not contains(frt, _ar_fn)
+                frt[_ar_fn] = "any"
     // EXTERNS. ti returns nt_unit() for `extern_fn` without recording a signature, so an
     // extern never reached ti_fn_types and therefore never reached frt -- its call result
     // stayed untyped and `str()` lowered to any_to_str, which runs find_tag on raw double
