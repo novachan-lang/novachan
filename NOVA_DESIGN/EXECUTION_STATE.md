@@ -38,7 +38,8 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
 
 - **Phase 0, measure honestly** (scripts and CI only)
   - [x] 0.0 Windows built from source in CI (owner, 2026-12-13): `.github/workflows/windows-source.yml`
-    runs on every push to `claude/**`. Linux builds from the seed and reconverges (gen5 == gen6), then
+    runs on every push to `claude/**` and, since 2026-12-14, `master`, where it replaces the two old
+    Windows jobs in cross-platform.yml that ran the stale exe (owner left the choice to Claude). Linux builds from the seed and reconverges (gen5 == gen6), then
     cross-emits the compiler's Windows IR; Windows builds `nova.exe` from it with the branch's runtime,
     reconverges natively (w2 == w3), then runs the full regression with that compiler in both memory
     modes (FULLRC and `NOVA_NO_FULLRC=1`), failing on any test FAIL, a failed link, or a test that
@@ -366,6 +367,12 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
   - [x] 1.1 true/false tagged values (C01 §8.21-8.22): pushed 2026-12-13; two independent reviews and a re-review; the missing `nova_ci.ps1` run is now CI's full regression in both memory modes plus the nova_ci sub-gates, green on a3529a4e (run 49177664329), 2026-12-14
   - [x] 1.2 land §8.15-8.21 with the null edge fixed: same evidence as 1.1
   - [ ] 1.3 container egress: int list items, struct fields, dict values read back typed
+    2026-12-14 (C01 §8.30-8.32): `abs` of a typed int calls a new raw `nova_rt_abs_i` (the generic
+    one decoded an odd raw int as a tag); `call_by_name` now carries a per-function ABI word, so
+    each argument reaches the callee in the form it reads and the result comes back as a shared
+    value (also fixes bool and float results with tags off); eight list and dict builtins decode
+    tagged elements (`join` printed "3-5-7" for [1, 2, 3]). Three new goldens; fixpoint
+    a4d36f147671a1e5.
     2026-12-14 (C01 §8.28, §8.29): a typed float beside a shared value in a dynamic compare is
     boxed, and a typed int argument of a dynamic min/max is tagged (49 more census programs match);
     `~x` now has a type rule (int) and decodes a shared operand, which fixes imported functions

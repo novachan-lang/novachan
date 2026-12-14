@@ -183,6 +183,18 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-14 13:40 IST — Account B — 1.3: abs, call_by_name, list builtins exact with tags on (C01 §8.30-8.32); Windows CI from source on master
+- `abs` of a typed int calls a new raw `nova_rt_abs_i` (abs(0 - 5) gave 7 with tags on).
+- `call_by_name`: each registered function carries an ABI word (`nova_rt_register_fn` has a 4th
+  argument), so arguments arrive in the form the callee reads and the result comes back shared.
+  Also fixes bool and float results with tags off.
+- Eight list and dict builtins decode tagged elements (join, group_by_mod, partition_even_odd,
+  chunk_by_sum, the threshold counts, dict_to_query_string, list_print).
+- Three goldens: c01_abs (old build fails 3), c01_byname (5 on, 2 off), c01_list_int_builtin (5).
+  Fixpoint a4d36f147671a1e5.
+- CI: the two Windows jobs in cross-platform.yml that ran the September gen3_test.exe are retired;
+  windows-source.yml (both memory modes, from source) now runs on master too. Owner left the call to us.
+
 ### 2026-12-14 13:20 IST — Account B — 1.3: compares, min/max and `~` exact with tags on (C01 §8.28-8.29)
 - A typed float beside a shared value in a dynamic compare is boxed; a typed int argument of a
   dynamic min/max is tagged. New `c01_uniform_compare_golden` (9 checks; old build fails 5).
