@@ -183,6 +183,12 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-14 14:20 IST — Account B — 1.3: imported functions with mixed return kinds (C01 §8.33)
+- An imported function's return kind came from its first return; with tags on, int-then-string,
+  shared-then-int and intlist-then-list returns split values into two forms (std defaultdict,
+  siphash, ternarytree). New `c01_mixed_return_golden` (old build fails 3 of 6). Fixpoint 7b9fb4b17912687a.
+- Left for 1.3: 81 programs differ tags on vs off, ~69 real, ~15 causes (EXECUTION_STATE 1.3).
+
 ### 2026-12-14 13:40 IST — Account B — 1.3: abs, call_by_name, list builtins exact with tags on (C01 §8.30-8.32); Windows CI from source on master
 - `abs` of a typed int calls a new raw `nova_rt_abs_i` (abs(0 - 5) gave 7 with tags on).
 - `call_by_name`: each registered function carries an ABI word (`nova_rt_register_fn` has a 4th

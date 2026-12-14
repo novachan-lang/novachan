@@ -367,6 +367,13 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
   - [x] 1.1 true/false tagged values (C01 §8.21-8.22): pushed 2026-12-13; two independent reviews and a re-review; the missing `nova_ci.ps1` run is now CI's full regression in both memory modes plus the nova_ci sub-gates, green on a3529a4e (run 49177664329), 2026-12-14
   - [x] 1.2 land §8.15-8.21 with the null edge fixed: same evidence as 1.1
   - [ ] 1.3 container egress: int list items, struct fields, dict values read back typed
+    2026-12-14 (C01 §8.33): an imported function's return kind came from its first return, so
+    mixed returns (int then string, shared then int, int list then shared list) split one value
+    into two forms with tags on (std defaultdict, siphash, ternarytree). Fixpoint 7b9fb4b17912687a.
+    What is left of 1.3 (census, newest build): 81 programs differ tags on vs off, about 12 of
+    them noise; the ~69 real ones fall in about 15 causes (Forge HTTP ~20, trait method dispatch 6,
+    assert_eq int compare 5, generators 5, floats returned shared 5, bytes/hex 4, u8/u16 4, rtti 2,
+    ~15 singles). List: /tmp/work/cen/diff6.txt (local only).
     2026-12-14 (C01 §8.30-8.32): `abs` of a typed int calls a new raw `nova_rt_abs_i` (the generic
     one decoded an odd raw int as a tag); `call_by_name` now carries a per-function ABI word, so
     each argument reaches the callee in the form it reads and the result comes back as a shared

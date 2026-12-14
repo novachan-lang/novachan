@@ -25057,7 +25057,22 @@ fn ir_return_type_of(blocks: list, st: dict, frt: dict) -> string
     // int); typed as the pointer kind, a caller dereferenced the null (`str(f())` crashed).
     // Uniform, the null leaves tagged at the return edge, the int 0 it is gate off. A later
     // int, float or bool keeps the old answer, int, so gate on prints what gate off prints.
+    // C-01 §8.33: the same holds for a FIRST plain `return 0` (typed int) with tags on. When any
+    // later return is a pointer kind, the function is uniform: typed int, a caller tagged the
+    // string, list or dict the other paths return (std defaultdict's `_dd_default` gave a
+    // corrupted "" to `dd_get`). Only pointer kinds widen here; a later dynamic or float return
+    // keeps the old int answer, so the S4 float fixpoint the note above warns about is untouched.
+    // A FIRST dynamic return (a uniform parameter or element) left frt unset, and with it the
+    // return edge, so a later typed-int return left raw while every caller read the call as a
+    // uniform value (std siphash's `_sip_rotl64`: `return x` then `return (x << r) | ...`). A later
+    // int return makes it "@uniform@", which sets frt to "any" and tags that int on the way out.
+    // A FIRST typed list (`return [0, 0]`, an int list) beside a later uniform list (`return
+    // [nd["eq"], nd["end"]]`) is a plain list: typed intlist, a caller read the dict in slot 0
+    // with the raw int reader and tagged it (std ternarytree's `_tst_prefix_node`).
     let null_first = false
+    let int_first = false
+    let dyn_first = false
+    let tlist_first = ""
     for block in blocks
         match block
             IrBlock(label, insts, terminator) =>
@@ -25066,19 +25081,40 @@ fn ir_return_type_of(blocks: list, st: dict, frt: dict) -> string
                         if top == "return" and len(targs) > 0
                             let rv = targs[0]
                             if rv != "0" and contains(rt, rv)
-                                if not null_first
+                                if not null_first and not int_first and not dyn_first and tlist_first == ""
                                     if contains(rt, "@null@" + rv) and nova_emit_tags_active()
                                         null_first = true
+                                    else if rt[rv] == "int" and nova_emit_tags_active()
+                                        int_first = true
+                                    else if (rt[rv] == "any" or rt[rv] == "val") and nova_emit_tags_active()
+                                        dyn_first = true
+                                    else if (rt[rv] == "intlist" or rt[rv] == "floatlist") and nova_emit_tags_active()
+                                        tlist_first = rt[rv]
                                     else
                                         return rt[rv]
+                                else if tlist_first != ""
+                                    if rt[rv] != tlist_first and not contains(rt, "@null@" + rv)
+                                        return "list"
+                                else if int_first
+                                    if ir_ret_kind_pointer(rt[rv], frt)
+                                        return "@uniform@"
+                                else if dyn_first
+                                    if rt[rv] == "int" and not contains(rt, "@null@" + rv)
+                                        return "@uniform@"
                                 else if not contains(rt, "@null@" + rv)
                                     let rk = rt[rv]
-                                    if rk == "str" or rk == "list" or rk == "dict" or rk == "intlist" or rk == "floatlist" or rk == "any" or rk == "val" or contains(frt, "@sfkinds@" + rk)
+                                    if ir_ret_kind_pointer(rk, frt) or rk == "any" or rk == "val"
                                         return "@uniform@"
                                     return "int"
-    if null_first
+    if null_first or int_first
         return "int"
+    if tlist_first != ""
+        return tlist_first
     "any"
+
+// A return kind that is a heap pointer: tagging it as an int corrupts it.
+fn ir_ret_kind_pointer(rk: string, frt: dict) -> bool
+    rk == "str" or rk == "list" or rk == "dict" or rk == "intlist" or rk == "floatlist" or contains(frt, "@sfkinds@" + rk)
 
 // PERF P1 (beat-C struct math): is register `rv` PROVEN to hold raw double bits?
 // Mirrors the emitter's ire_proven_float exactly: a value is raw double iff it is float-
@@ -31354,7 +31390,9 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                     // later return was still untyped. Gate on only (ir_analyze_return_type).
                     if new_type == "@uniform@"
                         new_type = "any"
-                        if old_type != "any" and not contains(_decl_bool, fname)
+                        // §8.33: also when frt has no entry yet (old_type defaults to "any"): the
+                        // return edge tags an int return only for an explicit "any".
+                        if (old_type != "any" or not contains(frt, fname)) and not contains(_decl_bool, fname)
                             frt[fname] = "any"
                             changed = true
                     // TIER 1: a GENUINELY heterogeneous fn (ti_ widened its return to `any` on a real

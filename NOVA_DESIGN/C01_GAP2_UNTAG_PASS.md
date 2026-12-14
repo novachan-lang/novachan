@@ -1586,3 +1586,43 @@ Safety: these builtins return the right numbers with tags on.
 **Feeds and limits later phases.** The remaining runtime readers of `l->data[i]` as an int should go
 through the same helper; the census will show any that matter. Phase 2's typed int lists (2.x) skip
 the deopt for kind-1 lists, and `nova_list_int_at` already reads those raw.
+
+### 8.33 Imported functions whose returns differ in kind (Phase 1, 2026-12-14)
+
+**Found by** the census: `_defaultdict_test` ("" != "" with tags on), `_siphash_test` (wrong
+hash) and `_ternarytree_test` (a prefix search lost a key). Each passed with the module pasted
+into the test file and failed when imported.
+
+**Cause.** In one file the type checker's return type seeds the IR. An imported function's return
+kind comes from the IR fixpoint alone (`ir_return_type_of`), which takes the FIRST return's kind
+(a full join was tried long ago and reverted, see the note there). With tags on that splits one
+value into two forms:
+- `return 0` first, then `return ""`, `[]` or `{}` (defaultdict's `_dd_default`): typed int, so
+  `dd_get` tagged the string pointer it got back.
+- `return x` first, with x a shared value, then a typed int (siphash's `_sip_rotl64`): the verdict
+  "any" was not stored (frt had no entry and the update skipped an "any" over a default "any"),
+  so the return edge left the int raw while every caller read the call as a shared value.
+- `return [0, 0]` first, an int list, then `return [nd["eq"], nd["end"]]`, a shared list
+  (ternarytree's `_tst_prefix_node`): typed intlist, so the caller read the dict in slot 0 with
+  the raw int reader and tagged it.
+
+**Fix** (tags on only; tags off gives the same answers as before). A first int return beside a
+later pointer return (string, list, dict, struct) is uniform; a first shared return beside a later
+int return is uniform; a first typed list beside a later different list kind is a plain `list`.
+"Uniform" now also sets frt to "any" when frt had no entry, so the return edge tags the int. A
+first int beside a later dynamic or float return keeps its old answer, so the float fixpoint the
+old note warns about is not touched.
+
+**Evidence.** New `c01_mixed_return_golden` (6 checks through the three std modules). Old compiler,
+tags on: 3 fail. New: 6/6 tags off and on, -O0 and -O2. The three census programs pass. Sweep of the
+1,787 quick-tier programs that import a module: tags off the emitted IR is identical for every one;
+tags on 2 fixed, none worse. Fixpoint 7b9fb4b17912687a.
+
+**Effect on speed, memory and safety.** Only functions with returns of two kinds change, and they
+now return one form: a tag on the int path, or a generic list read in place of the raw int read.
+Memory: none. Safety: no tagged pointers or raw ints read as tags across an import.
+
+**Feeds and limits later phases.** This is the import-side half of the "absent frt" gap noted in
+§8.29. A typed return join at the TI level for imported functions (so the IR starts from the
+declared or inferred type, as in one file) would retire the first-return rule; that belongs with
+the 3.x module work.
