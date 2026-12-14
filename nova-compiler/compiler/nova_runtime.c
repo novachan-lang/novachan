@@ -25917,6 +25917,99 @@ int64_t nova_rt_const_get(int64_t id) {
     return g_const_cache[id];
 }
 
+/* ── Module variables (NOVA_DESIGN/MODULE_STORAGE_2026_12_13.md §11, C-01 §8.45) ──────────────
+   A module variable is a top-level variable of the main file that a function names. It has ONE
+   cell, read and written by top-level code, every function, every closure and every process, so a
+   function sees the value the top level assigned and the top level sees a function's write (write
+   rule option 1). Before, such a name was a local of @nova_main that no function could see: it read
+   0 or "" there, with no error.
+   The cell holds a UNIFORM value, exactly as a dict value does: the compiler stores a float through
+   nova_rt_mvar_set_fbox, a bool through _bbox and (tags on) an int through _itag, and types every
+   read `any`. nova_rt_mvar_declare runs in @nova_prog_init, before any top-level statement and
+   before any process exists, so the table is grown single-threaded and only read afterwards.
+   A read before the variable's top-level `let` ran is an error, not a silent 0 (the JavaScript
+   temporal-dead-zone rule): a panic, contained in a spawned process and fatal on the main thread.
+   Ordering: the value is published with release and read with acquire, so a reader that sees the
+   flag sees the value, and a reader of a heap value sees the object its writer built.
+   Ownership: the cell owns one reference, as nova_rt_const_set's slot does for a module list. Known
+   limit, shared with module lists and dicts: a process that reads a heap value while ANOTHER process
+   replaces it can see the old value released before it takes a reference of its own (§11.6). */
+typedef struct NovaMvar {
+    int64_t val;
+    int64_t init;            /* 0 until the variable's `let` ran */
+    const char* name;
+    int64_t line;
+} NovaMvar;
+static NovaMvar* g_mvars = NULL;
+static int64_t g_mvar_cap = 0;
+
+int64_t nova_rt_mvar_declare(int64_t id, int64_t name, int64_t line) {
+    if (id < 0 || id >= (int64_t)1 << 30) {
+        fprintf(stderr, "error: module variable id %lld out of range\n", (long long)id);
+        exit(1);
+    }
+    if (id >= g_mvar_cap) {
+        int64_t ncap = g_mvar_cap > 0 ? g_mvar_cap : 16;
+        while (ncap <= id) ncap *= 2;               /* id < 2^30, so ncap < 2^31: no overflow */
+        NovaMvar* t = (NovaMvar*)realloc(g_mvars, (size_t)ncap * sizeof(NovaMvar));
+        if (!t) {
+            fprintf(stderr, "error: out of memory for %lld module variables\n", (long long)ncap);
+            exit(1);
+        }
+        memset(t + g_mvar_cap, 0, (size_t)(ncap - g_mvar_cap) * sizeof(NovaMvar));
+        g_mvars = t;
+        g_mvar_cap = ncap;
+    }
+    g_mvars[id].name = (const char*)(uintptr_t)name;
+    g_mvars[id].line = line;
+    return 0;
+}
+
+static void nova_mvar_unset(int64_t id) {
+    char msg[256];
+    if (id >= 0 && id < g_mvar_cap && g_mvars[id].name)
+        snprintf(msg, sizeof msg, "module variable '%s' was read before its 'let' ran (declared on line %lld)",
+                 g_mvars[id].name, (long long)g_mvars[id].line);
+    else
+        snprintf(msg, sizeof msg, "module variable %lld was read before it was declared", (long long)id);
+    fflush(stdout);
+    fprintf(stderr, "error: %s\n", msg);
+    nova_panic(msg);
+}
+
+int64_t nova_rt_mvar_get(int64_t id) {
+    if (id < 0 || id >= g_mvar_cap || !__atomic_load_n(&g_mvars[id].init, __ATOMIC_ACQUIRE)) {
+        nova_mvar_unset(id);
+        return 0;                                    /* reached only by a contained process fault */
+    }
+    return __atomic_load_n(&g_mvars[id].val, __ATOMIC_ACQUIRE);
+}
+
+/* retain = 1: the caller keeps its reference, so the cell takes one of its own. retain = 0: the value
+   is a box made here for the cell, which already owns its only reference. The replaced value's
+   reference is dropped after the increment, so `x = x` leaves the count unchanged. */
+static int64_t nova_mvar_store(int64_t id, int64_t v, int retain) {
+    if (id < 0 || id >= g_mvar_cap) {
+        fprintf(stderr, "error: module variable %lld written before it was declared\n", (long long)id);
+        exit(1);
+    }
+    if (retain) nova_rc_inc(v);
+    int64_t old = __atomic_exchange_n(&g_mvars[id].val, v, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&g_mvars[id].init, 1, __ATOMIC_RELEASE);
+    nova_rc_dec(old);                                /* 0 on the first write: a no-op */
+    return 0;
+}
+int64_t nova_rt_mvar_set(int64_t id, int64_t v) { return nova_mvar_store(id, v, 1); }
+int64_t nova_rt_mvar_set_fbox(int64_t id, int64_t bits) {
+    /* A float register may already hold a box (nova_rt_box_float returns it as is): then the
+       caller's reference is not ours, so retain it. */
+    int64_t bx = nova_rt_box_float(bits);
+    return nova_mvar_store(id, bx, bx == bits);
+}
+int64_t nova_rt_mvar_set_bbox(int64_t id, int64_t v) { return nova_mvar_store(id, nova_rt_box_bool(v), 0); }
+/* A tag owns nothing; an int past the tag range comes back as a fresh box, which the cell owns. */
+int64_t nova_rt_mvar_set_itag(int64_t id, int64_t n) { return nova_mvar_store(id, nova_rt_tag_int(n), 0); }
+
 /* ── Runtime type identity (RTTI) ─────────────────────────────────────────────
    type_name(v) reports the runtime kind of an Any-typed value as a string, for
    inspecting heterogeneous data (e.g. json_decode results, generic containers)

@@ -117,13 +117,9 @@ Test-ShouldReject "_negty_width.nova"      "width mismatch"
 Test-ShouldReject "_negty_f32width.nova"   "width mismatch"
 Test-ShouldReject "_negty_f32mix.nova"     "width mismatch"
 Test-ShouldReject "_l11_dup_neg.nova"      "exported by two modules"
-# E1015 (NOVA_DESIGN/MODULE_STORAGE_2026_12_13.md §9): a function that names a top-level variable it
-# cannot see used to read 0 / "" / a null closure silently. Each case was accepted before the check.
-Test-ShouldReject "_modvar_read_neg.nova"      "E1015"
-Test-ShouldReject "_modvar_main_neg.nova"      "E1015"
-Test-ShouldReject "_modvar_reassign_neg.nova"  "E1015"
-Test-ShouldReject "_modvar_compound_neg.nova"  "E1015"
-Test-ShouldReject "_modvar_closure_neg.nova"   "E1015"
+# E1015 (NOVA_DESIGN/MODULE_STORAGE_2026_12_13.md §9): a function of an IMPORTED module that names a
+# computed top-level variable of that module read 0 / "" silently. The main file's cases now have real
+# storage (C01 §8.45, c01_modvar_storage_golden.nova); imports stay rejected until phase C settles them.
 Test-ShouldReject "_modvar_import_neg.nova"    "E1015"
 # ORM compile-time column verification (E1013): the struct IS the schema, so a mistyped column in a
 # typed ORM read is caught at COMPILE time with no database. Two typo classes are covered because plain
