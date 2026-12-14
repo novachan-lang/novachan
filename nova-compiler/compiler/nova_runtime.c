@@ -5274,6 +5274,19 @@ int64_t nova_rt_list_reject(int64_t handle, int64_t closure) {
     return result;
 }
 
+/* C-01 §8.71: is `key` (a dict's stored key) among the keys of `klist`, by the dict's own key test
+   (nova_dict_keymatch, as dict_has and dict_set use)? The key builtins that take a list of keys go
+   through this, so an int key matches an int key in both tag modes and a string is never compared
+   with a struct's bytes. */
+static inline int nova_dict_keymatch(int64_t stored, int64_t probe, int probe_is_str);  /* defined with dict_set */
+static int nova_list_holds_key(const NovaList* klist, int64_t key) {
+    if (!klist) return 0;
+    int key_is_str = nova_is_readable_str((const void*)(uintptr_t)key);
+    for (int64_t i = 0; i < klist->size; i++)
+        if (nova_dict_keymatch(klist->data[i], key, key_is_str)) return 1;
+    return 0;
+}
+
 int64_t nova_rt_dict_select_keys(int64_t handle, int64_t key_list) {
     nova_list_deopt(handle); nova_list_deopt(key_list);  /* C-01 gap 2 M2 §8.6: uniform storage on entry (kind 1 and kind 2) */
     if (nova_mem_find_tag((void*)(uintptr_t)handle) != NOVA_MEM_DICT) return nova_rt_dict_create();
@@ -5282,8 +5295,9 @@ int64_t nova_rt_dict_select_keys(int64_t handle, int64_t key_list) {
     NovaList* klist = (NovaList*)(uintptr_t)key_list;
     int64_t result = nova_rt_dict_create();
     for (int64_t i = 0; i < klist->size; i++) {
+        int probe_is_str = nova_is_readable_str((const void*)(uintptr_t)klist->data[i]);
         for (int64_t j = 0; j < d->size; j++) {
-            if (nova_rt_eq(d->keys[j], klist->data[i])) {
+            if (nova_dict_keymatch(d->keys[j], klist->data[i], probe_is_str)) {
                 nova_rt_dict_set(result, d->keys[j], d->vals[j]);
                 break;
             }
@@ -5299,13 +5313,8 @@ int64_t nova_rt_dict_reject_keys(int64_t handle, int64_t key_list) {
     NovaDict* d = (NovaDict*)(uintptr_t)handle;
     NovaList* klist = (NovaList*)(uintptr_t)key_list;
     int64_t result = nova_rt_dict_create();
-    for (int64_t j = 0; j < d->size; j++) {
-        int found = 0;
-        for (int64_t i = 0; i < klist->size; i++) {
-            if (nova_rt_eq(d->keys[j], klist->data[i])) { found = 1; break; }
-        }
-        if (!found) nova_rt_dict_set(result, d->keys[j], d->vals[j]);
-    }
+    for (int64_t j = 0; j < d->size; j++)
+        if (!nova_list_holds_key(klist, d->keys[j])) nova_rt_dict_set(result, d->keys[j], d->vals[j]);
     return result;
 }
 
@@ -8336,6 +8345,7 @@ static int nova_struct_meta_redacted(int64_t hash, int idx);   /* LOCK-7 @redact
 static int64_t nova_struct_meta_drop(int64_t hash);              /* L10 Drop */
 static const char* nova_struct_meta_ftype(int64_t hash, int idx);
 static const char* nova_struct_meta_name(int64_t hash);
+static int nova_struct_meta_is_variant(int64_t hash);           /* C-01 §8.71 */
 
 static void json_stringify_value(JsonBuf* b, int64_t val, int depth);
 
@@ -9070,12 +9080,40 @@ int64_t nova_rt_elem_to_str(int64_t val) {
    RTTI table (slot-0 = type hash). Mirrors the compile-time <Type>__show format so the
    erased and statically-typed str() agree. Field values recurse through elem_to_str
    (nested structs render as nested "Name { ... }"). On a metadata miss -> "<struct>". */
+/* C-01 §8.71: a JsonBuf's text as a new NOVA string (the buffer is freed). */
+static int64_t nova_jbuf_to_string(JsonBuf* b) {
+    jbuf_char(b, '\0');
+    char* result = (char*)nova_heap_alloc((size_t)b->len, NOVA_MEM_RAW);
+    if (result && b->len) memcpy(result, b->buf, (size_t)b->len);  /* R-04: b->buf/b->len are both 0/NULL on an OOM abort inside jbuf_append */
+    free(b->buf);
+    return (int64_t)(uintptr_t)result;
+}
+
+typedef struct NovaResult NovaResult;
+static int nova_result_probe(int64_t handle, NovaResult** out);   /* with the Result accessors */
+static int64_t nova_sum_to_str(const NovaResult* r);  /* C-01 §8.71, same place */
+
 static int64_t nova_struct_to_str(int64_t val) {
     void* ptr = (void*)(uintptr_t)val;
+    /* C-01 §8.71: a Result / Option cell (unhashed, slot 0 is its 0/1 tag) prints as Ok(x), Err(e),
+       Some(x) or None. Before, its tag missed the metadata and it printed "<struct>", at the top
+       level and inside a list, a field or another variant, in both tag modes. */
+    NovaResult* sum = NULL;
+    if (!NOVA_STRUCT_HASHED(ptr) && nova_result_probe(val, &sum)) return nova_sum_to_str(sum);
     int64_t h = ((const int64_t*)ptr)[0];
     int fc = nova_struct_meta_fcount(h);
     const char* nm = nova_struct_meta_name(h);
-    if (fc <= 0 || !nm) return NOVA_LIT("<struct>");
+    if (fc < 0 || !nm) return NOVA_LIT("<struct>");
+    /* C-01 §8.71: no fields. A variant prints its bare name (Empty, as None); a record prints its
+       __show's "Name {}". Both printed "<struct>" when reached through a value (any, a list, a
+       field, a payload), and a top-level variant too, since a variant has no __show. */
+    if (fc == 0) {
+        if (nova_struct_meta_is_variant(h)) return nova_rt_create_string((void*)nm);
+        JsonBuf eb; jbuf_init(&eb);
+        jbuf_append(&eb, nm, (int64_t)strlen(nm));
+        jbuf_append(&eb, " {}", 3);
+        return nova_jbuf_to_string(&eb);
+    }
     const int64_t* slots = (const int64_t*)ptr;
     JsonBuf b; jbuf_init(&b);
     jbuf_append(&b, nm, (int64_t)strlen(nm));
@@ -9112,11 +9150,7 @@ static int64_t nova_struct_to_str(int64_t val) {
         }
     }
     jbuf_append(&b, " }", 2);
-    jbuf_char(&b, '\0');
-    char* result = (char*)nova_heap_alloc((size_t)b.len, NOVA_MEM_RAW);
-    if (result && b.len) memcpy(result, b.buf, (size_t)b.len);  /* R-04: b.buf/b.len are both 0/NULL on an OOM abort inside jbuf_append */
-    free(b.buf);
-    return (int64_t)(uintptr_t)result;
+    return nova_jbuf_to_string(&b);
 }
 
 /* ── Reflection through Any: field_names / field_types / field_get on a struct value erased to Any
@@ -23644,22 +23678,47 @@ int64_t nova_rt_index_set_r(int64_t obj, int64_t index, int64_t value) {
 
 /* ── Result<T,E> and Option<T> ──────────────────────────────────────────── */
 
-typedef struct {
+struct NovaResult {   /* typedef'd beside nova_struct_to_str */
     int64_t tag;   /* 0 = Ok/Some, 1 = Err/None */
     int64_t value; /* payload (i64-encoded) */
-} NovaResult;
+};
 
-static int64_t nova_result_pack(int64_t tag, int64_t value) {
-    /* Allocate as a 2-slot STRUCT (tag@slot0, value@slot1) rather than NOVA_MEM_RAW.
+/* C-01 §8.71: an Option cell is a Result cell with a THIRD slot holding NOVA_SUM_OPTION, so a value
+   can tell Some/None from Ok/Err when it is printed (both use tags 0/1, and the two were the same
+   bytes). Slots 0 and 1 are unchanged, so match, unwrap, `?` and every accessor read them as before.
+   The marker is below 0x10000, so no reader ever takes it for a heap pointer, and it is even, so it
+   is never a tagged int; eq, hash and deep_copy walk it as a plain word (some(1) == some(1) still,
+   and an Option is no longer equal to the Result with the same tag and payload). */
+#define NOVA_SUM_OPTION 0x4F50
+
+static int64_t nova_sum_pack(int64_t tag, int64_t value, int is_option) {
+    /* Allocate as a STRUCT (tag@slot0, value@slot1) rather than NOVA_MEM_RAW.
        Same data layout, so the NovaResult accessors / unwrap / `?` / match are
        unchanged, but nova_rt_eq/hash/deep_copy now route through the structural
        branch: ok(1)==ok(2) is false and ok(1)==ok(1) true (was: RAW -> strcmp on
        the tag byte made all ok(...) compare equal). */
-    NovaResult* r = (NovaResult*)nova_rt_struct_alloc((int64_t)sizeof(NovaResult));
+    int64_t* r = (int64_t*)nova_rt_struct_alloc(is_option ? 24 : 16);
     if (!r) { fprintf(stderr, "nova: OOM allocating Result\n"); exit(1); }
-    r->tag = tag;
-    r->value = value;
+    r[0] = tag;
+    r[1] = value;
+    if (is_option) r[2] = NOVA_SUM_OPTION;
     return (int64_t)(uintptr_t)r;
+}
+
+static int64_t nova_result_pack(int64_t tag, int64_t value) {
+    return nova_sum_pack(tag, value, 0);
+}
+
+/* C-01 §8.71: is this Result-shaped cell an Option? (Its header was checked by the caller, or it is
+   one of ours.) */
+static int nova_sum_is_option(const NovaResult* r) {
+    return NOVA_STRUCT_NSLOTS(r) == 3 && ((const int64_t*)r)[2] == NOVA_SUM_OPTION;
+}
+
+/* C-01 §8.71: a new cell of the same kind (Result or Option) as `like`, for map / map_err / error
+   context, so mapping an Option keeps it an Option. */
+static int64_t nova_sum_repack(const NovaResult* like, int64_t tag, int64_t value) {
+    return nova_sum_pack(tag, value, nova_sum_is_option(like));
 }
 
 int64_t nova_rt_ok(int64_t value) {
@@ -23674,12 +23733,12 @@ int64_t nova_rt_err(int64_t value) {
 
 int64_t nova_rt_some(int64_t value) {
     nova_cur()->is_result = 1;
-    return nova_result_pack(0, value);
+    return nova_sum_pack(0, value, 1);
 }
 
 int64_t nova_rt_none(void) {
     nova_cur()->is_result = 1;
-    return nova_result_pack(1, 0);
+    return nova_sum_pack(1, 0, 1);
 }
 
 /* parse_int_safe(s) -> Result<int,string>: ok(n) iff the whole string (modulo
@@ -23853,8 +23912,9 @@ int64_t nova_rt_unwrap_err(int64_t handle) {
     return r->value;
 }
 
-/* Is `handle` REALLY a Result/Option cell? nova_result_pack builds one as an
-   UNHASHED 2-slot struct whose slot 0 is the tag (0 or 1). Everything else is
+/* Is `handle` REALLY a Result/Option cell? nova_sum_pack builds one as an
+   UNHASHED 2-slot struct whose slot 0 is the tag (0 or 1); an Option has a third slot
+   holding NOVA_SUM_OPTION (C-01 §8.71). Everything else is
    distinguishable: a normal user struct carries the HASHED bit (slot 0 = type
    hash), lists/dicts/strings/bytes/boxes have their own kinds, and a plain
    integer or a foreign pointer is not owned by the object space at all, so
@@ -23876,12 +23936,27 @@ static int nova_result_probe(int64_t handle, NovaResult** out) {
     NovaMemTag t = nova_mem_find_tag(p);
     if ((int32_t)t < 0) return 0;
     if (((int32_t)t & 0x7) != NOVA_MEM_STRUCT) return 0;
-    if (NOVA_STRUCT_NSLOTS(p) != 2) return 0;
     if (NOVA_STRUCT_HASHED(p)) return 0;
     NovaResult* r = (NovaResult*)p;
+    if (NOVA_STRUCT_NSLOTS(p) != 2 && !nova_sum_is_option(r)) return 0;   /* C-01 §8.71: or an Option */
     if (r->tag != 0 && r->tag != 1) return 0;
     *out = r;
     return 1;
+}
+
+/* C-01 §8.71: Ok(x), Err(e), Some(x) or None, the payload as a field value renders (as
+   nova_struct_to_str renders one: a payload is a uniform value, so through nova_rt_elem_to_str). */
+static int64_t nova_sum_to_str(const NovaResult* r) {
+    int opt = nova_sum_is_option(r);
+    if (opt && r->tag == 1) return NOVA_LIT("None");
+    const char* nm = r->tag == 0 ? (opt ? "Some" : "Ok") : "Err";
+    const char* ps = (const char*)(uintptr_t)nova_rt_elem_to_str(r->value);
+    JsonBuf b; jbuf_init(&b);
+    jbuf_append(&b, nm, (int64_t)strlen(nm));
+    jbuf_char(&b, '(');
+    if (ps) jbuf_append(&b, ps, (int64_t)strlen(ps));
+    jbuf_char(&b, ')');
+    return nova_jbuf_to_string(&b);
 }
 
 /* `x else d` and unwrap_or(x, d). A NON-Result x is not an error, so it is its
@@ -23962,7 +24037,7 @@ int64_t nova_rt_result_map(int64_t handle, int64_t closure) {
     if (r->tag != 0) return handle;
     int64_t* rec = (int64_t*)(uintptr_t)closure;
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
-    return nova_result_pack(0, fn(closure, r->value));
+    return nova_sum_repack(r, 0, fn(closure, r->value));
 }
 
 int64_t nova_rt_result_map_err(int64_t handle, int64_t closure) {
@@ -23970,7 +24045,7 @@ int64_t nova_rt_result_map_err(int64_t handle, int64_t closure) {
     if (r->tag == 0) return handle;
     int64_t* rec = (int64_t*)(uintptr_t)closure;
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
-    return nova_result_pack(1, fn(closure, r->value));
+    return nova_sum_repack(r, 1, fn(closure, r->value));
 }
 
 int64_t nova_rt_result_and_then(int64_t handle, int64_t closure) {
@@ -26109,6 +26184,9 @@ typedef struct {
        so a password/token cannot ride along in a log line or a serialized payload. A 64-bit
        mask covers every struct in practice; fields past 63 are simply not redactable. */
     uint64_t      redact_mask;
+    /* C-01 §8.71: an enum variant (nova_rt_register_struct_variant). Rendering only: a variant with
+       no payload prints as its bare name, a record with no fields as "Name {}" (its __show). */
+    int32_t       is_variant;
 } NovaStructMeta;
 static NovaStructMeta g_struct_meta[NOVA_MAX_STRUCT_TYPES];
 static int            g_struct_meta_count = 0;
@@ -26131,6 +26209,7 @@ void nova_rt_register_struct_meta(int64_t hash, int64_t name_val, int64_t fcount
     g_struct_meta[idx].fcount = (int32_t)n;
     g_struct_meta[idx].redact_mask = 0;
     g_struct_meta[idx].drop_fn = 0;
+    g_struct_meta[idx].is_variant = 0;
 }
 void nova_rt_register_struct_field(int64_t hash, int64_t idx, int64_t fname_val, int64_t ftype_val) {
     for (int i = 0; i < g_struct_meta_count; i++) {
@@ -26152,6 +26231,12 @@ void nova_rt_register_struct_drop(int64_t hash, int64_t fnptr) {
 void nova_rt_register_struct_redact(int64_t hash, int64_t mask) {
     for (int i = 0; i < g_struct_meta_count; i++) {
         if (g_struct_meta[i].hash == hash) { g_struct_meta[i].redact_mask = (uint64_t)mask; return; }
+    }
+}
+/* C-01 §8.71: the compiler registers each enum variant's type after its meta (as the redact mask). */
+void nova_rt_register_struct_variant(int64_t hash) {
+    for (int i = 0; i < g_struct_meta_count; i++) {
+        if (g_struct_meta[i].hash == hash) { g_struct_meta[i].is_variant = 1; return; }
     }
 }
 static const NovaStructMeta* nova_struct_meta_for_hash(int64_t hash) {
@@ -26187,6 +26272,10 @@ static const char* nova_struct_meta_ftype(int64_t hash, int idx) {
 static const char* nova_struct_meta_name(int64_t hash) {
     const NovaStructMeta* m = nova_struct_meta_for_hash(hash);
     return m ? m->name : NULL;
+}
+static int nova_struct_meta_is_variant(int64_t hash) {
+    const NovaStructMeta* m = nova_struct_meta_for_hash(hash);
+    return m ? (int)m->is_variant : 0;
 }
 
 /* ── Face read-set registry (PRISM M3.4 §3's runtime bridge, PRISM_M3_4_REACTIVITY_DESIGN.md
@@ -27026,6 +27115,31 @@ typedef struct {
 #define NOVA_HK_BUFFER 0x4E564B4246000006ULL
 static void* nova_coll_alloc(size_t size, uint64_t kind);   /* forward: collections section */
 
+/* C-01 §8.71: the element block of a collection or string buffer: `count` elements of `elem_size`
+   bytes, realloc'd from `old` (NULL for a new block). Every constructor and grow of the buffer, pq,
+   deque, smap and ringbuf sizes its block here. A count that is not positive or whose bytes exceed
+   PTRDIFF_MAX (the largest C object) stops with "<who>: capacity N is too large", and a block that
+   cannot be allocated stops with "<who>: out of memory", as range does. Before, ringbuf_create(cap)
+   multiplied cap by 8 unchecked: a cap near 2^61 wrapped to a block of a few bytes that
+   ringbuf_push wrote past. A failed allocation left a collection of capacity 0 (the deque then
+   divided by it) or silently dropped the element being pushed, and a failed smap grow kept a
+   pointer that realloc had already freed. Never returns NULL. A constructor empties its handle's
+   fields before calling it, so a handle whose block failed (a panic contained in a spawned process)
+   is still safe for nova_coll_release. */
+static void* nova_coll_block(void* old, int64_t count, size_t elem_size, const char* who) {
+    char msg[128];
+    if (count <= 0 || (uint64_t)count > (uint64_t)PTRDIFF_MAX / (uint64_t)elem_size) {
+        snprintf(msg, sizeof msg, "%s: capacity %lld is too large", who, (long long)count);
+        nova_panic(msg);
+    }
+    void* p = realloc(old, (size_t)count * elem_size);
+    if (!p) {
+        snprintf(msg, sizeof msg, "%s: out of memory for capacity %lld", who, (long long)count);
+        nova_panic(msg);
+    }
+    return p;
+}
+
 static void nova_buffer_grow(NovaBuffer* buf, int64_t needed) {
     /* C-01 §8.48: buf_to_str consumes the buffer (cap 0), and doubling 0 looped forever on the next
        append. Start a consumed buffer from 64, and stop doubling before the signed overflow. */
@@ -27034,33 +27148,29 @@ static void nova_buffer_grow(NovaBuffer* buf, int64_t needed) {
         if (new_cap > INT64_MAX / 2) { new_cap = needed; break; }
         new_cap = new_cap * 2;
     }
-    char* new_data = (char*)realloc(buf->data, (size_t)new_cap);
-    if (!new_data) return;
-    buf->data = new_data;
+    buf->data = (char*)nova_coll_block(buf->data, new_cap, 1, "buffer_append");
     buf->cap = new_cap;
 }
 
-int64_t nova_rt_buffer_create(void) {
+/* A new string buffer of `cap` bytes (C-01 §8.71: sized by nova_coll_block). */
+static int64_t nova_buffer_new(int64_t cap, const char* who) {
     NovaBuffer* buf = (NovaBuffer*)nova_coll_alloc(sizeof(NovaBuffer), NOVA_HK_BUFFER);
     if (!buf) return 0;
-    buf->cap = 256;
     buf->len = 0;
-    buf->data = (char*)malloc(256);
-    if (!buf->data) { buf->cap = 0; return (int64_t)(uintptr_t)buf; }
+    buf->data = NULL;
+    buf->cap = 0;
+    buf->data = (char*)nova_coll_block(NULL, cap, 1, who);
+    buf->cap = cap;
     buf->data[0] = '\0';
     return (int64_t)(uintptr_t)buf;
 }
 
+int64_t nova_rt_buffer_create(void) {
+    return nova_buffer_new(256, "buffer_create");
+}
+
 int64_t nova_rt_buffer_create_cap(int64_t cap) {
-    if (cap < 64) cap = 64;
-    NovaBuffer* buf = (NovaBuffer*)nova_coll_alloc(sizeof(NovaBuffer), NOVA_HK_BUFFER);
-    if (!buf) return 0;
-    buf->cap = cap;
-    buf->len = 0;
-    buf->data = (char*)malloc((size_t)cap);
-    if (!buf->data) { buf->cap = 0; return (int64_t)(uintptr_t)buf; }
-    buf->data[0] = '\0';
-    return (int64_t)(uintptr_t)buf;
+    return nova_buffer_new(cap < 64 ? 64 : cap, "buffer_create_cap");
 }
 
 int64_t nova_rt_buffer_append(int64_t handle, int64_t str_val) {
@@ -27430,10 +27540,11 @@ static int nova_pq_cmp(int64_t a_prio, int64_t b_prio) {
 int64_t nova_rt_pq_create(void) {
     NovaPQ* pq = (NovaPQ*)nova_coll_alloc(sizeof(NovaPQ), NOVA_HK_PQ);
     if (!pq) return 0;
-    pq->cap  = 16;
+    pq->cap  = 0;
     pq->size = 0;
-    pq->data = (int64_t*)malloc((size_t)pq->cap * 2 * sizeof(int64_t));
-    if (!pq->data) { pq->cap = 0; }
+    pq->data = NULL;
+    pq->data = (int64_t*)nova_coll_block(NULL, 16, 2 * sizeof(int64_t), "pq_create");
+    pq->cap  = 16;
     return (int64_t)(uintptr_t)pq;
 }
 
@@ -27441,10 +27552,8 @@ int64_t nova_rt_pq_push(int64_t handle, int64_t priority, int64_t value) {
     NovaPQ* pq = (NovaPQ*)nova_handle_of(handle, NOVA_HK_PQ);
     if (!pq) return 0;
     if (pq->size >= pq->cap) {
-        int64_t new_cap = pq->cap * 2;
-        int64_t* nd = (int64_t*)realloc(pq->data, (size_t)new_cap * 2 * sizeof(int64_t));
-        if (!nd) return 0;
-        pq->data = nd;
+        int64_t new_cap = pq->cap > INT64_MAX / 2 ? INT64_MAX : pq->cap * 2;
+        pq->data = (int64_t*)nova_coll_block(pq->data, new_cap, 2 * sizeof(int64_t), "pq_push");
         pq->cap  = new_cap;
     }
     int64_t idx = pq->size++;
@@ -27520,18 +27629,18 @@ typedef struct {
 int64_t nova_rt_deque_create(void) {
     NovaDeque* dq = (NovaDeque*)nova_coll_alloc(sizeof(NovaDeque), NOVA_HK_DEQUE);
     if (!dq) return 0;
-    dq->cap  = 16;
+    dq->cap  = 0;
     dq->size = 0;
     dq->head = 0;
-    dq->data = (int64_t*)malloc((size_t)dq->cap * sizeof(int64_t));
-    if (!dq->data) { dq->cap = 0; }
+    dq->data = NULL;
+    dq->data = (int64_t*)nova_coll_block(NULL, 16, sizeof(int64_t), "deque_create");
+    dq->cap  = 16;
     return (int64_t)(uintptr_t)dq;
 }
 
 static void nova_deque_grow(NovaDeque* dq) {
-    int64_t new_cap = dq->cap * 2;
-    int64_t* nd = (int64_t*)malloc((size_t)new_cap * sizeof(int64_t));
-    if (!nd) return;
+    int64_t new_cap = dq->cap > INT64_MAX / 2 ? INT64_MAX : dq->cap * 2;
+    int64_t* nd = (int64_t*)nova_coll_block(NULL, new_cap, sizeof(int64_t), "deque_push");
     for (int64_t i = 0; i < dq->size; i++)
         nd[i] = dq->data[(dq->head + i) % dq->cap];
     free(dq->data);
@@ -27627,11 +27736,13 @@ typedef struct {
 int64_t nova_rt_smap_create(void) {
     NovaSortedMap* m = (NovaSortedMap*)nova_coll_alloc(sizeof(NovaSortedMap), NOVA_HK_SMAP);
     if (!m) return 0;
-    m->cap  = 16;
+    m->cap  = 0;
     m->size = 0;
-    m->keys = (const char**)malloc((size_t)m->cap * sizeof(const char*));
-    m->vals = (int64_t*)malloc((size_t)m->cap * sizeof(int64_t));
-    if (!m->keys || !m->vals) { m->cap = 0; }
+    m->keys = NULL;
+    m->vals = NULL;
+    m->keys = (const char**)nova_coll_block(NULL, 16, sizeof(const char*), "smap_create");
+    m->vals = (int64_t*)nova_coll_block(NULL, 16, sizeof(int64_t), "smap_create");
+    m->cap  = 16;
     return (int64_t)(uintptr_t)m;
 }
 
@@ -27657,11 +27768,10 @@ int64_t nova_rt_smap_set(int64_t handle, int64_t key_val, int64_t value) {
     if (pos >= 0) { m->vals[pos] = value; return 0; } /* update existing */
     int64_t ins = -(pos + 1);
     if (m->size >= m->cap) {
-        int64_t nc = m->cap * 2;
-        const char** nk = (const char**)realloc(m->keys, (size_t)nc * sizeof(const char*));
-        int64_t*     nv = (int64_t*)realloc(m->vals,    (size_t)nc * sizeof(int64_t));
-        if (!nk || !nv) return 0;
-        m->keys = nk; m->vals = nv; m->cap = nc;
+        int64_t nc = m->cap > INT64_MAX / 2 ? INT64_MAX : m->cap * 2;
+        m->keys = (const char**)nova_coll_block((void*)m->keys, nc, sizeof(const char*), "smap_set");
+        m->vals = (int64_t*)nova_coll_block(m->vals, nc, sizeof(int64_t), "smap_set");
+        m->cap = nc;
     }
     memmove(m->keys + ins + 1, m->keys + ins, (size_t)(m->size - ins) * sizeof(const char*));
     memmove(m->vals + ins + 1, m->vals + ins, (size_t)(m->size - ins) * sizeof(int64_t));
@@ -28086,12 +28196,13 @@ int64_t nova_rt_ringbuf_create(int64_t cap) {
     if (cap <= 0) cap = 64;
     NovaRingBuf* rb = (NovaRingBuf*)nova_coll_alloc(sizeof(NovaRingBuf), NOVA_HK_RINGBUF);
     if (!rb) return 0;
-    rb->cap       = cap;
+    rb->cap       = 0;
     rb->size      = 0;
     rb->head      = 0;
     rb->overwrite = 1;
-    rb->data = (int64_t*)malloc((size_t)cap * sizeof(int64_t));
-    if (!rb->data) { rb->cap = 0; }
+    rb->data      = NULL;
+    rb->data = (int64_t*)nova_coll_block(NULL, cap, sizeof(int64_t), "ringbuf_create");
+    rb->cap  = cap;
     return (int64_t)(uintptr_t)rb;
 }
 
@@ -29095,25 +29206,38 @@ int64_t nova_rt_build_toml_parse(int64_t path_val) {
     return result;
 }
 
+/* C-01 §8.71: append C text to a string buffer (nova_rt_buffer_append reads its argument as a C
+   string), so a builtin that builds its result in a buffer makes no NOVA string per piece. */
+static void nova_buffer_put(int64_t buf, const char* text) {
+    nova_rt_buffer_append(buf, (int64_t)(uintptr_t)text);
+}
+
+/* C-01 §8.71: the text of a string buffer that a builtin created for its own result, as a new
+   string, and the buffer's handle released. Before, build_toml_format and fmt_format never dropped
+   the handle (a §8.69 limit), so every call leaked the handle, and a string per piece appended. */
+static int64_t nova_buffer_finish(int64_t buf) {
+    int64_t out = nova_rt_buffer_to_str(buf);
+    nova_rc_dec(buf);
+    return out;
+}
+
 /* nova_rt_build_toml_format: Serialize a flat dict back to TOML string. */
+/* C-01 §8.71: walks the dict's entries directly and appends each piece; a line is no longer cut at
+   2047 bytes, and an entry whose key or value is not a string is skipped (before, an int key was
+   read as a C string). */
 int64_t nova_rt_build_toml_format(int64_t dict_val) {
     int64_t buf = nova_rt_buffer_create();
-    if (!dict_val) return nova_rt_buffer_to_str(buf);
-    int64_t keys = nova_rt_dict_keys(dict_val);
-    NovaList* klist = (NovaList*)(uintptr_t)keys;
-    if (!klist) return nova_rt_buffer_to_str(buf);
-    for (int64_t i = 0; i < klist->size; i++) {
-        int64_t k = klist->data[i];
-        int64_t v = nova_rt_dict_get(dict_val, k);
-        const char* ks = (const char*)(uintptr_t)k;
-        const char* vs = (const char*)(uintptr_t)v;
-        if (!ks || !vs) continue;
-        char line[2048];
-        snprintf(line, sizeof(line), "%s = \"%s\"\n", ks, vs);
-        int64_t ls = nova_rt_create_string((void*)line);
-        nova_rt_buffer_append(buf, ls);
+    NovaDict* d = nova_as_dict(dict_val);
+    for (int64_t i = 0; d && i < d->size; i++) {
+        int64_t k = d->keys[i], v = d->vals[i];
+        if (!nova_is_readable_str((const void*)(uintptr_t)k) || !nova_is_readable_str((const void*)(uintptr_t)v))
+            continue;
+        nova_buffer_put(buf, (const char*)(uintptr_t)k);
+        nova_buffer_put(buf, " = \"");
+        nova_buffer_put(buf, (const char*)(uintptr_t)v);
+        nova_buffer_put(buf, "\"\n");
     }
-    return nova_rt_buffer_to_str(buf);
+    return nova_buffer_finish(buf);
 }
 
 /* ── Build system: source discovery ────────────────────────────────────── */
@@ -29237,43 +29361,40 @@ int64_t nova_rt_fmt_format(int64_t src_val) {
         /* round-up remainder to next level if >= 2 */
         if (remainder >= 2) { for (int i = 0; i < 4 && idx < 252; i++) indent[idx++] = ' '; }
         indent[idx] = '\0';
-        if (idx > 0) {
-            int64_t is = nova_rt_create_string((void*)indent);
-            nova_rt_buffer_append(buf, is);
-        }
+        nova_buffer_put(buf, indent);
         /* Copy line content up to newline, stripping trailing spaces */
-        const char* lend = p;
-        while (*lend && *lend != '\n' && *lend != '\r') lend++;
-        /* strip trailing whitespace */
+        const char* eol = p;
+        while (*eol && *eol != '\n' && *eol != '\r') eol++;
+        /* strip trailing whitespace (C-01 §8.71: from a copy of the line end; the scan below resumes
+           at eol, so stripped spaces are no longer read as a line of their own, which turned
+           `let x = 1   ` into its line plus a blank indented line) */
+        const char* lend = eol;
         while (lend > p && (*(lend-1) == ' ' || *(lend-1) == '\t')) lend--;
         size_t linelen = (size_t)(lend - p);
         if (linelen > 0) {
             char* linecopy = (char*)malloc(linelen + 1);
-            if (linecopy) {
-                memcpy(linecopy, p, linelen); linecopy[linelen] = '\0';
-                int64_t ls = nova_rt_create_string((void*)linecopy);
-                nova_rt_buffer_append(buf, ls);
-                free(linecopy);
-            }
+            if (!linecopy) { nova_rc_dec(buf); nova_panic("fmt_format: out of memory"); }
+            memcpy(linecopy, p, linelen); linecopy[linelen] = '\0';
+            nova_buffer_put(buf, linecopy);
+            free(linecopy);
         }
-        /* emit newline */
-        int64_t nl = nova_rt_create_string((void*)"\n");
-        nova_rt_buffer_append(buf, nl);
+        nova_buffer_put(buf, "\n");
         /* skip to next line */
-        p = lend;
+        p = eol;
         if (*p == '\r') p++;
         if (*p == '\n') p++;
     }
-    return nova_rt_buffer_to_str(buf);
+    return nova_buffer_finish(buf);
 }
 
 /* nova_rt_fmt_check: Returns 1 if source is already formatted (idempotent), 0 if not. */
 int64_t nova_rt_fmt_check(int64_t src_val) {
+    if (!src_val) return 1;
     int64_t formatted = nova_rt_fmt_format(src_val);
-    if (!src_val || !formatted) return 1;
-    const char* a = (const char*)(uintptr_t)src_val;
-    const char* b = (const char*)(uintptr_t)formatted;
-    return strcmp(a, b) == 0 ? 1 : 0;
+    if (!formatted) return 1;
+    int same = strcmp((const char*)(uintptr_t)src_val, (const char*)(uintptr_t)formatted) == 0;
+    nova_rc_dec(formatted);   /* C-01 §8.71: our own result string, not returned */
+    return same ? 1 : 0;
 }
 
 /* ── Cross-compile target info ──────────────────────────────────────────── */
@@ -37140,31 +37261,17 @@ int64_t nova_rt_list_drop_right(int64_t handle, int64_t n) {
 }
 
 /* nova_rt_dict_keys_sorted_desc: return keys sorted in descending order */
+/* C-01 §8.71: dict_keys_sorted in reverse. Before, a selection sort compared keys as strings only
+   (nova_str_safe), so int keys came back in insertion order in both tag modes. list_sort picks the
+   comparator from the elements (strings by content, ints by value, floats numerically), and its
+   result is reversed in place (it is our own fresh list). */
 int64_t nova_rt_dict_keys_sorted_desc(int64_t handle) {
-    NovaDict* d = nova_as_dict(handle);
-    int64_t out = (int64_t)(uintptr_t)nova_rt_list_create();
-    if (!d) return out;
-    int64_t* karr = NULL;
-    int64_t count = 0;
-    for (int64_t i = 0; i < d->size; i++) {
-        int64_t* tmp = (int64_t*)realloc(karr, (size_t)(count + 1) * sizeof(int64_t));
-        if (!tmp) { free(karr); return out; }
-        karr = tmp;
-        karr[count++] = d->keys[i];
+    int64_t out = nova_rt_list_sort(nova_rt_dict_keys(handle));
+    NovaList* l = nova_as_list(out);
+    if (!l) return out;
+    for (int64_t i = 0, j = l->size - 1; i < j; i++, j--) {
+        int64_t t = l->data[i]; l->data[i] = l->data[j]; l->data[j] = t;
     }
-    for (int64_t i = 0; i < count - 1; i++) {
-        for (int64_t j = i + 1; j < count; j++) {
-            const char* a = nova_str_safe(karr[i]);
-            const char* b = nova_str_safe(karr[j]);
-            if (a && b && strcmp(a, b) < 0) {
-                int64_t tmp = karr[i]; karr[i] = karr[j]; karr[j] = tmp;
-            }
-        }
-    }
-    for (int64_t i = 0; i < count; i++) {
-        nova_rt_list_append(out, karr[i]);
-    }
-    free(karr);
     return out;
 }
 
@@ -38141,24 +38248,11 @@ int64_t nova_rt_str_is_anagram(int64_t a_handle, int64_t b_handle) {
 }
 
 /* nova_rt_dict_remove_keys: remove a list of keys from dict, return new dict */
+/* C-01 §8.71: the same operation as dict_reject_keys, so it is that function. Before, it compared
+   keys as strings only (nova_str_safe), so with int keys dict_remove_keys(d, [19]) returned {} in
+   both tag modes (every non-string reads as "", and "" == ""). */
 int64_t nova_rt_dict_remove_keys(int64_t dict_handle, int64_t keys_handle) {
-    nova_list_deopt(keys_handle);  /* C-01 gap 2 M2 §8.6: uniform storage on entry (kind 1 and kind 2) */
-    NovaDict* d = nova_as_dict(dict_handle);
-    NovaList* keys = nova_as_list(keys_handle);
-    int64_t out = (int64_t)(uintptr_t)nova_rt_dict_create();
-    if (!d) return out;
-    for (int64_t i = 0; i < d->size; i++) {
-        int skip = 0;
-        if (keys) {
-            for (int64_t j = 0; j < keys->size; j++) {
-                const char* dk = nova_str_safe(d->keys[i]);
-                const char* rk = nova_str_safe(keys->data[j]);
-                if (dk && rk && strcmp(dk, rk) == 0) { skip = 1; break; }
-            }
-        }
-        if (!skip) nova_rt_dict_set(out, d->keys[i], d->vals[i]);
-    }
-    return out;
+    return nova_rt_dict_reject_keys(dict_handle, keys_handle);
 }
 
 /* nova_rt_list_sample_indices: list of first N indices [0..N-1] */
@@ -38579,22 +38673,17 @@ int64_t nova_rt_dict_values_unique(int64_t handle) {
 }
 
 /* nova_rt_dict_has_all_keys: check if dict contains all keys in list */
+/* C-01 §8.71: each key through dict_has (the dict's own key test and hash index). Before, keys were
+   compared as strings only, so a missing int key matched any stored int key ("" == "") and the
+   answer was true in both tag modes; the scan also walked the cap slots of the dense arrays, past
+   the live entries. An empty list is contained in any dict. */
 int64_t nova_rt_dict_has_all_keys(int64_t dict_handle, int64_t keys_handle) {
     nova_list_deopt(keys_handle);  /* C-01 gap 2 M2 §8.6: uniform storage on entry (kind 1 and kind 2) */
     NovaDict* d = nova_as_dict(dict_handle);
     NovaList* keys = nova_as_list(keys_handle);
     if (!d || !keys) return 0;
-    for (int64_t i = 0; i < keys->size; i++) {
-        int found = 0;
-        for (int64_t j = 0; j < d->cap; j++) {
-            if (d->hashes[j] != 0) {
-                const char* dk = nova_str_safe(d->keys[j]);
-                const char* rk = nova_str_safe(keys->data[i]);
-                if (dk && rk && strcmp(dk, rk) == 0) { found = 1; break; }
-            }
-        }
-        if (!found) return 0;
-    }
+    for (int64_t i = 0; i < keys->size; i++)
+        if (!nova_rt_dict_has(dict_handle, keys->data[i])) return 0;
     return 1;
 }
 
@@ -39274,33 +39363,33 @@ int64_t nova_rt_str_count_consonants(int64_t str_handle) {
     return count;
 }
 
-/* nova_rt_dict_min_key: numerically smallest key (keys parsed as integers) */
-int64_t nova_rt_dict_min_key(int64_t handle) {
+/* C-01 §8.71: a key as the integer dict_min_key / dict_max_key compare: a string key parsed as
+   base-10 (the documented contract), any other key as the int it is (a uniform key, tagged with tags
+   on). Before, a non-string key read as "" and parsed as 0, so both answered 0 for an int-keyed
+   dict in both tag modes. */
+static int64_t nova_dict_key_as_int(int64_t key) {
+    if (nova_is_readable_str((const void*)(uintptr_t)key))
+        return strtoll((const char*)(uintptr_t)key, NULL, 10);
+    return nova_uniform_to_int(nova_bool_box_int(key));
+}
+
+/* The smallest (want < 0) or largest (want > 0) key of a dict as an int; 0 for an empty dict. */
+static int64_t nova_dict_extreme_key(int64_t handle, int want) {
     NovaDict* d = nova_as_dict(handle);
-    if (!d) return 0;
-    int64_t best = 0;
-    int found = 0;
-    for (int64_t i = 0; i < d->size; i++) {
-        const char* k = nova_str_safe(d->keys[i]);
-        int64_t kv = k ? strtoll(k, NULL, 10) : 0;
-        if (!found || kv < best) { best = kv; found = 1; }
+    if (!d || d->size == 0) return 0;
+    int64_t best = nova_dict_key_as_int(d->keys[0]);
+    for (int64_t i = 1; i < d->size; i++) {
+        int64_t kv = nova_dict_key_as_int(d->keys[i]);
+        if (want < 0 ? kv < best : kv > best) best = kv;
     }
     return best;
 }
 
-/* nova_rt_dict_max_key: numerically largest key (keys parsed as integers) */
-int64_t nova_rt_dict_max_key(int64_t handle) {
-    NovaDict* d = nova_as_dict(handle);
-    if (!d) return 0;
-    int64_t best = 0;
-    int found = 0;
-    for (int64_t i = 0; i < d->size; i++) {
-        const char* k = nova_str_safe(d->keys[i]);
-        int64_t kv = k ? strtoll(k, NULL, 10) : 0;
-        if (!found || kv > best) { best = kv; found = 1; }
-    }
-    return best;
-}
+/* nova_rt_dict_min_key: numerically smallest key (string keys parsed as integers) */
+int64_t nova_rt_dict_min_key(int64_t handle) { return nova_dict_extreme_key(handle, -1); }
+
+/* nova_rt_dict_max_key: numerically largest key (string keys parsed as integers) */
+int64_t nova_rt_dict_max_key(int64_t handle) { return nova_dict_extreme_key(handle, 1); }
 
 /* nova_rt_str_swap_case: swap upper<->lower for every letter */
 int64_t nova_rt_str_swap_case(int64_t str_handle) {
