@@ -5126,7 +5126,7 @@ fn parse_program(tokens: list, pe: list) -> list
     let _p2 = inject_entity(inject_service(inject_middleware(inject_inject(inject_deprecated(inject_comptime(_p1, pe))))))
     let _p3 = inject_builder(inject_validate(inject_log(inject_retry(inject_timeout(inject_singleton(_p2))))))
     let _p4 = inject_observable(inject_async(inject_cache(inject_event(_p3))))
-    inline_module_consts(expand_derives(_p4))
+    inline_module_consts(lower_impure_consts(expand_derives(_p4)))
 
 fn _to_lower_char(ch: string) -> string
     let lc = {}
@@ -6208,6 +6208,102 @@ fn import_var_table(stmts: list) -> list
                 if contains(decl, v) and not contains(used, v)
                     push(work, v)
     [keys(_module_var_ids(stmts, decl, used, 0)), decl, inits]
+
+// C-01 §8.57: a `const` means ONE value. The IR builder pasted a const's initializer into every
+// use (b.ir_consts), so `const C = f()` ran f at each use: an impure initializer gave a different
+// value per use (`_kat_comptime`'s clock const), and a list initializer built a fresh list per use.
+// A const that stays pasted must therefore be a value its every use computes identically and
+// cheaply: a literal (after compile-time folding), an operator over such values, another such
+// const, a function reference or a lambda. True iff `e` is one; `inl` names the consts that stay
+// pasted and the module's functions.
+fn _const_inline_ok(e: Expr, inl: dict) -> int
+    match e
+        Expr(t, v, n, ch, f, ln) =>
+            if t == "int" or t == "float" or t == "str" or t == "bool" or t == "null" or t == "lambda" or t == "lambda_blk"
+                return 1
+            if t == "ident"
+                if contains(inl, v)
+                    return 1
+                return 0
+            if t == "unary" or t == "binop" or t == "list" or t == "dict" or t == "pair" or t == "index" or t == "member" or t == "slice" or t == "tuple" or t == "str_interp" or t == "if"
+                for c in ch
+                    if _const_inline_ok(c, inl) == 0
+                        return 0
+                for c in f
+                    if _const_inline_ok(c, inl) == 0
+                        return 0
+                return 1
+            return 0
+    0
+
+// §8.57: does a const declared at the top level stay pasted at each use? Its folded initializer
+// must be _const_inline_ok, and a list or dict value only when it is a bakeable list (built once in
+// the const store, so every use shares it); another list or dict would be a fresh one per use.
+fn _const_top_inline(e: Expr, inl: dict) -> int
+    match e
+        Expr(t, v, n, ch, f, ln) =>
+            if (t == "list" or t == "dict") and ir_const_bakeable(e) == 0
+                return 0
+    _const_inline_ok(e, inl)
+
+// §8.57: a const nested in a function or block stays pasted only when it is a literal; any other
+// initializer becomes a `let`, evaluated once when the statement runs. (A pasted non-literal would
+// also read the names it uses at each use, which a later assignment in the function can change.)
+fn _consts_once_nested(stmts: list) -> list
+    let out = []
+    for s in stmts
+        match s
+            Stmt(tag, name, expr, body, params, eb, ann, sl) =>
+                if tag == "const" and ir_const_literal_elem(expr) == 0
+                    push(out, Stmt("assign", name, expr, [], [], [], [], sl))
+                else if len(body) > 0 or len(eb) > 0
+                    push(out, Stmt(tag, name, expr, _consts_once_nested(body), params, _consts_once_nested(eb), ann, sl))
+                else
+                    push(out, s)
+    out
+
+// True iff some statement, at any depth, is a `const`.
+fn _has_const_stmt(stmts: list) -> bool
+    for s in stmts
+        match s
+            Stmt(tag, name, expr, body, params, eb, ann, sl) =>
+                if tag == "const" or _has_const_stmt(body) or _has_const_stmt(eb)
+                    return true
+    false
+
+// §8.57: evaluate every const that cannot be pasted exactly ONCE. Such a const becomes the `let`
+// it is equivalent to, so it takes the storage every top-level variable has: in the main file a
+// top-level local, or (when a function names it) a module variable whose cell the statement fills
+// in source order (§8.45); in an imported module a cell its first use sets up (§8.50); in a function
+// a local. A const that folds at compile time (ce_try_fold_const) keeps the folded literal, so
+// comptime constants still cost nothing at run time.
+fn lower_impure_consts(stmts: list) -> list
+    if not _has_const_stmt(stmts)
+        return stmts
+    let inl = {}
+    for s in stmts
+        match s
+            Stmt(tag, name, expr, body, params, eb, ann, sl) =>
+                if tag == "fn"
+                    inl[name] = 1
+    let out = []
+    for s in stmts
+        match s
+            Stmt(tag, name, expr, body, params, eb, ann, sl) =>
+                if tag == "const"
+                    let folded = ce_try_fold_const(expr, stmts)
+                    if _const_top_inline(folded, inl) == 1
+                        inl[name] = 1
+                        push(out, Stmt(tag, name, folded, body, params, eb, ann, sl))
+                    else
+                        // The folded value when there is one: a folded nested-list table is then
+                        // baked once as module state, not computed at run time.
+                        push(out, Stmt("assign", name, folded, [], [], [], [], sl))
+                else if len(body) > 0 or len(eb) > 0
+                    push(out, Stmt(tag, name, expr, _consts_once_nested(body), params, _consts_once_nested(eb), ann, sl))
+                else
+                    push(out, s)
+    out
 
 fn inline_module_consts(stmts: list) -> list
     let _imc_cm = _module_const_map(stmts)
@@ -12442,7 +12538,9 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                     let _cb_get = ir_fresh_reg(b)
                     ir_emit_inst(b, "call", _cb_get, ir_type_any(), [_cb_idr], "nova_rt_const_get", 0)
                     return _cb_get
-                if contains(b.ir_consts, value)
+                // §8.57: a local of the same name (a parameter, `let`, loop or match binding) wins
+                // over a const; b.ir_consts is program-wide, so it also holds other functions' consts.
+                if contains(b.ir_consts, value) and not contains(b.ir_locals, value)
                     return ir_lower_expr(b, b.ir_consts[value])
                 let dest = ir_fresh_reg(b)
                 ir_emit_inst(b, "slot_load", dest, ir_type_any(), [], value, 0)
@@ -33514,6 +33612,9 @@ fn resolve_module_file(name: string, base_dir: string) -> string
     return ""
 
 fn compile_module_ir(b: IrBuilder, mod_source: string, mod_name: string, visited: dict, mod_base_dir: string, mod_path: string, parse_cache: dict) -> list
+    // C-01 §8.57: `__file__` in this module's code is the module's own file, not the importer's.
+    let _cmi_saved_file = b.ir_filename
+    b.ir_filename = mod_path
     // C-21: reuse a cache entry for this RESOLVED path (populated either by
     // ti_infer_program_named's signature-extraction pass for a module the entry file imports
     // DIRECTLY, or by an earlier call to this very function for a diamond-shaped import graph --
@@ -33773,6 +33874,7 @@ fn compile_module_ir(b: IrBuilder, mod_source: string, mod_name: string, visited
     b.ir_modules[mod_name] = exported
     for tf in transitive_fns
         push(ir_fns, tf)
+    b.ir_filename = _cmi_saved_file
     ir_fns
 
 fn resolve_and_compile_imports(b: IrBuilder, stmts: list, base_dir: string, parse_cache: dict) -> list

@@ -1,0 +1,86 @@
+// Golden for C01_GAP2_UNTAG_PASS.md §8.57: a `const` is ONE value. The IR builder pasted a const's
+// initializer into every use, so `const C = f()` ran f once per use: an impure initializer (a clock,
+// a counter) gave each use a different value, and a list initializer gave each use a fresh list.
+// Now a const that cannot be folded at compile time is evaluated once: in the main file when its
+// statement runs (in source order), in an imported module at its first use, in a function when its
+// statement runs. Every initializer below counts its runs, so a second evaluation is visible without
+// timing. Also: a local of the same name wins over a const, and `__file__` in an imported module
+// names that module's file.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+import c01_const_once_fixture
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 14
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+let RUNS = [0]
+
+fn bump() -> int
+    RUNS[0] = RUNS[0] + 1
+    return RUNS[0] * 100
+
+fn fresh_list() -> list
+    RUNS[0] = RUNS[0] + 1
+    return [1, 2]
+
+const ONCE = bump()
+const SHARED = fresh_list()
+// Foldable: stays a literal, so it costs nothing and runs nothing (control).
+const LIT = 40 + 2
+let LET_ONCE = bump()
+
+fn read_once() -> int
+    return ONCE
+
+fn grow_shared()
+    push(SHARED, 3)
+
+fn local_twice() -> int
+    const L = bump()
+    return L + L
+
+fn shadow_let() -> int
+    let ONCE = 5
+    return ONCE
+
+fn shadow_param(ONCE: int) -> int
+    return ONCE + 1
+
+// Top-level code reads ONCE too, after its statement ran.
+let TOP_READ = ONCE
+
+fn main()
+    // Three initializer runs so far: ONCE, SHARED, LET_ONCE, each once, in source order.
+    check("main runs before main()", str(RUNS[0]), "3")
+    check("const read in a function", str(read_once()), "100")
+    check("const read again", str(read_once() + ONCE), "200")
+    check("const read at top level", str(TOP_READ), "100")
+    grow_shared()
+    check("const list is one list", str(len(SHARED)), "3")
+    check("let read in a function", str(LET_ONCE), "300")
+    check("no initializer ran again", str(RUNS[0]), "3")
+    let before = RUNS[0]
+    check("local const doubles one value", str(local_twice()), "800")
+    check("local const ran once", str(RUNS[0] - before), "1")
+    // Negative control: two direct calls ARE two runs, so the counter can see a second run.
+    let c0 = RUNS[0]
+    let d = bump() - bump()
+    check("counter sees two calls", str(RUNS[0] - c0) + " " + str(d), "2 -100")
+    check("foldable const", str(LIT), "42")
+    check("local wins over const", str(shadow_let()) + " " + str(shadow_param(9)), "5 10")
+    check("imported const once", str(co_get()) + " " + str(co_get()) + " " + str(co_runs()), "7 7 1")
+    check("__file__ per module", str(ends_with(co_file(), "c01_const_once_fixture.nova")) + " " + str(ends_with(__file__, "c01_const_once_golden.nova")), "true true")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)
