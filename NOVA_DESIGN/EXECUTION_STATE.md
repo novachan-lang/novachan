@@ -367,6 +367,17 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
   - [x] 1.1 true/false tagged values (C01 §8.21-8.22): pushed 2026-12-13; two independent reviews and a re-review; the missing `nova_ci.ps1` run is now CI's full regression in both memory modes plus the nova_ci sub-gates, green on a3529a4e (run 49177664329), 2026-12-14
   - [x] 1.2 land §8.15-8.21 with the null edge fixed: same evidence as 1.1
   - [ ] 1.3 container egress: int list items, struct fields, dict values read back typed
+    2026-12-14 (C01 §8.34-8.39, six parallel helpers in two batches, merged one at a time): the
+    dyn-dispatch hash typed raw (§8.34); int dict-literal keys, imported extern return types,
+    field reads with disagreeing owners (§8.35); assert_eq with a typed side, sized-int extern
+    returns, yield of a typed int (§8.36); floats boxed at return/struct/tensor edges and S4.2 loop
+    versioning no longer types a function float (§8.37); bytes b[i], slot types settling past three
+    rounds, u8()..i64(), imported `-> any` (§8.38); closure and handle params, erased struct ints
+    in show (§8.39). 13 new goldens; combined fixpoint a1a81489c39ecfeb.
+    What is left of 1.3 (census on the combined build): 58 of the 81 now match; of the 23 still
+    differing, 13 are timing/random noise; ~10 real: _kat_anomaly_scorer, _kat_aws_sqs,
+    _kat_event_bus, forge_intmatrix_test, list_dict_ops_test, phase75_ffi_test (ptr_read family),
+    triex, try_chan_test, validate, and _green_sl2 (to confirm as noise).
     2026-12-14 (C01 §8.33): an imported function's return kind came from its first return, so
     mixed returns (int then string, shared then int, int list then shared list) split one value
     into two forms with tags on (std defaultdict, siphash, ternarytree). Fixpoint 7b9fb4b17912687a.

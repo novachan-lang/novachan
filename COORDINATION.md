@@ -183,6 +183,14 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-14 18:15 IST — Account B — 1.3: six parallel helpers, C01 §8.34-8.39
+- Remaining 1.3 causes split across helpers in isolated worktrees (3 at a time, two batches),
+  each with its own fixpoint, goldens and sweep; merged one at a time; combined fixpoint
+  a1a81489c39ecfeb, 13 new goldens pass tags off and on.
+- Fixed: trait/protocol dispatch panics, the Forge HTTP group (20), equal-looking asserts, floats
+  through shared slots, bytes/hex and sized conversions, generators/coroutines and rtti show.
+- Left: ~10 real programs (EXECUTION_STATE 1.3). Parallel helpers are the default from now on.
+
 ### 2026-12-14 14:20 IST — Account B — 1.3: imported functions with mixed return kinds (C01 §8.33)
 - An imported function's return kind came from its first return; with tags on, int-then-string,
   shared-then-int and intlist-then-list returns split values into two forms (std defaultdict,
