@@ -18481,6 +18481,53 @@ static int nova_tls_handshake(SSL* ssl, int fd, int server) {
         if (!nova_tls_retry_after(ssl, fd, rc, NULL)) return rc;
     }
 }
+
+/* ---- CLIENT CERTIFICATE VERIFICATION: the ONE setup every verifying OpenSSL client uses --------
+   http_get/http_post, tls_connect, tls_connect_alpn and tls_upgrade(verify=1) all go through these
+   three helpers, so "TLS verifies by default" means the same check everywhere.
+
+   Trust store: SSL_CTX_set_default_verify_paths, i.e. the system store. OpenSSL itself honours the
+   standard SSL_CERT_FILE / SSL_CERT_DIR environment variables there (read at the call), which is
+   the only CA override this runtime has -- no NOVA-specific setting is added.
+
+   SSL_VERIFY_PEER validates the CHAIN but NOT the name, so the peer is also pinned to the host we
+   asked for. An IP LITERAL (v4 or v6) is pinned as an IP, matched against the certificate's IP SAN;
+   handing it to the hostname setter would compare it with the DNS names and reject every
+   certificate.
+
+   ⛔ GO THROUGH X509_VERIFY_PARAM, NOT SSL_set1_*. There is NO `SSL_set1_ip_asc` in OpenSSL -- only
+   the X509_VERIFY_PARAM form. Calling it was once an IMPLICIT FUNCTION DECLARATION (a hard error in
+   modern clang) that broke every POSIX build while Windows, which never compiles this block, stayed
+   green. Both setters use the param API, present since 1.0.2. */
+static void nova_tls_client_verify_ctx(SSL_CTX* ctx) {
+    SSL_CTX_set_default_verify_paths(ctx);
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+}
+
+/* Returns 1 when the name is set. 0 (an empty or unusable host) must fail the connection: verifying
+   a chain without a name would accept any CA-issued certificate. */
+static int nova_tls_client_pin_host(SSL* ssl, const char* host) {
+    if (!host || !host[0]) return 0;
+    X509_VERIFY_PARAM* vp = SSL_get0_param(ssl);
+    unsigned char ip_probe[16];
+    if (inet_pton(AF_INET, host, ip_probe) == 1 || inet_pton(AF_INET6, host, ip_probe) == 1)
+        return X509_VERIFY_PARAM_set1_ip_asc(vp, host) == 1;
+    return X509_VERIFY_PARAM_set1_host(vp, host, 0) == 1;
+}
+
+/* After a failed client handshake: name the verification error when that is what failed
+   ("tls_connect: certificate verification failed: self-signed certificate"), else a plain
+   handshake failure. SSL_get_verify_result stays X509_V_OK when verification never ran. */
+static void nova_tls_client_fail(SSL* ssl, const char* who) {
+    char msg[384];
+    long vr = ssl ? SSL_get_verify_result(ssl) : X509_V_OK;
+    if (vr != X509_V_OK)
+        snprintf(msg, sizeof(msg), "%s: certificate verification failed: %s", who,
+                 X509_verify_cert_error_string(vr));
+    else
+        snprintf(msg, sizeof(msg), "%s: TLS handshake failed", who);
+    nova_set_error(msg);
+}
 #endif /* NOVA_HAVE_OPENSSL */
 
 /* Read/write that use TLS when an SSL* is present, else the raw socket fd. */
@@ -18558,33 +18605,18 @@ static int64_t http_request(const char* url, const char* method,
         if (!ssl_inited) { SSL_library_init(); SSL_load_error_strings(); ssl_inited = 1; }
         ctx = SSL_CTX_new(TLS_client_method());
         if (!ctx) { close(fd); nova_set_error("http: SSL_CTX_new failed"); return nova_http_empty(); }
-        SSL_CTX_set_default_verify_paths(ctx);
-        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+        nova_tls_client_verify_ctx(ctx);       /* system trust store + SSL_VERIFY_PEER */
         SSL* ssl = SSL_new(ctx);
         if (!ssl) { SSL_CTX_free(ctx); close(fd); nova_set_error("http: SSL_new failed"); return nova_http_empty(); }
         SSL_set_fd(ssl, fd);
         SSL_set_tlsext_host_name(ssl, host);   /* SNI: which vhost/cert the server should present */
-        /* SSL_VERIFY_PEER validates the CHAIN but NOT the hostname. Without this, a certificate
+        /* SSL_VERIFY_PEER validates the CHAIN but NOT the hostname. Without the pin, a certificate
            that is perfectly valid for ANY other domain satisfied the check -- i.e. http_get was
-           MITM-able by anyone holding any CA-issued cert. Bind the name we actually asked for.
-
-           An IPv4 LITERAL must be pinned as an IP instead: a bare address is matched against the
-           certificate's IP SAN, and handing it to the hostname setter would compare it to the DNS
-           names and reject every certificate -- swapping a too-weak check for a too-strong one. (IPv6 literals cannot arrive here at all: the URL parser above ends the host at the
-           first ':', so a bracketed authority was never supported. Pre-existing, not introduced
-           here.)
-
-           ⛔ GO THROUGH X509_VERIFY_PARAM, NOT SSL_set1_*. `SSL_set1_host` exists, but there is NO
-           `SSL_set1_ip_asc` in OpenSSL -- only the X509_VERIFY_PARAM form. Calling the former was
-           an IMPLICIT FUNCTION DECLARATION, which modern clang treats as a hard ERROR, so the
-           runtime failed to compile on every POSIX platform while Windows stayed green because it
-           builds SChannel with NOVA_HAVE_OPENSSL undefined and never sees this block at all.
-           Both calls use the param API so the pair is uniform and provably present since 1.0.2. */
-        struct in_addr ip4_probe;
-        X509_VERIFY_PARAM* vp = SSL_get0_param(ssl);
-        if (inet_pton(AF_INET, host, &ip4_probe) == 1) X509_VERIFY_PARAM_set1_ip_asc(vp, host);
-        else                                           X509_VERIFY_PARAM_set1_host(vp, host, 0);
-        if (nova_tls_handshake(ssl, fd, 0) != 1) { SSL_free(ssl); SSL_CTX_free(ctx); close(fd); nova_set_error("http: TLS handshake/verification failed"); return nova_http_empty(); }
+           MITM-able by anyone holding any CA-issued cert. (IPv6 literals cannot arrive here: the
+           URL parser above ends the host at the first ':', so a bracketed authority was never
+           supported. Pre-existing, not introduced here.) */
+        if (!nova_tls_client_pin_host(ssl, host)) { SSL_free(ssl); SSL_CTX_free(ctx); close(fd); nova_set_error("http: cannot verify TLS for an empty or invalid host name"); return nova_http_empty(); }
+        if (nova_tls_handshake(ssl, fd, 0) != 1) { nova_tls_client_fail(ssl, "http"); SSL_free(ssl); SSL_CTX_free(ctx); close(fd); return nova_http_empty(); }
         sslp = ssl;
     }
 #endif
@@ -29595,46 +29627,35 @@ int64_t nova_rt_tls_accept(int64_t listen_handle) {
     return (int64_t)(uintptr_t)C;
 }
 
-int64_t nova_rt_tls_connect(int64_t host_val, int64_t port_val) {
+/* One OpenSSL client connect for tls_connect, tls_connect_alpn and tls_connect_insecure.
+   verify=1 (tls_connect, tls_connect_alpn: the default) checks the peer chain against the system
+   trust store and pins the host name / IP literal -- the same setup http_get uses, see
+   nova_tls_client_verify_ctx. A failed check returns 0 with an error naming the verification
+   error. verify=0 is tls_connect_insecure only: the explicit opt-out (`curl -k`) for self-signed
+   or local test servers, matching the SChannel build's SCH_CRED_MANUAL_CRED_VALIDATION.
+   SNI is sent either way: it tells the server which certificate to present, it is not the check.
+   protos: comma-separated ALPN offer (e.g. "h2,http/1.1"), NULL/"" for none; OpenSSL wants the
+   bare wire list ([len][bytes]...). A malformed offer falls back to no ALPN. */
+static int64_t nova_tls_client_open(int64_t host_val, int64_t port_val, const char* protos,
+                                    int verify, const char* who) {
+    char msg[128];
     nova_ssl_init_once();
-    int64_t fd = nova_rt_tcp_connect(host_val, port_val);
-    if ((int)fd < 0) { nova_set_error("tls_connect: tcp connect failed"); return 0; }
-    SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
-    if (!ctx) { NOVA_CLOSE_SOCKET((NOVA_SOCKET)fd); nova_set_error("tls_connect: SSL_CTX_new failed"); return 0; }
-    /* Raw TLS primitive: no peer verification by default (works against self-signed
-       endpoints). http_get does full cert verification for calling real APIs. */
-    SSL* ssl = SSL_new(ctx);
-    if (!ssl) { SSL_CTX_free(ctx); NOVA_CLOSE_SOCKET((NOVA_SOCKET)fd); return 0; }
-    SSL_set_fd(ssl, (int)fd);
     const char* host = (const char*)(uintptr_t)host_val;
-    if (host) SSL_set_tlsext_host_name(ssl, host);
-    nova_rt_io_set_nonblocking(fd);             /* green handshake: park on WANT_*, never pin the carrier */
-    if (nova_tls_handshake(ssl, (int)fd, 0) != 1) { SSL_free(ssl); SSL_CTX_free(ctx); NOVA_CLOSE_SOCKET((NOVA_SOCKET)fd); nova_set_error("tls_connect: handshake failed"); return 0; }
-    NovaTls* C = (NovaTls*)calloc(1, sizeof(NovaTls));
-    if (!C) { SSL_free(ssl); SSL_CTX_free(ctx); NOVA_CLOSE_SOCKET((NOVA_SOCKET)fd); return 0; }
-    C->fd = (int)fd; C->ssl = ssl; C->ctx = ctx; C->own_ctx = 1;
-    return (int64_t)(uintptr_t)C;
-}
-
-/* OpenSSL tls_connect already does NO peer verification (see above), so insecure == the same. */
-int64_t nova_rt_tls_connect_insecure(int64_t host_val, int64_t port_val) {
-    return nova_rt_tls_connect(host_val, port_val);
-}
-
-/* nova_rt_tls_connect_alpn (OpenSSL): like tls_connect but offers ALPN protocols (comma-separated,
-   e.g. "h2,http/1.1"). OpenSSL wants the bare wire list ([len][bytes]...); query with nova_rt_tls_alpn. */
-int64_t nova_rt_tls_connect_alpn(int64_t host_val, int64_t port_val, int64_t protos_val) {
-    nova_ssl_init_once();
-    const char* protos = (const char*)(uintptr_t)protos_val;
     int64_t fd = nova_rt_tcp_connect(host_val, port_val);
-    if ((int)fd < 0) { nova_set_error("tls_connect_alpn: tcp connect failed"); return 0; }
+    if ((int)fd < 0) { snprintf(msg, sizeof(msg), "%s: tcp connect failed", who); nova_set_error(msg); return 0; }
     SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
-    if (!ctx) { NOVA_CLOSE_SOCKET((NOVA_SOCKET)fd); nova_set_error("tls_connect_alpn: SSL_CTX_new failed"); return 0; }
+    if (!ctx) { NOVA_CLOSE_SOCKET((NOVA_SOCKET)fd); snprintf(msg, sizeof(msg), "%s: SSL_CTX_new failed", who); nova_set_error(msg); return 0; }
+    if (verify) nova_tls_client_verify_ctx(ctx);
     SSL* ssl = SSL_new(ctx);
-    if (!ssl) { SSL_CTX_free(ctx); NOVA_CLOSE_SOCKET((NOVA_SOCKET)fd); return 0; }
+    if (!ssl) { SSL_CTX_free(ctx); NOVA_CLOSE_SOCKET((NOVA_SOCKET)fd); snprintf(msg, sizeof(msg), "%s: SSL_new failed", who); nova_set_error(msg); return 0; }
     SSL_set_fd(ssl, (int)fd);
-    const char* host = (const char*)(uintptr_t)host_val;
-    if (host) SSL_set_tlsext_host_name(ssl, host);
+    if (host && host[0]) SSL_set_tlsext_host_name(ssl, host);
+    if (verify && !nova_tls_client_pin_host(ssl, host)) {
+        SSL_free(ssl); SSL_CTX_free(ctx); NOVA_CLOSE_SOCKET((NOVA_SOCKET)fd);
+        snprintf(msg, sizeof(msg), "%s: cannot verify TLS for an empty or invalid host name", who);
+        nova_set_error(msg);
+        return 0;
+    }
     if (protos && *protos) {
         unsigned char wire[110]; int wl = 0; int ok = 1; const char* p = protos;
         while (*p) {
@@ -29649,11 +29670,32 @@ int64_t nova_rt_tls_connect_alpn(int64_t host_val, int64_t port_val, int64_t pro
         if (ok && wl > 0) SSL_set_alpn_protos(ssl, wire, (unsigned int)wl); /* returns 0 on success (OpenSSL quirk) */
     }
     nova_rt_io_set_nonblocking(fd);             /* green handshake: park on WANT_*, never pin the carrier */
-    if (nova_tls_handshake(ssl, (int)fd, 0) != 1) { SSL_free(ssl); SSL_CTX_free(ctx); NOVA_CLOSE_SOCKET((NOVA_SOCKET)fd); nova_set_error("tls_connect_alpn: handshake failed"); return 0; }
+    if (nova_tls_handshake(ssl, (int)fd, 0) != 1) {
+        nova_tls_client_fail(ssl, who);
+        SSL_free(ssl); SSL_CTX_free(ctx); NOVA_CLOSE_SOCKET((NOVA_SOCKET)fd);
+        return 0;
+    }
     NovaTls* C = (NovaTls*)calloc(1, sizeof(NovaTls));
     if (!C) { SSL_free(ssl); SSL_CTX_free(ctx); NOVA_CLOSE_SOCKET((NOVA_SOCKET)fd); return 0; }
     C->fd = (int)fd; C->ssl = ssl; C->ctx = ctx; C->own_ctx = 1;
     return (int64_t)(uintptr_t)C;
+}
+
+/* tls_connect verifies the server's certificate and name (stdlib gate: TLS verifies by default). */
+int64_t nova_rt_tls_connect(int64_t host_val, int64_t port_val) {
+    return nova_tls_client_open(host_val, port_val, NULL, 1, "tls_connect");
+}
+
+/* tls_connect_insecure: the explicit opt-out -- NO certificate or name check. Only for self-signed
+   or local test servers on a trusted network. */
+int64_t nova_rt_tls_connect_insecure(int64_t host_val, int64_t port_val) {
+    return nova_tls_client_open(host_val, port_val, NULL, 0, "tls_connect_insecure");
+}
+
+/* nova_rt_tls_connect_alpn (OpenSSL): like tls_connect (verifying) but offers ALPN protocols
+   (comma-separated, e.g. "h2,http/1.1"); query the result with nova_rt_tls_alpn. */
+int64_t nova_rt_tls_connect_alpn(int64_t host_val, int64_t port_val, int64_t protos_val) {
+    return nova_tls_client_open(host_val, port_val, (const char*)(uintptr_t)protos_val, 1, "tls_connect_alpn");
 }
 
 /* nova_rt_tls_alpn (OpenSSL): the negotiated ALPN protocol ("" if none). */
@@ -29732,11 +29774,7 @@ int64_t nova_rt_tls_upgrade(int64_t sock_val, int64_t host_val, int64_t verify_v
     nova_rt_io_set_nonblocking((int64_t)fd);   /* green handshake: park on WANT_*, never pin the carrier */
     SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
     if (!ctx) return 0;
-    if (verify) {
-        /* verify-full: load the system trust store, require a valid chain, AND check the hostname. */
-        SSL_CTX_set_default_verify_paths(ctx);
-        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
-    }
+    if (verify) nova_tls_client_verify_ctx(ctx);   /* verify-full: system trust store + valid chain (+ name below) */
     SSL* ssl = SSL_new(ctx);
     if (!ssl) { SSL_CTX_free(ctx); return 0; }
     /* SNI IS NOT CONDITIONAL ON VERIFICATION -- they answer different questions.
@@ -29750,10 +29788,15 @@ int64_t nova_rt_tls_upgrade(int64_t sock_val, int64_t host_val, int64_t verify_v
        set it unconditionally; this one was the outlier. */
     if (host && host[0]) {
         SSL_set_tlsext_host_name(ssl, host);         /* SNI: which vhost/cert to serve */
-        if (verify) SSL_set1_host(ssl, host);        /* hostname match (OpenSSL 1.1+), verify-full only */
+        if (verify) nova_tls_client_pin_host(ssl, host);   /* name or IP-literal match, verify-full only */
     }
     SSL_set_fd(ssl, fd);                 /* wrap the EXISTING connected fd */
-    if (nova_tls_handshake(ssl, fd, 0) != 1) { SSL_free(ssl); SSL_CTX_free(ctx); return 0; }
+    if (nova_tls_handshake(ssl, fd, 0) != 1) {
+        /* Under SSL_VERIFY_PEER a failed check aborts the handshake here, so this is where the
+           verification error is named; a plain handshake failure stays as silent as before. */
+        if (verify && SSL_get_verify_result(ssl) != X509_V_OK) nova_tls_client_fail(ssl, "tls_upgrade");
+        SSL_free(ssl); SSL_CTX_free(ctx); return 0;
+    }
     if (verify && SSL_get_verify_result(ssl) != X509_V_OK) {
         nova_set_error("tls_upgrade: certificate verification failed (verify-full)");
         SSL_free(ssl); SSL_CTX_free(ctx); return 0;
