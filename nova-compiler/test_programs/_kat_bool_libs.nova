@@ -1,0 +1,120 @@
+// KAT: a NOVA bool through std and forge modules that test a value's kind (NOVA_DESIGN/
+// C01_GAP2_UNTAG_PASS.md §8.61). Since §8.58 a bool in an `any` slot keeps its kind
+// (type_of(v) == "bool"). These modules dispatched on type_of(v) == "int" with no bool branch, so a
+// bool fell to their default branch: "anything else is truthy" (a false Secure cookie flag, a false
+// template section, a false workflow guard all acted as true), a quoted "true" string field in
+// InfluxDB, an "intValue" of "true" in OpenTelemetry, and a BSON bool "ok" read as failure.
+// Vectors:
+//   RFC 6265 §4.1.1: Secure / HttpOnly are bare attributes ("; Secure"), present only when set.
+//   Mustache spec, Sections "Falsey": a false value omits the section; inverted sections render.
+//   InfluxDB line protocol: boolean field values are the unquoted literals t / f; integers carry i.
+//   OTLP JSON (common.proto AnyValue): {"boolValue": true}; int64 is a JSON string "intValue".
+//   MongoDB command reply: ok false/0 is failure (errmsg reported), true/1.0 is success.
+// Each bool check has an int negative control in the same slot (0/1 keep their int meaning).
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+import std/net/cookie
+import std/text/template_engine
+import std/encoding/bson
+import forge_influxdb
+import forge_otel
+import forge_workflow
+import forge_mongodb
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 19
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+fn status(r) -> string
+    let s = ""
+    match r
+        Ok(d) =>
+            s = "ok"
+        Err(e) =>
+            s = "err " + e
+    s
+
+fn test_cookie()
+    let o = {}
+    o["Secure"] = false
+    o["HttpOnly"] = true
+    check("cookie false flag omitted", ck_set_cookie("sid", "x", o), "sid=x; HttpOnly")
+    let o2 = {}
+    o2["Secure"] = true
+    check("cookie true flag", ck_set_cookie("sid", "x", o2), "sid=x; Secure")
+    let o3 = {}
+    o3["Secure"] = 0
+    o3["HttpOnly"] = 1
+    check("cookie int control", ck_set_cookie("sid", "x", o3), "sid=x; HttpOnly")
+
+fn test_template()
+    let t = "[\{\{#a\}\}A\{\{/a\}\}\{\{^a\}\}notA\{\{/a\}\}]"
+    let c = {}
+    c["a"] = false
+    check("template false section", tme_render(t, c), "[notA]")
+    c["a"] = true
+    check("template true section", tme_render(t, c), "[A]")
+    c["a"] = 0
+    check("template int 0 control", tme_render(t, c), "[notA]")
+    c["a"] = 1
+    check("template int 1 control", tme_render(t, c), "[A]")
+
+fn test_influx()
+    let f = {}
+    f["ok"] = true
+    f["bad"] = false
+    f["n"] = 1
+    check("influx bool fields", influx_line_notime("m", {}, f), "m bad=f,n=1i,ok=t")
+    let w = {}
+    w["ok"] = influx_bool(true)
+    check("influx wrapper still forces", influx_line_notime("m", {}, w), "m ok=t")
+
+fn test_otel()
+    check("otel bool true", json_stringify(otel_attr_value(true)), "\{\"boolValue\":true\}")
+    check("otel bool false", json_stringify(otel_attr_value(false)), "\{\"boolValue\":false\}")
+    check("otel int control", json_stringify(otel_attr_value(1)), "\{\"intValue\":\"1\"\}")
+
+fn guarded(v) -> string
+    let wf = wf_new("w", "draft")
+    wf_add_guarded_transition(wf, "draft", "done", "go", "approved")
+    wf_set_data(wf, "approved", v)
+    wf_send(wf, "go")
+    wf_state(wf)
+
+fn test_workflow()
+    check("workflow false guard blocks", guarded(false), "draft")
+    check("workflow true guard passes", guarded(true), "done")
+    check("workflow int 0 control", guarded(0), "draft")
+
+fn reply(okv) -> string
+    let d = {}
+    d["ok"] = okv
+    d["errmsg"] = "boom"
+    status(mongo_reply_status(bson_decode(bson_encode(d))))
+
+fn test_mongo()
+    check("mongo ok false", reply(false), "err mongodb: boom")
+    check("mongo ok true", reply(true), "ok")
+    check("mongo ok int 0 control", reply(0), "err mongodb: boom")
+    check("mongo ok double control", reply(1.0), "ok")
+
+fn main()
+    test_cookie()
+    test_template()
+    test_influx()
+    test_otel()
+    test_workflow()
+    test_mongo()
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

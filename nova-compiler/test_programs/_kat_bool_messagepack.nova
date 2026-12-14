@@ -1,0 +1,53 @@
+// KAT: a NOVA bool through std/encoding/messagepack (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.61).
+// Since §8.58 a bool in an `any` slot keeps its kind (type_of(v) == "bool"); msgpack_encode
+// dispatched on type_of with no bool branch, so a bool fell to its nil (0xc0) fallback. Vector:
+// MessagePack spec "bool format family": false 0xc2, true 0xc3; positive fixint 1 is 0x01; a
+// fixmap of one entry is 0x81, fixstr "on" is a2 6f 6e. The int 1 is the negative control.
+// (Kept apart from _kat_bool_codecs.nova: std/data/msgpack and this module both define
+// _mp_read_str, so one program cannot import both.)
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+import std/encoding/messagepack
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 7
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+fn hx(b) -> string
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..bytes_len(b)
+        let v = bytes_get(b, i) & 0xFF
+        out += char_at(digits, v >> 4) + char_at(digits, v & 15)
+    out
+
+// "<type>:<value>" of a decoded value: the kind and the value in one string.
+fn kv(v) -> string
+    type_of(v) + ":" + str(v)
+
+fn test_messagepack()
+    check("messagepack true", hx(msgpack_encode(true)), "c3")
+    check("messagepack false", hx(msgpack_encode(false)), "c2")
+    check("messagepack int 1 control", hx(msgpack_encode(1)), "01")
+    check("messagepack wrapper still forces", hx(msgpack_encode(msgpack_bool(1))), "c3")
+    let d = {}
+    d["on"] = true
+    check("messagepack map value", hx(msgpack_encode(d)), "81a26f6ec3")
+    check("messagepack decode false", kv(msgpack_decode(msgpack_encode(false))), "bool:false")
+    check("messagepack decode map value", kv(msgpack_decode(msgpack_encode(d))["on"]), "bool:true")
+
+fn main()
+    test_messagepack()
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

@@ -196,22 +196,18 @@ fn _mp_enc_dict(b, d)
 // This is the workhorse recursive helper called by the list/dict encoders.
 fn mp_encode_into(b, v)
     let out = b
-    if v == null
+    let t = type_of(v)
+    // C-01 §8.61: a bool is the format's own false/true (0xc2/0xc3). It is
+    // tested before the null check, because `false == null` is true.
+    if t == "bool"
+        if v
+            out = bytes_append(out, 0xc3)
+        else
+            out = bytes_append(out, 0xc2)
+    else if v == null
         out = bytes_append(out, 0xc0)
     else
-        if type_of(v) == "int"
-            // Check for bool: true==1, false==0 in NOVA type_of, but they are
-            // still type "int".  We detect them by checking v==0 or v==1 and
-            // the original literal — however NOVA has no is_bool builtin.
-            // Encode plain int; the KAT for bool is not in the spec, so
-            // we follow the conservative path: true/false encode as 0xc3/0xc2
-            // only when the caller explicitly passes them — here they arrive as
-            // int 1/0 which we cannot distinguish from the integer 1/0.
-            // The spec says: "bool false->0xc2 true->0xc3" but NOVA type_of(true)=="int"
-            // and true==1, false==0.  Without an is_bool native there is no way to
-            // distinguish them in a generic encoder receiving an `any` argument.
-            // We therefore encode integers; callers who need explicit bool tags
-            // must use mp_encode_bool.
+        if t == "int"
             out = _mp_enc_int(out, v)
         else if is_string(v)
             out = _mp_enc_str(out, v)
@@ -226,7 +222,7 @@ fn mp_encode_into(b, v)
 
 // ── mp_encode ────────────────────────────────────────────────────────────────
 // Encode any NOVA value to a MsgPack bytes value.
-// Supported: null, int (includes bool), string, list, dict.
+// Supported: null, bool, int, string, list, dict.
 fn mp_encode(v) -> any
     let out = bytes(0)
     mp_encode_into(out, v)
@@ -360,11 +356,11 @@ fn mp_decode_at(b, pos) -> any
                             else
                                 // false: 0xc2
                                 if byte0 == 194
-                                    result = 0
+                                    result = false
                                 else
                                     // true: 0xc3
                                     if byte0 == 195
-                                        result = 1
+                                        result = true
                                     else
                                         // uint8: 0xcc (constant addend pos+2 is overflow-safe)
                                         if byte0 == 204

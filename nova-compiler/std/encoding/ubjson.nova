@@ -65,13 +65,11 @@ import std/encoding/pack
 // f64). This mirrors the integer "smallest that fits" policy for the float
 // domain and is always safe: decode never loses precision either way.
 //
-// BOOL / NULL DISAMBIGUATION (type_of(true) == "int" in NOVA — see
-// std/encoding/bson's identical note). A bare NOVA bool value that has been
-// stored in a `list`/`dict` of `any` is INDISTINGUISHABLE from a real int by
-// type_of, so the default policy (matching bson.nova) is: a plain int always
-// encodes as one of i/U/I/l/L. To force an explicit UBJSON `T`/`F` marker,
-// wrap the value with ubjson_bool(v) before inserting it into a list/dict,
-// e.g. d["active"] = ubjson_bool(true). Symmetrically, a bare `null` is
+// BOOL / NULL DISAMBIGUATION. BOOL (C-01 §8.61): a NOVA bool keeps its kind
+// in any slot (C-01 §8.58: type_of(true) == "bool"), so a bool encodes as
+// UBJSON's own `T`/`F` marker and `T`/`F` decode to true/false; a plain int
+// always encodes as one of i/U/I/l/L. ubjson_bool(v) still forces `T`/`F`
+// from an int (nonzero -> T). NULL: a bare `null` is
 // represented by NOVA as raw int 0 THE MOMENT it crosses ANY function-call
 // boundary through a generically-typed (`any`) parameter — verified this is
 // not limited to container storage: even the direct top-level call
@@ -411,6 +409,14 @@ fn _ub_encode_object(d) -> any
     out = bytes_append(out, _ub_m_obj_close())
     out
 
+// _ub_encode_bool: the one-byte T/F marker for truth value b (a NOVA bool, or
+// the ubjson_bool() marker's value tested against 0).
+fn _ub_encode_bool(b) -> any
+    let m = _ub_m_false()
+    if b
+        m = _ub_m_true()
+    bytes_append(bytes_create(0), m)
+
 // ── encode: top-level dispatch ─────────────────────────────────────────
 // Dispatched via type_of(v) — NOT `v != null` (NOVA represents null as raw
 // 0, so `0 != null` is FALSE and a real int/float 0 would silently fall
@@ -463,10 +469,7 @@ fn ubjson_encode(v) -> any
                 if v["$ubjsonNoopMagic"] == _ub_noop_magic()
                     is_noop_marker = 1
         if is_bool_marker == 1
-            if v["$ubjsonBool"] != 0
-                out = bytes_append(bytes_create(0), _ub_m_true())
-            else
-                out = bytes_append(bytes_create(0), _ub_m_false())
+            out = _ub_encode_bool(v["$ubjsonBool"] != 0)
         else if is_null_marker == 1
             out = bytes_append(bytes_create(0), _ub_m_null())
         else if is_noop_marker == 1
@@ -475,6 +478,9 @@ fn ubjson_encode(v) -> any
             out = _ub_encode_object(v)
     else if t == "int"
         out = _ub_int_bytes(v)
+    else if t == "bool"
+        // C-01 §8.61: a bool is UBJSON's own T/F marker.
+        out = _ub_encode_bool(v)
     // Unsupported NOVA type (e.g. a raw struct/process/channel handle) falls
     // through with `out` still the safe fallback (explicit Z) set above —
     // same catch-all policy bson.nova uses.
@@ -532,10 +538,8 @@ fn _ub_decode_len(b, pos) -> list
 // (float32 1.5 round-tripped as a raw pointer-sized int instead of 1.5 —
 // classic symptom of reference_nova_return_null_mistag's broader "mixed
 // early returns" class, same root cause bson.nova's decoder avoids via this
-// identical single-exit shape). True/false decode to plain int 1/0 (not a
-// NOVA `true`/`false` literal) for the same reason bson.nova's own bool
-// decode does — NOVA already can't distinguish `int` from `bool` via
-// type_of, so there is no information lost.
+// identical single-exit shape). `T`/`F` decode to the NOVA bools true/false
+// (C-01 §8.61).
 // `errmsg` non-empty means the input at/under `pos` was REJECTED as
 // malformed — `val`/`next` carry no meaning in that case, and every call
 // site in this module checks `errmsg` FIRST, before using `val`/`next`, and
@@ -562,10 +566,10 @@ fn _ub_decode_at(b, pos) -> list
             val = null
             next = pos + 1
         else if m == _ub_m_true()
-            val = 1
+            val = true
             next = pos + 1
         else if m == _ub_m_false()
-            val = 0
+            val = false
             next = pos + 1
         else if m == _ub_m_int8()
             if pos + 2 > n
