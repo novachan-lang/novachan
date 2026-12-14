@@ -1,0 +1,128 @@
+// Golden for a bool that passes through a uniform slot (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.58).
+// Decision T: a bool in a uniform slot (a list element, a result payload, an untyped parameter, a
+// channel message, a dict value) is one of the two shared bool boxes, in both tag modes. Before
+// §8.58 such a bool often went in as the raw int 0/1 and printed 0/1, or `type_of` said "int".
+// The same bool must print the same everywhere, and stay usable as the int 0/1 in arithmetic, as
+// an index, a dict key, an int parameter or an int field.
+// The int checks at the end are the negative controls: a real int in the same slots stays an int.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 38
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+fn is_even(x: int) -> bool
+    return x % 2 == 0
+
+// Untyped on purpose: the parameter and the return are uniform slots.
+fn ident(x)
+    return x
+
+fn show(x)
+    return str(x)
+
+// `if` on a value the checker could not type takes the truth bool(x) gives it (§8.58, §8.53
+// decision 1): empty string, list and dict are false, as they are for `let b: bool = x`.
+fn truths(vals: list) -> string
+    let out = ""
+    for v in vals
+        let a: any = v
+        if a
+            out = out + "T"
+        else
+            out = out + "F"
+    out
+
+fn inc(n: int) -> int
+    return n + 1
+
+type P
+    n: int
+
+fn main()
+    let t = len("x") > 0
+    let f = len("x") > 5
+    let bl = map([1, 2, 3], fn(x) x == 2)
+    // Representation: the same bool prints the same wherever it went.
+    check("map named", str(map([1, 2, 3], is_even)), "[false, true, false]")
+    check("map lambda", str(bl), "[false, true, false]")
+    check("map element", str(bl[1]), "true")
+    check("unwrap ok", str(unwrap(ok(t))), "true")
+    check("unwrap some", str(unwrap(some(f))), "false")
+    let mres = "none"
+    match ok(t)
+        Ok(v) => mres = str(v)
+        Err(e) => mres = "err"
+    check("match ok payload", mres, "true")
+    check("untyped param", show(t), "true")
+    check("untyped return", str(ident(f)), "false")
+    let ch = channel()
+    send(ch, t)
+    check("channel", str(recv(ch)), "true")
+    let d = {}
+    d["k"] = t
+    check("dict read-back", str(d["k"]), "true")
+    check("min of bools", str(min(bl)), "false")
+    check("max of bools", str(max(bl)), "true")
+    check("type_of", type_of(t) + " " + type_of(bl[1]), "bool bool")
+    check("type_name", type_name(ident(t)), "bool")
+    check("json", json_encode(bl), "[false,true,false]")
+    check("sorted", str(sorted(map([1, 2, 3], fn(x) x == 2))), "[false, false, true]")
+    check("f-string", "{bl[1]} {ident(f)}", "true false")
+    check("is_null(false)", str(is_null(ident(f))), "true")
+    // Arithmetic: a bool box is still the int 0/1.
+    check("plus one", str(bl[1] + 1), "2")
+    check("identity ops", str(bl[1] / 1) + " " + str(bl[1] * 1) + " " + str(bl[1] + 0) + " " + str(bl[1] - 0), "1 1 1 1")
+    check("sum", str(sum(bl)), "1")
+    check("bitwise", str(bl[1] & 1) + " " + str(bl[1] | 2) + " " + str(bl[1] << 2), "1 3 4")
+    check("int param", str(inc(bl[1])), "2")
+    check("int field", str(P { n: bl[1] }.n + 1), "2")
+    check("abs", str(abs(bl[1])), "1")
+    check("list index", str([10, 20][bl[1]]), "20")
+    check("int dict key", {0: "zero", 1: "one"}[bl[1]], "one")
+    check("compare", str(bl[1] == true) + " " + str(bl[0] < bl[1]), "true true")
+    check("and/or", str(bl[1] and bl[0]) + " " + str(bl[1] or bl[0]), "false true")
+    check("filter", str(len(filter(bl, fn(b) b))), "1")
+    // Dynamic conditions.
+    let es: any = ""
+    let el: any = []
+    let ed: any = {}
+    let dyn = ""
+    if es
+        dyn = dyn + "T"
+    else
+        dyn = dyn + "F"
+    if el
+        dyn = dyn + "T"
+    else
+        dyn = dyn + "F"
+    if ed
+        dyn = dyn + "T"
+    else
+        dyn = dyn + "F"
+    check("if empty any", dyn + " " + str(bool(es)) + str(bool(el)) + str(bool(ed)), "FFF falsefalsefalse")
+    check("if any values", truths(["", "a", [], [0], true, false]), "FTFTTF")
+    let wn = 0
+    while es and wn < 3
+        wn = wn + 1
+    check("while on empty any", str(wn), "0")
+    // Negative controls: real ints in the same uniform slots stay ints, never bools.
+    check("int map", str(map([1, 2, 3], fn(x) x % 2)), "[1, 0, 1]")
+    check("int ok payload", str(unwrap(ok(1))), "1")
+    check("int untyped", show(0) + " " + type_of(ident(1)), "0 int")
+    check("if any ints", truths([0, 2, -1]), "FTT")
+    check("int min/max", str(min([1, 0])) + " " + str(max([0, 1])), "0 1")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

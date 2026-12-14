@@ -1904,13 +1904,10 @@ static void nova_box_track(uintptr_t a) {
     }
 }
 
-int64_t nova_rt_box_bool(int64_t v) {
-    NovaBox* b = (NovaBox*)nova_heap_alloc(sizeof(NovaBox), NOVA_MEM_BOX);
-    if (!b) return 0;
-    b->kind = NOVA_BOX_BOOL; b->payload = v ? 1 : 0;
-    nova_box_track((uintptr_t)b);
-    return (int64_t)(uintptr_t)b;
-}
+/* C-01 §8.58: a bool in a uniform slot is one of the two shared, immortal bool cells
+   (nova_rt_bool, beside nova_rt_oddballs_init): no allocation per bool, and RC never moves them. */
+int64_t nova_rt_bool(int64_t v);
+int64_t nova_rt_box_bool(int64_t v) { return nova_rt_bool(v); }
 static int nova_is_box(int64_t handle);
 int64_t nova_rt_box_float(int64_t bits) {
     if (nova_is_box(bits)) return bits;
@@ -2296,7 +2293,8 @@ int64_t nova_rt_tag_int(int64_t n) {
 NOVA_NOINLINE static int64_t nova_rt_untag_int_slow(int64_t v) {
     if (nova_is_box(v)) {
         const NovaBox* bx = (const NovaBox*)(uintptr_t)v;
-        if (bx->kind == NOVA_BOX_INT) return bx->payload;
+        /* C-01 §8.58: a bool box (every bool in a uniform slot) is the int 0/1. */
+        if (bx->kind == NOVA_BOX_INT || bx->kind == NOVA_BOX_BOOL) return bx->payload;
     }
     return v;
 }
@@ -2310,6 +2308,23 @@ int64_t nova_rt_untag_int(int64_t v) {
    gate (boxed past the tag range), the raw int with the gate off. */
 static inline int64_t nova_int_to_uniform(int64_t n) {
     return NOVA_TAGS_ACTIVE ? nova_rt_tag_int(n) : n;
+}
+/* C-01 §8.58: a bool box as the uniform int 0/1, anything else unchanged. For the places that
+   keep a bool as its int on purpose: callback KEYS (group_by, dict keys, sort scores), where a
+   bool groups and keys as 0/1 exactly as `d[b]` keys it (§8.51). nova_bool_box_raw gives the raw
+   0/1, for a list POSITION read from a uniform value (`xs[flags[i]]`). The only bool boxes are the
+   two shared cells (nova_rt_bool), so two compares decide it; nova_rt_init makes the cells before
+   any NOVA code or thread runs, so the reads race with nothing. */
+static inline int64_t nova_bool_box_raw(int64_t r) {
+    if (r != 0) {
+        if (r == g_true_box) return 1;
+        if (r == g_false_box) return 0;
+    }
+    return r;
+}
+static inline int64_t nova_bool_box_int(int64_t r) {
+    int64_t p = nova_bool_box_raw(r);
+    return p == r ? r : nova_int_to_uniform(p);
 }
 /* C-01 gap 2 M2 §8.9: the reverse, a stored uniform int (list or dict slot) as a raw int: decoded
    under the gate, the stored value with the gate off. */
@@ -2330,15 +2345,17 @@ static inline int64_t nova_uniform_to_int(int64_t v) {
 int64_t nova_rt_truthy(int64_t v);
 static inline int nova_cb_truth(int64_t x) {
     if (NOVA_TAGS_ACTIVE && (x & 1)) return nova_tag_decode(x) != 0;
-    if (nova_unbox_cannot_be_box(x)) return x != 0;
-    return nova_rt_truthy(x) != 0;
+    if (x == 0) return 0;
+    if (!NOVA_TAGS_ACTIVE && x == 1) return 1;   /* a raw true */
+    return nova_rt_truthy(x) != 0;               /* C-01 §8.58: an empty string/list is false, as in `if` */
 }
 /* C-01 §8.44: a callback result used as a KEY (a group, a dict key, a sort or min/max score) in
    its value form: a bool box becomes the uniform int 0/1 it is in any slot (nova_rt_unbox_elem),
    so `group_by(ps, pok)` groups under 1 and 0, not under the two boxes' addresses. Everything
    else passes through. Keys are compared with nova_cb_key_cmp (defined beside the sort code). */
 int64_t nova_rt_unbox_elem(int64_t handle);
-static inline int64_t nova_cb_key(int64_t r) { return nova_rt_unbox_elem(r); }
+static inline int64_t nova_bool_box_int(int64_t r);
+static inline int64_t nova_cb_key(int64_t r) { return nova_bool_box_int(nova_rt_unbox_elem(r)); }
 static int nova_cb_key_cmp(int64_t a, int64_t b);
 /* Call a NOVA closure value. A closure is a record whose slot 0 is the code pointer, and the code
    takes the record itself (its environment) as the first argument, then the user's arguments.
@@ -2439,12 +2456,28 @@ static inline uint64_t nova_int_hash_mix(uint64_t h) {
    separately allocated (each needs its own header for find_tag), so they may NOT be contiguous:
    the RC pin below uses the [lo,hi] window only as a fast-reject and confirms with an EXACT
    address match, so it can never skip RC on an unrelated object that happens to fall in range. */
+/* C-01 §8.58: these cells are now also every bool box (nova_rt_box_bool returns them), so a bool
+   reaches a uniform slot without an allocation, from any thread and inside any arena scope:
+     - init is once-only under concurrency (state 0 -> 1 by CAS; losers wait for 2), so two
+       carriers can never publish two different `true` cells;
+     - the cells come from the RC heap with the per-task arena DETACHED, as nova_lit_intern does:
+       an arena is freed wholesale at scope exit, and these pointers live for the process. */
+static int g_oddball_state = 0;   /* 0 none, 1 being made, 2 published */
 static void nova_rt_oddballs_init(void) {
-    if (g_null_box) return;
+    if (__atomic_load_n(&g_oddball_state, __ATOMIC_ACQUIRE) == 2) return;
+    int expect = 0;
+    if (!__atomic_compare_exchange_n(&g_oddball_state, &expect, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        while (__atomic_load_n(&g_oddball_state, __ATOMIC_ACQUIRE) != 2) { }
+        return;
+    }
+    NovaTaskState* _lt = nova_cur();
+    struct NovaArena* _saved = _lt ? _lt->active_arena : NULL;
+    if (_lt) _lt->active_arena = NULL;
     NovaBox* n = (NovaBox*)nova_heap_alloc(sizeof(NovaBox), NOVA_MEM_BOX);
     NovaBox* t = (NovaBox*)nova_heap_alloc(sizeof(NovaBox), NOVA_MEM_BOX);
     NovaBox* f = (NovaBox*)nova_heap_alloc(sizeof(NovaBox), NOVA_MEM_BOX);
-    if (!n || !t || !f) return;
+    if (_lt) _lt->active_arena = _saved;
+    if (!n || !t || !f) nova_panic("out of memory creating the null/true/false cells");
     n->kind = NOVA_BOX_NULL; n->payload = 0;
     t->kind = NOVA_BOX_BOOL; t->payload = 1;
     f->kind = NOVA_BOX_BOOL; f->payload = 0;
@@ -2454,6 +2487,7 @@ static void nova_rt_oddballs_init(void) {
     if ((uintptr_t)t < lo) lo = (uintptr_t)t; if ((uintptr_t)t > hi) hi = (uintptr_t)t;
     if ((uintptr_t)f < lo) lo = (uintptr_t)f; if ((uintptr_t)f > hi) hi = (uintptr_t)f;
     g_oddball_lo = lo; g_oddball_hi = hi;
+    __atomic_store_n(&g_oddball_state, 2, __ATOMIC_RELEASE);
 }
 /* First-class null / bool values (Stage 0: dead from any NOVA program; reached from json_decode in Stage 1). */
 int64_t nova_rt_null(void) { nova_rt_oddballs_init(); return g_null_box; }
@@ -2504,10 +2538,10 @@ NOVA_NOINLINE static int64_t nova_rt_unbox_elem_slow(int64_t handle) {
            returning the payload (to_f64/to_f32/format_one's x|o|b/list_get_f all want the
            number). Same split, same reason, as float. */
         if (NOVA_TAGS_ACTIVE && bx->kind == NOVA_BOX_INT) return handle;  /* keep overflow int boxed */
-        /* C-01 §8.22 B3: a bool leaves a container as the int 0/1 it is gate off, so under the
-           gate it leaves TAGGED: raw, `true` had the bits of a tagged 0 (`[true][0] == 1` was
-           false, `str(xs[0])` printed 0). */
-        if (bx->kind == NOVA_BOX_BOOL) return nova_int_to_uniform(bx->payload);
+        /* C-01 §8.58: a bool box is a legal uniform value (decision T) and leaves the container
+           as itself, so `str(xs[0])` prints `true` as `str(xs)` does. Before (§8.22 B3) it left as
+           the int 0/1, and the same bool printed `1` once read out of a list or dict. */
+        if (bx->kind == NOVA_BOX_BOOL) return handle;
         return bx->payload;                              /* null -> raw 0 */
     }
     return handle;
@@ -2688,8 +2722,17 @@ static inline int nova_is_null_box(int64_t v) {
 
 /* Coerce absence to the number zero. Used at the top of every DYNAMIC (any-typed)
    arithmetic entry point. Statically-typed int/float arithmetic is compiled to raw
-   add/fadd and never reaches these functions, so this costs nothing on the hot path. */
-static inline int64_t nova_null0(int64_t v) { return nova_is_null_box(v) ? 0 : v; }
+   add/fadd and never reaches these functions, so this costs nothing on the hot path.
+   C-01 §8.58: a bool box is the int 0/1 here (in its uniform form, so the tag decode that
+   follows reads it right): a bool in a uniform slot is now always a box, and `xs[0] + 1` over a
+   bool list was 2 when the element left the list as the int 0/1. */
+static inline int64_t nova_null0(int64_t v) {
+    if (v == 0 || !nova_is_box(v)) return v;
+    const NovaBox* bx = (const NovaBox*)(uintptr_t)v;
+    if (bx->kind == NOVA_BOX_NULL) return 0;
+    if (bx->kind == NOVA_BOX_BOOL) return nova_int_to_uniform(bx->payload);
+    return v;
+}
 
 void nova_rt_track_raw(void* ptr) {
     (void)ptr;
@@ -4067,6 +4110,10 @@ int64_t nova_rt_list_get(int64_t handle, int64_t index) {
     NovaList* list = (NovaList*)p;
     if (index < 0) index += list->size;
     if (index < 0 || index >= list->size) {
+        /* C-01 §8.58: a bool position from a uniform slot is a bool box, an address far past any
+           list end, so it is decoded here, off the in-range path, and read as 0/1. */
+        int64_t bpos = nova_bool_box_raw(index);
+        if (bpos != index) return nova_rt_list_get(handle, bpos);
         char buf[128];
         snprintf(buf, sizeof(buf), "list index %lld out of range for list of size %lld",
                  (long long)(index < 0 ? index - list->size : index),
@@ -6650,6 +6697,11 @@ static inline uint64_t nova_dict_keyhash(int64_t key, int key_is_str) {
        and match is what correctness requires, and both sides agree on which representation they
        use. nova_rt_hash itself is UNCHANGED and already handles a plain (untagged) odd int
        correctly today via its default int path -- this is a perf skip, not a correctness fix. */
+    /* C-01 §8.58: a bool key is the int 0/1 it keys as (§8.51), and a uniform bool is a bool box:
+       hashed as that int, so `d[flags[i]]` finds the entry `d[1]` or `d[b]` stored (with tags on
+       the box hashed by its payload and the stored tagged 1 by its bits, and missed). keymatch's
+       nova_rt_eq already compares a bool box as its 0/1. */
+    key = nova_bool_box_int(key);
     if (NOVA_TAGS_ACTIVE && (key & 1)) return nova_int_hash_mix((uint64_t)key);
     return (uint64_t)nova_rt_hash(key);
 }
@@ -9458,6 +9510,7 @@ int64_t nova_rt_neg(int64_t a) {
    (if/while/not/and/or on a boxed value); statically int/bool/float conditions keep
    the raw icmp and never reach here. Boxed float -> d != 0.0; other boxed kinds ->
    truthy (non-null, unchanged semantics); raw int -> v != 0. */
+int64_t nova_rt_to_bool(int64_t v);
 int64_t nova_rt_truthy(int64_t v) {
     /* C-01-S1: a tagged 0 is the odd bit pattern 1 (encode(0)=(0<<1)|1=1) -- truthy on the RAW
        tag bits would misreport it as true. Decode before testing (gated -- see NOVA_TAGS_ACTIVE). */
@@ -9483,7 +9536,13 @@ int64_t nova_rt_truthy(int64_t v) {
         if (bx->kind == NOVA_BOX_BOOL) return bx->payload != 0 ? 1 : 0;
         return 1;
     }
-    return v != 0 ? 1 : 0;
+    /* C-01 §8.58 (§8.53 decision 1): a condition the checker could not type (an `any` value) gets
+       the truth bool(x) gives it, so an empty string, list, dict or bytes is false here too. It
+       was true (any non-zero handle), while `let b: bool = x` made the same value false. A raw
+       small int (gate off) is answered here, without the call: no object lives under 64 KB once
+       the box test above has run (see nova_rt_to_bool). */
+    if (!NOVA_TAGS_ACTIVE && (uint64_t)v < 0x10000ULL) return v != 0 ? 1 : 0;
+    return nova_rt_to_bool(v) != 0 ? 1 : 0;
 }
 
 /* C-01 §8.53: `bool(x)`, and the raw 0/1 of a uniform value wherever a bool-typed place receives
@@ -9502,6 +9561,10 @@ int64_t nova_rt_to_bool(int64_t v) {
     if (NOVA_TAGS_ACTIVE && (v & 1)) return nova_tag_decode(v) != 0 ? 1 : 0;   /* a tagged int */
     if (!NOVA_TAGS_ACTIVE && v == 1) return 1;                                /* a raw true */
     if (nova_is_box(v)) return nova_rt_truthy(v) != 0 ? 1 : 0;   /* float by value, bool by payload, null false */
+    /* C-01 §8.58: past the box test (wasm may place boxes low), a raw small int (gate off) is no
+       object -- find_tag rejects addresses under 64 KB -- so skip the lookups; every dynamic `if`
+       on an int reaches here through nova_rt_truthy. */
+    if (!NOVA_TAGS_ACTIVE && (uint64_t)v < 0x10000ULL) return 1;
     void* p = (void*)(uintptr_t)v;
     NovaMemTag tag = nova_mem_find_tag(p);
     if (tag == NOVA_MEM_LIST || tag == NOVA_MEM_DICT || tag == NOVA_MEM_BYTES || tag == NOVA_MEM_TARRAY ||
@@ -9515,19 +9578,19 @@ int64_t nova_rt_to_bool(int64_t v) {
 /* C-01 §8.53: bool(n) for a statically typed int, which is raw in both modes. */
 int64_t nova_rt_int_to_bool(int64_t v) { return v != 0 ? 1 : 0; }
 
-/* C01 §8.22 T2: a trampoline's "bool" result as a uniform value. A raw 0/1 is the tagged int 0/1
-   (a bool in a uniform slot is its int gate off); anything else is a bool box a dynamic field read
-   handed back, already uniform, and passes through unchanged. Emitted only with NOVA_EMIT_TAGS=1. */
-int64_t nova_rt_bool_to_uniform(int64_t v) { return (v == 0 || v == 1) ? nova_int_to_uniform(v) : v; }
+/* C01 §8.22 T2, §8.58: a `bool` register as a uniform value (a trampoline's result, an argument
+   for a uniform parameter, a Result/Option payload, a channel message, ...). A raw 0/1 becomes its
+   shared bool box (decision T: a bool in a uniform slot is a bool box, in both modes, so it prints
+   `true`/`false` wherever it lands); anything else is a bool box a dynamic field read handed back,
+   already uniform, and passes through unchanged. */
+int64_t nova_rt_bool_to_uniform(int64_t v) { return (v == 0 || v == 1) ? nova_rt_bool(v) : v; }
 
 /* C01 §8.22: a `bool` register's raw 0/1 for `== / !=` against a uniform value (nova_rt_eq_int).
    The register holds 0/1, or a bool box a `-> bool` function read dynamically (`field_get`), which
-   gives its payload. Emitted only with NOVA_EMIT_TAGS=1. */
-int64_t nova_rt_bool_raw(int64_t v) {
-    if (v != 0 && v != 1 && nova_is_box(v) && ((NovaBox*)(uintptr_t)v)->kind == NOVA_BOX_BOOL)
-        return ((NovaBox*)(uintptr_t)v)->payload ? 1 : 0;
-    return v;
-}
+   gives its payload. C-01 §8.58: with tags off it is also the decode of a uniform value bound for a
+   raw int place (a declared int param, an int field, a bitwise operand): there a uniform int is
+   raw already, and a uniform bool is a bool box, which gives its 0/1. Anything else is unchanged. */
+int64_t nova_rt_bool_raw(int64_t v) { return nova_bool_box_raw(v); }
 
 int64_t nova_rt_print_float(int64_t bits) {
     int64_t s = nova_rt_float_to_str(bits);
@@ -15103,6 +15166,9 @@ void nova_rt_init(void) {
 #endif
         nova_hash_seed = (uint64_t)time(NULL) ^ (_pid << 32) ^ (uint64_t)(uintptr_t)&_stack_probe;
     }
+    /* C-01 §8.58: make the shared null/true/false cells now, single-threaded, so later plain reads
+       of g_true_box/g_false_box (nova_bool_box_raw, the RC pins) never meet the lazy first write. */
+    nova_rt_oddballs_init();
 }
 
 /* LOCK-6 Phase 2 — idempotent, thread-safe global init.
@@ -16951,6 +17017,8 @@ int64_t nova_rt_abs(int64_t x) {
             int64_t n = bx->payload;
             return nova_tag_or_box(n < 0 ? (int64_t)(0ULL - (uint64_t)n) : n);
         }
+        /* C-01 §8.58: a bool box (every bool in a uniform slot) is the int 0/1, its own abs. */
+        if (bx->kind == NOVA_BOX_BOOL) return nova_int_to_uniform(bx->payload);
     }
     uint64_t ux = (uint64_t)x;
     uint64_t exp = (ux >> 52) & 0x7FF;
@@ -20981,36 +21049,28 @@ int64_t nova_rt_sum_any(int64_t handle) {
 
 /* CYCLE 3-G (same class as nova_rt_sum_any): min()/max() over a list whose element
    type the compiler could not determine statically. Returns a raw int for an integer
-   list and a BOXED float for a float list, so the result is self-describing. */
-int64_t nova_rt_list_min_any(int64_t handle) {
+   list and a BOXED float for a float list, so the result is self-describing.
+   C-01 §8.58: the answer is the winning ELEMENT in its uniform form (a bool box stays a bool, so
+   `min([true, false])` prints `false`), compared as its count (a bool as 0/1). `want_max` picks
+   the direction. */
+static int64_t nova_list_minmax_any(int64_t handle, int want_max) {
     NovaList* l = nova_as_list(handle);
     if (!l || l->size == 0) return 0;
-    if (l->elem_kind == 2) return nova_rt_box_float(nova_rt_list_min_f(handle));
+    if (l->elem_kind == 2)
+        return nova_rt_box_float(want_max ? nova_rt_list_max_f(handle) : nova_rt_list_min_f(handle));
     for (int64_t i = 0; i < l->size; i++) {
-        if (nova_is_float_box(l->data[i])) return nova_rt_box_float(nova_rt_list_min_f(handle));
+        if (nova_is_float_box(l->data[i]))
+            return nova_rt_box_float(want_max ? nova_rt_list_max_f(handle) : nova_rt_list_min_f(handle));
     }
-    int64_t m = nova_list_count_at(l, 0);
+    int64_t best = 0, m = nova_list_count_at(l, 0);
     for (int64_t i = 1; i < l->size; i++) {
         int64_t v = nova_list_count_at(l, i);
-        if (v < m) m = v;
+        if (want_max ? v > m : v < m) { m = v; best = i; }
     }
-    return nova_int_to_uniform(m);
+    return nova_list_uniform_at(l, best);
 }
-
-int64_t nova_rt_list_max_any(int64_t handle) {
-    NovaList* l = nova_as_list(handle);
-    if (!l || l->size == 0) return 0;
-    if (l->elem_kind == 2) return nova_rt_box_float(nova_rt_list_max_f(handle));
-    for (int64_t i = 0; i < l->size; i++) {
-        if (nova_is_float_box(l->data[i])) return nova_rt_box_float(nova_rt_list_max_f(handle));
-    }
-    int64_t m = nova_list_count_at(l, 0);
-    for (int64_t i = 1; i < l->size; i++) {
-        int64_t v = nova_list_count_at(l, i);
-        if (v > m) m = v;
-    }
-    return nova_int_to_uniform(m);
-}
+int64_t nova_rt_list_min_any(int64_t handle) { return nova_list_minmax_any(handle, 0); }
+int64_t nova_rt_list_max_any(int64_t handle) { return nova_list_minmax_any(handle, 1); }
 
 int64_t nova_rt_index_of(int64_t handle, int64_t item) {
     if (nova_mem_find_tag((void*)(uintptr_t)handle) != NOVA_MEM_LIST) return -1;  /* SOUNDNESS: non-list -> not found, no wild deref */
@@ -23042,12 +23102,13 @@ int64_t nova_rt_str_char_at(int64_t str_val, int64_t index) {
    it, so each looks the tag up once. */
 static NOVA_ALWAYS_INLINE int64_t nova_index_get_at(int64_t obj, NovaMemTag tag, int64_t index) {
     void* ptr = (void*)(uintptr_t)obj;
-    if (tag == NOVA_MEM_LIST) {
-        return nova_rt_list_get(obj, index);
-    }
     if (tag == NOVA_MEM_DICT) {
         return nova_rt_dict_get(obj, index);
     }
+    if (tag == NOVA_MEM_LIST) {
+        return nova_rt_list_get(obj, index);   /* decodes a bool position on its out-of-range path */
+    }
+    index = nova_bool_box_raw(index);   /* C-01 §8.58: a bool position (a uniform bool is a box) is 0/1 */
     if (tag == NOVA_MEM_BYTES) {
         /* size-bounded; else str_char_at would strlen the struct (wild read). The byte goes out as a
            uniform value (C01 §8.38, the §8.19 producer rule the TARRAY arm below follows): this read
@@ -23214,11 +23275,12 @@ int64_t nova_rt_f32_from_bits(int64_t bits) {
 
 /* The dynamic write, given the container's tag (see nova_index_get_at). */
 static NOVA_ALWAYS_INLINE int64_t nova_index_set_at(int64_t obj, NovaMemTag tag, int64_t index, int64_t value) {
-    if (tag == NOVA_MEM_LIST) {
-        return nova_rt_list_set(obj, index, value);
-    }
     if (tag == NOVA_MEM_DICT) {
         return nova_rt_dict_set(obj, index, value);
+    }
+    index = nova_bool_box_raw(index);   /* C-01 §8.58: as in nova_index_get_at */
+    if (tag == NOVA_MEM_LIST) {
+        return nova_rt_list_set(obj, index, value);
     }
     if (tag == NOVA_MEM_BYTES) {
         /* else silent no-op = data loss on any-typed bytes. `value` is the uniform form every
@@ -26372,19 +26434,8 @@ static int64_t nova_mvar_init_store(int64_t id, int64_t v, int retain) {
 
 /* The forms of a stored value, shared by a write and an initializer's store. A float register may
    already hold a box (nova_rt_box_float returns it as is): then the caller's reference is not
-   ours, so retain it. A bool is one of two shared boxes (never freed: the cell keeps them). A tag
+   ours, so retain it. A bool is one of the two immortal bool cells (nova_rt_bool). A tag
    owns nothing; an int past the tag range comes back as a fresh box, which the cell owns. */
-static int64_t nova_mvar_bool_box(int64_t v) {
-    static int64_t boxes[2] = {0, 0};
-    int i = v ? 1 : 0;
-    int64_t bx = __atomic_load_n(&boxes[i], __ATOMIC_ACQUIRE);
-    if (bx) return bx;
-    int64_t fresh = nova_rt_box_bool(i);
-    int64_t expect = 0;
-    if (!fresh || __atomic_compare_exchange_n(&boxes[i], &expect, fresh, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-        return fresh;
-    return expect;                                   /* another thread published one first: its box */
-}
 typedef int64_t (*nova_mvar_store_fn)(int64_t, int64_t, int);
 static int64_t nova_mvar_store_fbox(nova_mvar_store_fn store, int64_t id, int64_t bits) {
     int64_t bx = nova_rt_box_float(bits);
@@ -26393,11 +26444,11 @@ static int64_t nova_mvar_store_fbox(nova_mvar_store_fn store, int64_t id, int64_
 
 int64_t nova_rt_mvar_set(int64_t id, int64_t v)       { return nova_mvar_store(id, v, 1); }
 int64_t nova_rt_mvar_set_fbox(int64_t id, int64_t b)  { return nova_mvar_store_fbox(nova_mvar_store, id, b); }
-int64_t nova_rt_mvar_set_bbox(int64_t id, int64_t v)  { return nova_mvar_store(id, nova_mvar_bool_box(v), 0); }
+int64_t nova_rt_mvar_set_bbox(int64_t id, int64_t v)  { return nova_mvar_store(id, nova_rt_bool(v), 0); }
 int64_t nova_rt_mvar_set_itag(int64_t id, int64_t n)  { return nova_mvar_store(id, nova_rt_tag_int(n), 0); }
 int64_t nova_rt_mvar_init(int64_t id, int64_t v)      { return nova_mvar_init_store(id, v, 1); }
 int64_t nova_rt_mvar_init_fbox(int64_t id, int64_t b) { return nova_mvar_store_fbox(nova_mvar_init_store, id, b); }
-int64_t nova_rt_mvar_init_bbox(int64_t id, int64_t v) { return nova_mvar_init_store(id, nova_mvar_bool_box(v), 0); }
+int64_t nova_rt_mvar_init_bbox(int64_t id, int64_t v) { return nova_mvar_init_store(id, nova_rt_bool(v), 0); }
 int64_t nova_rt_mvar_init_itag(int64_t id, int64_t n) { return nova_mvar_init_store(id, nova_rt_tag_int(n), 0); }
 
 /* ── Runtime type identity (RTTI) ─────────────────────────────────────────────
@@ -28470,6 +28521,10 @@ int64_t nova_rt_null_ptr(void) { return 0; }
 int64_t nova_rt_is_null(int64_t ptr) {
     if (ptr == 0) return 1;
     if (g_null_box != 0 && ptr == g_null_box) return 1;
+    /* C-01 §8.58: a `false` in a uniform slot is now the false box, not the int 0. `false == null`
+       holds (nova_rt_eq compares a bool box as its 0/1, and null is the int 0), and is_null(false)
+       answered true while false was the int 0; it keeps both. */
+    if (g_false_box != 0 && ptr == g_false_box) return 1;
     return 0;
 }
 /* C-01 §8.41c: is_null of a UNIFORM value (the compiler emits it, with NOVA_EMIT_TAGS=1 only, when
