@@ -183,6 +183,12 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-14 23:44 IST — Account B — batch 8 merged (C01 §8.57-8.59)
+- Const evaluated once (fixes the _kat_comptime flake); bools in uniform slots are bool boxes in
+  both modes; struct literals type-checked (one corpus program newly rejected, genuinely wrong).
+- Combined: fixpoint 91f8b80196128a0a; 59 c01 goldens tags off and on; Prism 134/134 both modes;
+  attrs, wasm, builtin-kind checks clean; six benchmarks unchanged.
+
 ### 2026-12-14 22:12 IST — Account B — batch 7 merged (C01 §8.53-8.56)
 - Bool edges and bool(x) (§8.53); float/any annotations, int-keyed dict literals (§8.54); unknown
   methods E1016 and conflicting externs E1017 at compile time, checked handles (§8.55);

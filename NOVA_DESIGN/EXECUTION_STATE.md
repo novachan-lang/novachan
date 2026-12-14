@@ -449,6 +449,10 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     dict literals type-check (§8.54), unknown methods and conflicting externs are compile errors
     E1016/E1017 and handle builtins check their handle (§8.55); parse_float_safe boxes its float
     (§8.56, found by CI).
+    Batch 8: a const is evaluated once (§8.57); a bool in a uniform slot is its bool box in both
+    modes, so it prints true/false everywhere and type_of says "bool" (§8.58); struct literals are
+    type-checked, missing/duplicate fields are E1018, f32 and float module/param stores convert an
+    int (§8.59). Six benchmarks measured identical old vs new.
   - [ ] 1.6 module variables phase B and C, real storage (write rule = option 1)
     2026-12-14 (C01 §8.45, MODULE_STORAGE §11): phase B (main file) done locally, waits on CI: one
     runtime cell per computed top-level variable a function names; read-before-let stops with a
