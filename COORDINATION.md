@@ -183,6 +183,12 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-14 20:57 IST — Account B — 1.5 done locally (C01 §8.47-8.49); batch 6 helpers back
+- Batch 5 combined: fixpoint 6fd824c1dd8c242c; 48 c01 goldens pass tags off and on; Prism 134/134;
+  check_ir_attrs 0 problems; check_wasm_symbols PASS (now also flags void builtins).
+- Batch 6 (1.6 phase C with first-use setup as the owner chose, builtin result kinds from the
+  registration, int args to float builtins) is being merged next as §8.50-8.52.
+
 ### 2026-12-14 19:45 IST — Account B — 1.3 closed and on master; 1.4, 1.6 (phase B), 1.7 in parallel (C01 §8.44-8.46)
 - 1.3 CI green on b25a89e1; master is 83118496 (merge).
 - Three helpers in parallel: 1.4 higher-order callbacks (§8.44), 1.6 module variable storage

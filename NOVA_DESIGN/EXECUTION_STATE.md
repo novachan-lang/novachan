@@ -438,6 +438,10 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     floats by value); one stable key sort and one min/max-by body replace the copies. Golden
     c01_hof_egress_golden 18 checks (old build fails 10 in every mode).
   - [ ] 1.5 remaining consumer edges (builtins taking a raw int position)
+    2026-12-14 (C01 §8.47-8.49): done locally, waits on CI. Consumer-edge inventory: extern C int
+    params decoded and declared (§8.49, golden c01_consumer_edges 370 checks); float maths builtins
+    take float args and floor/ceil saturate inline (§8.47, golden 27); signed float exponents lex as
+    one number, 48 void builtins return int64_t 0, weak_alive is bool (§8.48, goldens 14/17/5).
   - [ ] 1.6 module variables phase B and C, real storage (write rule = option 1)
     2026-12-14 (C01 §8.45, MODULE_STORAGE §11): phase B (main file) done locally, waits on CI: one
     runtime cell per computed top-level variable a function names; read-before-let stops with a

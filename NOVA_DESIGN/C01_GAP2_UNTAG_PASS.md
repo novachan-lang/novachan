@@ -2691,3 +2691,276 @@ missing or mismatched runtime symbol now fails CI instead of becoming a 0 or a t
   emitter (`_mintr`, "BEAT C") maps `nova_rt_floor`/`nova_rt_ceil` to `llvm.floor.f64`/`llvm.ceil.f64`
   and marks the result float, but those two builtins return `int`. And a float literal with a negative
   exponent, `2.220446049250313e-16`, lexes as `2.220446049250313 - 16` (= -13.78); `1.0e18` is fine.
+
+### 8.47 Float math builtins: floor/ceil inlined as floats, float arguments read as raw bits, and a float callback summed as ints (Phase 1, 2026-12-14)
+
+**Found by** earlier helpers' census notes (§8.44 write-up and batch notes): five answers that were
+wrong in BOTH tag modes, so the reference is the mathematically correct answer, not tags off.
+`floor(sqrt(16.0))` printed 4616189618054758400; `math_lerp(1.0, 3.0, 0.5)` and
+`lerp_float(1.0, 3.0, 0.25)` gave 1.0; `math_round_to(2.345, 1)` gave 0.0;
+`list_product_float([1.5, 2.0])` gave 0.0; `list_sum_by(xs, f)` with a float callback added up
+box addresses. A scan of the same families (the raw-double return list, the raw-float-safe
+argument list, every runtime `nova_rt_*` that memcpy's a parameter into a double) found four
+more with the same defect: `clamp_float`, `math_abs_float` (`math_abs_float(-2.5)` gave -2.5),
+`simd_scale` (the factor; `_kat_simd` failed "simd_scale then sum" in both modes) and
+`offheap_get_f64` (its raw double result printed as the bits).
+
+**Cause.** Three separate roots.
+1. (floor/ceil) The emitter's "BEAT C" math inline maps `nova_rt_floor`/`nova_rt_ceil` to
+   `llvm.floor.f64`/`llvm.ceil.f64`, bitcasts the double back to i64 and marks it proven float,
+   exactly as for `sqrt`. But `floor`/`ceil` are registered `float -> int` and the runtime returns
+   the int64: every consumer read the register as an int and saw the double's bits. The inline
+   fires only for a proven raw argument (a float literal, float arithmetic, a math builtin), so
+   `floor(x)` of a slot value was right and `floor(sqrt(x))` wrong. `round` and the other table
+   entries were correct (`round` is not inlined; the rest return floats).
+2. (float arguments) The builtin call edge passes a float register to a `nova_rt_*` builtin as a
+   BOX unless the builtin is on `ir_builtin_raw_float_safe`'s list (whose runtime reads its
+   argument with `nova_float_arg`, raw bits or box). `math_lerp`, `lerp_float`, `clamp_float`,
+   `math_abs_float`, `math_round_to` and `simd_scale` are written ABOVE `nova_float_arg` in the
+   runtime (it was defined in the math block, ~15,800 lines in) and memcpy'd the argument instead,
+   so they computed on a box address (about 1e-309). `list_product_float` had the same reading
+   for its elements after the §8.6 deopt (every element a box). Separately, `math_lerp`,
+   `lerp_float`, `clamp_float`, `math_abs_float` and `offheap_get_f64` return raw double bits but
+   were missing from `ir_builtin_returns_raw_double`, so their result was typed `val`.
+3. (list_sum_by) Registered `fn([T], int) -> int` and summed `nova_uniform_to_int` of each
+   callback result. Callback results are uniform (§8.44), so a float result is a box, and the
+   checker accepts a float callback there: the sum was the boxes' addresses.
+
+**Fix.**
+1. The inline still calls `llvm.floor.f64`/`llvm.ceil.f64` but converts the result with
+   `llvm.fptosi.sat.i64.f64` and does not mark it float. The runtime `nova_rt_floor`/`ceil`/`round`
+   now convert with a new `nova_f2i_sat` (NaN 0, saturate at either end) that answers exactly as
+   the intrinsic does; the old `(int64_t)` cast of an out-of-range double was undefined in C.
+2. `i2f`/`f2i`/`nova_float_arg` moved up beside `nova_is_box`, ahead of every reader. The six
+   builtins read their float arguments with `nova_float_arg`; `math_lerp` is now one line calling
+   `lerp_float` (they were two copies of one formula). `list_product_float` reads elements with
+   `nova_elem_to_double`, as `list_sum_float` does. `math_round_to` uses C `round()` (half away
+   from zero, the rule it documented) and leaves a non-finite scaled value unchanged, in place of
+   `(int64_t)(x + 0.5)` (undefined past the int64 range, and it rounds 0.49999999999999994 up).
+   All six join `ir_builtin_raw_float_safe` (a raw register needs no box now), and the five raw
+   double returners join `ir_builtin_returns_raw_double`.
+3. `list_sum_by` is registered `fn(list(T), fn(T) -> U) -> U` (as `sum` is `list(T) -> T`), so the
+   call is typed `val`, and the runtime returns a uniform value with `nova_rt_sum_any`'s rule: the
+   wrapping int sum, encoded, when every result is an int; otherwise the double sum of all results
+   in a float box. A bool result counts as its 0/1 (`nova_cb_key`).
+
+**Evidence.** Golden `c01_math_float_golden.nova` (27 checks, two negative controls): the old build
+(rc_e86 + rt61) fails 22 of 27 with tags on (and the same with tags off); the new build passes 27/27
+tags off and on, at -O0, -O1 and -O2, and with NOVA_NO_FULLRC=1. All 44 `c01_*` goldens pass tags
+off and on in both memory modes. `_kat_simd` now passes in both modes (failed before). Fixpoint
+RECONVERGED 9167e7668c029477. Narrow sweep (`--grep` for the nine builtins plus floor/ceil/round, quick tier, --gate-off-run):
+attempted 119 of 119; tags on 113 SAMEOUT, 5 FIXED, 1 BOTHWRONG (`_f31_scalar_det`, its
+`elapsed_ms` timing line); gate off 114 OFF-SAMEOUT and 5 OFF-CHANGED, each a tags-off wrong answer
+now right (`_fp2` "floor failed" assertion now passes, `_round_probe` and `math_test` print the
+floor/ceil ints in place of the bits, `_kat_simd` "simd_scale then sum" passes, and the golden), so
+the tool's "SWEEP FAIL" is these five explained changes only. Prism KATs 134/134 tags off, both memory modes.
+`check_ir_attrs` 0 problems, `check_wasm_symbols` PASS.
+
+**Effect on speed, memory and safety.** floor/ceil of a proven float stay inlined (roundsd plus a
+saturating cvttsd2si, what C emits for `(long)floor(x)`). The six float builtins now take raw
+registers without a box allocation per argument. `list_sum_by` returns a uniform value, so an int
+sum is decoded at its use (one shift) where it was used raw. Two undefined float-to-int casts in
+the runtime are gone.
+
+**Feeds and limits later phases.** Found, not fixed (same answer in both modes): an INT argument to
+a builtin's float parameter is passed raw and read as double bits (`sqrt(16)` prints
+8.89e-162, `math_lerp(1, 3, 0.5)` prints 1). A blanket int-to-float promotion at the builtin edge
+is wrong for `pow`, which is registered float but computes `pow(2, 10)` as the int 1024 from two
+raw ints, so it needs a per-builtin decision. `nova_rt_float_to_int` (`int(x)`) still casts an
+out-of-range double with `(int64_t)` (undefined in C); `nova_f2i_sat` is the fix when its
+saturating answer is accepted. `simd_*` kernels refuse a boxed list (a list literal) and answer an
+empty list or 0.0 by design (`simd_sum(simd_scale([1.0, 2.0], 2.0))` is 0.0).
+
+### 8.48 A signed float exponent lexed as a subtraction, 48 unit builtins defined `void` but called `call i64`, and weak_alive printing 1/0 (Phase 1, 2026-12-14)
+
+**Found by** earlier Phase 1 helpers, while reading wrong answers that were wrong in both tag modes:
+`2.220446049250313e-16` evaluated to about -13.78, `str(buf_append(b, "x"))` printed 1, and
+`str(weak_alive(w))` printed 1 rather than true.
+
+**Cause 1 (lexer).** The number loop took `e`/`E` as a number character but not the sign after it, so
+`2.2e-16` lexed as FLOAT `2.2e` then `-` then INT `16`; `1e-30` was `1.0 - 30`. `1.0e18` worked only
+because no sign follows. Real code was affected: std/game2d/raycast2d compares `> 1.0e-10` (so against
+-9.0) in seven places, std/numeric/newton uses `< 1e-30` and `< 1e-20` (never true), and
+`_eps_test`/`_sci_test` printed `eps1=-9.0`, `x=3.98...`, `y=-5.49...`. The loop also accepted any
+`e`, so `3e` with nothing after it was a FLOAT, and a second `e` or `.` after an exponent was kept.
+
+**Cause 2 (unit builtins).** The live IR emitter calls every builtin through the generic
+`call i64 @nova_rt_X(...)` site. 48 of the 1,300 runtime names that resolve_runtime_fn maps builtins
+to were declared `declare void` and defined `void` in nova_runtime.c (buffer_append*, buf_clear,
+log_*, tcp_close, deprecated_warn, assert, exit, bytes_set, deque/pq/smap/lru/ringbuf/counter
+mutators, ptr_write, free_raw, weak_invalidate, stack_enter/exit, set_arena_mode, ...). A `call i64`
+of a void function reads whatever the C body left in the return register: `buf_append` gave 2,
+`buf_append_int` gave a heap address (93935236351280), and `str([buf_append(..), ..])` then walked
+that address as a value and hung. On wasm, wasm-ld replaces each such call with a signature-mismatch
+trap. tools/check_wasm_symbols.py did not see it: it compares the `declare` with the definition,
+and both said void; the disagreement is between the declare and the call site.
+
+**Cause 3 (weak_alive).** weak_alive is registered `nt_bool()` and returns a raw C 0/1, but the IR's
+result kind for a builtin comes from a hand-written list in ir_infer (`rtype = "bool"`), which did not
+name nova_rt_weak_alive, so its register was untyped and str() went to any_to_str (1/0, both modes).
+
+**Fix.** (1) `_lex_exp_len` recognises an exponent only as `e`/`E` followed by a digit, or by `+`/`-`
+and a digit, and the number loop consumes the marker with its sign; at most one exponent, and no `.`
+after it. An `e` that no digit follows ends the number, so `4-e` and `2.0 - e` still subtract a
+variable `e`. (2) The 48 runtime functions return `int64_t 0` (the unit value), every `return;` in
+them became `return 0;`, both declare lists (ire_line and emit/cg) say `i64`, and the three
+emitter-internal `call void` sites (stack_enter, stack_exit, set_arena_mode) are `call i64`. This is the
+same rule §8.46 applied to sleep and write_raw. prof_dump/cov_dump are also passed to atexit, which
+takes `void(void)`, so each gets a static `void` wrapper rather than a cast (calling through a
+mismatched pointer is UB). check_wasm_symbols.py gains a source-only step that fails on any builtin
+declared void (VOIDCALL), with a planted negative control and a floor on how many builtin names it
+parsed; it reports 48 on the old source, 0 now. (3) nova_rt_weak_alive joins the bool-result list.
+(Found on the way and fixed, 4 lines: buf_to_str consumes its buffer and sets cap 0, and
+nova_buffer_grow doubled 0 forever on the next append; it now starts a consumed buffer at 64 and
+stops doubling before signed overflow.)
+
+**Evidence.** Goldens: c01_lex_float_exp_golden 14 checks (old: 9 FAIL, both modes),
+c01_unit_result_golden 17 (old: 3 FAIL then a hang, killed by the timeout, every mode),
+c01_weak_alive_bool_golden 5 (old: 5 FAIL, both modes); all pass on the new build tags off and on,
+-O0 and -O2, and NOVA_NO_FULLRC=1. Sweep (quick tier with a narrow grep for the 46 unit builtins'
+surface names other than exit/assert, signed-exponent literals, weak_alive, raycast2d and newton, plus
+tcp_test and bytes_test): attempted 127 = expected 127; tags on SAMEOUT 117, FIXED 5 (_eps_test,
+_sci_test and the three goldens), BOTHWRONG 3 and BOTHWRONG-WORSE-NOISE 2 (all five print elapsed
+times). Gate off: OFF-SAMEOUT 117, OFF-CHANGED 10, each explained: the three new goldens, _eps_test
+and _sci_test (now the right values), and _f31_scalar_det, bench_track8, bench_track8_big and the
+csv/ini/properties KAT audits (elapsed_ms only). check_wasm_symbols PASS (1,456 declares, 1,300
+builtins, 0 void); check_ir_attrs 0 problems; Prism KATs 134/134 in both memory modes; all 46 c01_ goldens pass
+tags off and on. RECONVERGED
+23f34a118d8d1c0f.
+
+**Effect on speed, memory and safety.** None measurable: a unit builtin now sets one register.
+Safety improves: a unit result is a defined 0 instead of register garbage that could be a pointer,
+and wasm no longer traps on 48 builtins. The lexer change only affects tokens that were wrong.
+
+**Feeds and limits later phases.** 85 other builtins are registered `nt_bool()` but absent from
+the same hand-written bool list (is_digit, isnan, str_is_*, list_is_*, dict_has_key, smap_has, ...),
+so str() of each prints 1/0 in both modes, and a bool read back from a dict prints 1. §8.22 chose to
+type bool builtin results "int" so the two modes agree; the root fix (derive the IR result kind from
+the registration) changes gate-off output for those programs and is a decision for the lead.
+resolve_runtime_fn maps `chan_for_recv` to nova_rt_chan_for_recv, which has no `declare` and no
+type registration, so the entry is unreachable (a dead table line).
+
+### 8.49 Consumer edges: the int-position inventory, and extern C functions (Phase 1, 2026-12-14)
+
+**Found by** roadmap item 1.5 ("remaining consumer edges, starting with builtins that take a raw
+int position"). The item asked for an inventory first: for every runtime function the compiler
+can call, which int parameters its C body reads as a raw C integer, and what the call edge passes
+there from (a) a typed int and (b) a shared (`any`) value. The inventory was built mechanically,
+then a golden called every builtin it could with both kinds of argument.
+
+**How the inventory was built.** Three mechanical passes, all with a scratch build of the
+compiler (not committed):
+
+1. *Registration dump.* `ir_seed_builtin_int_abi` printed every stdlib registration as
+   `name | runtime symbol | parameter kinds` (1,332 registrations). A script replayed the seeding
+   rule on it (same symbol, same arity, plain `nt_int()` at the position, every surface name
+   agreeing).
+2. *Corpus edge dump.* The call edge printed every argument that is proven shared (`any`/`val`)
+   and reaches a `nova_rt_` call WITHOUT being decoded, with the callee position and the call's
+   argument count. All 4,511 test programs were compiled with tags on (2,116 print at least one
+   such edge; 11,194 lines). Each undecoded position was joined with its registered kind.
+3. *Golden.* Every builtin with an int parameter whose other parameters are strings, lists,
+   floats or bools and that has no side effect (files, sockets, processes, time, randomness and
+   handle-based families left out), plus a hand list for the families the filter drops (bytes,
+   atomics, typed arrays, datetime) and for the calls the IR builder emits itself (`x[a:b]`,
+   `a..b`, `s * n`, `[v] * n`, `a ** b`, `xs[i]`, `xs[i] = v`), called once with typed ints and
+   once with dict values, compared with the tags-off answer.
+
+**The inventory.**
+
+| What the call edge sees | Positions | Typed int argument | Shared argument | C body | Status |
+|---|---|---|---|---|---|
+| Registered plain `nt_int()`, every surface name agrees | 428 positions in 345 symbols | passed raw | decoded (`@bpint@`, §8.15) | reads raw | complete; 213 positions (169 symbols) called by the golden, all pass |
+| Registered `nt_int()` but the C body reads the bits as a shared value (`ir_builtin_int_param_read_uniform`) | 15 positions in 14 symbols (`tarray_set/fill/push`, `count_where_gt/lt`, `split_when`, `zip_with_default`, ...) | tagged (§8.20) | passed as is | decodes, compares with elements, or stores | complete; covered by `c01_builtin_int_arg_golden` and `_kat_typedarray` |
+| Registered `nt_int()`, value travels raw in `any` registers (`ir_builtin_int_param_pass_raw`) | 1 (`kill`'s pid) | raw | raw | reads raw | by design (§8.18) |
+| Registered `nt_int()` with disagreeing surface names (arity or kind) | 0 | | | | none exist today |
+| Registered sized int (`u8` .. `i64`) at a parameter | 0 | | | | none exist today |
+| Call with an argument count other than the registered one | 0 | | | | the type checker rejects every such call (`list_nth` takes its default explicitly) |
+| Calls the IR builder emits itself: `slice_any` (1, 2), `range_from_to` (0, 1), `int_pow`, `repeat`, `list_repeat`, `list_create_filled` | 8 | raw | decoded (hand seeds or registration) | reads raw | complete; all in the golden |
+| Index edge: `nova_rt_index_get/set` (and the `_r` forms) | 2 | raw (`ridx`, §8.20) | passed as is | the runtime decodes a shared index | complete; in the golden |
+| Registered `any` and read raw by the C body: pids (`mailbox_of`, `pid_send`, `exit_reason`), addresses (`ptr_*`, `free_raw`, `memset_unsafe`, `str_from_cstr`), remote handles | about 30 | not tagged (FFI no-tag list, C01_FFI_NO_TAG_LIST.md) | passed as is | reads raw | consistent: their producers (`spawn`, `ptr_*`, `alloc_raw`, `remote_*`) hand the value raw in an `any` register (§8.19 open list). Not a consumer-edge gap; it closes when those producers are typed (Phase 2) |
+| Registered `any`, a heap object (bytes, typed array, deque, tensor, ...) | the other reg-any positions | pointer | pointer | reads the pointer | not an int; same bits in both forms |
+| **Extern C function, param declared `int`, `bool` or a sized int** | every declared extern (38 test programs; forge declares 22) | raw, **except a wrapped extern with a shared caller elsewhere: tagged** | **passed tagged** | reads raw | **fixed here** |
+| Dynamic `**` (`any ** any`) | `nova_rt_pow` | | float parameter | reads float bits or guesses int | **open, wrong in both modes** (below) |
+
+The compact list of every registered int position (symbol and parameter indexes; `*` = called by
+the golden) is in the appendix at the end of this section.
+
+**Cause.** One edge was left: a declared `extern fn`. The call edge decodes a shared argument
+into a user function's declared `int` param through `@pdecl@`, but `@pdecl@` was seeded only for
+NOVA functions (`all_fns`), never for externs, so the extern branch fell back to the call-site
+union `fpt`, which is "any" as soon as one caller passes a shared value. `unsafe labs(d["a"])`
+with `a = -7` passed the tag -13 and printed 13; `toupper(d["c"])` returned 195 for 97. A second
+fault sat beside it on the producer side: an extern whose C signature needs a marshaling wrapper
+(`abs(n: i32)`) is called by the wrapper's name `nova_ffi_abs` (`ir_ffi_wrapped`), but the "never
+tag into an extern" guard is keyed `@extern@<name>`, so with one shared caller anywhere in the
+program a TYPED `abs(-7)` was tagged too and printed 13. A `nova_rt_` symbol declared `extern` in a
+module (forge's `nova_rt_os_random(n: int)`, `nova_rt_task_on_exit_close(fd: int)`) took the
+registry branch, which has no entry for unregistered symbols.
+
+**Fix.** One rule, at the seeding of the call-edge facts, not per extern:
+- `ir_ffi_int_type(t)` names the declared types that cross the C boundary as a raw integer (`int`,
+  `bool`, the sized ints, `int32`). It replaces the inline test of §8.36's extern return rule, so
+  params and returns use one definition.
+- In the gated seeding block, every extern param gets `@pdecl@<name>#<i>` = `int` when its
+  declared type passes that test, else `ffi`, and the same key under `nova_ffi_<name>`. The call
+  edge's existing declared-kind rule then decodes a shared argument into an `int` param and leaves
+  every other param as it is.
+- `@extern@nova_ffi_<name>` is seeded beside `@extern@<name>`, so the producer row's "never tag into
+  an extern" guard holds for wrapped externs.
+- At the call edge, a `nova_rt_` callee that is a declared extern takes the declared-kind rule, not
+  the registry's: the module's declaration is the ABI that call uses (the producer row already
+  treats it so).
+
+**Evidence.** New golden `c01_consumer_edges_golden.nova` (370 checks: 172 builtins twice, plus 26
+for other sources of a shared int: untyped params, lambda params, a struct `any` field, Result and
+Option payloads, a channel, a loop variable, a boxed big int, and plain and wrapped externs with
+typed and shared callers in one program). Old build (rc_e86 + rt61): tags off 370/370, tags on 9
+fail (every shared-argument extern check, and the typed wrapped-extern ones). New build: 370/370
+tags off and on, at -O0, -O1 and -O2, and with NOVA_NO_FULLRC=1. Every C-01 golden (44, this one
+included) passes tags off and on in both memory modes. Gate-off IR byte-identical to the old build
+for the golden and all 38 test programs that declare an extern (every new key is read only by a
+gated row). Fixpoint 6ac59896d875151f. Sweep (quick tier plus every program that declares an extern or imports forge_pg,
+forge_http_client, forge_auth or forge_tls; 148 programs, attempted == expected): tags off SAME 147
+and FAILSAME 1 (`ffi_unsafe_required_test`, which must fail to compile) in both memory modes; tags on
+SAMEOUT 116, FIXED 1 (the new golden), SKIP 31, none worse, SWEEP PASS. The 31 skipped are FFI and
+wasm programs whose reference does not link in the sweep (a C companion file, sqlite, a wasm host);
+the six FFI ones with a companion in test_programs (`ffi_test`, `ffi_full_test`, `ffi_byval_abi_test`,
+`ffi_linksrc_test`, `_kat_ffi_float_ret`, `_ffi_byval`) were linked by hand: tags on matches tags off
+with the old and the new build, and tags-off output is unchanged.
+
+**Effect on speed, memory and safety.** Gate off: none (same IR). Gate on: one `nova_rt_untag_int`
+call per shared argument into an extern's integer param; a typed argument is unchanged. Memory:
+none. Safety: an extern C function no longer receives a tagged integer, which for a length, an
+index, a file descriptor or a flag is a silent wrong value handed to code outside NOVA's checks.
+
+**Found, not fixed (out of this item's scope, both wrong in both modes):**
+- `any ** any` lowers to `nova_rt_pow` (`ir_op_method`: the left operand is not proven int), whose
+  result is typed float. Its runtime guesses "both ints" from the bit patterns and returns a raw
+  int, which the caller then reads as double bits: `d["a"] ** d["a"]` with a = 3 prints
+  1.33e-322 tags off and 4.07e-318 tags on. A typed left operand takes `nova_rt_int_pow` and is
+  right (in the golden). Needs a dynamic pow whose result is a shared value.
+- `math_round_to(3.14159, 3)` returns 0.0 in every build: its runtime reads the float parameter
+  with `memcpy` (raw double bits), but it is not on `ir_builtin_raw_float_safe`'s list, so the call
+  passes a float box and the pointer bits are rounded. Using `nova_float_arg` in its body would fix
+  it. Left out of the golden so it does not record a wrong answer.
+- `[1, 2].take(n)` (a method name that is not a builtin) compiles to a call to an undefined
+  `@nova_rt_take` and fails at link time instead of a compile error.
+
+**Feeds and limits later phases.** The inventory shows the registered-builtin int edge is
+complete for today's registry; what keeps it complete is the agreement rule plus the arity check
+(a new registration with a disagreeing name marks nothing rather than something wrong) and the
+read-uniform list, which still has to be extended by hand when a builtin that reads an int
+parameter as a shared value is added. Phase 2 (typed handles) retires the reg-any raw-handle
+rows: once `spawn`, `ptr_*` and `remote_*` return typed handles, their consumers can be registered
+`int` and fall under the decoded row. The two dumps used here (registration and undecoded shared
+edges) are a cheap rerun whenever the registry grows.
+
+**Appendix: registered int positions** (runtime symbol without the `nova_rt_` prefix, parameter
+indexes; `*` = called by the golden).
+
+Decoded at the call (`@bpint@`): alloc_raw(0), arena_alloc(1), arena_scope_exit(0), arr_add(0,1), arr_create(0), arr_dot(0,1), arr_fill(0,1), arr_free(0), arr_get(0,1), arr_set(0,1,2), arr_size(0), atomic_add(1)*, atomic_cas(1,2), atomic_new(0)*, atomic_set(1), bin(0)*, buffer_append_char(1), buffer_append_int(1), buffer_create_cap(0), bytes_append(1)*, bytes_create(0)*, bytes_get(1)*, bytes_set(1,2)*, bytes_slice(1,2)*, bytes_view(1,2), center(1,2)*, channel_bounded(0), channel_recv_timeout(1), char_at(1)*, checked_add(0,1)*, checked_mul(0,1)*, checked_sub(0,1)*, chmod(1), chr(0)*, clz(0)*, counter_add(2), counter_most_common(1), cov_get(1), cov_hit(1), cov_mark(1), cstr_to_string(0), ctz(0)*, dap_breakpoint(1), datetime_add_days(0,1)*, datetime_add_hours(0,1), datetime_day(0), datetime_diff(0,1), datetime_format(0), datetime_hour(0), datetime_minute(0), datetime_month(0), datetime_second(0), datetime_weekday(0), datetime_year(0), dbg_hook(1), dbg_push_frame(2), dbg_remove_bp(0), dbg_set_bp(1), deque_get(1), ecs_destroy(0,1), ecs_entity(0), ecs_get(0,1), ecs_has(0,1), ecs_query(0), ecs_set(0,1), exit(0)*, f32_from_bits(0), file_chmod(1), file_close(0), file_eof(0), file_flush(0), file_read_bytes(0,1), file_read_line(0), file_seek(0,1), file_tell(0), file_write(0), float_from_bits(0)*, from_codepoint(0)*, gcd(0,1)*, gpu_alloc(0), gpu_free(0), gpu_kernel_run(1,2,3), gpu_read(0,1), gpu_write(0,1,2), hex(0)*, hot_call0(0), hot_call1(0), hot_call2(0), hot_call3(0), hot_reload(0), hot_reload_path(0), hot_sym(0), hot_unload(0), htonl(0)*, htons(0)*, http_accept_raw(0), http_close(0), http_listen(0), http_read_request(0), http_send_raw(0), int_pow(0,1)*, int_to_binary(0)*, int_to_float(0)*, int_to_octal(0)*, io_poll_add(0,1,2), io_poll_close(0), io_poll_remove(0,1), io_poll_wait(0,1), io_set_nonblocking(0), iter_range(0,1), iter_range_step(0,1,2), iter_skip(1), iter_take(1), lcm(0,1)*, list_chunk(1)*, list_combinations(1)*, list_create_filled(0)*, list_cycle(1)*, list_cycle_n(1)*, list_drop(1)*, list_drop_last(1)*, list_drop_right(1)*, list_each_cons(1)*, list_enumerate_from(1)*, list_every_nth(1)*, list_filled(1)*, list_flatten_depth(1)*, list_flatten_n(1)*, list_group_by_mod(1)*, list_group_by_size(1)*, list_head(1)*, list_insert(1)*, list_insert_at(1)*, list_insert_at_index(1), list_max_n(1)*, list_min_n(1)*, list_nth(1)*, list_nth_last(1)*, list_nth_or(1)*, list_of_range(0,1)*, list_partition_at(1)*, list_range(0,1,2)*, list_range_inclusive(0,1)*, list_range_step(0,1,2)*, list_remove_at(1)*, list_remove_at_index(1)*, list_repeat(1)*, list_repeat_val(1)*, list_replace_at(1)*, list_rotate(1)*, list_rotate_left(1)*, list_rotate_n(1)*, list_rotate_right(1)*, list_sample(1), list_sample_indices(1), list_slice(1,2)*, list_slice_from(1)*, list_sliding_max(1)*, list_sliding_min(1)*, list_sliding_window(1)*, list_split_at(1)*, list_swap(1,2)*, list_swap_at(1,2)*, list_tail_n(1)*, list_take(1)*, list_take_every(1)*, list_take_last(1)*, list_take_right(1)*, list_windowed(1)*, list_windows(1)*, list_windows_sum(1)*, list_windows_with_step(1,2)*, list_without_index(1)*, log_set_json(0), log_set_level(0), lru_create(0), math_clamp(0,1,2)*, math_factorial(0)*, math_fib(0)*, math_fibonacci(0)*, math_gcd(0,1)*, math_is_prime(0)*, math_lcm(0,1)*, math_pow_int(0,1)*, math_round_to(1), math_sign(0)*, memcpy_unsafe(2), memset_unsafe(1,2), mmap_byte(1), murmur3(1)*, node_accept(0), node_close(0), node_connect(1), node_listen(0), node_recv(0,1), node_send(0), ntohl(0)*, ntohs(0)*, oct(0)*, offheap_create(0), offheap_get(1), offheap_get_f64(1), offheap_set(1,2), offheap_set_f64(1), os_random(0), pad_left(1,2)*, pad_right(1,2)*, pbkdf2_sha256(2,3), pfor(0,1), popcount(0)*, pq_push(1), proc_close_stdin(0), proc_read_stdout(0), proc_wait(0), proc_write_stdin(0), process_demonitor(0), prof_stop(0), ptr_add(1), ptr_write_u16(1), ptr_write_u32(1), ptr_write_u64(1), ptr_write_u8(1), random_bytes(0), random_int(0,1), range(0)*, range_step(0,1,2)*, recv_begin_timed(0), remote_bind(0), remote_connect(1), remote_listen(0), repeat(1)*, ringbuf_create(0), rng_int(1)*, rng_new(0)*, rotl(0,1)*, rotr(0,1)*, sched_spawn_on(0), secure_bytes(0), set_arena_mode(0), sha256_bytes(1), sleep_ms(0), slice(1,2)*, socket_option(0,2), stack_set_max(0), stdin_read_n(0), str_byte_at(1)*, str_caesar_cipher(1)*, str_center(1)*, str_center_pad(1)*, str_center_pad_with(1)*, str_center_with(1,2)*, str_char_at(1)*, str_chop(1)*, str_codepoint_at(1)*, str_count_char(1)*, str_delete_at(1)*, str_drop(1)*, str_excerpt(1)*, str_format_int(0,1)*, str_from_char_code(0)*, str_insert(1)*, str_insert_at(1)*, str_left(1)*, str_ljust(1)*, str_mask(1)*, str_mask_middle(1)*, str_mul(1)*, str_overlay(2)*, str_pad_both(1)*, str_pad_center(1)*, str_pad_left(1)*, str_pad_left_char(1,2)*, str_pad_right(1)*, str_pad_right_char(1,2)*, str_pad_right_with(1)*, str_remove_char(1)*, str_repeat(1)*, str_repeat_char(1)*, str_repeat_each(1)*, str_repeat_n(1)*, str_replace_n(3)*, str_right(1)*, str_rjust(1)*, str_split_at(1)*, str_split_every(1)*, str_split_n(2)*, str_tab_to_spaces(1)*, str_take(1)*, str_to_int_or(1)*, str_truncate(1)*, str_truncate_ellipsis(1)*, str_word_at(1)*, str_wrap(1)*, str_wrap_at(1), str_zfill(1)*, tarray_get(1)*, tarray_getf(1), tarray_new(0,1)*, tarray_of_list(0), tarray_set(1)*, tarray_setf(1), task_cancel_exit(0), tcp_accept(0), tcp_close(0), tcp_connect(1), tcp_listen(0), tcp_peer_addr(0), tcp_peer_port(0), tcp_recv(0), tcp_recv_bytes(0), tcp_send(0), tcp_send_bytes(0), tcp_wait_readable(0,1), test_run_tap(2), tls_accept(0), tls_alpn(0), tls_close(0), tls_connect(1), tls_connect_alpn(1), tls_connect_insecure(1), tls_listen(0), tls_listen_alpn(0), tls_recv(0,1), tls_send(0), tls_upgrade(2), to_hex(0)*, udiv(0,1)*, udp_bind(0), udp_recv(0), udp_recv_from(0), udp_send(0,2), uge(0,1)*, ugt(0,1)*, ule(0,1)*, ult(0,1)*, umask(0), urem(0,1)*, ushr(0,1)*, wasm_free(0), wasm_run(0), ws_close(0), ws_init(0), ws_recv(0,1), ws_send(0), ws_upgrade(0)
+
+Read as a shared value (`ir_builtin_int_param_read_uniform`, tagged at the call): bench_run(2), ecs_set(3), list_chunk_by_sum(1), list_count_where_gt(1), list_count_where_lt(1), list_find_all_indices(1), list_indices_where_gt(1), list_skip_while(1), list_span_indices(1), list_split_when(1), list_zip_with_default(2,3), tarray_fill(1), tarray_push(1), tarray_set(2)
+
+Passed raw (`ir_builtin_int_param_pass_raw`): kill(0)
