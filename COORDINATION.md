@@ -185,6 +185,15 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-15 11:40 IST — Account B — batch 12 on master; batch 13 (C01 §8.71, roadmap 1.8 §8.74)
+- Master is f7e9bed6: branch at 374ac959 merged after both workflows went green (C01 §8.68-8.70).
+- Batch 13: key-list dict builtins use the key test, Option/Result print (§8.71); **tags on by
+  default** (§8.74, roadmap 1.8): `NOVA_EMIT_TAGS=0` plus a `-DNOVA_TAGS_ACTIVE=0` runtime for the
+  old mode; all four seeds regenerated. Fixpoint 485e752d7fbaac1b; whole POSIX suite 3576/3576
+  normal, leak-checking and tags off; Prism both modes.
+- Worker 2: land the wasm libm branch after batch 13 reaches master. The Result-box leak hand-over
+  is Account B's, in progress as §8.75.
+
 ### 2026-12-15 06:49 IST — Account B — batch 11 on master; batch 12 (C01 §8.68-8.70)
 - Master is 8ac253b3: branch at 21ac0e1c merged after both workflows went green (roadmap 1.4-1.7).
 - Batch 12: whole suite passes tags on (§8.68), collection handles dropped (§8.69), Option and

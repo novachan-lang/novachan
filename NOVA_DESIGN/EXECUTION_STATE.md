@@ -478,6 +478,11 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     hot_call decodes and tags (§8.68); collection and buffer handles are dropped, weak_upgrade
     takes a count (§8.69); Option<X> annotations mean an option, generic enums parse and type-check
     per use (§8.70). Merged with the second worker's regex and TLS runtime work.
+    Batch 13: key-list dict builtins (remove_keys, has_all_keys, min/max_key, sorted_desc) use the
+    dict's own key test; Option, Result and payload-less variants print as Some(3)/None/Ok(5);
+    collection block sizes are checked; format buffers are released (§8.71). Roadmap 1.8: tags are
+    on by default in compiler and runtime, seeds regenerated (§8.74). Fixpoint (tags on)
+    485e752d7fbaac1b; whole POSIX suite 3576/3576 normal, leak-checking and tags off.
   - [ ] 1.6 module variables phase B and C, real storage (write rule = option 1)
     2026-12-14 (C01 §8.45, MODULE_STORAGE §11): phase B (main file) done locally, waits on CI: one
     runtime cell per computed top-level variable a function names; read-before-let stops with a

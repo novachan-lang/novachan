@@ -1,6 +1,7 @@
 # C-01 Gap 2 — the consumer / untag pass (milestone 1)
 
-Status: **milestone 1 landed, gate still OFF** (`NOVA_EMIT_TAGS` unset, `NOVA_TAGS_ACTIVE 0`).
+Status: **milestone 1 landed; tags ON by default since roadmap 1.8 (§8.74)** (`NOVA_EMIT_TAGS=0` and a
+`-DNOVA_TAGS_ACTIVE=0` runtime give the old tags-off build).
 Branch `claude/c01-gap2-untag-pass`, 2026-12-12. Parent plan: `C01_TAGGED_VALUES_MIGRATION_PLAN.md`
 (gap 2 of the three structural gaps found by the 2026-09-18 tagged-gate trial). Producer catalogue:
 `C01_COMPILER_PRODUCER_AUDIT.md`.
@@ -5647,3 +5648,261 @@ check at that boundary) can now annotate them.
   `P__from_dict_list`; pre-existing hygiene bug.
 - Positional scalar payloads (`Ready(int)`, `NoKey(string)`) are still `any`, unchecked.
 - `print(some(x))` prints `<struct>`; a nested variant inside a printed variant prints `<struct>`.
+
+### 8.71 Key-list dict builtins use the dict's key test; Option, Result and payload-less variants print; collection sizes are checked; format builtins release their buffer (Phase 1, 2026-12-14)
+
+**Found by** the open items of §8.68 / §8.69 / §8.70, each reproduced first on the base build
+(rc_e95 + rt70). All four are wrong in both tag modes, so the tags-off reference was wrong too.
+
+1. `dict_remove_keys(d, [19])` on `{4: .., 9: .., 19: ..}` returned `{}`;
+   `dict_has_all_keys(d, [4, 7])` and `dict_has_all_keys(d, [keyed(5)])` answered true. The class
+   audit found two more int-key answers: `dict_keys_sorted_desc` gave int keys back in insertion
+   order (`[4, 9, 19]`), and `dict_min_key` / `dict_max_key` answered 0 for any int-keyed dict.
+2. `ringbuf_create(2^61)` then 16 pushes: ASAN heap-buffer-overflow (WRITE of size 8 just past a
+   0-byte block); `2^61 + 1` the same past an 8-byte block. Unsanitized, the NOVA program printed
+   `pushed 16` and then glibc aborted with a corrupted heap (`malloc.c:2599 sysmalloc` assertion).
+   `2^61 - 1` (no wrap, 2^64 - 8 bytes) asked malloc for the impossible size.
+3. `build_toml_format` and `fmt_format` leaked per call: a C loop (results dropped by the caller)
+   gained 27 live objects per round (the buffer handle, a NOVA string per appended piece, and
+   toml's `dict_keys` list). `build_toml_format` of a dict with an int key segfaulted (the key was
+   read as a C string), and `fmt_format` turned a line with trailing whitespace into its line plus
+   a blank indented line (`let x = 1   ` gave `    let x = 1\n    \n`).
+4. `print(some(3))`, `none()`, `ok(5)`, `err("bad")`, a variant with no payload (`Empty()`), and
+   any of them in a list, a field, an f-string or another variant (`W { inner: <struct> }`,
+   `[<struct>, <struct>]`) printed `<struct>`. A record with no fields printed `Unit0 {}` at the
+   top level and `<struct>` in a list.
+
+**Cause.**
+
+1. Each of these builtins read keys through `nova_str_safe`, which answers `""` for any non-string,
+   so every int key equalled every other int key (and `""` parsed to 0 for min/max).
+   `has_all_keys` also walked `d->cap` slots of the dense arrays, past the live entries.
+   `dict_select_keys` / `dict_reject_keys` compared with `nova_rt_eq`, which is right for ints and
+   strings but strcmps a string against a struct's bytes for a mixed `any` key list; the dict's own
+   key test (`nova_dict_keymatch`) guards that.
+2. `nova_rt_ringbuf_create` computed `(size_t)cap * sizeof(int64_t)` unchecked. The other §8.55
+   constructors used fixed sizes but handled a failed allocation by leaving capacity 0: the deque
+   then computed `% 0`, a pq or smap grow of capacity 0 asked realloc for 0 bytes and wrote into it,
+   a failed pq/smap grow silently dropped the pushed element, a failed deque grow overwrote the
+   front element, and a failed smap grow (keys realloc'd, vals not) kept the freed keys pointer.
+3. Both builtins made a buffer in C and returned `buffer_to_str(buf)` without dropping the handle
+   (§8.69 limit); each piece went through `nova_rt_create_string` first and was never dropped; toml
+   built a `dict_keys` list it never dropped. `fmt_format` resumed scanning at the stripped line
+   end instead of the real one, so the stripped spaces became a line of their own.
+4. `nova_struct_to_str` (the runtime renderer every erased print reaches: any, list, field,
+   payload) found no metadata for a Result/Option cell (slot 0 is its 0/1 tag, not a type hash) and
+   gave up on `fcount <= 0`. Option and Result were the same bytes (tag 0/1 + payload), so no
+   reader could tell `Some(3)` from `Ok(3)`. A variant has no `__show`, so even a top-level
+   `print(Empty())` went to the runtime, which also could not tell a payload-less variant from a
+   field-less record.
+
+**Fix.** (runtime unless noted)
+
+1. `nova_list_holds_key` (new): "is this stored key among the list's keys" by `nova_dict_keymatch`.
+   `dict_reject_keys` uses it; `dict_select_keys` calls `nova_dict_keymatch` directly;
+   `dict_remove_keys` is `dict_reject_keys` (same contract); `dict_has_all_keys` asks `dict_has` per
+   key (O(1) each through the hash index). `dict_keys_sorted_desc` is `list_sort(dict_keys(d))`
+   reversed in place (the comparator list_sort already picks per element kind).
+   `dict_min_key` / `dict_max_key` share `nova_dict_extreme_key`: a string key parsed base 10 (the
+   documented contract), any other key decoded as the int it is. The string-only builtins whose
+   contract is about text (`dict_filter_by_key_prefix`, `dict_keys_matching`, `dict_keys_longest`,
+   `dict_keys_shortest`, `dict_to_query_string`) are unchanged.
+2. `nova_coll_block(old, count, elem_size, who)`: every constructor and grow of the buffer, pq,
+   deque, smap and ringbuf sizes its block here. A count that is not positive or whose bytes exceed
+   `PTRDIFF_MAX` stops with `<who>: capacity N is too large`; a failed allocation stops with
+   `<who>: out of memory for capacity N`, through `nova_panic` as `range` does (contained in a
+   spawned process, fatal in main). It never returns NULL, so the smap grow commits each array as
+   it goes and the zero-capacity states are gone. Constructors empty the handle's fields first, so
+   a handle whose block failed is still safe to release. `lru_create(cap)` sizes nothing by cap
+   (it is a count limit), unchanged.
+3. `nova_buffer_put` appends C text to a buffer without a NOVA string; `nova_buffer_finish` takes
+   the text and drops the handle. `build_toml_format` walks the dict's entries directly and skips a
+   non-string key or value (no 2 KB line cut any more); `fmt_format` resumes at the real line end;
+   `fmt_check` drops its own formatted string. A failed line copy in `fmt_format` now panics
+   instead of silently dropping the line.
+4. An Option cell has a third slot holding `NOVA_SUM_OPTION` (0x4F50: below 0x10000, so never
+   taken for a heap pointer, and even, so never a tagged int). Slots 0 and 1 are unchanged, so
+   match, unwrap, `?`, `else` and every accessor read them as before; `nova_result_probe` accepts
+   the 3-slot shape; `result_map` / `result_map_err` repack with the input's kind, so mapping an
+   Option stays an Option. `nova_struct_to_str` renders a probed cell as `Ok(x)`, `Err(e)`,
+   `Some(x)` or `None`, the payload rendered as a field is (through `nova_rt_elem_to_str`, so a
+   string payload is unquoted, as in `W { name: bob }`). Compiler: the init block registers each
+   enum variant (`nova_rt_register_struct_variant(hash)`, one call after its meta; declared in the
+   ire backend), and the renderer prints a payload-less variant as its bare name (`Empty`, as
+   `None`) and a field-less record as its `__show`'s `Name {}`. Variants with fields keep
+   `Circle { r: 3 }`.
+
+Decisions taken (owner preference: choose the reasonable default and say so):
+- Nullary variant prints bare (`Empty`), matching `None` and Rust's Debug for unit variants; a
+  record keeps its existing `Name {}`.
+- Payloads render like struct fields (`Some(hi)`, not `Some("hi")`), so `Some(x)` and
+  `W { inner: x }` agree; lists keep quoting their string elements as before.
+- The Option marker costs one word per Option cell (16 to 24 bytes of payload) rather than a
+  compiler-wide tag renumbering (Some/None = 2/3), which would touch every match lowering, `?`
+  and accessor in both backends.
+- A collection size that cannot be allocated stops the process (or the spawned process) with a
+  named error rather than returning a zero-capacity handle; there is no Result-returning
+  constructor to report it through.
+
+**Evidence.**
+- Golden `c01_dictkeys_golden.nova` (27 checks, `attempted=27 expected=27`): old build (rc_e95 +
+  rt70) fails 18 of 27 with tags off and with tags on; new passes 27 of 27 tags off and on, at -O0
+  and -O2, and with `NOVA_NO_FULLRC=1` in both tag modes.
+- Item 2 (`/tmp/work/h_dictkeys/c/sizes.c`, gcc ASAN on runtime and test): base `wrap` and `wrap8`
+  heap-buffer-overflow, `big` ASAN allocation-size-too-big; new: all three stop with
+  `ringbuf_create: capacity N is too large`, exit 1, no ASAN report. `buffer_create_cap(INT64_MAX)`
+  with `allocator_may_return_null=1`: base returned a buffer of capacity 0 silently; new stops with
+  `buffer_create_cap: out of memory for capacity 9223372036854775807`. Ordinary sizes (`ok` case,
+  including `lru_create(INT64_MAX)`) work. NOVA level (`t/rb_big.nova`): base `pushed 16` then a
+  glibc heap abort; new the named error, exit 1, tags off and on.
+- Item 3 (`/tmp/work/h_dictkeys/c/fmtleak.c`, ASAN, rounds 500..3000, results dropped): base +27
+  live objects and +64 malloc bytes per round (and a segfault with an int key in the dict); new 0
+  and 0, outputs exact. NOVA level (`t/fmt_loop.nova`, 2500 rounds): base +72500 live objects, new
+  +5000, which is the two result strings per round that compiled code does not drop (string
+  builtins are not on `_wb6_is_fresh_alloc`; see limits).
+- Fixpoint: RECONVERGED 47a97304f7d220fe. check_ir_attrs 0 problems; check_wasm_symbols PASS
+  (1465 declared, both tag modes); check_builtin_kinds PASS.
+- c01 goldens (71) tags off and on: 70 pass; `c01_hot_call_golden` needs the harness-built plugin
+  `.so` and fails the same on the base build.
+- Prism KATs (tags off): 134 of 134 passed, FULLRC and NOVA_NO_FULLRC. The 31 `_kat_*` programs
+  that use Options, Results, the changed dict builtins or collections (forge and prism in lib):
+  31 of 31 pass tags off and tags on.
+- Sweep `--grep` on the changed builtins, `some(`/`none(`/`is_some`/`is_none`/`Some(`/`None`,
+  and `^enum ` (195 programs): tags on SAMEOUT 174, FIXED 1 (the golden), SKIP 19, BROKEN-NOISE 1
+  (`_f31_scalar_det`, prints elapsed ms); gate off OFF-SAMEOUT 174, FAILSAME 19, OFF-CHANGED 2 =
+  the golden (old build fails it) and `_f31_scalar_det` (timing). No existing test printed an
+  Option or a payload-less variant, so no expected output moved.
+- ORM/SQLite sweep (`--grep forge_db|forge_orm|sqlite`, 171 programs, attempted=expected=171):
+  tags on SAMEOUT 160, FIXED 1 (the golden), SKIP 2, BOTHWRONG 8; gate off OFF-SAMEOUT 160,
+  FAILSAME 2, OFF-CHANGED 9 in both FULLRC and NO_FULLRC = the golden plus exactly the §8.67
+  timing / .db-state list (`_bdiag _copybench _f31_scalar_det _kat_orm_batch _mydiag _myzero
+  _nulldrop _orm_probe2`), which are also the 8 BOTHWRONG.
+
+**Effect on speed, memory and safety.** An Option cell is one word larger (24 bytes of payload
+instead of 16); a Result is unchanged. `nova_struct_to_str` does one extra `find_tag` for an
+unhashed struct only. `dict_has_all_keys` is O(k) hash probes instead of O(k * cap) string
+compares; `dict_keys_sorted_desc` O(n log n) instead of O(n^2). The format builtins stop leaking
+~27 objects per call. Safety: closes the ringbuf size wrap (heap overflow), the deque divide by
+zero, the zero-byte pq/smap writes and the smap freed-pointer after a failed grow, and the
+build_toml_format wild read of a non-string key. IR: every program with an enum gains one init
+call per variant.
+
+**Feeds and limits later phases.**
+- `print(d)` / `to_json` of a dict or list holding an Option or Result still writes the cell's
+  address as a number (`{"a":70368744450632}`): `json_stringify_value` has no arm for a sum. The
+  JSON encoding (payload / null for an Option, `{"Ok": x}` or similar for a Result) is a
+  user-facing format decision, left to the owner.
+- Results of string-returning builtins (`build_toml_format`, `fmt_format`, and most string
+  builtins) are not on `_wb6_is_fresh_alloc`, so compiled code keeps one string per call; both
+  now allocate on every path and could be added.
+- A @repr(C) struct of two fields whose first is 0 or 1 (or three fields ending in 0x4F50) probes
+  as a Result/Option and now prints as one (it printed `<struct>`); the same residual the probe
+  already documents for `else` and `?`.
+- `nova_struct_to_str` (unchanged here) never drops the per-field strings `elem_to_str` makes;
+  `nova_sum_to_str` follows it.
+
+### 8.74 Tags on by default: the flip (roadmap 1.8) (Phase 1, 2026-12-14)
+
+**Found by** roadmap 1.8 itself, plus two problems the flip exposed on the way: the compiler, once
+built with tags on, rejected `_hetreturn_test` (E1001 "expected int, found string" in `classify`)
+and ran out of time on `resultx`; and the slowdown gate measured `list_push_1m` at 1.60x the
+tags-off instructions.
+
+**Cause.**
+- The gates: the compiler emitted tags only with `NOVA_EMIT_TAGS=1` and the runtime defaulted to
+  `NOVA_TAGS_ACTIVE 0`. `nova link`/`nova run` built `nova_runtime.c` with no flag, so a program
+  compiled one way was linked with a runtime built the other way whenever the environment said
+  something else (the new `c01_tags_default_golden` shows the mixed pairs fail: 3 checks either way).
+- The miscompile: the infer pass's `field_set` rule looked up the field's type through the
+  receiver register's inferred type only. For a receiver whose declaration is known but whose
+  register is inferred `any` (a `st: TiState` parameter whose callers pass a shared value, a list
+  element), it found nothing and stored the value unconverted, while the read side reads the field
+  by its declared type. With tags on a `true` stored raw was read back through `nova_rt_to_bool`
+  as the tag of 0 (false); that is TiState's `ti_ret_open`, hence the rejected program. A shared
+  int went into an int field still tagged. The same gap is a bug with tags off too: an int written
+  to a float field was stored as raw bits (read back 1.5e-323) and a bool written to an `any`
+  field stayed a bare 1 (printed `1`).
+- The slowdown: `nova_rt_list_append_itag` (every int push to a list once tags are on) looked the
+  list's address up twice, then called `nova_rt_list_append`, which looked it up a third time and
+  ran a retain on the raw int (another lookup of the int as a possible address).
+
+**Fix.**
+- `nova_emit_tags_active()` is true unless `NOVA_EMIT_TAGS` starts with "0"; the runtime defaults
+  to `NOVA_TAGS_ACTIVE 1` and `-DNOVA_TAGS_ACTIVE=0` builds the off runtime. Tags off stays a
+  supported mode until 1.9 (both modes reconverge).
+- The toolchain matches the runtime to the mode: `nova_rt_mode_cflags()` adds `-DNOVA_TAGS_ACTIVE=0`
+  to every runtime compile and link when tags are off, and `nova_rt_obj_path()` keeps the off
+  object apart (`nova_runtime_tags0.o`) so the two modes never share a cached runtime object.
+- `field_set` takes the field's declared type from the IR builder first (the builder already puts
+  it in the instruction's type, CORE_GAP 0.8, from the same declaration that picked the slot), and
+  falls back to the receiver register's type only when the builder had none.
+- `nova_rt_list_append_itag` does one address lookup and stores a raw int into a kind-1 list as a
+  plain word, with no retain; the grow-and-store code is shared with `nova_rt_list_append`
+  (`nova_list_store_word`), which keeps its retain.
+- Tooling that meant "off" by leaving the variable unset now says `NOVA_EMIT_TAGS=0` and builds
+  the runtime with `-DNOVA_TAGS_ACTIVE=0`: nova_sweep (gate off/on are explicit =0/=1),
+  nova_fuzz, check_cache_key (the dynamic flag is now `NOVA_EMIT_TAGS=0`, plus a negative control
+  that fails if that build matches the default), check_ir_attrs and check_wasm_symbols (modes
+  "tags off" = -D0, "tags on" = default), run_kat_dir, run_correctness, posix_full_suite.sh
+  (derives the runtime flag from `NOVA_EMIT_TAGS`), _c01_egress_oracles.ps1. CI: the Linux
+  regression matrix gains a `tagsoff` lane; the toolchain step runs `c01_tags_default_golden`
+  through `nova run` in both modes; the slowdown gate builds its base compiler in tags-off mode
+  (both sides) so a base runtime of either default never pairs with tagged code.
+- Seeds: the four `nova_compiler_{linux,linux_arm64,macos,macos_x64}.ll` are regenerated from the
+  fixpoint compiler (tags on); triples and datalayouts are unchanged, the bodies are identical, and
+  the linux seed is byte-identical to the fixpoint IR.
+
+**Decisions taken (owner preference: ordinary calls made and recorded).**
+- "Off" is any value starting with "0" (so `0`, `00`, `0 `), everything else (unset, `1`, `yes`)
+  is on. `NOVA_EMIT_TAGS=1` keeps working.
+- nova_fuzz's separate "gate-on" class is gone: with tags on by default a tags-on difference is a
+  plain finding. The summary counts findings by tag mode.
+- Bootstrap from the pre-flip compiler: gen4 must be built with `NOVA_EMIT_TAGS=1` (the old
+  compiler emits tags only when asked) and linked with the new default runtime.
+
+**Evidence.**
+- New `c01_field_set_declared_golden` (6 checks). Old build (rc_e95 + rt70): 2 fail tags off, 5
+  fail tags on. Pre-fix flip build: 2 fail off, 5 fail on. New: 6/6 off and on, -O0 and -O2, with
+  and without NOVA_NO_FULLRC, and under ASAN (gcc runtime) tags on.
+- New `c01_tags_default_golden` (8 checks): passes with defaults and with explicit off; each mixed
+  pair fails (tagged program + off runtime, untagged program + on runtime); `nova run` with the old
+  compiler fails in both settings, with the new one passes in both.
+- Fixpoint, tags on (gen4 by rc_e95 with NOVA_EMIT_TAGS=1, gen5/gen6 env unset):
+  89c88643f8c91794. CI-exact seed bootstrap (clang -O2, seed -> gen4 -> gen5 -> gen6): reconverged,
+  gen4 == gen5 (the seed is already the fixpoint). Fixpoint, explicit off (NOVA_EMIT_TAGS=0 +
+  -DNOVA_TAGS_ACTIVE=0 everywhere): 38cc82614fb99525, and gen4 == gen5 there (the compiler's own
+  tags-off IR is unchanged).
+- Whole POSIX suite, 3576 programs: 3576/3576 with defaults in both memory modes, and 3576/3576 with explicit off (`NOVA_EMIT_TAGS=0`, runtime `-DNOVA_TAGS_ACTIVE=0`). Before the `field_set` fix the tags-on-built compiler failed 2 (`_hetreturn_test` rejected, `resultx` timed out) in all three runs.
+- Prism KATs: 134/134 with defaults in both memory modes and 134/134 with explicit off. All 72 c01 goldens: 72/72 with defaults in both memory modes and with
+  explicit off.
+- check_ir_attrs: 0 problems; check_wasm_symbols: PASS both modes; check_builtin_kinds: PASS;
+  check_cache_key: PASS (including the new teeth control).
+- Sweep, quick tier plus every program with a field write or a C-01 mention plus the six programs
+  that were blocking or failing (173): tags on 134 same, 1 fixed (the new golden), 38 skipped (33 fail to compile on both builds: negative-type tests and old compiler sources; 5 need sqlite or C files and are in the next sweep); tags off 138 same, 33 fail the same, 2 changed: the new golden (two wrong lines now right) and `_f31_scalar_det`, which prints its elapsed time. ORM/SQLite sweep (174, `--cc` with sqlite):
+  tags on 162 same, 1 fixed, 4 skipped, 7 "both wrong"; tags off 163-164 same, 2 fail the same, 8-9 changed. Every changed or both-wrong program was checked by hand: six need a MySQL or PostgreSQL server and die on `unwrap` with a stack trace whose addresses differ run to run (identical once the addresses are masked), `_orm_probe2` dies the same way on purpose, `_kat_orm_batch` prints a timing, `_f31_scalar_det` prints a timing.
+- `_forge_readiness`, `_exf_forge`, `forge_2sat_test`, `forge_omap_test` (listed as "must be fixed
+  before the flip"): same output tags on and off, and same as the old build.
+
+**Effect on speed, memory and safety.** Instruction counts (valgrind, the CI slowdown gate's
+measure), old build tags off vs new default (tags on), default memory mode; NOVA_NO_FULLRC=1 gives
+the same ratios:
+
+| bench | old (off) | new (on) | ratio |
+| --- | --- | --- | --- |
+| dict_set_100k | 277,560,201 | 241,518,237 | 0.870 |
+| fib_recursive | 192,570,134 | 192,578,443 | 1.000 |
+| float_array_sum | 1,481,923,467 | 1,481,922,533 | 1.000 |
+| list_push_1m | 263,413,048 | 239,919,657 | 0.911 (1.604 before the append fix) |
+| matmul_64 | 202,759,987 | 203,383,464 | 1.003 |
+| string_concat_10k | 106,816,442 | 106,816,716 | 1.000 |
+
+Wall clock, best of 5 (ms, old off / new on): dyn 166/115, bench_dict 14/14, bench_list_ops 14/15, bench_string 14/14, bench_typed_ir 14/14, bench_track8 24/24, dict_set_100k 35/35, fib_recursive 24/24, float_array_sum 85/76, list_push_1m 24/25, matmul_64 24/25, string_concat_10k 36/37 (whole-process times, so the 1 ms steps are noise; every checksum matches). Memory: `_hof_bench` (tools/sweep_heavy.txt) passes 6 GB within about 6 s in every build, old tags off included, so its growth is not from tags; `_sched_rr_test` and `_sched_hrrn_test` now compile in 27 MB and run in 0.1 s in every build, so the heavy list is out of date. Safety: a shared
+int is now exact in every uniform slot by default; the address sniffers remain (1.9).
+
+**Feeds and limits later phases.** 1.9 can now remove the sniffers from typed paths: the default
+build no longer relies on them for ints. Tags off stays supported (CI lane `tagsoff`) until 1.9
+decides its fate. Not changed here, for the lead: `C01_GAP2_UNTAG_PASS.md` line 3 still describes
+the gates as off; the committed `gen3_test.exe` is a tags-off-era compiler, so pairing it with the
+new runtime default needs `-DNOVA_TAGS_ACTIVE=0`; `bench/bench_gate.py`, `bench/instr_gate.py` and
+`bench/gate_selftest.py` build the runtime in its default mode and so assume `NOVA_EMIT_TAGS` is
+unset (true in CI).
