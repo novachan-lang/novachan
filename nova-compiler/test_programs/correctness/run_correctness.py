@@ -174,7 +174,10 @@ def check(name, kind, status, a, here, rt_obj):
         if rc != 0:
             return "broken", "setup failed (rc=%s): %s" % (rc, norm(err or out)[-200:])
     if san:
-        env = dict(env or os.environ, ASAN_OPTIONS="detect_leaks=0", TSAN_OPTIONS="halt_on_error=0")
+        # exitcode=0: ThreadSanitizer otherwise exits 66 on ANY report, so a report about another bug
+        # (one the row's regex filters out, e.g. the scheduler's own start-up flags) would still fail
+        # the row through its exit status. Reports are judged below from stderr, by the regex.
+        env = dict(env or os.environ, ASAN_OPTIONS="detect_leaks=0", TSAN_OPTIONS="halt_on_error=0 exitcode=0")
     limit = sidecar(here, name, ".memlimit")
     rc, out, err = run([exe], RUN_S, cwd=a.work, env=env, limit_mb=int(limit) if limit else None)
     if san:

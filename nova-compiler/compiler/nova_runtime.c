@@ -1300,6 +1300,15 @@ static const unsigned char nova_strlit_magic[8] = { 0xAB,'N','O','V','S','T','R'
 
 /* Forward-declared so lock helpers further down can read it. */
 static volatile int nova_is_multithreaded;
+/* Roadmap 5.1: every path that starts an OS thread which will run NOVA code (user closures, so it
+   allocates and changes reference counts) calls this BEFORE creating the thread. It switches reference
+   counting, the allocation counters and the lock helpers to their thread-safe forms for the rest of
+   the run. It is sticky, like spawn's own write: a later return to plain counting would need every
+   thread that might still touch a shared object to be gone, and a pool/async worker outlives the call
+   that started it. pthread_create/CreateThread order this write before anything the new thread does. */
+static void nova_mt_engage(void) {
+    if (!nova_is_multithreaded) nova_is_multithreaded = 1;
+}
 
 /* ── Memory Registry (thread-safe hash map, O(1) lookup) ─────────────────── */
 
@@ -1346,10 +1355,19 @@ static int64_t      nova_mem_live    = 0;
    race at N>1. Gate to an atomic add when g_carrier_count>1 (N=1 stays a plain ++ -> byte-identical).
    Only RC-heap allocs touch it (arena objects bypass RC) -> a few per request, low contention. The
    READ (live_count) is an aligned int64 load -> atomic enough for a RELAXED counter. */
+/* Roadmap 5.1: "more than one OS thread may run NOVA code" is EITHER more than one carrier OR the
+   multithreaded flag, which spawn/async (via the pool), pmap, pfilter and pfor set before their
+   first thread starts. The counters below used to test g_carrier_count alone, so a pmap worker on a
+   single-carrier program did plain ++/-- on them from several threads at once (ThreadSanitizer,
+   correctness row pmap_race). Both reads are plain loads of ints that only ever go 0->1 / 1->N
+   before the threads they guard exist (thread creation orders the write before the thread). */
+#define NOVA_MT_ACTIVE() (g_carrier_count > 1 || nova_is_multithreaded)
 #ifdef _WIN32
-#define NOVA_MEM_LIVE_ADD(d) do { if (g_carrier_count > 1) InterlockedExchangeAdd64((volatile LONG64*)&nova_mem_live, (LONG64)(d)); else nova_mem_live += (d); } while (0)
+#define NOVA_MEM_LIVE_ADD(d) do { if (NOVA_MT_ACTIVE()) InterlockedExchangeAdd64((volatile LONG64*)&nova_mem_live, (LONG64)(d)); else nova_mem_live += (d); } while (0)
+#define NOVA_CTR_ADD(v, d)   do { if (NOVA_MT_ACTIVE()) InterlockedExchangeAdd64((volatile LONG64*)&(v), (LONG64)(d)); else (v) += (d); } while (0)
 #else
-#define NOVA_MEM_LIVE_ADD(d) do { if (g_carrier_count > 1) __atomic_add_fetch(&nova_mem_live, (int64_t)(d), __ATOMIC_RELAXED); else nova_mem_live += (d); } while (0)
+#define NOVA_MEM_LIVE_ADD(d) do { if (NOVA_MT_ACTIVE()) __atomic_add_fetch(&nova_mem_live, (int64_t)(d), __ATOMIC_RELAXED); else nova_mem_live += (d); } while (0)
+#define NOVA_CTR_ADD(v, d)   do { if (NOVA_MT_ACTIVE()) __atomic_add_fetch(&(v), (int64_t)(d), __ATOMIC_RELAXED); else (v) += (d); } while (0)
 #endif
 static int64_t      nova_mem_total   = 0;
 /* #31 heap profiler: per-tag allocation accounting (count + bytes), tallied at every
@@ -1452,6 +1470,16 @@ static pthread_mutex_t g_future_slot_lock = PTHREAD_MUTEX_INITIALIZER;
    definition with the reflection registry). Forward-declared here. */
 static uint64_t nova_struct_bitmap_for_hash(int64_t hash);
 #define NOVA_RC_COUNT(ptr)  (((int32_t*)(ptr))[-2])
+/* Roadmap 5.1: a READ of the count that may race with another thread's atomic inc/dec (pmap/pfilter/
+   pfor workers, pool tasks, carriers). A relaxed atomic load is the same single aligned 32-bit load
+   on x86-64, AArch64 and wasm32 as the plain read it replaces, but it is a defined (non-racy) read
+   for the C memory model and ThreadSanitizer. MSVC has no __atomic builtins; there a volatile
+   aligned 32-bit read is already atomic. */
+#if defined(__GNUC__) || defined(__clang__)
+#define NOVA_RC_LOAD(ptr)   __atomic_load_n(&((int32_t*)(ptr))[-2], __ATOMIC_RELAXED)
+#else
+#define NOVA_RC_LOAD(ptr)   (((volatile int32_t*)(ptr))[-2])
+#endif
 /* Arena-owned marker stored in the rc field: rc_inc/dec treat the object as
    immortal (no-op) so it is never individually freed; the arena frees it wholesale.
    A high bit keeps the value >= 1 so nova_mem_find_tag's rc-sanity check still
@@ -1524,8 +1552,8 @@ static void* nova_heap_alloc(size_t size, NovaMemTag tag) {
        dict/bytes) are the raw enum value. */
     {
         int _hp_idx = ((tag & 7) == 5) ? 5 : ((int)tag & 15);
-        nova_heap_prof_count[_hp_idx]++;
-        nova_heap_prof_bytes[_hp_idx] += (int64_t)total;
+        NOVA_CTR_ADD(nova_heap_prof_count[_hp_idx], 1);   /* 5.1: atomic once threads exist */
+        NOVA_CTR_ADD(nova_heap_prof_bytes[_hp_idx], (int64_t)total);
     }
 #ifdef NOVA_FREESTANDING
     {
@@ -1539,7 +1567,7 @@ static void* nova_heap_alloc(size_t size, NovaMemTag tag) {
         nova_fs_heap_hi = (uintptr_t)&nova_fs_heap[0] + sizeof(nova_fs_heap);
         ((int32_t*)base)[0] = NOVA_RC_ARENA_BIT;   /* no individual free (bump) */
         ((int32_t*)base)[1] = NOVA_RC_ENCODE(tag);
-        nova_mem_total++;
+        NOVA_CTR_ADD(nova_mem_total, 1);
         return base + NOVA_RC_HDR_SIZE;
     }
 #endif
@@ -1553,7 +1581,7 @@ static void* nova_heap_alloc(size_t size, NovaMemTag tag) {
         if (!base) return NULL;
         ((int32_t*)base)[0] = NOVA_RC_ARENA_BIT;
         ((int32_t*)base)[1] = NOVA_RC_ENCODE(tag);
-        nova_mem_total++;
+        NOVA_CTR_ADD(nova_mem_total, 1);
         return base + NOVA_RC_HDR_SIZE;
     }
     /* Object space: registers the arena, tracks bounds and returns ZEROED memory,
@@ -1562,7 +1590,7 @@ static void* nova_heap_alloc(size_t size, NovaMemTag tag) {
     if (!base) return NULL;
     ((int32_t*)base)[0] = 1;
     ((int32_t*)base)[1] = NOVA_RC_ENCODE(tag);
-    nova_mem_total++;
+    NOVA_CTR_ADD(nova_mem_total, 1);
     NOVA_MEM_LIVE_ADD(1);
     /* Track exactly the set nova_mem_live counts -- arena-owned and freestanding objects
        return above and are deliberately excluded from both (freed wholesale, never a leak). */
@@ -1607,7 +1635,7 @@ void* nova_rt_aligned_struct_alloc(int64_t size, int64_t alignment) {
     if (!base) return NULL;
     ((int32_t*)base)[0] = 1;
     ((int32_t*)base)[1] = NOVA_RC_ENCODE(((int32_t)nslots << 3) | NOVA_MEM_STRUCT);
-    nova_mem_total++;
+    NOVA_CTR_ADD(nova_mem_total, 1);
     NOVA_MEM_LIVE_ADD(1);
     if (base) nova_track_heap_bounds((uintptr_t)base, (uintptr_t)base + aligned_total);
     NOVA_CYC_HOOK(nova_cyc_track(base + NOVA_RC_HDR_SIZE));
@@ -1792,7 +1820,7 @@ static NovaMemTag nova_mem_find_tag(void* ptr) {
        count (every allocator path initializes rc=1). A stray integer that happens
        to fake the 16-bit magic almost never also presents rc>=1 — a second sound
        reject (rc is the int32 at ptr-8). */
-    if (((const int32_t*)ptr)[-2] < 1) return (NovaMemTag)-1;
+    if (NOVA_RC_LOAD(ptr) < 1) return (NovaMemTag)-1;   /* 5.1: racy-safe read */
     {
         /* LOAD-BEARING: bytes carry the full 16-bit tag 8 (NOVA_MEM_BYTES). 8&0x7==0==RAW,
            so it MUST be intercepted BEFORE the &0x7 mask below, or a NovaBytes{data,size,cap}
@@ -2742,7 +2770,7 @@ static inline int64_t nova_null0(int64_t v) {
 
 void nova_rt_track_raw(void* ptr) {
     (void)ptr;
-    nova_mem_total++;
+    NOVA_CTR_ADD(nova_mem_total, 1);
     NOVA_MEM_LIVE_ADD(1);
 }
 
@@ -3380,7 +3408,7 @@ static char* nova_fat_str_create(const char* src, size_t len) {
     ((int64_t*)base)[1] = (int64_t)len;
     ((int32_t*)(base + NOVA_FAT_HDR_SIZE))[0] = fs_arena ? NOVA_RC_ARENA_BIT : 1;
     ((int32_t*)(base + NOVA_FAT_HDR_SIZE))[1] = NOVA_RC_ENCODE(NOVA_MEM_FAT_STR);
-    nova_mem_total++;
+    NOVA_CTR_ADD(nova_mem_total, 1);
     if (!fs_arena) {
         nova_track_heap_bounds((uintptr_t)base, (uintptr_t)base + fs_total);
         NOVA_MEM_LIVE_ADD(1);
@@ -3411,7 +3439,7 @@ static char* nova_fat_str_concat(const char* sa, size_t la,
     ((int32_t*)(base + NOVA_FAT_HDR_SIZE))[0] = 1;
     ((int32_t*)(base + NOVA_FAT_HDR_SIZE))[1] = NOVA_RC_ENCODE(NOVA_MEM_FAT_STR);
     nova_track_heap_bounds((uintptr_t)base, (uintptr_t)base + NOVA_FAT_HDR_SIZE + NOVA_RC_HDR_SIZE + total + 1);
-    nova_mem_total++;
+    NOVA_CTR_ADD(nova_mem_total, 1);
     NOVA_MEM_LIVE_ADD(1);
     return str;
 }
@@ -15002,6 +15030,7 @@ static int nova_detect_cpu_count(void) {
 static void nova_pool_init(void) {
     NovaThreadPool* pool = (NovaThreadPool*)calloc(1, sizeof(NovaThreadPool));
     if (!pool) return;
+    nova_mt_engage();   /* 5.1: pool workers run async closures (spawn also set it before calling us) */
 
 #ifdef _WIN32
     InitializeCriticalSection(&pool->lock);
@@ -15826,6 +15855,7 @@ int64_t nova_rt_pmap(int64_t handle, int64_t closure) {
        over garbage. FIX: on failure, run the chunk INLINE on the calling thread right there --
        exactly the fallback nova_matmul_thread already uses (see ~line 19178) -- and only wait on
        the slots that actually started. */
+    nova_mt_engage();   /* 5.1: the workers below run the closure on other OS threads */
 #ifdef _WIN32
     HANDLE* threads = (HANDLE*)malloc((size_t)nt * sizeof(HANDLE));
     if (!threads) {
@@ -15908,6 +15938,7 @@ int64_t nova_rt_pfilter(int64_t handle, int64_t closure) {
 
     /* R-05: same thread-creation-failure fallback as nova_rt_pmap above -- run the chunk inline
        instead of joining an uninitialized/NULL thread handle. */
+    nova_mt_engage();   /* 5.1: the workers below run the closure on other OS threads */
 #ifdef _WIN32
     HANDLE* threads = (HANDLE*)malloc((size_t)nt * sizeof(HANDLE));
     if (!threads) {
@@ -15991,6 +16022,7 @@ int64_t nova_rt_pfor(int64_t start, int64_t end, int64_t closure) {
 
     /* R-05: same thread-creation-failure fallback as nova_rt_pmap above -- run the chunk inline
        instead of joining an uninitialized/NULL thread handle. */
+    nova_mt_engage();   /* 5.1: the workers below run the closure on other OS threads */
 #ifdef _WIN32
     HANDLE* threads = (HANDLE*)malloc((size_t)nt * sizeof(HANDLE));
     if (!threads) {
@@ -17619,7 +17651,7 @@ static inline int nova_rc_counted(int64_t val) {
         (val == g_null_box || val == g_true_box || val == g_false_box)) return 0;
     void* ptr = (void*)(uintptr_t)val;
     if (!nova_rc_is_managed(ptr)) return 0;
-    return (NOVA_RC_COUNT(ptr) & NOVA_RC_ARENA_BIT) ? 0 : 1;   /* arena-owned: immortal, freed wholesale */
+    return (NOVA_RC_LOAD(ptr) & NOVA_RC_ARENA_BIT) ? 0 : 1;   /* arena-owned: immortal, freed wholesale (5.1: racy-safe read) */
 }
 
 void nova_rc_inc(int64_t val) {
