@@ -5217,3 +5217,433 @@ pushed code toward untyped parameters are gone.
 - List literals are `list<any>`; generic struct instances inside one are not compared.
 - A method's `self` without an annotation is a bare struct; `fn<T> Box.get(self: Box<T>) -> T`
   gives the precise type.
+
+### 8.68 The whole CI suite with tags on: three causes, then 3576/3576 in both memory modes (Phase 1, 2026-12-14)
+
+**Commit** b2995267 (branch h12_tagsuite).
+
+**Found by** running the full POSIX CI suite (`.github/scripts/posix_full_suite.sh`, 3576 tests,
+the list the Windows harness runs) with tags on, as readiness for roadmap 1.8: the compiler with
+`NOVA_EMIT_TAGS=1` in the environment, the runtime object built with `-DNOVA_TAGS_ACTIVE=1`. The
+script only had `$EXTRA_CFLAGS` for the runtime, which also builds the tests' own LINK_SOURCE C
+files, so it gained `NOVA_RT_CFLAGS`, added to the runtime object alone (empty by default, so CI is
+unchanged). Base rc_e94 + this runtime source: tags off passes 3576/3576 in both memory modes (the
+lead's number); tags on passed **3573/3576 in both modes** (plain and `NOVA_NO_FULLRC=1`), and the
+same three tests failed in both:
+
+| test | first wrong line | cause |
+|---|---|---|
+| `_braille_test` | `FAIL roundtrip_hello: got cbbi expected hello` | a (dict key builtins) |
+| `forge_graphql_test` | `FAIL todos[0].title = ` | b (uniform params the harvest skipped) |
+| `hot_reload_test` | `Assertion failed: hot_add(3,4) == 7: 16` | c (hot_call at the C boundary) |
+
+Each was reduced to a few lines and reproduced on the base build before any change.
+
+#### 8.68a The key argument of the dict key builtins
+
+**Cause.** A dict stores its keys uniform, so with tags on an int key is stored as its tag. The
+dict-literal entry (§8.35), `d[k]` (§8.20) and `k in d` / contains (the element edge) tagged a
+typed int key, but `get` / `d.get` (`nova_rt_dict_get_default`), `dict_get_or`, `dict_has_key`,
+`dict_update_value`, `dict_delete`, `del` / `d.del` and both keys of `dict_swap` and
+`dict_rename_key` passed it raw. Their parameter is the dict's key type variable, a position none
+of the tables (`ir_builtin_any_param`, `_elem_param`, `_tvar_param`) lists, so the call edge left
+it alone. A raw 19 is the tag of 9: std braille's `_br_mask_to_char(mask)` did
+`t.get(mask, "")` on `{9: "c", 19: "h", ...}` and decoded "hello" as "cbbi". A raw key either
+missed or, as there, found another entry.
+
+Two of these runtime functions were also wrong with tags off, for any int key:
+`nova_rt_dict_update_value` probed the pre-index open-addressing layout (`(h + i) % cap` over
+the dense entry arrays) with a string hash of `nova_str_safe(key)`, so it never found an int key
+and could write the wrong entry for a string key; `nova_rt_dict_rename_key` compared both keys
+through `nova_str_safe`, so an int key never matched and the dict came back unrenamed.
+
+**Fix.**
+1. `ir_builtin_dict_key_param(name, idx)` lists the key positions: dict_set's (the §8.35 literal
+   entry) and the eight above, derived from the registrations whose first parameter is
+   `nt_dict(T, U)` and that take a bare `T` (a script over the registry; no other qualifies).
+   `ir_tag_dict_literal_key`, which tagged dict_set's key, now handles every listed position the
+   same way: an int key is tagged, a bool key is its raw 0/1 then tagged (§8.51: a bool keys as
+   0/1). Tags on only; with tags off the raw int is the uniform form.
+2. `nova_rt_dict_update_value` is `nova_rt_dict_has` then `nova_rt_dict_set` (which releases the
+   value it replaces; the old body overwrote the slot with no count change). It still returns 1
+   when the key was present and does not add it. `nova_rt_dict_rename_key` matches each stored
+   key with `nova_dict_keymatch`, the dict's own key test. Both changes fix tags off too.
+
+**Decision (mine).** Bool keys take the §8.51 rule (0/1, tagged) rather than the bool box the
+type-variable table would give: a bool key must find the entry `d[true]` stored, which is keyed
+by the int 1.
+
+#### 8.68b A parameter that no typed caller reaches is uniform, and the harvest now sees it so
+
+**Cause.** `ir_collect_param_types` types a parameter by the union of its call sites (fpt); a
+parameter left out of fpt is `any` at codegen (`ir_infer_types` seeds it "any"), so at run time it
+holds uniform values. That is every lambda parameter (the runtime calls the lambda through its
+trampoline with list elements), every callback parameter, and a parameter whose every caller
+passes an untyped value. The harvest seeded such a parameter "any", which it reads as an unknown
+register: when it is forwarded, the call is not observed (`ir_pt_harvest` skips "any"). So
+`[show(v) for v in xs]` beside `show(0)` typed show's parameter `int` from the one direct call.
+With tags on, the lambda's call edge decoded the dict it passed (a pointer, so unchanged) into a
+raw int parameter, and `type_of(p)` in show tagged that pointer and said "int". forge_graphql's
+`_gql_resolve(fields, resolvers, parent)` is called with `root` (an int, 0) and, from
+`_gql_apply_selections`' comprehension, with each list element, so every nested field read
+`_gql_field_from_parent` took the non-dict branch and returned "". §8.39 fixed the same skip for
+a parameter that is in fpt as "any" (seeded "val"); a parameter absent from fpt was left out.
+
+**Fix.** Once a round has run (`chg` holds its count), a parameter absent from the previous
+round's fpt is seeded "val", like §8.39's, so a call that forwards it is observed and collapses a
+typed parameter beside it to `any`. The first round keeps "any": nothing is in fpt yet, and absent
+means not yet known. At the fixpoint the previous round's fpt is the final one, so the harvest
+then sees each parameter in the form codegen gives it. Both tag modes (it is a type decision; with
+tags off an int in a uniform parameter is the same int, so output does not change).
+
+**Decision (mine).** The rule is general (absent from fpt means uniform), not limited to lambdas
+and address-taken functions: a parameter whose callers all pass untyped values is uniform at
+codegen just the same, so a narrower rule would keep the same hole for it.
+
+#### 8.68c hot_callN at the C boundary
+
+**Cause.** `hot_call0..3` call a hot-loaded C symbol on int64 words (`_hot_plugin.c`:
+`int64_t hot_add(int64_t a, int64_t b)`), but their registered arguments and result are `any`, so
+with tags on the arguments arrive tagged and the result is read uniform. The runtime passed the
+tags through (`hot_call2(add, 3, 4)` added 7 and 9 and returned 16) and handed the raw C result
+back, where an odd one read as a tag (`hot_version` 1 read as 0).
+
+**Fix.** `nova_rt_hot_call0..3` decode each argument with `nova_uniform_to_int` (a tagged int
+decoded, a pointer unchanged) and return the C result through `nova_int_to_uniform`, as is the 0
+of a null symbol. Both are the identity with tags off, so tags off is unchanged.
+
+**Decision (mine).** The plugin ABI is int64 words, so a hot-loaded function's result is an int.
+A plugin that returns a pointer would now come back tagged with tags on; no plugin in the tree
+does, and the registration (`any`) does not say pointer, so int is the reading that matches the
+only ABI the feature documents.
+
+**Evidence.**
+- Goldens, each failing on the old build (rc_e94 + rt69) with tags on in both memory modes and
+  passing on the new one with tags off and on, at -O0, -O1 and -O2, and in `NOVA_NO_FULLRC=1`:
+  - `c01_dict_key_builtin_golden.nova` (13 checks): old tags on fails 13/13, old tags off fails 2
+    (dict_update_value, dict_rename_key, the tags-off runtime bugs above).
+  - `c01_uniform_param_golden.nova` (7 checks): old tags on fails 3 (comprehension, map lambda,
+    callback).
+  - `c01_hot_call_golden.nova` (8 checks, needs `_hot_plugin` / `_hot_args` as hot_reload_test
+    does): old tags on fails 5.
+- All 68 `c01_*golden.nova` (with the three new ones): same output tags off, on and on +
+  NOVA_NO_FULLRC, exit 0.
+- The three suite tests pass with tags off and on.
+- Full suite (`posix_full_suite.sh`, 3576 tests), new build (fixpoint compiler + this runtime):
+  tags on **3576/3576** plain and **3576/3576** with `NOVA_NO_FULLRC=1` (base 3573/3576 in both);
+  tags off 3576/3576 (plain).
+- Fixpoint `RECONVERGED d2962fc8cd365685`. The compiler's own IR grows by 7 KB (the new helper);
+  no other function signature changes.
+- Sweep, quick tier with a grep for the key builtins, hot_call, `del`, comprehension calls and
+  `.get(k, d)` lines (153 programs, attempted == expected): tags on 141 SAMEOUT, 4 FIXED (the three
+  goldens and hot_reload_test), 7 SKIP (ORM/Postgres programs that need the sqlite link, run below,
+  and probes), 1 BOTHWRONG with OFF-CHANGED: `_f31_scalar_det`, whose only difference is its
+  `elapsed_ms` line (rerun: same value 4323323.6530479, time 31-38 ms on both builds). The other
+  OFF-CHANGED are `c01_dict_key_builtin_golden` (the two tags-off runtime fixes, expected) and
+  `forge_recover_test` in one memory mode: its concurrent-crash line prints `reason=""` or the
+  panic text from run to run on the base build as well (a race in that test's output, not this
+  change). ORM/SQLite sweep (`forge_db|forge_orm|sqlite`, sqlite linked, 168
+  programs, attempted == expected): tags on 155 SAMEOUT, 3 FIXED (the goldens), 2 SKIP (negative
+  tests, FAILSAME off), 7 BOTHWRONG and 1 BROKEN-NOISE. Each OFF-CHANGED there was rerun on both
+  builds and is the same output once the backtrace addresses (ASLR) and timings are removed:
+  `_bdiag`, `_copybench`, `_kat_orm_batch`, `_mydiag`, `_myzero`, `_nulldrop`, `_orm_probe2` print a
+  backtrace (most fail to reach a Postgres/MySQL server, which this machine does not run), and
+  `_f31_scalar_det` its elapsed time.
+- `check_ir_attrs.py` 0 problems; `check_wasm_symbols.py` PASS; `check_builtin_kinds.py` PASS.
+- Prism KATs (`run_kat_dir.py`, tags off): 134/134 plain and 134/134 with `NOVA_NO_FULLRC=1`.
+
+**Effect on speed, memory and safety.** a: one inline tag per key argument with tags on, as `d[k]`
+already pays. b: a function that is also reached from a lambda, a callback or an untyped caller
+loses its int specialization of that parameter (it becomes `any`), which is the price of not
+decoding a pointer as an int; the compiler's own IR is unchanged apart from the helper, so the
+common case is unaffected. c: two inline tests per hot call. Safety: a, b and c each removed a
+place where a pointer or a tag was read as an int.
+
+**Feeds and limits later phases.** With these the whole CI suite passes with tags on in both
+memory modes, which is the precondition for roadmap 1.8 (flip NOVA_EMIT_TAGS and NOVA_TAGS_ACTIVE).
+The suite can now be run with tags on by setting `NOVA_EMIT_TAGS=1` and
+`NOVA_RT_CFLAGS=-DNOVA_TAGS_ACTIVE=1`; a CI job that does so would keep it there until 1.8. The
+dict builtins that take a LIST of keys (`dict_select_keys`, `dict_reject_keys`,
+`dict_remove_keys`, `dict_has_all_keys`) read the keys as list elements, which are uniform after
+`nova_list_deopt`, so they need no call-edge change. Two of them have the tags-off bug 8.68a fixed
+in rename_key, in both modes alike and so left for a later item: `nova_rt_dict_remove_keys` and
+`nova_rt_dict_has_all_keys` compare keys through `nova_str_safe`, so with int keys
+`dict_remove_keys({4: .., 9: .., 19: ..}, [19])` returns `{}` and `dict_has_all_keys` answers true
+for an absent int key. No suite test uses either with int keys.
+
+### 8.69 Compiled code drops collection and buffer handles; weak_upgrade takes a count (Phase 1, 2026-12-14)
+
+**Found by** the open items of §8.64 ("compiled NOVA code does not drop a collection handle",
+"NovaBuffer leaks the same way", "`weak_upgrade` returns the object without taking a count").
+Each was reproduced on the base build (rc_e94 + rt69) before any change.
+
+- A loop that rebinds `let q = pq_create()` (or deque, smap, lru, ringbuf, `buffer()`) kept every
+  handle. Scratch probe `/tmp/work/h_collctor/t/leak1.nova` (live objects from `live_count()`,
+  allocator bytes from `mallinfo2` through an extern), one call of N rounds, tags off and on alike:
+  | kind | base, N=2000 | base, N=8000 |
+  |---|---|---|
+  | pq | +2000 objects, +2.08 MB | +8000, +8.34 MB |
+  | deque | +2000, +1.06 MB | +8000, +4.22 MB |
+  | smap | +2000, +576 KB | +8000, +2.30 MB |
+  | lru | +12000, +768 KB | +48000, +3.07 MB |
+  | ringbuf | +2000, +160 KB | +8000, +640 KB |
+  | buffer | +2000, +544 KB | +8000, +2.18 MB |
+- A buffer whose count reached 0 freed its header and leaked its data block (C test below:
+  2048 bytes per round for two 1 KB buffers; LeakSanitizer reports 6000 blocks of 1024 bytes).
+- `weak_upgrade` returned the referent uncounted. With the owner's last drop on another thread
+  right after the check, the caller read a freed object: TSAN reports the free in `nova_rc_free`
+  (thread B) against the read of the upgraded list (thread A).
+
+**Cause.**
+1. *Collections.* The FULLRC pre-pass drops a slot on rebind, and a single-use temp after its
+   consumer, only when the value comes from a call on `_wb6_is_fresh_alloc`. That list held the
+   string producers only. The five constructors were never on it, so the §8.64 free path ran only
+   when the runtime itself dropped the last count, which compiled code never did.
+2. *Buffer.* `nova_rt_buffer_create(_cap)` made a plain RAW object, so `nova_rc_free` took it for a
+   string and freed the header alone. The constructors were not on the list either.
+3. *weak_upgrade.* `nova_weak_live_obj` read `alive` and the referent under the weak lock and
+   returned the referent with no count. `nova_rc_free` runs `nova_rt_weak_invalidate` after the
+   count reaches 0, so between the check and the caller's use another thread can free it.
+
+**Fix.**
+1. *The list.* `_wb6_is_fresh_alloc` ends in a new `_wb6_is_fresh_handle`: the five collection
+   constructors, `nova_rt_buffer_create`, `nova_rt_buffer_create_cap` and `nova_rt_weak_upgrade`.
+   Each hands back a count the caller owns, so a slot or a temp holding one is dropped exactly like
+   a fresh string. The existing escape analysis still decides: a handle pushed into a list, stored
+   in a field or a dict, passed to a user function or returned is never dropped.
+   `tools/check_builtin_kinds.py` gets check 5: a runtime `nova_rt_` function whose body calls
+   `nova_coll_alloc` must be on `_wb6_is_fresh_handle` (NOTFRESH), and every name there must have a
+   runtime body (NOBODY). So a new collection kind cannot be added without being dropped.
+2. *Buffer.* `NovaBuffer` gets the kind word first (`NOVA_HK_BUFFER`) and is made by
+   `nova_coll_alloc`, which sets the KINDED bit. `nova_coll_release` frees its data block (NULL
+   after `buf_to_str`, which already freed it). Nothing else about the layout is read elsewhere.
+3. *weak_upgrade.* `weak_create` records whether the referent is a counted heap object
+   (`heap_obj`). For such a referent, upgrade takes a count under the weak lock with
+   `nova_rc_retain_live`: a compare-and-swap that never increments from 0. If the count is already
+   0, the object's free is under way and is waiting on this lock to invalidate, so upgrade returns 0
+   rather than reviving it. The header is readable there because `nova_rc_free` invalidates under
+   the same lock before it releases anything. The lock stays a leaf: the swap calls nothing. A
+   referent that is not a counted heap object (an int, a static string, a JSON oddball box) is
+   returned as before; `nova_rc_dec` ignores it. `weak_alive` takes no count.
+   One test, `nova_rc_counted`, now decides "do rc_inc/rc_dec act on this value" for `nova_rc_inc`,
+   `nova_rc_dec_internal` and `weak_create`, so the upgrade counts exactly the referents a drop
+   releases. `nova_rc_inc`'s machine code is unchanged (compared with objdump).
+
+**Decisions (mine, per the standing owner preference).**
+- *The list stays a name list.* The brief asked for registration if possible. Every other
+  fresh-allocation builtin (the string producers, `channel_create`) is marked by name, and the
+  registrations give these constructors `nt_any()` results. Marking them by registration would
+  mean a new result type for handles, a user-visible typing change. Instead the list is checked
+  against the runtime by `check_builtin_kinds.py` (check 5), and both negative controls fire
+  (removing `buffer_create_cap` gives NOTFRESH; misspelling `weak_upgrade` gives NOBODY).
+- *The count is taken even in arena mode.* `nova_rc_dec` does nothing in arena mode, so a drop
+  there leaks the count. Not taking it would let a later drop outside arena mode free the object
+  under its owner.
+- *Buffer accessors still cast the handle.* `buf_append(5, "x")` still writes to address 5, as
+  before. Checking the handle like the collections do (`nova_handle_of`) costs a `find_tag` per
+  append on the string-building hot path, and it was not part of this task. Listed below.
+- The sweep grep is the changed constructors plus the library modules that call them
+  (`buffer()` in std csv/ini/toml/xml/properties/subtitles/safetensors, prism_intl,
+  forge_zookeeper, and `deque_create` in the std monotonic queues; the pattern also matched two
+  modules that only name a function `*_buffer`): 202 programs with the quick tier.
+
+**Evidence.**
+- Leak probe after the fix (FULLRC, the default; tags off and on the same):
+  | kind | new, N=2000 | new, N=8000 |
+  |---|---|---|
+  | pq, deque, smap, ringbuf, buffer | +1 object | +1 object |
+  | lru | +6 objects | +6 objects |
+  The one handle left is the last round's, which no later store drops (see limits below). Bytes
+  stay within allocator noise (0 to 42 KB, not growing with N). With `NOVA_NO_FULLRC=1` nothing is
+  dropped, as for a fresh list or string in that mode (a list and string loop there keeps 1999 per
+  2000 rounds before and after this change): that mode is unchanged by design.
+- C test `/tmp/work/h_collctor/c/coll_stress.c` (gcc 13 ASAN on runtime and test), 3000 rounds of
+  all five collections and three buffers (one finished by `buf_to_str`, one pq with a second count
+  dropped first): base 2048 bytes gained per round and LeakSanitizer 6000 leaked blocks; new 0
+  bytes, LeakSanitizer clean, no ASAN error. Live objects gained 0 in both.
+- TSAN (`/tmp/work/h_collctor/c/weak_race.c`, gcc TSAN, the runtime source included so the test
+  sets atomic counts as the scheduler does at N>1): 3000 rounds; each round thread A upgrades and
+  reads the list while thread B drops the owner's count.
+  | | base (old ABI: A drops nothing) | new (A drops its count) |
+  |---|---|---|
+  | free in nova_rc_free against A's read (use after free) | 1 | 0 |
+  | count-word reports (find_tag's plain read of rc against an atomic change) | 0 | 5 |
+  | answers checks=3000 expected=3000 | yes | yes |
+  The count-word reports are the runtime's general pattern, not the upgrade: a control on the base
+  runtime with no weak ref, two threads each dropping their own count, gives 3 of the same kind.
+- Golden `c01_collctor_golden.nova`, 12 checks: values after 400 create/drop rounds of every kind,
+  handles held across the rounds, handles that escape into a list or come back from a user
+  function, and a weak-upgrade loop that alternates two referents so each rebind drops a different
+  object than it stores. It passes on the new build at -O0 and -O2, tags off and on, FULLRC and
+  `NOVA_NO_FULLRC=1` (8 configurations, `attempted=12 expected=12` each), and under ASAN (gcc
+  runtime) with tags off and on. It also passes on the old build: this is a leak and a race, not a
+  wrong value, so there is nothing for the old build to print wrong. What it does catch is the
+  pairing: the new compiler with the old runtime fails "weak upgrades keep the referent"
+  (`got=5:falsefalse:0`), because the compiler drops a count the old runtime never took.
+- Library KATs that call the buffer through std modules, tags off with forge in lib: csv, ini,
+  properties, toml, xmlpath, zookeeper audits and validation_i18n_misc all PASS.
+- Sweep (quick tier plus the grep above): attempted 202 == expected 202.
+  - Gate off, each memory mode: 183 OFF-SAMEOUT, 13 FAILSAME (the old `nova_compiler_*` snapshots,
+    failing alike), 6 OFF-CHANGED. All 6 differ only in timing lines (`_f31_scalar_det`,
+    `_kat_csv_parse_audit`, `_kat_ini_parse_audit`, `_kat_properties_audit`,
+    `_kat_yaml_parse_audit`, `phase9_devx_test`), rerun and diffed by hand.
+  - Tags on: 182 SAMEOUT, 14 SKIP, and those same timing lines as BOTHWRONG (5) and one
+    BOTHWRONG-WORSE-NOISE. The new golden is OFF-SAMEOUT / SAMEOUT. The tool prints SWEEP FAIL only
+    for these explained lines.
+- ORM and SQLite sweep (`--grep '(?m)forge_db|forge_orm|sqlite'`, sqlite linked): attempted 166 ==
+  expected 166. Gate off, each memory mode: 156 OFF-SAMEOUT, 2 FAILSAME, 8 OFF-CHANGED; tags on: 156
+  SAMEOUT, 8 BOTHWRONG, 2 SKIP. The 8 are `_f31_scalar_det` and `_kat_orm_batch` (timing lines)
+  and six probes that panic on purpose in both builds (`_bdiag`, `_copybench`, `_mydiag`,
+  `_myzero`, `_nulldrop`, `_orm_probe2`), whose backtraces print addresses: a second run of the
+  base binary differs from the first by the same lines, and the outputs match once the backtrace
+  lines are removed.
+- Prism KATs (tags off): 134 of 134 passed in both FULLRC and `NOVA_NO_FULLRC=1`.
+- check_builtin_kinds: PASS (1312 registrations) with check 5. check_ir_attrs: 0 problems.
+  check_wasm_symbols: PASS (1464 declared, unchanged).
+- Fixpoint: RECONVERGED 97bc7e0790bc573d.
+
+**Effect on speed, memory and safety.**
+- Speed: a rebound collection or buffer slot now calls `nova_rt_rc_drop_reassign` and frees the
+  old handle, which is the cost of freeing it. `weak_upgrade` adds one compare-and-swap under the
+  lock it already took. `nova_rc_inc` is the same machine code; `nova_rc_dec` the same length.
+- Memory: a loop of create/drop rounds no longer grows (from about 1 KB per pq round, 384 bytes
+  and 6 objects per lru round, to nothing). A buffer that dies keeps no data block.
+- Safety: removes the weak-upgrade use after free across threads, and a buffer leak. A count an
+  upgrade takes and compiled code cannot release (the result passed to a user function, or kept in
+  a slot that is never rebound) keeps the referent alive: a leak, never a free under a user.
+
+**Feeds and limits later phases.**
+- There is no drop at scope exit for FULLRC slots of any kind, strings included. A function that
+  makes one handle per call (`fn work() let q = pq_create() ...`) keeps one handle per call, and so
+  does an upgrade result kept to the end of its function. Only rebinding and single-use temps drop.
+  Adding scope-exit drops would apply to every fresh string slot in every function, a much wider
+  change than this one.
+- `NOVA_NO_FULLRC=1` drops nothing, so there every upgrade now keeps its referent alive.
+- Found, not fixed:
+  - The buffer accessors (`buf_append*`, `buf_to_str`, `buf_len`, `buf_clear`) cast any int to a
+    buffer; `buf_append(5, "x")` writes to address 5. `nova_handle_of(h, NOVA_HK_BUFFER)` would
+    close it, at a `find_tag` per append.
+  - `nova_rt_build_toml_format` and `nova_rt_fmt_format` make a buffer in C and never drop it
+    (the handle leaks per call; the data goes with `buf_to_str`).
+  - `ringbuf_create(cap)` computes `(size_t)cap * sizeof(int64_t)` without an overflow check; a
+    cap near 2^61 wraps to a small block that `ringbuf_push` then writes past.
+  - `nova_mem_find_tag` reads the count word plainly while other threads change it atomically
+    (the TSAN count-word reports above, base and new alike).
+
+### 8.70 `Option<T>` annotations are options; enum payloads take type arguments; generic enums instantiate per use (Phase 1, 2026-12-14)
+
+**Found by** §8.67 (generic struct fields), which listed three gaps it left open; reproduced with the
+e94 build (rc_e94 + rt69), tags off and on alike (checker and parser bugs, so both modes compile the
+same accepted program):
+
+- `fn f(o: Option<Box<int>>)` with `f(some(Box(4)))`: false error. `fn g(o: Option<int>)` with
+  `match o  Some(x) => ...`: `E1000 cannot match constructor 'Some' against a value of type int`;
+  `is_some(o)`: `expected ?T | unit, found int`. Roadmap 2.4 calls this "the Option<T> annotation
+  bug"; `_kat_opt_sugar.nova` noted it as tracked.
+- `enum Slot  Full(Box<int>)` and `Full(b: Box<int>)`: `E0001 expected ',' but found '<'`.
+- `enum Tree<T>  Leaf  Node(T, Tree<T>, Tree<T>)`: `E0001 unexpected OP '<' in expression`.
+- Found on the way: a top-level statement that starts with a name right after an enum
+  (`enum E ...` then `print(A())` at column 1) was read as one more variant of E.
+
+**Cause.**
+
+1. `ti_ann_to_type_g` mapped `Option<X>` to X itself (its `Result<T, E>` twin was fixed earlier to
+   `nt_sum(T, E)`; `Option` was not). So an `Option<int>` parameter had type int: every option
+   argument was rejected, and a program that got through (a parameter only printed or passed on)
+   had a slot the IR would read as a raw int with tags on while the caller passed a NovaResult.
+2. `parse_enum_decl` read a payload type as ONE token (`Box` then `<` was a syntax error), took no
+   generic header after the enum name, and broke out of the enum only at a column-1 token that is
+   not a name.
+3. Every enum variant constructor was defined monomorphic (`ti_mono`), so even with a parsed
+   header one T would be shared by every `Node(...)` in the program; and a payload binder's type
+   was made from its annotation with an empty generic map (`T` became a struct named T).
+
+**Fix.** (`nova_compiler.nova`, comments tagged C-01 §8.70.)
+
+- `Option<X>` is `nt_sum(X, unit)`, the type `some`/`none` make and the same as `X?`; a bare
+  `Option<>` is a fresh option like bare `Option`. `Result<T, E>` / `Result<T>` were already sums
+  (checked: parameters, returns, `Result<Box<int>, string>`, mismatches all behave).
+- Parser: one helper `parse_type_args_tail` captures `<...>` type arguments (nested, `>>`, LOCK-10
+  const arguments). The let, parameter, return, alias and two struct-field parsers each had a copy
+  of this 20-line loop; all six now call the helper, and the enum payload parser uses it too.
+  `parse_generic_names` + `generics_annotations` read `<T, U>` after a declaration name and record
+  it as the declaration's "generics" annotation, shared by `type Box<T>` and `enum Tree<T>`.
+- Enum payloads: `name: Type` takes a full type. A positional item keeps its old meaning (its word
+  is the field name, the type is `any`: `NoKey(string)`, 86 such payloads in forge/tests) unless it
+  is plainly a type: it has type arguments (`Full(Box<int>)`) or names a generic of the enum
+  (`Node(T, Tree<T>)`); then it gets that type. The field name stays the first word, so a value
+  prints as before (`Full { Box: Box { v: 3 } }`, like `A(int, int)` printing `int: 1, int: 2`).
+- An enum ends at any column-1 token.
+- `ti_define_ctor`: declare a struct or variant (`ti_declare_struct`) and define its constructor,
+  generalized when it has generic names, else monomorphic. Used by the same-file enum, both
+  imported-enum paths and both imported-struct paths (the latter two had the rule inline).
+- Patterns: a variant's payload types are made with the subject's type arguments
+  (`ti_struct_gmap(decl generics, ti_struct_args(subject, enum))`), as §8.67 did for struct
+  patterns, so `Node(v, l, r)` of a `Tree<int>` binds `v: int`, `l: Tree<int>`.
+  Exhaustiveness needed no change (it works on variant names); `missing Leaf` is reported for a
+  generic enum as for any other.
+
+Decisions taken (owner preference: ordinary decisions made here and reported):
+- Bare positional scalar payloads (`Ready(int)`) stay `any`. Typing them would change the field
+  type, and with it the IR field read, of 86 existing payloads in forge and the tests; that is a
+  separate, wider change (listed below).
+- The synthesized field name of a positional typed payload is its first word (`Box`, `T`, `Tree`),
+  matching what the parser already did, so printing and `ir_fmap` behave as for `Full(Box)`.
+
+**Evidence.**
+- Golden `test_programs/c01_optenum_golden.nova` (20 checks: `Option<Box<int>>`, `Option<int>`,
+  `Option<float>`, option return, `let o: Option<string>`, `Option<Option<int>>`,
+  `Result<int, string>` param, `Result<Box<int>, string>` return, positional and named
+  `Box<int>`/`Box<string>` payloads, `Tree<T>` at int and string, a generic fn returning
+  `Tree<T>`, `Option<Tree<int>>` with a nested `Some(Node(...))` pattern, `Either<L, R>` at
+  (int, string) and (string, float), a named generic payload `Cons(head: T, tail: Chain<T>)`,
+  `List<Tree<int>>`, a `Tree<int>` struct field, a local's binder): old build fails to compile
+  (E0001), tags off and on; new build `attempted=20 expected=20`, exit 0, tags off and on, -O0,
+  -O1 and -O2, and NOVA_NO_FULLRC=1 in both modes.
+- Negative tests (must fail to compile; all rejected by the new build at the offending line):
+  `_negty_optenum_option_arg`, `_option_binder`, `_option_ret`, `_payload`, `_payload_named`,
+  `_tree_arg`, `_tree_binder`, `_tree_mixed`, `_nonexhaustive` (E1009 missing Leaf),
+  `_generic_fn`, `_either_swap`, `_result_ret`. The old build rejected all of them only by
+  accident (parse errors, or the Option-is-int false error).
+- Adversarial pass (48 shapes, /tmp/work/h_optenum/adv): 22 positive shapes print the same tags
+  off and on (option of option, float/bool/list options, imported generic enum `ATree<T>` used at
+  int and string from another module, generic fn over `Tree<T>`, wildcard arms, a generic enum in
+  a struct field, printing of typed payloads); 26 negatives are all rejected, including an
+  imported generic enum's binder misused, a mixed-T tree, a reassigned local at another instance,
+  `orelse(some(1), "s")` for `fn<T> orelse(o: Option<T>, d: T) -> T`, `err("x")` as
+  `Option<string>`, and an int where `Option<int>` is expected.
+- Parser refactor: the old (rc_e94) and the new compiler emit byte-identical IR for the whole
+  compiler source (40.7k lines, every annotation form the six loops handled).
+- Fixpoint: RECONVERGED 443d731f62799d4f.
+- Sweep `--grep '(?m)Option<|Result<|^enum \w+<|^enum |_negty_optenum|c01_'` (183 programs,
+  attempted=expected=183): tags on SAMEOUT 145, SKIP 38, no new wrong output. Gate off: SAME 161,
+  FAILSAME 10, and the only differences are the new files: the 11 new negatives FAILDIFF (the old
+  build rejected them with a parse error) and the golden EXIT (old build cannot compile it).
+  ORM/SQLite sweep `--grep '(?m)forge_db|forge_orm|sqlite'`, sqlite3 linked (166 programs,
+  attempted=expected=166): gate off SAME 163, FAILSAME 2, EXIT 1 (the golden); tags on SAMEOUT
+  163, SKIP 3.
+- IR census, tags on, old vs new compiler, home with forge in lib: the 99 test programs that
+  declare an enum or name `Option`/`Result<`/a generic type, and every 4th program of the whole
+  suite (1136): every program that compiled before compiles to byte-identical IR (78 and 1083), the
+  rest fail to compile with both builds, and no program changed from accepted to rejected or back.
+
+**Effect on speed, memory and safety.** Parser and checker only. No IR changes for a program that
+compiled before: an `Option<X>` annotation was never accepted with an option argument, positional
+payload types change only for items that did not parse before, and the six parser loops are one
+helper with identical output. Safety: option parameters, typed payloads and generic enums are now
+checked per use; a program that previously had to leave such parameters untyped (losing every
+check at that boundary) can now annotate them.
+
+**Feeds and limits later phases.**
+- A bare nullary variant used as a value (`let e = Empty`, `rd(Empty)`) is typed as its
+  constructor function (`() -> Slot`) and lowered to 0: an annotated parameter rejects it, an
+  untyped one accepts it and the match falls through ("unmatched match", prints 0). Only `Empty()`
+  works. Pre-existing for every enum; the same for bare `none` (`none()` works).
+- Imported generic functions are not instantiated per call (`advmod.ab_id("x")` then
+  `advmod.ab_id(4) + 1` is a false error); pre-existing, independent of enums (std/core/result_ext
+  documents it). So an imported `fn<T> mk(x: T) -> Tree<T>` works at one type per program.
+- Derived struct helpers (`<S>__from_dict_list`) assign a local named `one` (and `out`, `r`), so a
+  program with any struct and a user function `one` fails with a false type error in
+  `P__from_dict_list`; pre-existing hygiene bug.
+- Positional scalar payloads (`Ready(int)`, `NoKey(string)`) are still `any`, unchecked.
+- `print(some(x))` prints `<struct>`; a nested variant inside a printed variant prints `<struct>`.

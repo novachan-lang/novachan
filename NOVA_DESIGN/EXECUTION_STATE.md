@@ -471,6 +471,11 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     before its connection returns to the pool (§8.66); generic struct types carry their type
     arguments, so each use gets its own T and a wrong type through a generic field is rejected;
     deferred errors name the right function (§8.67).
+    Batch 12: the whole POSIX suite passes with tags on in both memory modes (was 3573/3576):
+    dict key builtins tag an int key, a param reached only from lambdas holds tagged values,
+    hot_call decodes and tags (§8.68); collection and buffer handles are dropped, weak_upgrade
+    takes a count (§8.69); Option<X> annotations mean an option, generic enums parse and type-check
+    per use (§8.70). Merged with the second worker's regex and TLS runtime work.
   - [ ] 1.6 module variables phase B and C, real storage (write rule = option 1)
     2026-12-14 (C01 §8.45, MODULE_STORAGE §11): phase B (main file) done locally, waits on CI: one
     runtime cell per computed top-level variable a function names; read-before-let stops with a

@@ -184,6 +184,13 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-15 06:49 IST — Account B — batch 11 on master; batch 12 (C01 §8.68-8.70)
+- Master is 8ac253b3: branch at 21ac0e1c merged after both workflows went green (roadmap 1.4-1.7).
+- Batch 12: whole suite passes tags on (§8.68), collection handles dropped (§8.69), Option and
+  generic enums (§8.70). Combined with master: fixpoint c38c3c6a10b55f49; whole POSIX suite
+  3576/3576 both memory modes; Prism both modes; goldens pass (hot_call needs the suite plugins).
+- Next on this branch: roadmap 1.8 (tags on by default, seeds regenerated) with batch 13.
+
 ### 2026-12-15 04:25 IST — Account B — batch 11 (C01 §8.65-8.67)
 - JSON nan/inf as null, cookie false flags (§8.65); by-value struct ABI, raw-address builtins,
   forge_db tx release on panic (§8.66); generic struct type arguments per use (§8.67, soundness).
