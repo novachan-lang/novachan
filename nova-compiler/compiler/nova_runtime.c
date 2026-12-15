@@ -10096,8 +10096,13 @@ int64_t nova_rt_print_int(int64_t val) {
     return 0;
 }
 
+/* A string register can hold 0: a string-valued `match` that no arm matched returns the old 0
+   default (nova_rt_match_fail warns and returns, see there). The other string paths read 0 as ""
+   (concat gives "[]" for "[" + s + "]", len gives 0), so print does too; puts(NULL) segfaulted
+   (fuzz triage 2026-12-15, correctness row print_str_null). */
 int64_t nova_rt_print_str(int64_t val) {
-    puts((const char*)(uintptr_t)val);
+    const char* s = (const char*)(uintptr_t)val;
+    puts(s ? s : "");
     return 0;
 }
 
