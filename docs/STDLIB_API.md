@@ -260,7 +260,8 @@ For SHA-256, AES, or other cryptographic primitives, use the `sentinel` framewor
 | `regex_match(s, pat)` | `string, string -> bool` | True if the pattern matches anywhere in `s` (search). Anchor with `^...$` for a whole-string match. |
 | `regex_find(s, pat)` | `string, string -> string` | First match (empty if none). |
 | `regex_replace(s, pat, rep)` | `string, string, string -> string` | Replace the first match. |
-| `regex_split(s, pat)` | `string, string -> list<string>` | Split on pattern. |
+| `regex_find_all(s, pat)` | `string, string -> list<string>` | Every match, left to right, like Python's `re.finditer` (empty matches included; `^` and `$` refer to the whole text). |
+| `regex_split(s, pat)` | `string, string -> list<string>` | Split on pattern, like Python's `re.split`: pieces at both ends are kept, `[""]` for an empty string, and capture groups in the pattern are included between the pieces. |
 
 Pattern syntax: a subset of PCRE — `.`, `*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}`, lazy forms (`*?` etc.), `[...]`, `^`, `$`, `\d`, `\w`, `\s`, `|`, `(...)`, `(?:...)`, `(?<name>...)`. Quantifiers apply to whole groups, and matching takes linear time (a Pike VM, 2026-12-15). Lookaround is not supported and is an invalid pattern.
 

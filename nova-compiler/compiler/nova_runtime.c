@@ -18967,7 +18967,7 @@ int64_t nova_rt_assert(int64_t cond, int64_t msg) {
    the pattern ((a|aa)*c, (a+)+ and friends cannot blow up), and quantifiers apply to whole groups.
 
    Syntax (unchanged from the old single-instruction engine unless noted):
-     literals; .  (any byte but \n); ^ $ (start/end of the text handed to the matcher);
+     literals; .  (any byte but \n); ^ $ (start/end of the whole text, also in the match loops);
      \d \D \w \W \s \S; \x for any other x is the literal x (so \n is 'n');
      [...] [^...]: the raw text between the brackets, with a-z ranges (re_class_match);
      | alternation; (...) capturing group; (?<name>...) named capturing group;
@@ -19491,9 +19491,10 @@ static ReVM* re_vm_get(ReProg* prog, int nslot) {
    appending each consuming / MATCH state reached to list l (count *ln), with the captures of the
    path that reached it first. src: the captures to start from (nslot entries). Every (pc, e) is
    reached at most once per position (mark == gen), which also ends any loop that matches empty.
-   Returns 1 if a MATCH was added. */
+   nomatch: drop a MATCH reached here (the match would be empty: a backtracker fails that path and
+   tries the next one, which is what dropping the thread does). Returns 1 if a MATCH was added. */
 static int re_addthread(ReProg* prog, ReVM* vm, int l, int* ln, unsigned gen, int pc0, int e0,
-                        const char* text, int pos, const char** src) {
+                        const char* text, int pos, const char** src, int nomatch) {
     int ns = vm->nslot, sp = 0, hit = 0, E = prog->edepth + 1;
     const char** cap = vm->scratch;
     for (int s = 0; s < ns; s++) cap[s] = src[s];
@@ -19525,6 +19526,7 @@ static int re_addthread(ReProg* prog, ReVM* vm, int l, int* ln, unsigned gen, in
         case RE_START: if (pos == 0) RE_PUSH(pc + 1, e); break;
         case RE_END: if (text[pos] == 0) RE_PUSH(pc + 1, e); break;
         default: {   /* consuming instruction or MATCH: a thread */
+            if (in->op == RE_MATCH && nomatch) break;
             int t = (*ln)++;
             vm->st[l][t] = state;
             if (ns) memcpy(&vm->caps[l][(size_t)t * ns], cap, (size_t)ns * sizeof(const char*));
@@ -19537,10 +19539,16 @@ static int re_addthread(ReProg* prog, ReVM* vm, int l, int* ln, unsigned gen, in
     return hit;
 }
 
-/* Leftmost-first search of text. saves (nsaves slots, may be NULL): on a match, [0] and [1] are the
-   match bounds and [2g], [2g+1] group g's last capture (NULL if it did not take part). Returns 1 on a
-   match, 0 otherwise (also when out of memory). With saves NULL it stops at the first match found. */
-static int re_exec(ReProg* prog, const char* text, const char** saves, int nsaves) {
+/* Leftmost-first search of text for a match starting at start or later. text is always the whole
+   text, so ^ and $ see its real start and end. saves (nsaves slots, may be NULL): on a match, [0] and
+   [1] are the match bounds and [2g], [2g+1] group g's last capture (NULL if it did not take part).
+   Returns 1 on a match, 0 otherwise (also when out of memory). With saves NULL it stops at the first
+   match found. The match loops (re_iter_next) also use:
+     nonempty: a match starting at start must not be empty;
+     skip_to:  matches may start at start, then only at skip_to or later (skip_to == start: anywhere
+               from start on; -1: only at start). start <= skip_to <= the text length. */
+static int re_exec_at(ReProg* prog, const char* text, int start, int nonempty, int skip_to,
+                      const char** saves, int nsaves) {
     int ns = (saves && nsaves > 0) ? (nsaves < RE_MAX_SAVE ? nsaves : RE_MAX_SAVE) : 0;
     ReVM* vm = re_vm_get(prog, ns);
     if (!vm) return 0;
@@ -19553,18 +19561,23 @@ static int re_exec(ReProg* prog, const char* text, const char** saves, int nsave
     RE_NEXTGEN();
     int cl = 0, cn = 0, matched = 0;
     const ReInst* first = prog->first_pc >= 0 ? &prog->code[prog->first_pc] : NULL;
-    for (int pos = 0;; pos++) {
+    for (int pos = start;; pos++) {
         if (cn == 0) {
             if (matched || (prog->anchored && pos > 0)) break;
+            if (pos > start && pos < skip_to) { pos = skip_to; RE_NEXTGEN(); }
+            else if (pos > start && skip_to < 0) break;   /* no start position left */
             if (first) {   /* no live thread: skip to where the first byte can match */
                 while (text[pos] && !re_inst_test(first, (unsigned char)text[pos])) pos++;
                 if (!text[pos]) break;
                 RE_NEXTGEN();
             }
         }
-        if (!matched && (!prog->anchored || pos == 0)) {   /* a match starting here: lowest priority */
+        if (!matched && (!prog->anchored || pos == 0) &&
+            (pos == start || (skip_to >= 0 && pos >= skip_to))) {   /* a match starting here: lowest priority */
             if (ns) fresh[0] = text + pos;
-            if (re_addthread(prog, vm, cl, &cn, gen, 0, 0, text, pos, fresh) && any) { matched = 1; break; }
+            if (re_addthread(prog, vm, cl, &cn, gen, 0, 0, text, pos, fresh, nonempty && pos == start) && any) {
+                matched = 1; break;
+            }
         }
         RE_NEXTGEN();
         int nl = 1 - cl, nn = 0;
@@ -19582,7 +19595,7 @@ static int re_exec(ReProg* prog, const char* text, const char** saves, int nsave
                 break;   /* lower-priority threads lose to this match */
             }
             if (c && re_inst_test(in, c) &&
-                re_addthread(prog, vm, nl, &nn, gen, pc + 1, 0, text, pos + 1, tc) && any) { matched = 1; goto out; }
+                re_addthread(prog, vm, nl, &nn, gen, pc + 1, 0, text, pos + 1, tc, 0) && any) { matched = 1; goto out; }
         }
         if (!c) break;
         cl = nl; cn = nn;
@@ -19592,6 +19605,56 @@ out:
     vm->gen = gen;
     if (matched && ns) for (int s = 0; s < ns; s++) saves[s] = vm->best[s];
     return matched;
+}
+
+static int re_exec(ReProg* prog, const char* text, const char** saves, int nsaves) {
+    return re_exec_at(prog, text, 0, 0, 0, saves, nsaves);
+}
+
+/* Length of the UTF-8 character at s[pos] (1 for an invalid or truncated sequence, as
+   nova_utf8_decode / chars() count it). */
+static int re_utf8_len(const unsigned char* s, int pos, int len) {
+    if (pos >= len) return 1;
+    unsigned char b0 = s[pos];
+    int n;
+    if (b0 < 0x80) return 1;
+    if ((b0 & 0xE0) == 0xC0) n = 1;
+    else if ((b0 & 0xF0) == 0xE0) n = 2;
+    else if ((b0 & 0xF8) == 0xF0) n = 3;
+    else return 1;
+    if (pos + n >= len) return 1;
+    for (int k = 1; k <= n; k++) if ((s[pos + k] & 0xC0) != 0x80) return 1;
+    return n + 1;
+}
+
+/* The successive matches of a pattern in a text, as Python's re.finditer (3.7+) finds them:
+   non-overlapping, left to right, each search starting where the last match ended, in the whole
+   text (so ^ matches only at its start). An empty match is allowed right after a non-empty one,
+   but after an empty match at p the next match must not be the same empty match: it is a
+   non-empty match starting at p, or any match starting at the next character after p. "Next
+   character" is the next UTF-8 code point (one byte for an invalid one), as chars() counts, so an
+   empty pattern never splits a multibyte character. */
+typedef struct { int pos, len, must_adv, done; } ReIter;
+
+static void re_iter_init(ReIter* it, const char* text) {
+    it->pos = 0; it->len = (int)strlen(text); it->must_adv = 0; it->done = 0;
+}
+
+/* Next match into saves (nsaves >= 2 slots: bounds, then groups as re_exec). 0 when there is none. */
+static int re_iter_next(ReProg* prog, const char* text, ReIter* it, const char** saves, int nsaves) {
+    if (it->done || nsaves < 2) return 0;
+    int skip_to = it->pos;
+    if (it->must_adv) {
+        skip_to = it->pos + re_utf8_len((const unsigned char*)text, it->pos, it->len);
+        if (skip_to > it->len) skip_to = -1;
+    }
+    if (!re_exec_at(prog, text, it->pos, it->must_adv, skip_to, saves, nsaves) || !saves[0] || !saves[1]) {
+        it->done = 1;
+        return 0;
+    }
+    it->must_adv = (saves[1] == saves[0]);
+    it->pos = (int)(saves[1] - text);
+    return 1;
 }
 
 static void re_free(ReProg* prog) {
@@ -19676,14 +19739,24 @@ int64_t nova_rt_regex_replace(int64_t text_ptr, int64_t pattern_ptr, int64_t rep
     return (int64_t)(uintptr_t)result;
 }
 
-/* regex_split(text, pattern) — splits text by pattern, returns list */
+/* A NOVA string copy of [a, b) (an empty string when a or b is NULL). */
+static int64_t re_substr(const char* a, const char* b) {
+    size_t n = (a && b && b >= a) ? (size_t)(b - a) : 0;
+    char* r = (char*)nova_heap_alloc(n + 1, NOVA_MEM_RAW);
+    if (!r) return NOVA_LIT("");
+    if (n) memcpy(r, a, n);
+    r[n] = 0;
+    return (int64_t)(uintptr_t)r;
+}
+
+/* regex_split(text, pattern) — splits text at every match, as Python's re.split: the pieces between
+   the matches (re_iter_next's matches, so an empty match splits too, also at the very start and end),
+   each match followed by its capture groups (a group that took no part gives ""; groups past the 9th
+   give "", as in regex_captures). No match: [text]; "" gives [""]. */
 int64_t nova_rt_regex_split(int64_t text_ptr, int64_t pattern_ptr) {
     const char* text = (const char*)(uintptr_t)text_ptr;
     const char* pattern = (const char*)(uintptr_t)pattern_ptr;
-
-    /* Create empty list */
     int64_t list = nova_rt_list_create();
-
     if (!text || !pattern) return list;
 
     ReProg prog;
@@ -19693,38 +19766,29 @@ int64_t nova_rt_regex_split(int64_t text_ptr, int64_t pattern_ptr) {
         re_free(&prog);
         return list;
     }
-
-    const char* cur = text;
-    while (*cur) {
-        const char* saves[2] = {NULL, NULL};
-        int found = re_exec(&prog, cur, saves, 2);
-        if (!found || !saves[0] || !saves[1] || saves[0] == saves[1]) {
-            /* No more matches — add rest of string */
-            size_t rest_len = strlen(cur);
-            char* seg = (char*)nova_heap_alloc(rest_len + 1, NOVA_MEM_RAW);
-            if (seg) { memcpy(seg, cur, rest_len + 1); }
-            else { seg = (char*)""; }
-            nova_rt_list_append(list, (int64_t)(uintptr_t)seg);
-            break;
+    int nsaves = 2 + 2 * prog.ngroups;
+    if (nsaves > RE_MAX_SAVE) nsaves = RE_MAX_SAVE;
+    const char* saves[RE_MAX_SAVE];
+    ReIter it;
+    re_iter_init(&it, text);
+    const char* last = text;
+    for (;;) {
+        for (int k = 0; k < RE_MAX_SAVE; k++) saves[k] = NULL;
+        if (!re_iter_next(&prog, text, &it, saves, nsaves)) break;
+        nova_rt_list_append(list, re_substr(last, saves[0]));
+        for (int g = 1; g <= prog.ngroups; g++) {
+            int sc = 2 * g + 1;
+            nova_rt_list_append(list, sc < nsaves ? re_substr(saves[2 * g], saves[sc]) : re_substr(NULL, NULL));
         }
-        /* Add segment before match */
-        size_t seg_len = saves[0] - cur;
-        char* seg = (char*)nova_heap_alloc(seg_len + 1, NOVA_MEM_RAW);
-        if (seg) { memcpy(seg, cur, seg_len); seg[seg_len] = 0; }
-        else { seg = (char*)""; }
-        nova_rt_list_append(list, (int64_t)(uintptr_t)seg);
-        cur = saves[1];
-        if (*cur == 0) {
-            /* Pattern matched at end — add empty string */
-            nova_rt_list_append(list, NOVA_LIT(""));
-            break;
-        }
+        last = saves[1];
     }
+    nova_rt_list_append(list, re_substr(last, text + it.len));
     re_free(&prog);
     return list;
 }
 
-/* regex_find_all(text, pattern) — returns list of all non-overlapping matches */
+/* regex_find_all(text, pattern) — the list of every match (the whole match, also when the pattern has
+   groups), as Python's [m.group(0) for m in re.finditer(...)]: empty matches included. */
 int64_t nova_rt_regex_find_all(int64_t text_ptr, int64_t pattern_ptr) {
     const char* text = (const char*)(uintptr_t)text_ptr;
     const char* pattern = (const char*)(uintptr_t)pattern_ptr;
@@ -19738,18 +19802,12 @@ int64_t nova_rt_regex_find_all(int64_t text_ptr, int64_t pattern_ptr) {
         re_free(&prog);
         return list;
     }
-
-    const char* cur = text;
-    while (*cur) {
+    ReIter it;
+    re_iter_init(&it, text);
+    for (;;) {
         const char* saves[2] = {NULL, NULL};
-        int found = re_exec(&prog, cur, saves, 2);
-        if (!found || !saves[0] || !saves[1] || saves[0] == saves[1]) break;
-        size_t mlen = saves[1] - saves[0];
-        char* match = (char*)nova_heap_alloc(mlen + 1, NOVA_MEM_RAW);
-        if (match) { memcpy(match, saves[0], mlen); match[mlen] = 0; }
-        else { match = (char*)""; }
-        nova_rt_list_append(list, (int64_t)(uintptr_t)match);
-        cur = saves[1];
+        if (!re_iter_next(&prog, text, &it, saves, 2)) break;
+        nova_rt_list_append(list, re_substr(saves[0], saves[1]));
     }
     re_free(&prog);
     return list;
@@ -19844,7 +19902,9 @@ int64_t nova_rt_regex_named_captures(int64_t text_ptr, int64_t pattern_ptr) {
     return dict;
 }
 
-/* regex_replace_all(text, pattern, replacement) — replaces ALL matches */
+/* regex_replace_all(text, pattern, replacement) — replaces every match (re_iter_next's matches, so
+   empty matches too, as Python's re.sub) with the replacement, taken literally ($1 and \1 are not
+   expanded). */
 int64_t nova_rt_regex_replace_all(int64_t text_ptr, int64_t pattern_ptr, int64_t repl_ptr) {
     const char* text = (const char*)(uintptr_t)text_ptr;
     const char* pattern = (const char*)(uintptr_t)pattern_ptr;
@@ -19864,26 +19924,23 @@ int64_t nova_rt_regex_replace_all(int64_t text_ptr, int64_t pattern_ptr, int64_t
     char* buf = (char*)malloc(buf_cap);
     if (!buf) { re_free(&prog); return text_ptr; }
     size_t buf_len = 0;
+    #define RE_BUF_PUT(SRC, N) do { size_t n_ = (N); \
+        if (buf_len + n_ + 1 > buf_cap) { size_t nc_ = (buf_len + n_ + 1) * 2; char* nb_ = (char*)realloc(buf, nc_); \
+            if (!nb_) { free(buf); re_free(&prog); return text_ptr; } buf = nb_; buf_cap = nc_; } \
+        memcpy(buf + buf_len, (SRC), n_); buf_len += n_; } while (0)
 
-    const char* cur = text;
-    while (*cur) {
+    ReIter it;
+    re_iter_init(&it, text);
+    const char* last = text;
+    for (;;) {
         const char* saves[2] = {NULL, NULL};
-        int found = re_exec(&prog, cur, saves, 2);
-        if (!found || !saves[0] || !saves[1] || saves[0] == saves[1]) {
-            size_t rest = strlen(cur);
-            if (buf_len + rest >= buf_cap) { buf_cap = buf_len + rest + 64; buf = (char*)realloc(buf, buf_cap); }
-            memcpy(buf + buf_len, cur, rest);
-            buf_len += rest;
-            break;
-        }
-        size_t prefix = saves[0] - cur;
-        if (buf_len + prefix + repl_len >= buf_cap) { buf_cap = (buf_len + prefix + repl_len) * 2 + 64; buf = (char*)realloc(buf, buf_cap); }
-        memcpy(buf + buf_len, cur, prefix);
-        buf_len += prefix;
-        memcpy(buf + buf_len, repl, repl_len);
-        buf_len += repl_len;
-        cur = saves[1];
+        if (!re_iter_next(&prog, text, &it, saves, 2)) break;
+        RE_BUF_PUT(last, (size_t)(saves[0] - last));
+        RE_BUF_PUT(repl, repl_len);
+        last = saves[1];
     }
+    RE_BUF_PUT(last, (size_t)(text + it.len - last));
+    #undef RE_BUF_PUT
     re_free(&prog);
     buf[buf_len] = 0;
     char* result = (char*)nova_heap_alloc(buf_len + 1, NOVA_MEM_RAW);
