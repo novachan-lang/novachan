@@ -1,0 +1,170 @@
+// Golden for option annotations, typed enum payloads and generic enums
+// (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.70). `Option<X>` in an annotation was the inner type X,
+// so `fn f(o: Option<Box<int>>)` rejected `f(some(Box(4)))` and an `Option<int>` parameter was
+// typed int (with tags on, its slot would be read as a raw int). An enum payload could not carry
+// type arguments (`Full(Box<int>)` was a parse error) and `enum Tree<T>` did not parse; a generic
+// enum is now instantiated at each use, as a generic struct is (§8.67).
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+type Box<T>
+    v: T
+
+enum Slot
+    Empty
+    Full(Box<int>)
+    Named(b: Box<string>)
+
+enum Tree<T>
+    Leaf
+    Node(T, Tree<T>, Tree<T>)
+
+enum Either<L, R>
+    Left(L)
+    Right(R)
+
+enum Chain<T>
+    End
+    Cons(head: T, tail: Chain<T>)
+
+type Holder
+    name: string
+    t: Tree<int>
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 20
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+fn box_opt(o: Option<Box<int>>) -> int
+    match o
+        Some(b) => b.v + 1
+        None => 0
+
+fn int_opt(o: Option<int>) -> int
+    match o
+        Some(x) => x * 2
+        None => -1
+
+fn float_opt(o: Option<float>) -> float
+    match o
+        Some(x) => x * 2.0
+        None => -1.0
+
+fn find(xs: List<int>, k: int) -> Option<int>
+    for x in xs
+        if x == k
+            return some(x * 10)
+    none()
+
+fn nested_opt(o: Option<Option<int>>) -> int
+    match o
+        Some(inner) =>
+            match inner
+                Some(v) => v
+                None => -1
+        None => -2
+
+fn res_text(r: Result<int, string>) -> string
+    match r
+        Ok(v) => str(v + 1)
+        Err(e) => "err:" + e
+
+fn res_box(n: int) -> Result<Box<int>, string>
+    if n > 0
+        return ok(Box(n))
+    err("neg")
+
+fn slot_val(s: Slot) -> string
+    match s
+        Empty => "empty"
+        Full(b) => str(b.v + 1)
+        Named(b) => b.v + "!"
+
+fn tree_sum(t: Tree<int>) -> int
+    match t
+        Leaf => 0
+        Node(v, l, r) => v + tree_sum(l) + tree_sum(r)
+
+fn tree_cat(t: Tree<string>) -> string
+    match t
+        Leaf => ""
+        Node(v, l, r) => tree_cat(l) + v + tree_cat(r)
+
+fn<T> single(x: T) -> Tree<T>
+    Node(x, Leaf(), Leaf())
+
+fn<T> tree_size(t: Tree<T>) -> int
+    match t
+        Leaf => 0
+        Node(v, l, r) => 1 + tree_size(l) + tree_size(r)
+
+fn opt_tree(o: Option<Tree<int>>) -> int
+    match o
+        Some(Node(v, l, r)) => v + 100
+        Some(Leaf) => 1
+        None => 0
+
+fn either_len(e: Either<int, string>) -> int
+    match e
+        Left(n) => n + 1
+        Right(s) => len(s)
+
+fn either_text(e: Either<string, float>) -> string
+    match e
+        Left(s) => s
+        Right(x) => str(x + 0.5)
+
+fn chain_sum(c: Chain<int>) -> int
+    match c
+        End => 0
+        Cons(h, t) => h + chain_sum(t)
+
+fn trees_total(ts: List<Tree<int>>) -> int
+    let s = 0
+    for t in ts
+        s = s + tree_sum(t)
+    s
+
+fn main()
+    check("option of generic struct", str(box_opt(some(Box(4)))) + "," + str(box_opt(none())), "5,0")
+    check("option int param", str(int_opt(some(21))) + "," + str(int_opt(none())), "42,-1")
+    check("option float param", str(float_opt(some(2.5))) + "," + str(float_opt(none())), "5.0,-1.0")
+    let a = find([1, 2, 3], 2)
+    check("option return", str(is_some(a)) + "," + str(unwrap(a) + 1) + "," + str(is_none(find([1], 9))), "true,21,true")
+    let o: Option<string> = none()
+    check("option let", str(is_none(o)), "true")
+    check("option of option", str(nested_opt(some(some(7)))) + "," + str(nested_opt(some(none()))) + "," + str(nested_opt(none())), "7,-1,-2")
+    check("result param", res_text(ok(41)) + "," + res_text(err("bad")), "42,err:bad")
+    let rb = res_box(3)
+    match rb
+        Ok(b) => check("result of generic struct", str(b.v + 1), "4")
+        Err(e) => check("result of generic struct", e, "4")
+    check("positional typed payload", slot_val(Full(Box(7))) + "," + slot_val(Empty()), "8,empty")
+    check("named typed payload", slot_val(Named(Box("n"))), "n!")
+    check("generic enum at int", str(tree_sum(Node(1, Node(2, Leaf(), Leaf()), Leaf()))), "3")
+    check("generic enum at string", tree_cat(Node("b", Node("a", Leaf(), Leaf()), Node("c", Leaf(), Leaf()))), "abc")
+    check("generic fn returning generic enum", str(tree_sum(single(5)) + 1) + "," + str(tree_size(single("s")) + tree_size(Node(1, single(2), single(3)))), "6,4")
+    check("option of generic enum, nested pattern", str(opt_tree(some(Node(5, Leaf(), Leaf())))) + "," + str(opt_tree(some(Leaf()))) + "," + str(opt_tree(none())), "105,1,0")
+    check("two-parameter enum", str(either_len(Left(1))) + "," + str(either_len(Right("abc"))), "2,3")
+    check("two-parameter enum, float", either_text(Left("z")) + "," + either_text(Right(1.0)), "z,1.5")
+    check("named generic payload", str(chain_sum(Cons(1, Cons(2, Cons(3, End()))))), "6")
+    check("list of generic enum", str(trees_total([Node(1, Leaf(), Leaf()), Leaf(), Node(2, single(3), Leaf())])), "6")
+    let h = Holder("h", Node(4, single(5), Leaf()))
+    check("generic enum in a struct field", str(tree_sum(h.t)) + h.name, "9h")
+    let u = Node("q", Leaf(), Leaf())
+    match u
+        Node(v, l, r) => check("local generic enum binder", v + "!", "q!")
+        Leaf => check("local generic enum binder", "leaf", "q!")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

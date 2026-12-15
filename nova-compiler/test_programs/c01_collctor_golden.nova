@@ -1,0 +1,166 @@
+// Golden for collection, buffer and weak-upgrade handles that compiled code now drops
+// (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.69). pq_create, deque_create, smap_create, lru_create,
+// ringbuf_create and buffer() are on the fresh-allocation list, so a slot rebound each round drops
+// the previous round's handle, and weak_upgrade returns a count the caller drops the same way.
+// Each check runs many create/drop rounds and then reads values: a handle dropped too early (a
+// count the runtime never took, a handle that escaped into a list or was returned) would read
+// freed memory here. The leak itself is measured by scratch tests, since NOVA_NO_FULLRC=1 drops
+// nothing by design.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 12
+let ROUNDS = 400
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+// A user function returning a fresh handle: its callers own the result.
+fn mk_pq(n: int)
+    let q = pq_create()
+    pq_push(q, n, n * 10)
+    q
+
+fn pq_rounds() -> int
+    let sum = 0
+    let i = 0
+    while i < ROUNDS
+        let q = pq_create()
+        let k = 0
+        while k < 20
+            pq_push(q, 20 - k, k)
+            k = k + 1
+        sum = sum + pq_pop(q) + pq_len(q)
+        i = i + 1
+    sum
+
+fn deque_rounds() -> string
+    let last = ""
+    let i = 0
+    while i < ROUNDS
+        let d = deque_create()
+        deque_push_back(d, i)
+        deque_push_front(d, i + 1)
+        deque_push_back(d, i + 2)
+        last = str(deque_to_list(d))
+        i = i + 1
+    last
+
+fn smap_rounds() -> string
+    let last = ""
+    let i = 0
+    while i < ROUNDS
+        let m = smap_create()
+        smap_set(m, "b", i)
+        smap_set(m, "a", i + 1)
+        last = join(smap_keys(m), ",") + "=" + str(smap_get(m, "a"))
+        i = i + 1
+    last
+
+fn lru_rounds() -> string
+    let last = ""
+    let i = 0
+    while i < ROUNDS
+        let c = lru_create(3)
+        let k = 0
+        while k < 5
+            lru_put(c, k, k * 2)
+            k = k + 1
+        last = str(lru_has(c, 0)) + "," + str(lru_get(c, 4)) + "," + str(lru_len(c))
+        i = i + 1
+    last
+
+fn ring_rounds() -> string
+    let last = ""
+    let i = 0
+    while i < ROUNDS
+        let r = ringbuf_create(4)
+        let k = 0
+        while k < 6
+            ringbuf_push(r, k + i)
+            k = k + 1
+        last = str(ringbuf_pop(r)) + "," + str(ringbuf_len(r))
+        i = i + 1
+    last
+
+fn buffer_rounds() -> string
+    let last = ""
+    let i = 0
+    while i < ROUNDS
+        // one buffer dies with its data never taken, one is finished with buf_to_str
+        let spare = buffer_cap(128)
+        buf_append(spare, "unused")
+        let b = buffer()
+        buf_append(b, "r")
+        buf_append_int(b, i)
+        last = buf_to_str(b) + "/" + str(buf_len(spare))
+        i = i + 1
+    last
+
+fn main()
+    check("pq values after rounds", str(pq_rounds()), str(ROUNDS * 38))
+    check("deque values after rounds", deque_rounds(), "[400, 399, 401]")
+    check("smap values after rounds", smap_rounds(), "a,b=400")
+    check("lru values after rounds", lru_rounds(), "false,8,3")
+    check("ringbuf values after rounds", ring_rounds(), "401,3")
+    check("buffer values after rounds", buffer_rounds(), "r399/6")
+
+    // A handle made before the rounds and used in each one is never dropped by them.
+    let held = pq_create()
+    let hb = buffer()
+    let i = 0
+    while i < ROUNDS
+        pq_push(held, i, i)
+        buf_append_char(hb, 120)
+        let tmp = deque_create()
+        deque_push_back(tmp, i)
+        i = i + 1
+    check("held pq intact", str(pq_len(held)) + ":" + str(pq_peek(held)), "400:0")
+    check("held buffer intact", str(buf_len(hb)), "400")
+
+    // A handle that escapes into a list stays alive; so does one a user function returns.
+    let kept = []
+    let made = []
+    let j = 0
+    while j < ROUNDS
+        let q = pq_create()
+        pq_push(q, j, j + 7)
+        if j % 100 == 0
+            push(kept, q)
+        push(made, mk_pq(j))
+        j = j + 1
+    let ks = []
+    for q in kept
+        push(ks, str(pq_peek(q)))
+    check("escaped handles intact", join(ks, ","), "7,107,207,307")
+    check("returned handles intact", str(pq_peek(made[0])) + "," + str(pq_peek(made[ROUNDS - 1])), "0,3990")
+
+    // weak_upgrade hands back a counted reference that each round drops: the referents, still
+    // owned by `owner_a` and `owner_b`, must survive every one of those drops. The rounds alternate
+    // between the two so that each rebind drops a different object than it stores.
+    let owner_a = [3, 4, 5]
+    let owner_b = [6, 7]
+    let ws = [weak_create(owner_a), weak_create(owner_b)]
+    let total = 0
+    let n = 0
+    while n < ROUNDS
+        let u = weak_upgrade(ws[n % 2])
+        total = total + len(u)
+        n = n + 1
+    check("weak upgrades keep the referent", str(total) + ":" + str(weak_alive(ws[0])) + str(weak_alive(ws[1])) + ":" + str(owner_a[2] + owner_b[1]), "1000:truetrue:12")
+    let w2 = weak_create(pq_create())
+    let got = weak_upgrade(w2)
+    check("weak upgrade of a live handle", str(pq_len(got)), "0")
+
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

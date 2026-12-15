@@ -1,0 +1,51 @@
+// Golden for hot_callN at the C boundary (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.68c). A
+// hot-loaded symbol is a C function on int64 words, but hot_callN's arguments and result are
+// `any`, so they cross in the uniform form. With tags on the runtime passed the tags themselves
+// (hot_add(3, 4) got 7 and 9 and returned 16) and handed the raw C result back, where an odd one
+// read as a tag. Needs the plugins the harness builds next to this file (_hot_plugin and _hot_args,
+// .so / .dylib / .dll), as hot_reload_test does. Results are odd, even, negative, and past the
+// 62-bit tag range (a boxed int each way).
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 8
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+fn lib(base: string) -> string
+    if os_name() == "windows"
+        return base + ".dll"
+    if os_name() == "macos"
+        return base + ".dylib"
+    base + ".so"
+
+fn main()
+    let m = hot_load(lib("_hot_plugin"))
+    let a = hot_load(lib("_hot_args"))
+    check("loaded", str(m >= 0 and a >= 0), "true")
+    let add = hot_sym(m, "hot_add")
+    let calc = hot_sym(a, "hot_calc")
+    let ident = hot_sym(a, "hot_id")
+    check("add odd", str(hot_call2(add, 3, 4)), "7")
+    check("add even", str(hot_call2(add, 10, 20)), "30")
+    check("version", str(hot_call0(hot_sym(m, "hot_version"))), "1")
+    check("calc", str(hot_call3(calc, 3, 4, 5)), "17")
+    check("negative", str(hot_call1(ident, -999)), "-999")
+    let big = 4611686018427387904
+    check("past tag range", str(hot_call1(ident, big) == big), "true")
+    check("arith on result", str(hot_call2(add, 20, 1) * 2), "42")
+    hot_unload(m)
+    hot_unload(a)
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

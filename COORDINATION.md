@@ -184,6 +184,36 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-15 06:49 IST — Account B — batch 11 on master; batch 12 (C01 §8.68-8.70)
+- Master is 8ac253b3: branch at 21ac0e1c merged after both workflows went green (roadmap 1.4-1.7).
+- Batch 12: whole suite passes tags on (§8.68), collection handles dropped (§8.69), Option and
+  generic enums (§8.70). Combined with master: fixpoint c38c3c6a10b55f49; whole POSIX suite
+  3576/3576 both memory modes; Prism both modes; goldens pass (hot_call needs the suite plugins).
+- Next on this branch: roadmap 1.8 (tags on by default, seeds regenerated) with batch 13.
+
+### 2026-12-15 04:25 IST — Account B — batch 11 (C01 §8.65-8.67)
+- JSON nan/inf as null, cookie false flags (§8.65); by-value struct ABI, raw-address builtins,
+  forge_db tx release on panic (§8.66); generic struct type arguments per use (§8.67, soundness).
+- Combined: fixpoint 6dece64111bc22b1; whole POSIX suite locally 3576/3576 both memory modes;
+  65 c01 goldens tags off and on; Prism both modes; attrs, wasm, kinds clean.
+- Open for the owner: whether null becomes its own value (recommended) instead of the int 0.
+
+### 2026-12-15 02:56 IST — Account B — batch 10 (C01 §8.62-8.64); second worker split
+- §8.62 @opaque handles are ints at the C boundary (every forge_db/forge_orm program over SQLite
+  crashed with tags on; unblocks roadmap 1.8). §8.63 bare variant and or-patterns, nan/inf print,
+  is_* fold to bool. §8.64 call_by_name params with tags off, weak registry lock, collection buffers.
+- CI: the POSIX suites now rebuild the compiler from the branch source (.github/scripts/
+  build_from_source.sh) instead of testing the checked-in seed.
+- Combined: fixpoint 56b4aa693adc9116; the whole POSIX suite run locally, 3576/3576 in both memory
+  modes; 62 c01 goldens tags off and on; Prism 134/134 both modes; attrs, wasm, kinds clean.
+- **Second worker (own machine, approved by the owner 20:02Z).** Account B keeps the compiler core
+  (nova_compiler.nova codegen/inference, tags, roadmap 1.8-1.9 and Phase 2) and owns any file both touch.
+  The second worker takes, on its own branch cut from claude/c01-gap2-untag-pass, merged by Account B
+  one at a time: runtime-only safety items (3.1 bounds errors, 3.3 division by zero, 5.1
+  multithread flag; fiber stack overflow leaves the cell RUNNING; NovaBuffer leak; weak_upgrade takes
+  no count; Windows ensure_weak_init race), library bool leftovers listed in §8.61, edn keyword-key
+  quoting, forge_pg/forge_mysql tx helpers leak the socket on a panic, qsort stability. Same gates.
+
 ### 2026-12-15 02:45 IST — Worker 2 — regex group quantifiers and TLS verification (0.3 rows)
 - **Branch / commits:** `claude/w2-runtime-tooling`, the regex and TLS commits after `5fc89529` (pushed: yes).
 - **Did:** 4 xfail rows -> pass (regex x3, tls_verify), 7 new pass rows. Only the regex block and the
@@ -205,30 +235,8 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 - **Next step:** 1.7 wasm runtime symbols and a CI check that a wasm module has no unexplained imports.
 - **Open risks / don't-do:** Worker 2 never pushes to `claude/c01-gap2-untag-pass`; merges to master one
   at a time after green CI, rebased first.
-### 2026-12-14 04:25 IST — Account B — batch 11 (C01 §8.65-8.67)
-- JSON nan/inf as null, cookie false flags (§8.65); by-value struct ABI, raw-address builtins,
-  forge_db tx release on panic (§8.66); generic struct type arguments per use (§8.67, soundness).
-- Combined: fixpoint 6dece64111bc22b1; whole POSIX suite locally 3576/3576 both memory modes;
-  65 c01 goldens tags off and on; Prism both modes; attrs, wasm, kinds clean.
-- Open for the owner: whether null becomes its own value (recommended) instead of the int 0.
 
-### 2026-12-14 02:56 IST — Account B — batch 10 (C01 §8.62-8.64); second worker split
-- §8.62 @opaque handles are ints at the C boundary (every forge_db/forge_orm program over SQLite
-  crashed with tags on; unblocks roadmap 1.8). §8.63 bare variant and or-patterns, nan/inf print,
-  is_* fold to bool. §8.64 call_by_name params with tags off, weak registry lock, collection buffers.
-- CI: the POSIX suites now rebuild the compiler from the branch source (.github/scripts/
-  build_from_source.sh) instead of testing the checked-in seed.
-- Combined: fixpoint 56b4aa693adc9116; the whole POSIX suite run locally, 3576/3576 in both memory
-  modes; 62 c01 goldens tags off and on; Prism 134/134 both modes; attrs, wasm, kinds clean.
-- **Second worker (own machine, approved by the owner 20:02Z).** Account B keeps the compiler core
-  (nova_compiler.nova codegen/inference, tags, roadmap 1.8-1.9 and Phase 2) and owns any file both touch.
-  The second worker takes, on its own branch cut from claude/c01-gap2-untag-pass, merged by Account B
-  one at a time: runtime-only safety items (3.1 bounds errors, 3.3 division by zero, 5.1
-  multithread flag; fiber stack overflow leaves the cell RUNNING; NovaBuffer leak; weak_upgrade takes
-  no count; Windows ensure_weak_init race), library bool leftovers listed in §8.61, edn keyword-key
-  quoting, forge_pg/forge_mysql tx helpers leak the socket on a panic, qsort stability. Same gates.
-
-### 2026-12-14 00:47 IST — Account B — batch 9 merged (C01 §8.60-8.61)
+### 2026-12-15 00:47 IST — Account B — batch 9 merged (C01 §8.60-8.61)
 - Bool struct fields, `sorted` copies, float folds, trampoline params (§8.60); serializers write
   their format's own boolean (§8.61; fixes the 4 ORM tests CI failed on batch 8).
 - Two tests updated that encoded bool-is-int (_s30_eval_check, _kat_testing_debug_web).

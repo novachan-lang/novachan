@@ -2591,31 +2591,9 @@ fn parse_stmt(tokens: list, pos: int, pe: list) -> StmtParseResult
             if tk(tokens, p) == "DELIM" and tv(tokens, p) == "[" and tk(tokens, p + 1) == "DELIM" and tv(tokens, p + 1) == "]"
                 let_type = let_type + "[]"
                 p = p + 2
-            if tk(tokens, p) == "OP" and tv(tokens, p) == "<"
-                // capture nested generic args (mirrors the param-type capture)
-                let_type = let_type + "<"
-                let ldepth = 1
-                p = p + 1
-                while ldepth > 0 and tk(tokens, p) != "EOF" and tk(tokens, p) != "NEWLINE"
-                    let ltkk = tk(tokens, p)
-                    let ltvv = tv(tokens, p)
-                    if ltkk == "OP" and ltvv == "<"
-                        ldepth = ldepth + 1
-                        let_type = let_type + "<"
-                    else if ltkk == "OP" and ltvv == ">"
-                        ldepth = ldepth - 1
-                        let_type = let_type + ">"
-                    else if ltkk == "OP" and ltvv == ">>"
-                        ldepth = ldepth - 2
-                        let_type = let_type + ">>"
-                    else if ltkk == "COMMA"
-                        let_type = let_type + ","
-                    // LOCK-10: a NUMBER inside type args is a CONST GENERIC (the 3 in `Vec<3>`). This loop appended only IDENTs, so the number was silently DROPPED and `Vec<3>` became `Vec<>` — the same shape as the CLUSTER B comma-drop. Without this the const never reaches the type.
-                    else if ltkk == "INT"
-                        let_type = let_type + ltvv
-                    else if ltkk == "IDENT"
-                        let_type = let_type + ltvv
-                    p = p + 1
+            let _let_type_ta = parse_type_args_tail(tokens, p, let_type)
+            let_type = _let_type_ta.ann
+            p = _let_type_ta.pos
             if tk(tokens, p) == "QUESTION"
                 // `let x: T?` optional sugar -> Option<T>. Mirror the param/field handling; the let-type
                 // parser previously dropped the `?`. ti_ann_to_type_g maps the "?" suffix to nt_sum(T, unit).
@@ -2933,32 +2911,9 @@ fn parse_fn_decl(tokens: list, pos: int, pe: list) -> StmtParseResult
             p = p + 1
             type_ann = tv(tokens, p)
             p = p + 1
-            if tk(tokens, p) == "OP" and tv(tokens, p) == "<"
-                // Capture nested generic args into the type_ann string.
-                // Handles `>>` (right-shift token) as two-level close.
-                type_ann = type_ann + "<"
-                let pdepth = 1
-                p = p + 1
-                while pdepth > 0 and tk(tokens, p) != "EOF" and tk(tokens, p) != "NEWLINE"
-                    let tkk = tk(tokens, p)
-                    let tvv = tv(tokens, p)
-                    if tkk == "OP" and tvv == "<"
-                        pdepth = pdepth + 1
-                        type_ann = type_ann + "<"
-                    else if tkk == "OP" and tvv == ">"
-                        pdepth = pdepth - 1
-                        type_ann = type_ann + ">"
-                    else if tkk == "OP" and tvv == ">>"
-                        pdepth = pdepth - 2
-                        type_ann = type_ann + ">>"
-                    else if tkk == "COMMA" and tvv == ","
-                        type_ann = type_ann + ","
-                    // LOCK-10: NUMBER = const-generic arg (see the note at the first capture loop).
-                    else if tkk == "INT"
-                        type_ann = type_ann + tvv
-                    else if tkk == "IDENT"
-                        type_ann = type_ann + tvv
-                    p = p + 1
+            let _type_ann_ta = parse_type_args_tail(tokens, p, type_ann)
+            type_ann = _type_ann_ta.ann
+            p = _type_ann_ta.pos
         // optional sugar: `name: T?` -> the param type is Option<T>.
         if tk(tokens, p) == "QUESTION"
             type_ann = type_ann + "?"
@@ -2994,30 +2949,9 @@ fn parse_fn_decl(tokens: list, pos: int, pe: list) -> StmtParseResult
         if tk(tokens, p) == "IDENT"
             ret_ann = tv(tokens, p)
             p = p + 1
-            if tk(tokens, p) == "OP" and tv(tokens, p) == "<"
-                ret_ann = ret_ann + "<"
-                let rdepth = 1
-                p = p + 1
-                while rdepth > 0 and tk(tokens, p) != "EOF" and tk(tokens, p) != "NEWLINE"
-                    let rtkk = tk(tokens, p)
-                    let rtvv = tv(tokens, p)
-                    if rtkk == "OP" and rtvv == "<"
-                        rdepth = rdepth + 1
-                        ret_ann = ret_ann + "<"
-                    else if rtkk == "OP" and rtvv == ">"
-                        rdepth = rdepth - 1
-                        ret_ann = ret_ann + ">"
-                    else if rtkk == "OP" and rtvv == ">>"
-                        rdepth = rdepth - 2
-                        ret_ann = ret_ann + ">>"
-                    else if rtkk == "COMMA" and rtvv == ","
-                        ret_ann = ret_ann + ","
-                    // LOCK-10: NUMBER = const-generic arg (see the note at the first capture loop).
-                    else if rtkk == "INT"
-                        ret_ann = ret_ann + rtvv
-                    else if rtkk == "IDENT"
-                        ret_ann = ret_ann + rtvv
-                    p = p + 1
+            let _ret_ann_ta = parse_type_args_tail(tokens, p, ret_ann)
+            ret_ann = _ret_ann_ta.ann
+            p = _ret_ann_ta.pos
             if tk(tokens, p) == "QUESTION"
                 ret_ann = ret_ann + "?"
                 p = p + 1
@@ -3120,6 +3054,74 @@ fn parse_fn_decl(tokens: list, pos: int, pe: list) -> StmtParseResult
         push(annotations, Expr("memo", "", 0, [], [], ln))
     StmtParseResult(Stmt("fn", name, ret_expr, body, params, fn_else, annotations, ln), p2)
 
+// A type annotation's text and the token position after it (parse_type_args_tail).
+type TypeAnnParse
+    ann: string
+    pos: int
+
+// The rest of a type annotation whose name `head` was just read: when token `p` opens `<...>`,
+// the type arguments are appended to `head` as text, nested ones included (`>>` closes two
+// levels); otherwise `head` is the whole annotation. A NUMBER inside the arguments is a LOCK-10
+// const generic (the 3 in `Vec<3>`) and is kept. C-01 §8.70: the let, parameter, return, alias
+// and struct-field parsers each carried a copy of this loop; the enum payload parser needs it too.
+fn parse_type_args_tail(tokens: list, p: int, head: string) -> TypeAnnParse
+    if not (tk(tokens, p) == "OP" and tv(tokens, p) == "<")
+        return TypeAnnParse(head, p)
+    let ann = head + "<"
+    let depth = 1
+    let q = p + 1
+    while depth > 0 and tk(tokens, q) != "EOF" and tk(tokens, q) != "NEWLINE"
+        let k = tk(tokens, q)
+        let v = tv(tokens, q)
+        if k == "OP" and v == "<"
+            depth = depth + 1
+            ann = ann + "<"
+        else if k == "OP" and v == ">"
+            depth = depth - 1
+            ann = ann + ">"
+        else if k == "OP" and v == ">>"
+            depth = depth - 2
+            ann = ann + ">>"
+        else if k == "COMMA"
+            ann = ann + ","
+        else if k == "INT" or k == "IDENT"
+            ann = ann + v
+        q = q + 1
+    TypeAnnParse(ann, q)
+
+// The generic parameter names of a declaration header, `<T, U>` at token `p` (none when `p` is
+// not `<`), and the position after the closing `>`.
+type GenericNamesParse
+    names: list
+    pos: int
+
+fn parse_generic_names(tokens: list, pos: int, pe: list) -> GenericNamesParse
+    let names = []
+    let p = pos
+    if tk(tokens, p) == "OP" and tv(tokens, p) == "<"
+        p = p + 1
+        while tv(tokens, p) != ">" and tk(tokens, p) != "EOF"
+            if len(names) > 0
+                p = expect(tokens, p, ",", pe)
+                if tk(tokens, p) == "EOF"
+                    break
+            push(names, tv(tokens, p))
+            p = p + 1
+        if tk(tokens, p) != "EOF"
+            p = p + 1
+    GenericNamesParse(names, p)
+
+// A declaration's annotation list carrying its generic names (ti_extract_generics reads it back):
+// empty for a non-generic declaration. C-01 §8.70: shared by `type Box<T>` and `enum Tree<T>`.
+fn generics_annotations(names: list, ln: int) -> list
+    let anns = []
+    if len(names) > 0
+        let children = []
+        for g in names
+            push(children, Expr("ident", g, 0, [], [], ln))
+        push(anns, Expr("generics", "", 0, children, [], ln))
+    anns
+
 fn parse_type_decl(tokens: list, pos: int, pe: list) -> StmtParseResult
     let ln = tl(tokens, pos)
     let p = pos + 1
@@ -3139,30 +3141,9 @@ fn parse_type_decl(tokens: list, pos: int, pe: list) -> StmtParseResult
             p = p + 1
         let target = tv(tokens, p)
         p = p + 1
-        if tk(tokens, p) == "OP" and tv(tokens, p) == "<"
-            target = target + "<"
-            let adepth = 1
-            p = p + 1
-            while adepth > 0 and tk(tokens, p) != "EOF" and tk(tokens, p) != "NEWLINE"
-                let atkk = tk(tokens, p)
-                let atvv = tv(tokens, p)
-                if atkk == "OP" and atvv == "<"
-                    adepth = adepth + 1
-                    target = target + "<"
-                else if atkk == "OP" and atvv == ">"
-                    adepth = adepth - 1
-                    target = target + ">"
-                else if atkk == "OP" and atvv == ">>"
-                    adepth = adepth - 2
-                    target = target + ">>"
-                else if atkk == "COMMA" and atvv == ","
-                    target = target + ","
-                // LOCK-10: NUMBER = const-generic arg (see the note at the first capture loop).
-                else if atkk == "INT"
-                    target = target + atvv
-                else if atkk == "IDENT"
-                    target = target + atvv
-                p = p + 1
+        let _target_ta = parse_type_args_tail(tokens, p, target)
+        target = _target_ta.ann
+        p = _target_ta.pos
         if is_distinct
             // Desugar to a single-field struct `value: <target>`. This yields type
             // distinctness (UserId != int), construction `UserId(x)`, `.value`
@@ -3172,18 +3153,9 @@ fn parse_type_decl(tokens: list, pos: int, pe: list) -> StmtParseResult
             return StmtParseResult(Stmt("type", name, null_expr(), [], [nt_field], [], [], ln), skip_nl(tokens, p))
         let alias_expr = Expr("aliastype", target, 0, [], [], ln)
         return StmtParseResult(Stmt("type_alias", name, alias_expr, [], [], [], [], ln), skip_nl(tokens, p))
-    let type_generics = []
-    if tk(tokens, p) == "OP" and tv(tokens, p) == "<"
-        p = p + 1
-        while tv(tokens, p) != ">" and tk(tokens, p) != "EOF"
-            if len(type_generics) > 0
-                p = expect(tokens, p, ",", pe)
-                if tk(tokens, p) == "EOF"
-                    break
-            push(type_generics, tv(tokens, p))
-            p = p + 1
-        if tk(tokens, p) != "EOF"
-            p = p + 1
+    let type_gp = parse_generic_names(tokens, p, pe)
+    let type_generics = type_gp.names
+    p = type_gp.pos
     let impl_traits = []
     if tk(tokens, p) == "COLON"
         p = p + 1
@@ -3209,30 +3181,9 @@ fn parse_type_decl(tokens: list, pos: int, pe: list) -> StmtParseResult
                         p2 = p2 + 2
                         let ftype = tv(tokens, p2)
                         p2 = p2 + 1
-                        if tk(tokens, p2) == "OP" and tv(tokens, p2) == "<"
-                            ftype = ftype + "<"
-                            let fdepth = 1
-                            p2 = p2 + 1
-                            while fdepth > 0 and tk(tokens, p2) != "EOF" and tk(tokens, p2) != "NEWLINE"
-                                let ftkk = tk(tokens, p2)
-                                let ftvv = tv(tokens, p2)
-                                if ftkk == "OP" and ftvv == "<"
-                                    fdepth = fdepth + 1
-                                    ftype = ftype + "<"
-                                else if ftkk == "OP" and ftvv == ">"
-                                    fdepth = fdepth - 1
-                                    ftype = ftype + ">"
-                                else if ftkk == "OP" and ftvv == ">>"
-                                    fdepth = fdepth - 2
-                                    ftype = ftype + ">>"
-                                else if ftkk == "COMMA"
-                                    ftype = ftype + ","
-                                // LOCK-10: NUMBER = const-generic arg (see the note at the first capture loop).
-                                else if ftkk == "INT"
-                                    ftype = ftype + ftvv
-                                else if ftkk == "IDENT"
-                                    ftype = ftype + ftvv
-                                p2 = p2 + 1
+                        let _ftype_ta = parse_type_args_tail(tokens, p2, ftype)
+                        ftype = _ftype_ta.ann
+                        p2 = _ftype_ta.pos
                         if tk(tokens, p2) == "QUESTION"
                             // `T?` optional sugar in a struct field -> Option<T>. Mirror the param-type
                             // handling; the field parser previously dropped the `?` -> spurious 'missing
@@ -3265,30 +3216,9 @@ fn parse_type_decl(tokens: list, pos: int, pe: list) -> StmtParseResult
                         p2 = p2 + 1
                         let ftype = tv(tokens, p2)
                         p2 = p2 + 1
-                        if tk(tokens, p2) == "OP" and tv(tokens, p2) == "<"
-                            ftype = ftype + "<"
-                            let fdepth = 1
-                            p2 = p2 + 1
-                            while fdepth > 0 and tk(tokens, p2) != "EOF" and tk(tokens, p2) != "NEWLINE"
-                                let ftkk = tk(tokens, p2)
-                                let ftvv = tv(tokens, p2)
-                                if ftkk == "OP" and ftvv == "<"
-                                    fdepth = fdepth + 1
-                                    ftype = ftype + "<"
-                                else if ftkk == "OP" and ftvv == ">"
-                                    fdepth = fdepth - 1
-                                    ftype = ftype + ">"
-                                else if ftkk == "OP" and ftvv == ">>"
-                                    fdepth = fdepth - 2
-                                    ftype = ftype + ">>"
-                                else if ftkk == "COMMA"
-                                    ftype = ftype + ","
-                                // LOCK-10: NUMBER = const-generic arg (see the note at the first capture loop).
-                                else if ftkk == "INT"
-                                    ftype = ftype + ftvv
-                                else if ftkk == "IDENT"
-                                    ftype = ftype + ftvv
-                                p2 = p2 + 1
+                        let _ftype_ta = parse_type_args_tail(tokens, p2, ftype)
+                        ftype = _ftype_ta.ann
+                        p2 = _ftype_ta.pos
                         if tk(tokens, p2) == "QUESTION"
                             // `T?` optional sugar in a struct field -> Option<T>. Mirror the param-type
                             // handling; the field parser previously dropped the `?` -> spurious 'missing
@@ -3302,12 +3232,7 @@ fn parse_type_decl(tokens: list, pos: int, pe: list) -> StmtParseResult
                     p2 = skip_nl(tokens, p2)
                 else
                     break
-    let type_annotations = []
-    if len(type_generics) > 0
-        let tg_children = []
-        for g in type_generics
-            push(tg_children, Expr("ident", g, 0, [], [], ln))
-        push(type_annotations, Expr("generics", "", 0, tg_children, [], ln))
+    let type_annotations = generics_annotations(type_generics, ln)
     for it in impl_traits
         push(type_annotations, Expr("impl_trait", it, 0, [], [], ln))
     for ri in redact_idx
@@ -3401,13 +3326,20 @@ fn parse_enum_decl(tokens: list, pos: int, pe: list) -> StmtParseResult
     let p = pos + 1
     let enum_name = tv(tokens, p)
     p = p + 1
+    // C-01 §8.70: a generic enum `enum Tree<T>` (it did not parse). Its names reach the checker as
+    // the enum's annotations, as a generic struct's do; each variant constructor returns Tree<T>.
+    let enum_gp = parse_generic_names(tokens, p, pe)
+    p = enum_gp.pos
     let p2 = skip_nl(tokens, p)
     let variant_stmts = []
     while tk(tokens, p2) != "EOF"
         let cur_tok = tokens[p2]
         match cur_tok
             Token(k, v, line, col) =>
-                if col <= 1 and k != "IDENT"
+                // C-01 §8.70: the variants are indented; anything at column 1 ends the enum. A
+                // column-1 name was read as one more variant, so `print(...)` right after an enum
+                // became a variant `print` and the statement a parse error.
+                if col <= 1
                     break
                 if k == "IDENT"
                     let vname = tv(tokens, p2)
@@ -3420,22 +3352,31 @@ fn parse_enum_decl(tokens: list, pos: int, pe: list) -> StmtParseResult
                                 p2 = expect(tokens, p2, ",", pe)
                                 if tk(tokens, p2) == "EOF"
                                     break
+                            // A payload item is `name: Type` or positional. C-01 §8.70: a type may carry
+                            // arguments (`b: Box<int>` was E0001). A positional item keeps its first word as
+                            // the field name and stays `any` (`NoKey(string)`), unless it is plainly a type:
+                            // it has arguments (`Full(Box<int>)`) or names a generic of this enum
+                            // (`Node(T, Tree<T>)`); then it has that type.
                             let fname = tv(tokens, p2)
                             p2 = p2 + 1
-                            let ftype = ""
+                            let ftype = "any"
                             if tk(tokens, p2) == "COLON"
-                                p2 = p2 + 1
-                                ftype = tv(tokens, p2)
-                                p2 = p2 + 1
-                            else
-                                ftype = "any"
+                                let vft = parse_type_args_tail(tokens, p2 + 2, tv(tokens, p2 + 1))
+                                ftype = vft.ann
+                                p2 = vft.pos
+                            else if tk(tokens, p2) == "OP" and tv(tokens, p2) == "<"
+                                let vpt = parse_type_args_tail(tokens, p2, fname)
+                                ftype = vpt.ann
+                                p2 = vpt.pos
+                            else if list_contains(enum_gp.names, fname)
+                                ftype = fname
                             push(vfields, Param(fname, ftype, null_expr()))
                         p2 = expect(tokens, p2, ")", pe)
                     push(variant_stmts, Stmt("type", vname, null_expr(), [], vfields, [], [], ln))
                     p2 = skip_nl(tokens, p2)
                 else
                     break
-    StmtParseResult(Stmt("enum", enum_name, null_expr(), variant_stmts, [], [], [], ln), p2)
+    StmtParseResult(Stmt("enum", enum_name, null_expr(), variant_stmts, [], [], generics_annotations(enum_gp.names, ln), ln), p2)
 
 // `EXPR else FALLBACK` -- NOVA's one-word error handling, on the RHS of an assignment.
 // `let x = f() else d` and `x = f() else d` both land here (a `let` parses to the same
@@ -11653,7 +11594,17 @@ fn _wb6_is_fresh_alloc(fname: string) -> bool
     // rejects, so dropping one is a no-op; bool_to_str and float_to_str always allocate.
     // RULE for adding to this list: "returns a string" is not enough -- the callee must
     // allocate on EVERY path, with no pass-through and no shared/interned singleton.
-    false
+    _wb6_is_fresh_handle(fname)
+
+// C-01 §8.69: runtime handles a call hands back with a count the caller owns. The collection and
+// buffer constructors each make a new KINDED raw object (nova_coll_alloc, which nova_rc_free
+// releases with its buffers), so a slot or temp holding one is dropped like a fresh string; before,
+// none was on the list and compiled code never dropped a pq, deque, smap, lru, ringbuf or buffer.
+// weak_upgrade takes a count under the weak lock (it returns 0 for a dead or dying referent), and
+// the caller drops that count like any fresh value. tools/check_builtin_kinds.py fails when a
+// runtime function returns a nova_coll_alloc object and is not named here.
+fn _wb6_is_fresh_handle(fname: string) -> bool
+    find("|nova_rt_pq_create|nova_rt_deque_create|nova_rt_smap_create|nova_rt_lru_create|nova_rt_ringbuf_create|nova_rt_buffer_create|nova_rt_buffer_create_cap|nova_rt_weak_upgrade|", "|" + fname + "|") != -1
 
 // Wave-B #6 — CONSUMER whitelist. Does this call READ its arguments without retaining them?
 // Verified against the runtime: nova_rt_str_concat/_safe pull both args through nova_str_safe and
@@ -18830,6 +18781,17 @@ fn ti_declare_struct(st: TiState, name: string, gnames: list, params: list, resu
     ti_register_struct_decl(st, name, gnames, params, result_name)
     nt_fn(ftypes, ti_struct_of(result_name, gnames, gmap))
 
+// Declare a struct or enum variant (ti_declare_struct) and define its constructor: quantified over
+// the generic names when there are any, so each use gets fresh type arguments, else monomorphic.
+// C-01 §8.70: enum variants were always monomorphic, which a generic enum cannot be (`Node(1, ..)`
+// and `Node("a", ..)` in one program would share one T); the imported struct paths had this rule.
+fn ti_define_ctor(st: TiState, name: string, gnames: list, params: list, result_name: string)
+    let ctor = ti_declare_struct(st, name, gnames, params, result_name)
+    if len(gnames) > 0
+        ti_define(st, name, ti_generalize(st, ti_zonk(st, ctor)))
+    else
+        ti_define(st, name, ti_mono(ctor))
+
 // The type of field `fname` read from a value of type `sname<args>` (see ti_struct_of).
 fn ti_field_type(st: TiState, sname: string, args: list, fname: string) -> NType
     let decl = st.ti_struct_decls[sname]
@@ -19064,9 +19026,13 @@ fn ti_ann_to_type_g(st: TiState, ann: string, gmap: dict) -> NType
         // dict<int, any>, and `-> dict` returning one, or `d: dict` indexed by an int, was rejected).
         return nt_dict(nt_any(), nt_any())
     if base == "Option"
+        // C-01 §8.70: `Option<T>` is the option `some`/`none` make, nt_sum(T, unit), the same type
+        // as the `T?` sugar above. It used to be the inner type T, so `fn f(o: Option<int>)` called
+        // with `some(1)` was rejected (`match o { Some(x) ... }` too), and an `Option<int>` param was
+        // typed int: with tags on its slot was read as a raw int while the caller passed the option.
         if len(args) >= 1
-            return ti_ann_to_type_g(st, args[0], gmap)
-        return nt_any()
+            return nt_sum(ti_ann_to_type_g(st, args[0], gmap), nt_unit())
+        return nt_sum(ti_fresh(st), nt_unit())
     if base == "Result"
         // Result<T> := nt_sum(T, string); Result<T,E> := nt_sum(T,E). A SUM, not the inner type --
         // mirrors the `T?` Option sugar (-> nt_sum(T,unit)) and lets `let r: Result<T> = ...` plus
@@ -20440,8 +20406,7 @@ fn ti_infer_stmt_inner(st: TiState, stmt: Stmt) -> NType
                                 // ti_variant_ptypes. The variant's own field map remains registered
                                 // under its own name (st.ti_structs[vname] above), so field access
                                 // is unchanged. `name` here is the enclosing enum's name.
-                                let vctor_type = ti_declare_struct(st, vname, ti_extract_generics(annotations), vparams, name)
-                                ti_define(st, vname, ti_mono(vctor_type))
+                                ti_define_ctor(st, vname, ti_extract_generics(annotations), vparams, name)
                 return nt_unit()
             if tag == "assign"
                 let rhs = ti_infer_expr(st, expr)
@@ -20885,14 +20850,18 @@ fn ti_infer_pattern(st: TiState, pat: Expr, expected: NType)
                     // generic field's type is made with the subject's own type arguments (ti_struct_of).
                     let _pl_types = []
                     let _pl_gmap = {}
+                    // C-01 §8.70: an enum variant's payload types are made with the subject's type
+                    // arguments too (`Node(v, l, r)` of a Tree<int> binds v: int); the variant's
+                    // declaration names its enum as the type its values have.
                     if contains(st.ti_variant_ptypes, value)
                         _pl_types = st.ti_variant_ptypes[value]
                     else if contains(st.ti_struct_decls, value)
-                        let _pl_decl = st.ti_struct_decls[value]
-                        for _pl_p in _pl_decl[1]
+                        for _pl_p in st.ti_struct_decls[value][1]
                             match _pl_p
                                 Param(_pl_pn, _pl_pt, _pl_pd) =>
                                     push(_pl_types, _pl_pt)
+                    if contains(st.ti_struct_decls, value)
+                        let _pl_decl = st.ti_struct_decls[value]
                         _pl_gmap = ti_struct_gmap(st, _pl_decl[0], ti_struct_args(st, pc_w, _pl_decl[2]))
                     let _pl_i = 0
                     for child in children
@@ -21588,7 +21557,7 @@ fn ti_infer_program_named(stmts: list, source_lines: list, filename: string, mod
                                                                     Param(_ie_vpn, _ie_vpt, _ie_vpd) =>
                                                                         push(_ie_vpts, _ie_vpt)
                                                             st.ti_variant_ptypes[_ievn] = _ie_vpts
-                                                            ti_define(st, _ievn, ti_mono(ti_declare_struct(st, _ievn, ti_extract_generics(man), _ievp, mname)))
+                                                            ti_define_ctor(st, _ievn, ti_extract_generics(man), _ievp, mname)
                                             st.ti_enum_variants[mname] = _ie_vnames
                                         if mtag == "type" and len(mname) > 0 and mname[0] != "_"
                                             // Generic imported struct (`type Box<T>`): map each type
@@ -21605,11 +21574,7 @@ fn ti_infer_program_named(stmts: list, source_lines: list, filename: string, mod
                                             // hand-written wrapper fn per constructor. Enum VARIANT ctors
                                             // are registered in the `mtag == "enum"` branch above; this is
                                             // the plain-struct half of the same gap.
-                                            let _is_ctor = ti_declare_struct(st, mname, _is_gnames, mparams, mname)
-                                            if len(_is_gnames) > 0
-                                                ti_define(st, mname, ti_generalize(st, ti_zonk(st, _is_ctor)))
-                                            else
-                                                ti_define(st, mname, ti_mono(_is_ctor))
+                                            ti_define_ctor(st, mname, _is_gnames, mparams, mname)
                                             // Deliberately NO ti_min_arity entry: the same-file
                                             // `tag == "type"` handler does not set one either, so a
                                             // wrong-arity ctor call is reported by unification in both
@@ -22037,15 +22002,11 @@ fn _ic_register_module(st: TiState, mod_path: string, visited: dict)
                                             Param(_icr_vpn, _icr_vpt, _icr_vpd) =>
                                                 push(_icr_vptypes, _icr_vpt)
                                     st.ti_variant_ptypes[_icr_vname] = _icr_vptypes
-                                    ti_define(st, _icr_vname, ti_mono(ti_declare_struct(st, _icr_vname, ti_extract_generics(_icr_man), _icr_vparams, _icr_mname)))
+                                    ti_define_ctor(st, _icr_vname, ti_extract_generics(_icr_man), _icr_vparams, _icr_mname)
                     st.ti_enum_variants[_icr_mname] = _icr_vnames
                 if _icr_mtag == "type" and len(_icr_mname) > 0
                     let _icr_gnames2 = ti_extract_generics(_icr_man)
-                    let _icr_ctor = ti_declare_struct(st, _icr_mname, _icr_gnames2, _icr_mparams, _icr_mname)
-                    if len(_icr_gnames2) > 0
-                        ti_define(st, _icr_mname, ti_generalize(st, ti_zonk(st, _icr_ctor)))
-                    else
-                        ti_define(st, _icr_mname, ti_mono(_icr_ctor))
+                    ti_define_ctor(st, _icr_mname, _icr_gnames2, _icr_mparams, _icr_mname)
 
 // C-22: LSP real-semantics query over an already-inferred TiState's ti_hover_log. Looks for the
 // entry recorded at EXACTLY (line_num, word) -- every logging site above records the real source
@@ -24922,13 +24883,38 @@ fn ir_tag_dict_literal_key(rt: dict, new_insts: list, inst: IrInst) -> IrInst
                 if len(args) == 3
                     push(bix, args[2])
                 return IrInst(op, dest, typ, bix, value, num, effect, line)
-            if op == "call" and value == "nova_rt_dict_set" and len(args) == 3 and (ir_reg_type(rt, args[1]) == "int" or ir_reg_type(rt, args[1]) == "bool")
-                let key_r = args[1]
-                if ir_reg_type(rt, key_r) == "bool"
-                    key_r = ir_bool_raw_call(rt, new_insts, key_r, line)
-                let key_t = ir_tag_int_call(rt, new_insts, key_r, line)
-                return IrInst(op, dest, typ, [args[0], key_t, args[2]], value, num, effect, line)
+            // §8.68a: every builtin key position (ir_builtin_dict_key_param), not only dict_set's.
+            if op == "call" and ir_builtin_dict_key_param(value, 1)
+                let kargs = []
+                let kchanged = false
+                let ki = 0
+                for ka in args
+                    let kt = ir_reg_type(rt, ka)
+                    if ir_builtin_dict_key_param(value, ki) and (kt == "int" or kt == "bool")
+                        let key_r = ka
+                        if kt == "bool"
+                            key_r = ir_bool_raw_call(rt, new_insts, key_r, line)
+                        push(kargs, ir_tag_int_call(rt, new_insts, key_r, line))
+                        kchanged = true
+                    else
+                        push(kargs, ka)
+                    ki = ki + 1
+                if kchanged
+                    return IrInst(op, dest, typ, kargs, value, num, effect, line)
     inst
+
+// C-01 §8.68a: the positions of a dict builtin that take a KEY, which the runtime hashes and
+// compares as a stored (uniform) key: dict_set's key (a dict literal entry, §8.35) and the key of
+// every lookup or update by key -- get / d.get and dict_get_or (nova_rt_dict_get_default /
+// _get_or), dict_has_key, dict_update_value, dict_delete, del / d.del, and both keys of dict_swap
+// and dict_rename_key. Derived from the registrations whose first parameter is nt_dict(T, U) and
+// that take a bare T. Before this only dict_set tagged its key, so with tags on `t.get(19, "")`
+// looked up the raw 19, which is the tag of 9, and found 9's value (std braille decoded "hello" as
+// "cbbi"). `k in d` and contains are the element edge (ir_builtin_elem_param) and were right.
+fn ir_builtin_dict_key_param(name: string, idx: int) -> bool
+    if idx == 1
+        return find("|nova_rt_dict_set|nova_rt_dict_get_default|nova_rt_dict_get_or|nova_rt_dict_has_key|nova_rt_dict_update_value|nova_rt_dict_delete|nova_rt_dict_del|nova_rt_dict_swap|nova_rt_dict_rename_key|", "|" + name + "|") != -1
+    idx == 2 and (name == "nova_rt_dict_swap" or name == "nova_rt_dict_rename_key")
 
 fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> IrBlock
     match block
@@ -26741,6 +26727,19 @@ fn ir_collect_param_types(all_fns: list, frt: dict, tramp_map: dict, prev_fpt: d
                                             fpt_decl[_dname][str(_dpi)] = 1
                                             fpt[_dname]["d" + str(_dpi)] = 1
                         _dpi = _dpi + 1
+    // C-01 §8.68b: a parameter the last round left out of fpt is `any` at codegen (ir_infer_types
+    // seeds it "any"), so at run time it holds a uniform value: a lambda's param (the runtime calls
+    // it through its trampoline with list elements), a callback's, or one whose every caller passes
+    // an untyped value. Seeded "any" it read as an unknown register and was skipped when forwarded
+    // (ir_pt_harvest), so a callee it reaches was typed by its other callers alone. `[show(v) for v
+    // in xs]` beside `show(0)` made show's param int; the lambda's call edge decoded the dict it
+    // passed, and type_of(p) in show then tagged the pointer and said "int" (forge_graphql resolved
+    // every list field to ""). Like §8.39's "any" param, it is seeded "val" (observed: it collapses
+    // an int beside it to any). Only once a round has run (chg holds its count): in the first round
+    // nothing is in fpt yet, and absent means not yet known, not uniform.
+    let _absent_seed = "any"
+    if contains(chg, "n")
+        _absent_seed = "val"
     for ir_fn in all_fns
         match ir_fn
             IrFunction(fname, fp, fret, fblocks, ftp, fex) =>
@@ -26789,9 +26788,9 @@ fn ir_collect_param_types(all_fns: list, frt: dict, tramp_map: dict, prev_fpt: d
                                                 if st[pname] == "any"
                                                     st[pname] = "val"
                                             else
-                                                st[pname] = "any"
+                                                st[pname] = _absent_seed
                                         else
-                                            st[pname] = "any"
+                                            st[pname] = _absent_seed
                         _spi = _spi + 1
                     // Warm-up inference, run to a FIXPOINT rather than once. A local reassigned
                     // with a different type must widen BEFORE any call site is harvested below,
