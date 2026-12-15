@@ -12214,7 +12214,23 @@ static __declspec(thread) int nova_carrier_id = 0;
 static __thread NovaSchedTask* nova_sched_current = NULL;
 static __thread int nova_carrier_id = 0;
 #endif
-static int     nova_sched_running = 0;
+/* Scheduler-wide flags that several carriers, the poller and main_dispatch read and write. Plain
+   int accesses were data races (ThreadSanitizer reported 3 to 5 in EVERY program, even print(1), at
+   carrier start-up and shutdown). nova_flag_get/set are acquire/release atomics: one plain load or
+   store on x86-64, a load-acquire/store-release on AArch64, so single-carrier code is unchanged in
+   effect. */
+#ifdef _WIN32
+static inline int  nova_flag_get(volatile int* p)        { return (int)InterlockedCompareExchange((volatile LONG*)p, 0, 0); }
+static inline void nova_flag_set(volatile int* p, int v) { InterlockedExchange((volatile LONG*)p, (LONG)v); }
+#else
+static inline int  nova_flag_get(volatile int* p)        { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+static inline void nova_flag_set(volatile int* p, int v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+#endif
+static volatile int nova_sched_running = 0;
+/* Set (release) when the root task reaches status 3, cleared when a root task is installed. Idle
+   carriers test this instead of reading nova_sched_root_task->status, which the carrier running the
+   root writes with plain stores. */
+static volatile int g_sched_root_done = 0;
 static volatile int64_t nova_sched_live = 0;
 static NovaIOWaiter* nova_io_waiters = NULL;
 static NovaSleepWaiter* nova_sleep_waiters = NULL;
@@ -12596,11 +12612,11 @@ static void nova_carrier_idle_wait(int cid, int ms) {
     NovaCarrierDeque* d = &g_carriers[cid & 63];
 #ifdef _WIN32
     EnterCriticalSection(&d->lock);
-    if (d->count == 0 && !g_sched_shutdown) SleepConditionVariableCS(&d->cv, &d->lock, (DWORD)ms);
+    if (d->count == 0 && !nova_flag_get(&g_sched_shutdown)) SleepConditionVariableCS(&d->cv, &d->lock, (DWORD)ms);
     LeaveCriticalSection(&d->lock);
 #else
     pthread_mutex_lock(&d->lock);
-    if (d->count == 0 && !g_sched_shutdown) {
+    if (d->count == 0 && !nova_flag_get(&g_sched_shutdown)) {
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
         ts.tv_sec  += ms / 1000;
@@ -12620,7 +12636,7 @@ static void nova_sched_enqueue_task(NovaSchedTask* t) {
     else nova_rq_push(t);
 }
 
-static int nova_sched_in_task(void) { return nova_sched_running && nova_sched_current != NULL; }
+static int nova_sched_in_task(void) { return nova_flag_get(&nova_sched_running) && nova_sched_current != NULL; }
 
 static void nova_sched_park_on(NovaChannel* ch) {
     NovaSchedTask* t = nova_sched_current;
@@ -14048,7 +14064,7 @@ int64_t nova_rt_sched_run(void) {
         while (nova_live_get() > 1) nova_sched_yield_runnable();
         return 0;
     }
-    nova_sched_running = 1;
+    nova_flag_set(&nova_sched_running, 1);
     int _wcid = nova_carrier_id & 63;
     while (nova_live_get() > 0) {
         if (g_watchdog_on) { g_carrier_loops[_wcid]++; g_carrier_pc[_wcid] = 1; }
@@ -14091,7 +14107,7 @@ int64_t nova_rt_sched_run(void) {
                    carrier is unaffected (its carrier is busy, not in this idle branch); only an idle
                    carrier with a finished root breaks, then main_dispatch joins all carriers and exits.
                    This is exactly NOVA's existing N=1 semantics, now matched at N>1. */
-                if (nova_sched_root_task && nova_sched_root_task->status == 3) break;
+                if (nova_sched_root_task && nova_flag_get(&g_sched_root_done)) break;
                 if (g_watchdog_on) g_carrier_pc[_wcid] = 4;
                 if (g_single_poller_mode) {
                     nova_carrier_idle_wait(nova_carrier_id, 10);   /* S-a: park on the per-carrier cv (the poller drives io/sleep/offload) */
@@ -14121,7 +14137,7 @@ int64_t nova_rt_sched_run(void) {
                dead-peer recv now blocks (matching real blocking-recv semantics) rather than
                silently quitting; kill-on-timeout bounds a hung test. */
             if ((nova_sleep_waiters || nova_offload_waiters || nova_io_waiters || nova_sched_has_timed_io() || nova_sched_has_listener() || nova_ws_outstanding() > 0) &&
-                nova_sched_root_task && nova_sched_root_task->status != 3) continue;
+                nova_sched_root_task && !nova_flag_get(&g_sched_root_done)) continue;
             break;   /* nothing runnable; no live-root timer/offload/io/timed-io/listener pending => done */
         }
         if (t->status == 3) continue;
@@ -14176,6 +14192,7 @@ int64_t nova_rt_sched_run(void) {
             nova_mailbox_drain_close(t->mailbox);   /* Erlang frontier Stage-0: free unread msgs + close (post-finish sends no-op) */
             if (t->save_queue) { nova_rc_dec(t->save_queue); t->save_queue = 0; }   /* Stage-1: free deferred msgs */
             t->status = 3;
+            if (t == nova_sched_root_task) nova_flag_set(&g_sched_root_done, 1);
             nova_live_dec();
             /* Stage 4: reclaim the finished fiber at ALL carrier counts -> bounded memory under
                spawn/finish churn (closes the N>1 fiber LEAK: a task-per-connection server at N>1 grew
@@ -14222,7 +14239,7 @@ int64_t nova_rt_sched_run(void) {
             t->park_committed = 1;
         }
     }
-    if (g_carrier_count <= 1) nova_sched_running = 0;  /* M:N: main_dispatch clears it after join */
+    if (g_carrier_count <= 1) nova_flag_set(&nova_sched_running, 0);  /* M:N: main_dispatch clears it after join */
     return 0;
 }
 
@@ -14279,7 +14296,7 @@ static DWORD WINAPI nova_poller_thread(LPVOID arg) {
 static void* nova_poller_thread(void* arg) {
 #endif
     (void)arg;
-    while (!g_poller_stop) {
+    while (!nova_flag_get(&g_poller_stop)) {
         if (nova_io_waiters) nova_sched_poll_io(1);   /* select the io fds, block up to 1ms (folds nearer deadlines) */
         else {
 #ifdef _WIN32
@@ -14430,7 +14447,7 @@ void nova_rt_main_dispatch(int64_t main_fn) {
                 if (getenv("NOVA_SCHED_RECLAIM_TASK") == NULL) g_reclaim_task = 1;
                 nova_deque_init_all(ncar);   /* M:N Stage A: per-carrier deque locks + cvs (before carriers spawn) */
                 g_single_poller_mode = 1;     /* S-a: one poller thread owns select(); idle carriers park on their cv */
-                nova_sched_running = 1;       /* set ONCE; carriers don't reset it (main_dispatch does, post-join) */
+                nova_flag_set(&nova_sched_running, 1);       /* set ONCE; carriers don't reset it (main_dispatch does, post-join) */
                 if (getenv("NOVA_SCHED_WATCHDOG")) {
                     g_watchdog_on = 1; g_watchdog_ncar = ncar;
 #ifdef _WIN32
@@ -14441,6 +14458,7 @@ void nova_rt_main_dispatch(int64_t main_fn) {
                 }
             }
             int64_t root_h = nova_rt_sched_spawn((int64_t)(uintptr_t)rec);
+            nova_flag_set(&g_sched_root_done, 0);
             nova_sched_root_task = nova_task_deref(root_h);   /* decode the encoded handle (startup, single-threaded) */
             /* #5: mark the root task so a fatal panic in main prints a stack trace (it crashes via the
                contained-longjmp path because main runs as a green task, but it TERMINATES the program). */
@@ -14458,9 +14476,9 @@ void nova_rt_main_dispatch(int64_t main_fn) {
                 nova_rt_sched_run();          /* main runs as carrier 0 (breaks on root-exit) */
                 /* S-a shutdown: stop + JOIN the poller FIRST (it stops enqueuing/signalling), then set the
                    shutdown flag + wake every idle carrier so it sees the finished root and breaks, then join. */
-                g_poller_stop = 1;
+                nova_flag_set(&g_poller_stop, 1);
                 if (poller) { WaitForSingleObject(poller, INFINITE); CloseHandle(poller); }
-                g_sched_shutdown = 1;
+                nova_flag_set(&g_sched_shutdown, 1);
                 for (int i = 0; i < ncar; i++) nova_carrier_signal(i);
                 for (int i = 0; i < ncar - 1; i++) {
                     if (th[i]) { WaitForSingleObject(th[i], INFINITE); CloseHandle(th[i]); }
@@ -14497,14 +14515,14 @@ void nova_rt_main_dispatch(int64_t main_fn) {
                 }
                 pthread_t poller; int poller_ok = (pthread_create(&poller, NULL, nova_poller_thread, NULL) == 0);   /* S-a */
                 nova_rt_sched_run();
-                g_poller_stop = 1;
+                nova_flag_set(&g_poller_stop, 1);
                 if (poller_ok) pthread_join(poller, NULL);
-                g_sched_shutdown = 1;
+                nova_flag_set(&g_sched_shutdown, 1);
                 for (int i = 0; i < ncar; i++) nova_carrier_signal(i);
                 for (int i = 0; i < ncar - 1; i++) if (th_ok[i]) pthread_join(th[i], NULL);
                 free(th); free(th_ok);
 #endif
-                nova_sched_running = 0;       /* all carriers joined => scheduler done */
+                nova_flag_set(&nova_sched_running, 0);       /* all carriers joined => scheduler done */
                 if (getenv("NOVA_CARRIER_STATS")) {
                     int active = 0;
                     for (int i = 0; i < ncar; i++) if (g_carrier_tasks_run[i]) active++;
@@ -15487,7 +15505,7 @@ int64_t nova_rt_spawn(int64_t fn_ptr, int64_t ctx_ptr) {
     _sp_t->active_arena = NULL;
     int64_t _sp_ctx = nova_rt_deep_copy(ctx_ptr);
     _sp_t->active_arena = _sp_saved;
-    if (nova_green_enabled() && nova_sched_running) {
+    if (nova_green_enabled() && nova_flag_get(&nova_sched_running)) {
         return nova_rt_sched_spawn(_sp_ctx);
     }
     nova_is_multithreaded = 1;

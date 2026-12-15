@@ -3249,7 +3249,15 @@ alone was sufficient.
   test) are relaxed atomic loads (same instruction on x86-64/AArch64/wasm32). Rows: pmap_race -> pass, new
   par_builtins_race (20 ThreadSanitizer reports in the pfilter/pfor/pool workers on master, 0 now).
   `run_correctness.py` runs TSan with exitcode=0 so a report the row's regex filters out cannot fail the
-  row through exit status 66. **Still open (5.2/5.3 area):** every program, even `print(1)`, has 3 to 5
-  TSan reports at scheduler start-up and shutdown: `nova_sched_running` written by each carrier,
-  `nova_sched_root_task->status` read by idle carriers, and `g_poller_stop` / `g_sched_shutdown` written
-  by main_dispatch without atomics.
+  row through exit status 66.
+- 2026-12-15, scheduler start-up/shutdown races (runtime only): every program, even `print(1)`, had 3 to
+  5 TSan reports: `nova_sched_running` written by each carrier, the root task's status read by idle
+  carriers while its carrier writes it, `g_poller_stop` / `g_sched_shutdown` written by main_dispatch.
+  These flags now go through `nova_flag_get/set` (acquire/release; one plain load/store on x86-64), and
+  idle carriers test a new `g_sched_root_done` flag set when the root task finishes instead of the
+  root's status field. Row `sched_startup_tsan` (print(1) under TSan, any report fails). **Still open
+  (5.2/5.3 area):** under TSan, mt_fanout_test, mt_list_test, mt_pipeline_test and select_multi_test show
+  `park_committed` read in nova_f1_wait_committed against a plain write in sched_run, and
+  nova_carrier_enqueue against nova_deque_pop_local on `g_carriers`; and `nova_int_str_cache_inited` is
+  read plainly in find_tag and the two string paths (Account B's C-01 cache) while another thread's
+  first str() initialises it.
