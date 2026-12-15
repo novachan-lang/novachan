@@ -294,3 +294,64 @@ Each finding was checked against the code with probes (`/tmp/work/advprobe/`, no
   module's top-level `let` must be a constant. Must not run std modules' top-level test sections.
 - **Verification.** A golden that exercises every class in the compiler's own reconverge is not
   possible (it has no top-level lets), so the golden and the IR diff carry that weight.
+
+## 11. Phases B and C (landed 2026-12-14, C01 §8.45)
+
+Write rule: option 1 (owner's decision, EXECUTION_STATE line 27). How §10's questions were answered:
+
+- **Write rule.** Option 1, bound progressively: in a function, `x = e` / `x += e` writes the module
+  variable unless a parameter, `let`, `for`/match binding or capture bound `x` earlier in that
+  function. Corpus count (all 9724 `.nova` files, 137 pre-filtered candidates compiled old and new):
+  8 programs gain module variables; 1 changes output (`_modglobal_test`, `counter=0` to the correct
+  `counter=3`); 3 benchmarks used bare `x = e` for locals named like top-level script variables and
+  now declare them with `let`, as option 1 requires (`bench_g5_matmul`, `floatsum`, `floatsum2`).
+- **Capture rule.** Unchanged from §10, plus: a module variable is never captured; closures and
+  spawned processes use the cell and see later writes.
+- **Representation.** NOT as §10 asked, stated plainly: the cell holds the uniform form (as a dict
+  value: tagged int with tags on, float box, bool box) and a read is typed `any`. Correct for every
+  kind, slower than a typed slot, and a typed callee that receives a module variable loses its
+  call-site specialisation. Typed getters from the inferred type are the follow-up.
+- **Storage.** A runtime table (`nova_rt_mvar_declare/get/set`), not LLVM globals: one cell per
+  name, declared in `nova_const_init` with its name and line, so both entry paths have every cell
+  before code runs and the error can name the variable.
+- **Heap values.** Mutable (option 1 lets a function write a string). Single-process borrowed reads
+  are safe (ASan probe). Cross-process replace and mutation races remain, as for baked lists: open,
+  see question 2 below.
+- **Initialization.** A read before the variable's `let` ran stops with "module variable 'X' was
+  read before its 'let' ran (declared on line N)" (fatal on the main thread, contained in a
+  process). The check is a load and a branch on every read; no reachability analysis elides it yet,
+  so §10's "real call-graph reachability before eliding any check" holds trivially (nothing is
+  elided). `let`s inside top-level blocks are not module variables.
+- **Imports.** (Phase B; phase C below replaced this.) Fail-closed: E1015 for any function of an imported module that names one of the
+  module's computed top-level variables, now for writes and bare top-level declarations too. The
+  initialization rule for imports is an open language decision (question 1 below).
+- **Verification.** `c01_modvar_storage_golden` (23 checks, old build rejects it with 10 E1015),
+  correctness rows `probe_module_global` (xfail to pass), `modvar_before_let`, `modvar_import_write`.
+
+Owner's answers (2026-12-14) and phase C (C01 §8.50):
+1. **Imports: first-use setup** (owner's choice). Each computed top-level variable of an imported
+   module gets its own initializer function, run by the runtime the first time any process reads
+   or writes the variable. A per-cell state (unset, running, ready, failed) with a compare-and-swap
+   lets exactly one task run it; others wait without blocking a carrier. A variable needed by its
+   own initializer, directly or through another, stops with the chain named; a failing initializer
+   marks the cell failed so later users stop instead of hanging. Only each variable's own
+   initializer runs; the module's other top-level statements never run (as for baked lists).
+   E1015 is gone.
+2. **Heap values: retire, not a lock** (decided by Account B under the owner's standing
+   preference). A read hands the value out without a reference, so a lock cannot protect a reader
+   that keeps the pointer; the §8.45 cell freed the replaced value (one process: `let f = G` then
+   two writes printed a reused box). The cell now keeps replaced values alive (reference cap 2^30
+   per object, shared bool boxes). Reads and writes take no lock.
+
+**Effect.** Speed: 10M int read+write 311/167 ms (tags off/on) vs 353/177 ms before. Memory: every
+replaced heap value stays alive for the run, so a program that rewrites a module string or list in
+a loop grows; ints, bools and the 5M-float probe are unchanged (the base never freed those boxes).
+Safety: no use-after-free; a cycle or failed initializer is a clear error, not a hang.
+
+**Feeds and limits later phases.** Phase 4 (memory) must replace retiring with reference-taking
+reads, so replaced values are freed at their last use (Perceus can then drop most of the counts).
+Phase 5 (N>1 concurrency) owns the races that stay: `x += 1` from two processes can lose an update
+(each read and write is atomic, the pair is not), and two processes mutating one shared module list
+is unsafe until share-or-copy is decided. A hardware stack overflow inside an initializer on a fiber
+leaves its cell running, so a later user waits; the software stack guard is handled. Typed getters
+(item 1.6 follow-up) remain open.

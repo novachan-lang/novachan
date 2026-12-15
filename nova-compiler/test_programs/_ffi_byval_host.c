@@ -1,7 +1,5 @@
-/* C host for struct-by-value FFI. These take/return structs BY VALUE, which is what
-   NOVA currently cannot express: @repr(C) lowers to `ptr`, so NOVA hands C a POINTER
-   where C expects the struct itself, and the callee reads the pointer's bits as its
-   first field. */
+/* C host for struct-by-value FFI (_ffi_byval.nova). These take/return structs BY VALUE, which
+   NOVA spells byval<T>; a plain @repr(C) param is a POINTER to the struct (LOCK-11). */
 #include <stdint.h>
 typedef struct { double x; double y; } Vec2;
 typedef struct { int64_t a; int64_t b; } Pair;

@@ -102,16 +102,11 @@ import std/encoding/pack
 // (never crashes, never mis-consumes an extra unit off the end of the
 // buffer).
 //
-// BOOL / NULL DISAMBIGUATION (type_of(true) == "int" in NOVA — same root
-// cause as std/encoding/bson's and std/encoding/ubjson's identical note,
-// and it holds here for exactly the same reason: a NOVA bool is an unboxed
-// int at the ABI level, so type_of(v) inside this module's own `any`-typed
-// parameters reports "int" for a real bool, indistinguishably from a
-// literal int 0/1 — confirmed against this module's own KAT). The default
-// policy (matching bson.nova/ubjson.nova) is: a plain int ALWAYS encodes as
-// 0x1n. To force an explicit 0x08/0x09 bool marker, wrap the value with
-// plist_bool(v) before passing/inserting it, e.g. d["enabled"] =
-// plist_bool(true). Symmetrically, a bare `null` is represented as raw int
+// BOOL / NULL DISAMBIGUATION. BOOL (C-01 §8.61): a NOVA bool keeps its kind
+// in any slot (C-01 §8.58: type_of(true) == "bool"), so a bool encodes as the
+// format's own 0x09 (true) / 0x08 (false) marker and those markers decode to
+// true/false; a plain int ALWAYS encodes as 0x1n. plist_bool(v) still forces
+// 0x08/0x09 from an int (nonzero -> true). NULL: a bare `null` is represented as raw int
 // 0 the moment it crosses this module's `any`-typed API (same finding
 // ubjson.nova documents for its own encode(null) case) — use plist_null()
 // to force an explicit 0x00 marker in any position (top-level call, list
@@ -191,11 +186,8 @@ import std/encoding/pack
 //                                     complete bplist00 file
 //   plist_decode(b)        -> any    decode a complete bplist00 buffer, or
 //                                     plist_error(msg) on malformed input
-//                                     (see BOOL/NULL note: a decoded true
-//                                     0x08/0x09 marker comes back as plain
-//                                     int 1/0 — NOVA cannot represent a
-//                                     distinct bool value either, matching
-//                                     bson.nova's/ubjson.nova's own decoders)
+//                                     (a 0x08/0x09 marker decodes to
+//                                     false/true, C-01 §8.61)
 //   plist_bool(v)          -> any    force an explicit 0x08/0x09 marker
 //   plist_null()           -> any    force an explicit 0x00 marker in any
 //                                     position (see BOOL/NULL note above)
@@ -496,6 +488,14 @@ fn _plist_utf16_decode(b, pos, unit_count) -> string
 // out-parameter via its reference semantics — same pattern every
 // std/encoding/* recursive collector in this codebase uses for a list).
 // Returns the index assigned to `v`.
+// _plist_bool_desc: the "bool" object descriptor for truth value b (a NOVA
+// bool, or the plist_bool() marker's value tested against 0).
+fn _plist_bool_desc(b) -> dict
+    let bv = 0
+    if b
+        bv = 1
+    {"kind": "bool", "value": bv}
+
 fn _plist_collect(objs, v) -> int
     let idx = len(objs)
     push(objs, {"kind": "pending"})
@@ -541,10 +541,7 @@ fn _plist_collect(objs, v) -> int
                 if v["$plistNullMagic"] == _plist_null_magic()
                     is_null_marker = 1
         if is_bool_marker == 1
-            let bv = 0
-            if v["$plistBool"] != 0
-                bv = 1
-            desc = {"kind": "bool", "value": bv}
+            desc = _plist_bool_desc(v["$plistBool"] != 0)
         else if is_null_marker == 1
             desc = {"kind": "null"}
         else
@@ -558,6 +555,9 @@ fn _plist_collect(objs, v) -> int
                 push(keyrefs, kri)
                 push(valrefs, vri)
             desc = {"kind": "dict", "keyrefs": keyrefs, "valrefs": valrefs}
+    else if t == "bool"
+        // C-01 §8.61: a bool is the format's own 0x08/0x09 marker.
+        desc = _plist_bool_desc(v)
     else
         // int, and any type this module does not otherwise recognize
         // (struct/process/channel handle) falls back to encoding as int 0 —
@@ -721,9 +721,9 @@ fn _plist_decode_at(b, offs, refsz, idx, depth) -> any
         if m == _plist_mk_null()
             result = null
         else if m == _plist_mk_false()
-            result = 0
+            result = false
         else if m == _plist_mk_true()
-            result = 1
+            result = true
         else if hi == _plist_mk_int()
             let iw = _plist_nibble_width(lo)
             result = _plist_unpack_width_signed(b, pos + 1, iw)

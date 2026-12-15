@@ -366,7 +366,7 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
 - **Phase 1, finish C-01: exact tags everywhere** (branch `claude/c01-gap2-untag-pass`, decision T)
   - [x] 1.1 true/false tagged values (C01 §8.21-8.22): pushed 2026-12-13; two independent reviews and a re-review; the missing `nova_ci.ps1` run is now CI's full regression in both memory modes plus the nova_ci sub-gates, green on a3529a4e (run 49177664329), 2026-12-14
   - [x] 1.2 land §8.15-8.21 with the null edge fixed: same evidence as 1.1
-  - [ ] 1.3 container egress: int list items, struct fields, dict values read back typed
+  - [x] 1.3 container egress: int list items, struct fields, dict values read back typed (2026-12-14: CI green on b25a89e1, both workflows; merged to master as 83118496)
     2026-12-14 (C01 §8.40-8.43, batch 3 of parallel helpers): list_remove's result typed int and a
     bool in ok/err/some tagged (§8.40); a first int return beside a later dynamic return, is_null
     of a shared 0, dynamic / and % edge answers (§8.41); ptr_read typed int and try_send's value
@@ -433,9 +433,57 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     Fixpoint c1cde51774e4b5d0; gate-off IR identical; sweeps: 125 programs (compiler part) and 53
     (runtime part), 0 worse, 6 fixed with tags on; ASan/UBSan clean.
   - [ ] 1.4 runtime higher-order egress: map, filter, reduce hand closures decoded values
+    2026-12-14 (C01 §8.44): done locally, waits on CI. Bool-declared callback params decoded at the
+    trampoline; callback results tested with `if` truth; keys compared by kind (strings by content,
+    floats by value); one stable key sort and one min/max-by body replace the copies. Golden
+    c01_hof_egress_golden 18 checks (old build fails 10 in every mode).
   - [ ] 1.5 remaining consumer edges (builtins taking a raw int position)
+    2026-12-14 (C01 §8.47-8.49): done locally, waits on CI. Consumer-edge inventory: extern C int
+    params decoded and declared (§8.49, golden c01_consumer_edges 370 checks); float maths builtins
+    take float args and floor/ceil saturate inline (§8.47, golden 27); signed float exponents lex as
+    one number, 48 void builtins return int64_t 0, weak_alive is bool (§8.48, goldens 14/17/5).
+    Batch 6 also: builtin result kinds come from the type registration (§8.51; 85 bool builtins
+    print true/false instead of 1/0, tools/check_builtin_kinds.py in CI; int(float) saturates like
+    Rust) and ints reach float params as floats, `**` by both operands' kinds (§8.52).
+    Batch 7: bool-typed places and `bool(x)` (§8.53), float/any annotations convert and int-keyed
+    dict literals type-check (§8.54), unknown methods and conflicting externs are compile errors
+    E1016/E1017 and handle builtins check their handle (§8.55); parse_float_safe boxes its float
+    (§8.56, found by CI).
+    Batch 8: a const is evaluated once (§8.57); a bool in a uniform slot is its bool box in both
+    modes, so it prints true/false everywhere and type_of says "bool" (§8.58); struct literals are
+    type-checked, missing/duplicate fields are E1018, f32 and float module/param stores convert an
+    int (§8.59). Six benchmarks measured identical old vs new.
+    Batch 9: bool struct fields read as bools, `sorted` returns a new list (`sort` stays in place),
+    float folds removed, trampoline int params decode a box with tags off (§8.60); serializers
+    (msgpack, cbor, bson, ubjson, plist, yaml, edn, influx, otel, sqlite and more) write their
+    format's own boolean and decode a bool (§8.61). CI on batch 8 found two tests encoding the old
+    bool-is-int output (_s30_eval_check, _kat_testing_debug_web); updated.
+    Batch 10: an @opaque handle is an int at the C boundary, fixing every forge_db/forge_orm
+    program over SQLite that crashed with tags on (§8.62, unblocks 1.8); bare unit-variant and
+    or-patterns test the tag, nan/inf print bare, is_* fold to bool (§8.63); call_by_name params
+    right with tags off, weak registry walk under its lock, collection handles free their buffers
+    (§8.64). CI's POSIX suites now rebuild the compiler from the branch source before testing
+    (they tested the checked-in seed, so behaviour changes showed only after a seed refresh).
+    Batch 11: JSON writes NaN/infinity as null and a negative NaN prints `nan`; a cookie flag that
+    is false is left out (§8.65; `0 == null` waits on the owner: null and 0 share a representation
+    with tags off); by-value C structs follow the C ABI when registers run out and on Win64,
+    raw-address builtins decode shared arguments, a panicking forge_db transaction rolls back
+    before its connection returns to the pool (§8.66); generic struct types carry their type
+    arguments, so each use gets its own T and a wrong type through a generic field is rejected;
+    deferred errors name the right function (§8.67).
   - [ ] 1.6 module variables phase B and C, real storage (write rule = option 1)
+    2026-12-14 (C01 §8.45, MODULE_STORAGE §11): phase B (main file) done locally, waits on CI: one
+    runtime cell per computed top-level variable a function names; read-before-let stops with a
+    message; probe_module_global passes. Phase C (C01 §8.50, MODULE_STORAGE §11) done
+    locally, waits on CI: imported modules' variables are set up at first use as the owner chose
+    (once per variable, cycle error naming the chain, a failed initializer does not hang later
+    users); E1015 removed. Heap values: cells retire replaced values (fixes a §8.45 reuse-after-free
+    in one process); Phase 4 must free them with reference-taking reads. Typed getters: follow-up.
   - [ ] 1.7 new runtime symbols added to the wasm runtime
+    2026-12-14 (C01 §8.46): done locally, waits on CI. The wasm runtime #includes the native one, so
+    no Phase 1 symbol was missing; tools/check_wasm_symbols.py (in CI now) found 51 other problems
+    per tag mode (a static weak_invalidate, tls_connect_insecure, void vs i64 sleep/write_raw, libm
+    host imports, silent 0.0 lgamma/erf) and all are fixed or trap loudly.
   - [ ] 1.8 flip `NOVA_EMIT_TAGS` and `NOVA_TAGS_ACTIVE` together (waits on 1.1-1.7)
   - [ ] 1.9 address sniffers (`nova_mem_find_tag`, `nova_is_readable_str`) off every typed path
   - Gate: gate-on output correct on all programs; every C-01 golden passes in both modes; 0 sniffer calls from typed code; no benchmark slower.
@@ -2973,7 +3021,7 @@ but not the strategic bottleneck.
 | 0.11 float-return-uninit | 0-A | A | ✅ DONE + RE-VERIFIED (stddev=1.4142; `bfc55fba`+`29e380c1`) | 29e380c1 |
 | abs(float) mistypes return -> i64/pointer | 0-A | A | ✅ DONE (compiler types abs-of-any 'any' + runtime nova_rt_abs re-boxes) | 058cbea5 |
 | is_dict/is_list/is_* return 0 on any-typed | 0-A | A | ✅ DONE (new nova_rt_type_pred; compiler emits runtime check for undecidable case) | 441819d6 |
-| type_of() returned "int" for float/bool/null (can't discriminate scalars) | 0-A | C | ✅ DONE `38927788` (compile-time fold _eval_type_of for static types + runtime NOVA_MEM_BOX kind-check for any-boxed float/null; reconverged, both-mode 1531/0. RESIDUAL: any-bool stays "int" — bools stored raw in containers, low-sev) | 38927788 |
+| type_of() returned "int" for float/bool/null (can't discriminate scalars) | 0-A | C | ✅ DONE `38927788` (compile-time fold _eval_type_of for static types + runtime NOVA_MEM_BOX kind-check for any-boxed float/null; reconverged, both-mode 1531/0. RESIDUAL closed 2026-12-14 by C01 §8.58: a bool in a container is a bool box and type_of says "bool") | 38927788 |
 | HOF float-ABI: typed-float arg to a fn-VALUE (dyn_call) transmitted RAW → misread as int (ap_f(dblf,3.5)=9.23e18) | 0-A | B | ✅ DONE `687f41d4` (box float args at dyn_call in ir_infer_block; reconverged gen5==gen6, both-mode 1530/0). This was the "int-from-list-elem→corrupt-float" (#1 braille) root; that + #9/#10 HOF reports resolved. Other ~8 fleet-reported "bugs" = FALSE ALARMS (repro-first triage, see [[project_codegen_bugs_from_stdlib_fleet]]) | 687f41d4 |
 | **DOGFOOD C1: float/bool/format-spec string interpolation → raw int64 bits** | 0-A | A | ✅ DONE (reconverged gen5==gen6, both-mode, KAT `_kat_interp_float`) — `"{150.0}"`→4639481672377565184, `"{f:.2f}"`, `"{true}"`→1 all silently wrong. Interpolation is an `any`-widen point that didn't box the raw float/bool. Fix: specialize `any_to_str(float)`→`float_to_str` + `(bool)`→`bool_to_str` in `ir_infer_one` (zero-alloc, mirrors str()/print()); box the float for `format_one` in `ir_infer_block` + **exclude `format_one` from the fpt-boxing branch** (it had recorded `fpt["nova_rt_format_one"]["0"]="float"` and wrongly skipped boxing under the "concrete-float ⇒ reads-raw-bits" rule — the same trap that hits `ok`/`err`). | (dogfood c1) |
 | **DOGFOOD C3-F: `ok`/`err`/`some` float payload stored unboxed → match reads raw int64 bits** | 0-A | A | ✅ DONE (batch 2; reconverge + both-mode + KAT `_kat_result_float`) — `ok(9.99)` payload read as 4621813488089437307; context-sensitive (a 2nd Result fn conflict-merged `fpt["nova_rt_ok"]` to `any` and hid it). Fix: exclude ok/err/some from the fpt-boxing branch + box their raw-float payload in the combined any-store branch (same trap as `format_one`). | (batch 2) |

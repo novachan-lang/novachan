@@ -1,0 +1,96 @@
+// Golden for numeric call edges (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.52). Most answers were
+// wrong in BOTH tag modes, so the wants below are the mathematically correct answers:
+//  - an int (a literal, a typed int variable, or an int in a shared `any` slot) passed to a
+//    builtin's float parameter went in as its bits, read as a denormal double: sqrt(16) printed
+//    8.9e-162, floor(7) gave 0, log(1) gave -744.4;
+//  - pow() guessed its operands' kinds from their bits: pow(2, 10) answered a raw int that its
+//    float-typed result printed as 5.06e-321, and pow(2.0, 3) read the 3 as a double (1.0);
+//  - `**` picked its form from the left operand alone (2 ** 0.5 ran the int power with a box as the
+//    exponent) and typed a power of two `any` values float (3 ** 4 from a list printed 1.2e-320);
+//  - list_chunk_by keys (int, string, bool) and math_round_to are checked alongside.
+// pow() is float exponentiation (registered float, float -> float, docs/STDLIB_API.md), so it
+// always answers a float; `**` answers an exact int for two ints and a float otherwise.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 38
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+type Row
+    ok: bool
+    n: int
+
+// An untyped parameter: its callers pass ints and a float, so it holds shared values.
+fn root_of(v)
+    return sqrt(v)
+
+fn pow_of(a, b)
+    return a ** b
+
+fn main()
+    // An int literal, a typed int variable and shared ints into float parameters.
+    check("sqrt int literal", str(sqrt(16)), "4.0")
+    let n = 25
+    check("sqrt int variable", str(sqrt(n)), "5.0")
+    let xs = [9, "a", 2.25]
+    check("sqrt shared int", str(sqrt(xs[0])), "3.0")
+    check("sqrt shared float", str(sqrt(xs[2])), "1.5")
+    let d = {"a": 4, "b": "x"}
+    check("sqrt dict int", str(sqrt(d["a"])), "2.0")
+    check("sqrt untyped param int", str(root_of(36)), "6.0")
+    check("sqrt untyped param float", str(root_of(6.25)), "2.5")
+    let j = json_decode("[49, 1.5]")
+    check("sqrt json int", str(sqrt(j[0])), "7.0")
+    check("floor int", str(floor(7) + 1), "8")
+    check("round int variable", str(round(n)), "25")
+    check("log int", str(log(1)), "0.0")
+    check("exp int", str(exp(0) + 1.0), "2.0")
+    check("hypot ints", str(hypot(3, 4)), "5.0")
+    check("clamp ints", str(clamp(5, 0, 3)), "3.0")
+    check("round_to int", str(math_round_to(n, 0)), "25.0")
+    // round_to after §8.47.
+    check("round_to 3 places", str(math_round_to(3.14159, 3)), "3.142")
+    check("round_to 4 places", str(math_round_to(1.23456, 4)), "1.2346")
+    // pow is float exponentiation.
+    check("pow ints", str(pow(2, 10)), "1024.0")
+    check("pow float int", str(pow(2.0, 3)), "8.0")
+    check("pow int float", str(pow(4, 0.5)), "2.0")
+    check("pow int variable", str(pow(n, 2)), "625.0")
+    check("pow shared int", str(pow(j[0], 2)), "2401.0")
+    // ** : two ints an exact int, a float on either side a float.
+    check("pow op ints", str(2 ** 10), "1024")
+    check("pow op float int", str(2.0 ** 3), "8.0")
+    check("pow op int float", str(4 ** 0.5), "2.0")
+    let ys = [3, 4, "s", 1.5, 0.5, 2, 62]
+    check("pow op any any ints", str(ys[0] ** ys[1]), "81")
+    check("pow op any any float", str(ys[3] ** ys[5]), "2.25")
+    check("pow op any int", str(ys[0] ** 2 + 1), "10")
+    check("pow op int any float", str(4 ** ys[4]), "2.0")
+    check("pow op untyped params", str(pow_of(3, 4) + 1), "82")
+    check("pow op past tag range", str(ys[5] ** ys[6]), "4611686018427387904")
+    let p = 3
+    p **= 2
+    check("pow assign", str(p), "9")
+    // list_chunk_by with int, string and bool keys.
+    check("chunk_by int key", str(list_chunk_by([1, 1, 2, 2, 3], fn(v) v)), "[[1, 1], [2, 2], [3]]")
+    check("chunk_by string key", str(len(list_chunk_by(["aa", "ab", "b", "ba"], fn(s) s[0]))), "2")
+    let rows = [Row { ok: true, n: 1 }, Row { ok: true, n: 2 }, Row { ok: false, n: 3 }, Row { ok: true, n: 4 }]
+    check("chunk_by bool field key", str(len(list_chunk_by(rows, fn(r) r.ok))), "3")
+    check("chunk_by int mod key", str(len(list_chunk_by([1, 3, 5, 6, 8, 9], fn(v) v % 2))), "3")
+    // Negative controls: a different value must still compare unequal.
+    check("unequal sqrt", str(sqrt(16) == 5.0), "false")
+    check("unequal pow op", str(2 ** 10 == 1000), "false")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

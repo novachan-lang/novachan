@@ -1,0 +1,149 @@
+// Golden for module variables with real storage (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.45,
+// MODULE_STORAGE_2026_12_13.md phases B and C, write rule option 1). A top-level variable whose
+// value is computed at run time used to be a local of the top-level code: a function that named it
+// read 0 or "" (probe_module_global) or, since phase A, was rejected with E1015. Each such variable
+// now has one cell that functions, closures and spawned processes all read and write.
+//
+// Covers every value kind (int, float, bool, string, list, struct, closure), both directions
+// (top level -> function, function -> top level), `+=`, and the shadowing negative controls: a
+// parameter, a `let`, a `for` variable or a lambda parameter of the same name must NOT touch the
+// module variable, and a closure must read the cell's current value, not a copy.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 23
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+fn seed() -> int
+    return 42
+
+fn half(x: float) -> float
+    return x / 2.0
+
+type Pt
+    x: int
+    y: int
+
+// The study probe: a bare top-level assignment, read in a function.
+G = seed()
+let n = len("abcd")
+let fl = half(5.0)
+let flag = len("x") > 0
+let msg = upper("ab")
+let xs = split("a,b,c", ",")
+let pt = Pt(len("abc"), 4)
+let up = upper("hi")
+let mk = fn() up + "!"
+
+fn read_g() -> int
+    return G
+
+fn bump()
+    n = n + 1
+
+fn bump_by(k: int)
+    n += k
+
+fn twice_fl()
+    fl = fl * 2.0
+
+fn toggle()
+    flag = not flag
+
+fn set_msg(m: string)
+    msg = m + "!"
+
+fn add_x(s: string)
+    push(xs, s)
+
+fn move_pt(dx: int)
+    pt = Pt(pt.x + dx, pt.y)
+
+// Negative controls: each names `n` through something that shadows it, so `n` must not change.
+fn param_n(n: int) -> int
+    n = n + 100
+    return n
+
+fn local_n() -> int
+    let n = 7
+    n = n + 1
+    return n
+
+fn for_n() -> int
+    let t = 0
+    for n in [1, 2, 3]
+        t = t + n
+    return t
+
+// Option 1 binds progressively: the bare write comes before this function's `let`, so it writes
+// the module variable; the `let` makes a local from there on.
+fn write_then_shadow() -> string
+    msg = "w"
+    let msg = "local"
+    return msg
+
+fn lambda_n() -> int
+    let f = fn(n) n * 3
+    return f(5)
+
+// A closure made in a function reads the cell when it runs, so it sees later writes.
+fn reader()
+    return fn() n
+
+fn call_mk() -> string
+    return mk()
+
+fn run_checks()
+    check("int read before a write", str(n), "4")
+    let r = reader()
+    bump()
+    bump()
+    check("a function's writes are seen by the caller", str(n), "6")
+    bump_by(10)
+    check("+= in a function", str(n), "16")
+    check("closure reads the current value", str(r()), "16")
+    check("parameter shadows", str(param_n(1)), "101")
+    check("let shadows", str(local_n()), "8")
+    check("for variable shadows", str(for_n()), "6")
+    check("lambda parameter shadows", str(lambda_n()), "15")
+    check("shadowing left the module int alone", str(n), "16")
+    check("float read", str(fl), "2.5")
+    twice_fl()
+    check("float written in a function", str(fl), "5.0")
+    check("bool read", str(flag), "true")
+    toggle()
+    check("bool written in a function", str(flag), "false")
+    check("string read", msg, "AB")
+    set_msg("cd")
+    check("string written in a function", msg, "cd!")
+    check("a write before a later let writes the module variable", write_then_shadow() + " " + msg, "local w")
+    add_x("d")
+    check("list mutated in a function", str(len(xs)) + xs[3], "4d")
+    move_pt(10)
+    check("struct replaced in a function", str(pt.x) + "," + str(pt.y), "13,4")
+    check("top-level closure called from a function", call_mk(), "HI!")
+    let ch = channel()
+    spawn fn() send(ch, n + len(msg) + 10)
+    check("a spawned process reads the cell", str(recv(ch)), "27")
+
+// Top-level code: it writes and a function reads, and the reverse.
+check("bare top-level assignment read in a function", str(read_g()), "42")
+G = G + 1
+check("top-level write seen by a function", str(read_g()), "43")
+run_checks()
+bump()
+check("function write seen by top-level code", str(n), "17")
+print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+    exit(1)

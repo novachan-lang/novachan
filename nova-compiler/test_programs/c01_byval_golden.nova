@@ -1,0 +1,87 @@
+// Golden for raw addresses that pass through a shared slot, and for libc structs passed and
+// returned BY VALUE (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.66). Since §8.62 an @opaque handle is an
+// int, tagged ((p<<1)|1) where it enters a shared slot -- a list, a dict, an `any` parameter, a
+// channel. The raw-address builtins (ptr_*, memset_unsafe, free_raw, str_from_cstr) were registered
+// `any` and took such an argument unchanged: with tags on ptr_write wrote to the tagged address and
+// the program crashed. They are registered `int` now, so the call edge decodes a shared argument and
+// an address result (ptr_add) is tagged where it enters a shared slot. libc only, so no C companion:
+// the by-value checks use lldiv (a two-int struct RETURNED by value) and cabs (a two-double struct
+// PASSED by value); the C-companion shapes (register exhaustion, Win64) are in ffi_byval_abi_test.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+@opaque
+type Buf
+
+@repr("C")
+type LLDiv
+    quot: int
+    rem: int
+
+@repr("C")
+type Cplx
+    re: float
+    im: float
+
+extern fn malloc(n: int) -> Buf
+extern fn strdup(s: string) -> Buf
+extern fn getenv(name: string) -> Buf
+extern fn lldiv(n: int, d: int) -> byval<LLDiv>
+extern fn cabs(z: byval<Cplx>) -> float
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 13
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+// Untyped on purpose: the value comes back through a shared (`any`) parameter and return.
+fn pass_any(x)
+    x
+
+fn main()
+    unsafe
+        let h = malloc(64)
+        let hs = [h]
+        ptr_write(hs[0], 4242)
+        check("handle from a list", str(ptr_read(h)), "4242")
+        let d = {"buf": h}
+        ptr_write_u32(d["buf"], 77)
+        check("handle from a dict", str(ptr_read_u32(h)), "77")
+        let ch = channel()
+        send(ch, h)
+        ptr_write_u64(recv(ch), 99)
+        check("handle from a channel", str(ptr_read_u64(h)), "99")
+        ptr_write_f64(pass_any(h), 2.5)
+        check("handle through any", str(ptr_read_f64(h)), "2.5")
+        // an ODD address (ptr_add of 1) through a list: decoded, not read as a tag
+        let odd = [ptr_add(h, 1)]
+        ptr_write_u8(odd[0], 171)
+        check("odd address from a list", str(ptr_read_u8(ptr_add(h, 1))), "171")
+        check("diff of shared addresses", str(ptr_diff(odd[0], hs[0])), "1")
+        let z = [memset_unsafe(d["buf"], 0, 16)]
+        check("memset result through a list", str(ptr_read(z[0])), "0")
+        let s = strdup("hello")
+        let ss = {"s": s}
+        check("str_from_cstr from a dict", str_from_cstr(ss["s"]), "hello")
+        check("is_null of a shared handle", str(is_null(hs[0])), "false")
+        let gone = [getenv("NOVA_C01_BYVAL_GOLDEN_UNSET_VARIABLE")]
+        check("is_null of a shared null handle", str(is_null(gone[0])), "true")
+        free_raw(ss["s"])
+        free_raw(hs[0])
+        // libc by value: a two-int struct RETURNED by value, a two-double struct PASSED by value
+        let q = lldiv(47, 5)
+        check("lldiv quot", str(q.quot), "9")
+        check("lldiv rem", str(q.rem), "2")
+        check("cabs by value", str(cabs(Cplx(3.0, 4.0))), "5.0")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

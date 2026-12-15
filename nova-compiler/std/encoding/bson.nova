@@ -46,20 +46,16 @@
 //             exact — it never depends on hash/dict iteration order)
 //   bytes  -> binary (0x05), subtype 0x00, binary-safe end to end
 //   null   -> null (0x0A)
+//   bool   -> boolean (0x08), one byte 0x00/0x01
 //   int    -> int32 (0x10) if it fits in a signed 32-bit range, else int64 (0x12)
 //   other (e.g. struct) -> null (0x0A), documented safe fallback
 //
-// THE BOOL/INT AMBIGUITY (fundamental NOVA limitation, not a module bug).
-//   type_of(true) == "int" in NOVA — booleans are unboxed ints and are
-//   INDISTINGUISHABLE from a plain int at runtime once passed through an
-//   `any`-typed value. A generic encoder therefore cannot tell "the user
-//   wrote true" from "the user wrote the int 1". Plain document fields that
-//   hold a NOVA bool are encoded as int32 0/1 (same policy as this
-//   codebase's std/data/msgpack module for the identical reason).
-//   To force a real BSON boolean (0x08), wrap the field value with
-//   bson_bool(v) before inserting it into the document, e.g.:
+// BOOL (C-01 §8.61). A NOVA bool keeps its kind through an `any`-typed value
+//   (C-01 §8.58: type_of(true) == "bool"), so a bool field encodes as BSON's
+//   own boolean (0x08) and a BSON boolean decodes to a NOVA bool.
+//   bson_bool(v) still forces 0x08 from an int (nonzero -> true), e.g.:
 //     let d = {}
-//     d["active"] = bson_bool(true)
+//     d["active"] = bson_bool(1)
 //   bson_long(v) is the equivalent forcing wrapper for int64 (0x12) — use
 //   it when a small-magnitude value must still be written as a MongoDB
 //   Long rather than the default magnitude-based int32/int64 choice.
@@ -97,7 +93,7 @@
 //   keys, NOT from dict iteration order — see _bs_decode_array) ; binary ->
 //   NOVA bytes (subtype byte is read and then dropped — decode always
 //   returns the payload as `bytes`, so bson_decode(bson_encode(x)) stays
-//   symmetric under type_of) ; bool -> NOVA int 0/1 ; null -> NOVA null ;
+//   symmetric under type_of) ; bool -> NOVA bool ; null -> NOVA null ;
 //   int32/int64 -> NOVA int.
 //
 // STRING NUL LIMITATION (documented, matches reference_nova_string_nul_
@@ -227,6 +223,13 @@ fn _bs_enc_array(lst) -> any
     out = bytes_append(out, 0)
     return out
 
+// _bs_bool_byte: the one-byte boolean payload (0x01/0x00) for truth value b.
+fn _bs_bool_byte(b) -> any
+    let bbyte = 0
+    if b
+        bbyte = 1
+    bytes_append(bytes_create(0), bbyte)
+
 // _bs_type_and_value: dispatch v -> [type_code, value_bytes].
 fn _bs_type_and_value(v) -> any
     let tb = 0x0A
@@ -251,16 +254,15 @@ fn _bs_type_and_value(v) -> any
             if _bs_is_bool_marker(v) == 1
                 tb = 0x08
                 let bv = v["$bsonBool"]
-                let bbyte = 0
                 // Type-guard before the any==int compare: entry into this
                 // branch already proves the exact 2-key+magic shape, so bv
                 // IS an int for any real bson_bool() output — the guard is
                 // defensive belt-and-suspenders against a future producer
                 // of this exact shape that doesn't go through bson_bool().
+                let bbit = false
                 if type_of(bv) == "int"
-                    if bv != 0
-                        bbyte = 1
-                vb = bytes_append(bytes_create(0), bbyte)
+                    bbit = bv != 0
+                vb = _bs_bool_byte(bbit)
             else if _bs_is_long_marker(v) == 1
                 tb = 0x12
                 let lv = v["$numberLong"]
@@ -284,6 +286,10 @@ fn _bs_type_and_value(v) -> any
             else
                 tb = 0x03
                 vb = bson_encode(v)
+        else if t == "bool"
+            // C-01 §8.61: a NOVA bool is BSON's own boolean (0x08, one byte 0x00/0x01).
+            tb = 0x08
+            vb = _bs_bool_byte(v)
         else if t == "int"
             if v >= -2147483648 and v <= 2147483647
                 tb = 0x10
@@ -392,7 +398,9 @@ fn _bs_decode_element(b, pos, end, depth) -> any
         if cur + 1 > end
             print("bson_decode: truncated bool at " + str(cur))
             exit(1)
-        val = bytes_get(b, cur) & 0xFF
+        // C-01 §8.61: a BSON boolean decodes to a NOVA bool (0x00 -> false,
+        // any other byte -> true).
+        val = (bytes_get(b, cur) & 0xFF) != 0
         cur += 1
     else if t == 0x0A
         val = null

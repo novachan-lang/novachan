@@ -1,0 +1,87 @@
+// Golden for imported modules' top-level variables (C01_GAP2_UNTAG_PASS.md §8.50, roadmap 1.6
+// phase C, the owner's "first-use setup"). An imported module's top-level code never runs, so its
+// functions used to have no storage for a computed top-level variable (E1015 since phase A, a
+// silent 0 before). Now each such variable is set up lazily, per variable, the first time any
+// process reads or writes it, by running its own initializer once under a once-lock.
+// The fixture c01_modvar_init_fixture.nova logs every initializer that runs, so these checks
+// see the order: nothing at start, one run per variable, an initializer setting up another it
+// reads, a write running the initializer first, a variable no one touches never set up, values
+// shared with spawned processes, and four processes racing to set up one variable getting one run.
+// Main-file module variables keep their eager order (MAIN_LOG). The cycle error is checked by the
+// correctness row modvar_import_cycle (an expected failure with its message).
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+import c01_modvar_init_fixture
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 20
+let MAIN_LOG = []
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+fn main_note(tag: string) -> int
+    push(MAIN_LOG, tag)
+    return len(MAIN_LOG)
+
+// Main-file module variables: set up eagerly, in program order, whether or not anything reads them.
+let MV1 = main_note("MV1")
+let MV2 = main_note("MV2") + MV1
+
+fn read_mv2() -> int
+    return MV2
+
+fn count_of(tag: string) -> int
+    let k = 0
+    for t in split(mi_log(), ",")
+        if t == tag
+            k = k + 1
+    return k
+
+fn run_checks()
+    check("main-file variables were set up eagerly, in order", join(MAIN_LOG, ",") + " " + str(read_mv2()), "MV1,MV2 3")
+    check("no initializer ran before first use", mi_log(), "")
+    check("first read runs the initializer", str(mi_get_a()), "10")
+    check("second read does not run it again", str(mi_get_a()) + " " + mi_log(), "10 A")
+    check("an initializer reads a variable already set up", str(mi_get_b()) + " " + mi_log(), "12 A,B")
+    check("an initializer sets up the variable it reads", str(mi_get_y()) + " " + mi_log(), "304 A,B,X,Y")
+    check("that variable is then set up once", str(mi_get_x()) + " " + str(count_of("X")), "300 1")
+    mi_set_c(5)
+    check("a write before the first read runs the initializer first", mi_log(), "A,B,X,Y,C")
+    check("then the write is kept", str(mi_get_c()), "5")
+    check("float read", str(mi_get_f()), "6.5")
+    mi_twice_f()
+    check("float written", str(mi_get_f()), "13.0")
+    check("string read", mi_get_s(), "S7")
+    mi_set_s("t")
+    check("string written", mi_get_s(), "t!")
+    check("bool read", mi_flag_text(), "true")
+    mi_toggle()
+    check("bool written", mi_flag_text(), "false")
+    let ch = channel()
+    spawn fn() send(ch, mi_bump_n(5))
+    check("a spawned process sets up and writes a variable", str(recv(ch)), "8")
+    check("the value set in that process is read here", str(mi_get_n()), "8")
+    let rc = channel()
+    for i in range(4)
+        spawn fn() send(rc, mi_get_r())
+    let rs = []
+    for i in range(4)
+        push(rs, str(recv(rc)))
+    check("four processes racing to set up one variable see one value", str(rs[0] == rs[1] and rs[1] == rs[2] and rs[2] == rs[3]), "true")
+    check("and its initializer ran once", str(count_of("R")), "1")
+    check("an untouched variable and the module's top-level code never ran", str(count_of("D")) + str(count_of("TOP")) + " " + str(mi_get_a()), "00 10")
+
+run_checks()
+print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+    exit(1)

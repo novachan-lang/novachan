@@ -205,6 +205,70 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 - **Next step:** 1.7 wasm runtime symbols and a CI check that a wasm module has no unexplained imports.
 - **Open risks / don't-do:** Worker 2 never pushes to `claude/c01-gap2-untag-pass`; merges to master one
   at a time after green CI, rebased first.
+### 2026-12-14 04:25 IST — Account B — batch 11 (C01 §8.65-8.67)
+- JSON nan/inf as null, cookie false flags (§8.65); by-value struct ABI, raw-address builtins,
+  forge_db tx release on panic (§8.66); generic struct type arguments per use (§8.67, soundness).
+- Combined: fixpoint 6dece64111bc22b1; whole POSIX suite locally 3576/3576 both memory modes;
+  65 c01 goldens tags off and on; Prism both modes; attrs, wasm, kinds clean.
+- Open for the owner: whether null becomes its own value (recommended) instead of the int 0.
+
+### 2026-12-14 02:56 IST — Account B — batch 10 (C01 §8.62-8.64); second worker split
+- §8.62 @opaque handles are ints at the C boundary (every forge_db/forge_orm program over SQLite
+  crashed with tags on; unblocks roadmap 1.8). §8.63 bare variant and or-patterns, nan/inf print,
+  is_* fold to bool. §8.64 call_by_name params with tags off, weak registry lock, collection buffers.
+- CI: the POSIX suites now rebuild the compiler from the branch source (.github/scripts/
+  build_from_source.sh) instead of testing the checked-in seed.
+- Combined: fixpoint 56b4aa693adc9116; the whole POSIX suite run locally, 3576/3576 in both memory
+  modes; 62 c01 goldens tags off and on; Prism 134/134 both modes; attrs, wasm, kinds clean.
+- **Second worker (own machine, approved by the owner 20:02Z).** Account B keeps the compiler core
+  (nova_compiler.nova codegen/inference, tags, roadmap 1.8-1.9 and Phase 2) and owns any file both touch.
+  The second worker takes, on its own branch cut from claude/c01-gap2-untag-pass, merged by Account B
+  one at a time: runtime-only safety items (3.1 bounds errors, 3.3 division by zero, 5.1
+  multithread flag; fiber stack overflow leaves the cell RUNNING; NovaBuffer leak; weak_upgrade takes
+  no count; Windows ensure_weak_init race), library bool leftovers listed in §8.61, edn keyword-key
+  quoting, forge_pg/forge_mysql tx helpers leak the socket on a panic, qsort stability. Same gates.
+
+### 2026-12-14 00:47 IST — Account B — batch 9 merged (C01 §8.60-8.61)
+- Bool struct fields, `sorted` copies, float folds, trampoline params (§8.60); serializers write
+  their format's own boolean (§8.61; fixes the 4 ORM tests CI failed on batch 8).
+- Two tests updated that encoded bool-is-int (_s30_eval_check, _kat_testing_debug_web).
+- Combined: fixpoint 42086bc22bc465c7; 60 c01 goldens tags off and on; Prism 134/134 both modes;
+  4 new bool KATs pass; attrs, wasm, builtin-kind checks clean.
+- Local note: build a fresh NOVA_HOME (std + nova-compiler/lib + forge/*.nova in lib) for local
+  runs; an old synced install hides library changes.
+
+### 2026-12-14 23:44 IST — Account B — batch 8 merged (C01 §8.57-8.59)
+- Const evaluated once (fixes the _kat_comptime flake); bools in uniform slots are bool boxes in
+  both modes; struct literals type-checked (one corpus program newly rejected, genuinely wrong).
+- Combined: fixpoint 91f8b80196128a0a; 59 c01 goldens tags off and on; Prism 134/134 both modes;
+  attrs, wasm, builtin-kind checks clean; six benchmarks unchanged.
+
+### 2026-12-14 22:12 IST — Account B — batch 7 merged (C01 §8.53-8.56)
+- Bool edges and bool(x) (§8.53); float/any annotations, int-keyed dict literals (§8.54); unknown
+  methods E1016 and conflicting externs E1017 at compile time, checked handles (§8.55);
+  parse_float_safe boxes its float (§8.56, found by CI on batch 6).
+- Combined: fixpoint 2d4dda282c29d5ec; 56 c01 goldens tags off and on; Prism 134/134 both modes;
+  attrs, wasm, builtin-kind checks clean. Known flake: _kat_comptime (impure const evaluated at
+  each use, pre-existing), queued for batch 8.
+
+### 2026-12-14 21:12 IST — Account B — 1.6 phase C and batch 6 merged (C01 §8.50-8.52)
+- Imported module variables set up at first use (owner's choice); cells retire replaced values.
+- Builtin result kinds from the registration (bool builtins print true/false; new CI check
+  tools/check_builtin_kinds.py); int(float) saturates; ints into float params; `**` by both kinds.
+- Combined: fixpoint 79536d0d26e5e64f; 52 c01 goldens pass tags off and on; Prism 134/134 both
+  modes; check_ir_attrs, check_wasm_symbols, check_builtin_kinds clean. Waits on CI.
+
+### 2026-12-14 20:57 IST — Account B — 1.5 done locally (C01 §8.47-8.49); batch 6 helpers back
+- Batch 5 combined: fixpoint 6fd824c1dd8c242c; 48 c01 goldens pass tags off and on; Prism 134/134;
+  check_ir_attrs 0 problems; check_wasm_symbols PASS (now also flags void builtins).
+- Batch 6 (1.6 phase C with first-use setup as the owner chose, builtin result kinds from the
+  registration, int args to float builtins) is being merged next as §8.50-8.52.
+
+### 2026-12-14 19:45 IST — Account B — 1.3 closed and on master; 1.4, 1.6 (phase B), 1.7 in parallel (C01 §8.44-8.46)
+- 1.3 CI green on b25a89e1; master is 83118496 (merge).
+- Three helpers in parallel: 1.4 higher-order callbacks (§8.44), 1.6 module variable storage
+  phase B (§8.45, MODULE_STORAGE §11), 1.7 wasm runtime symbol check in CI (§8.46).
+- 1.6 phase C waits on the owner (lazy per-variable init of imported modules' variables, recommended).
 
 ### 2026-12-14 19:30 IST — Account B — 1.3: batch 3 (C01 §8.40-8.42) and a boxed false (§8.43)
 - Three more parallel helpers fixed the last 9 real census programs (list_remove result, a bool in

@@ -439,10 +439,7 @@ int  tolower(int c){ return (c>='A'&&c<='Z') ? c+32 : c; }
 int  isalpha(int c){ return (c>='a'&&c<='z')||(c>='A'&&c<='Z'); }
 int  isalnum(int c){ return isalpha(c) || (c>='0'&&c<='9'); }
 char* strdup(const char* s){ if(!s) return (char*)0; size_t n=strlen(s)+1; char* p=(char*)malloc(n); if(p) memcpy(p,s,n); return p; }
-double lgamma(double x){ (void)x; return 0.0; }   /* stats builtins: unreachable in a value-model program */
-double erf(double x){ (void)x; return 0.0; }
-/* fmod -- C99 exact floating-point remainder. Declared with the rest of libm above, but unlike
-   sqrt/fabs/floor/ceil/trunc (which clang lowers to native wasm instructions) there is NO wasm
+/* fmod -- C99 exact floating-point remainder. Declared with the rest of libm above. There is NO wasm
    instruction for fmod, so it stayed an UNRESOLVED IMPORT: `-Wl,--allow-undefined` turned it into
    a host call that a stubbing harness answers with 0. That is the silent-wrong-answer failure this
    whole gate exists to catch -- nova_rt_mod's double path reaches it, so `%` was affected.
@@ -485,6 +482,58 @@ double fmod(double x, double y) {
     return ur.d;
 }
 int    mprotect(void* a,size_t l,int p){ (void)a;(void)l;(void)p; return -1; }   /* no guard pages in wasm */
+/* ── libm for wasm (C-01 §8.46, roadmap 1.7) ─────────────────────────────────────────────────
+   Every libm function the runtime calls must be DEFINED in this file. One that is only declared
+   becomes a host import under -Wl,--allow-undefined, and a host that fills unknown imports with a
+   zero-returning stub then answers sqrt(16.0) with 0 -- the silent wrong answer fmod above was
+   (-fno-builtin keeps clang from turning a plain sqrt() call into an instruction, so sqrt, fabs,
+   floor, ceil and round were imports too). tools/check_wasm_symbols.py fails CI on any new one.
+
+   EXACT, same results as native: the five below are single IEEE-exact wasm instructions, and
+   round/fmin/fmax/nextafter are exact by construction. fmin/fmax follow what the native build
+   returns for equal operands (the FIRST one: fmin(-0.0, 0.0) is -0.0, fmin(0.0, -0.0) is 0.0). */
+double sqrt(double x)               { return __builtin_sqrt(x); }        /* f64.sqrt */
+double fabs(double x)               { return __builtin_fabs(x); }        /* f64.abs */
+double floor(double x)              { return __builtin_floor(x); }       /* f64.floor */
+double ceil(double x)               { return __builtin_ceil(x); }        /* f64.ceil */
+double copysign(double x, double y) { return __builtin_copysign(x, y); } /* f64.copysign */
+/* Halves round away from zero (f64.nearest rounds them to even, so it is not C's round). x - t is
+   exact: it is x's fraction bits, or x itself when t is 0. NaN and infinities fall through unchanged
+   because the comparison with a NaN difference is false. 0.49999999999999994 stays 0 (the
+   floor(x + 0.5) shortcut gives 1). */
+double round(double x) {
+    double t = __builtin_trunc(x);
+    if (__builtin_fabs(x - t) >= 0.5) t += __builtin_copysign(1.0, x);
+    return t;
+}
+double fmin(double x, double y) { if (x != x) return y; if (y != y) return x; return y < x ? y : x; }
+double fmax(double x, double y) { if (x != x) return y; if (y != y) return x; return y > x ? y : x; }
+/* One step of the bit pattern toward y. The magnitude bits of a finite double are monotonic in its
+   value, so +1 moves away from zero and -1 toward it; 0 steps to the smallest subnormal of y's sign. */
+double nextafter(double x, double y) {
+    union { double d; uint64_t u; } v;
+    if (x != x || y != y) return x + y;
+    if (x == y) return y;
+    if (x == 0.0) { v.u = 1; return __builtin_copysign(v.d, y); }
+    v.d = x;
+    if ((x < y) == (x > 0.0)) v.u++; else v.u--;
+    return v.d;
+}
+
+/* NOT YET PORTED: no wasm instruction, and an exact version needs a real libm port (the follow-up
+   named in C-01 §8.46). Until then each one TRAPS, so a wasm program that calls it stops loudly
+   instead of computing with a 0 a stub host made up (lgamma and erf used to be such stubs here,
+   returning 0.0). tools/check_wasm_symbols.py checks that each of these bodies is a trap. */
+#define NOVA_WASM_LIBM_TRAP(name, ...) double name(__VA_ARGS__) { __builtin_trap(); }
+NOVA_WASM_LIBM_TRAP(sin, double x)   NOVA_WASM_LIBM_TRAP(cos, double x)   NOVA_WASM_LIBM_TRAP(tan, double x)
+NOVA_WASM_LIBM_TRAP(asin, double x)  NOVA_WASM_LIBM_TRAP(acos, double x)  NOVA_WASM_LIBM_TRAP(atan, double x)
+NOVA_WASM_LIBM_TRAP(sinh, double x)  NOVA_WASM_LIBM_TRAP(cosh, double x)  NOVA_WASM_LIBM_TRAP(tanh, double x)
+NOVA_WASM_LIBM_TRAP(exp, double x)   NOVA_WASM_LIBM_TRAP(log, double x)   NOVA_WASM_LIBM_TRAP(log2, double x)
+NOVA_WASM_LIBM_TRAP(log10, double x) NOVA_WASM_LIBM_TRAP(cbrt, double x)  NOVA_WASM_LIBM_TRAP(lgamma, double x)
+NOVA_WASM_LIBM_TRAP(erf, double x)
+NOVA_WASM_LIBM_TRAP(atan2, double y, double x) NOVA_WASM_LIBM_TRAP(pow, double x, double y)
+NOVA_WASM_LIBM_TRAP(hypot, double x, double y) NOVA_WASM_LIBM_TRAP(fma, double x, double y, double z)
+#undef NOVA_WASM_LIBM_TRAP
 char*  realpath(const char* p,char* out){ (void)p;(void)out; return (char*)0; }
 int    chmod(const char* p,mode_t m){ (void)p;(void)m; return -1; }
 mode_t umask(mode_t m){ (void)m; return 0; }

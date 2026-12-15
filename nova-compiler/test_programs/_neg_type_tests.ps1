@@ -117,14 +117,6 @@ Test-ShouldReject "_negty_width.nova"      "width mismatch"
 Test-ShouldReject "_negty_f32width.nova"   "width mismatch"
 Test-ShouldReject "_negty_f32mix.nova"     "width mismatch"
 Test-ShouldReject "_l11_dup_neg.nova"      "exported by two modules"
-# E1015 (NOVA_DESIGN/MODULE_STORAGE_2026_12_13.md §9): a function that names a top-level variable it
-# cannot see used to read 0 / "" / a null closure silently. Each case was accepted before the check.
-Test-ShouldReject "_modvar_read_neg.nova"      "E1015"
-Test-ShouldReject "_modvar_main_neg.nova"      "E1015"
-Test-ShouldReject "_modvar_reassign_neg.nova"  "E1015"
-Test-ShouldReject "_modvar_compound_neg.nova"  "E1015"
-Test-ShouldReject "_modvar_closure_neg.nova"   "E1015"
-Test-ShouldReject "_modvar_import_neg.nova"    "E1015"
 # ORM compile-time column verification (E1013): the struct IS the schema, so a mistyped column in a
 # typed ORM read is caught at COMPILE time with no database. Two typo classes are covered because plain
 # edit distance scores a TRANSPOSITION as 2, so an edit-distance-1 test alone would miss the commonest one.
@@ -167,6 +159,23 @@ Test-ShouldReject "_negty_qmark_lambda.nova"        "silently swallows"
 # to `b` positionally while `c` got a fresh type var no default could fill. Python rejects this at
 # def time, C++ at declaration; NOVA now rejects it at fn registration.
 Test-ShouldReject "_negty_default_order.nova"       "must come last"
+
+# C-01 §8.55: a method name nothing defines, and one extern declared two ways by two modules, both
+# used to compile and fail only at LINK time ("use of undefined value", "invalid redefinition"),
+# naming no NOVA line. The rows live in correctness/ (run_correctness.py runs them on every OS).
+Test-ShouldReject "correctness\method_unknown.nova"          "has no method 'nrom'; did you mean 'norm'"
+Test-ShouldReject "correctness\method_unknown_literal.nova"  "has no method 'nrom'; did you mean 'norm'"
+Test-ShouldReject "correctness\extern_conflict.nova"         "declared with two different signatures"
+
+# C-01 §8.59: struct literals were never type-checked (the checker had no rule for them): an
+# undefined name, a misspelled, missing or repeated field, a wrong field type and an undeclared
+# struct all compiled. The rows live in correctness/ with their .errre patterns.
+Test-ShouldReject "correctness\struct_lit_undefined.nova"     "unknown identifier 'undefined_var'"
+Test-ShouldReject "correctness\struct_lit_bad_field.nova"     "struct Pt has no field 'yy'; did you mean 'y'"
+Test-ShouldReject "correctness\struct_lit_missing.nova"       "this User literal is missing field 'name'"
+Test-ShouldReject "correctness\struct_lit_type.nova"          "expected int, found string"
+Test-ShouldReject "correctness\struct_lit_unknown_type.nova"  "unknown struct type 'Pointt'; did you mean 'Point'"
+Test-ShouldReject "correctness\struct_lit_dup.nova"           "field 'x' is given twice"
 
 # 2.9: NESTED-pattern exhaustiveness. 2.1 made nested ctor patterns work at runtime, but the
 # exhaustiveness check remained OUTER-level only -- Wrap(IntVal(n)) + Empty() names both Outer

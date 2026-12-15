@@ -57,9 +57,9 @@
 //     own i32/i64 helpers (duplicated here, not imported, because std/encoding/bson keeps those private
 //     with an `_bs_` prefix -- the same "small wire-protocol helper duplicated per module" precedent as
 //     forge_mysql's `_my_p4`/`_my_u` and forge_pg's `pg_be32`).
-//   - null/0 vs bool/int: the reply's "ok" field is read via type_of (float OR int, both accepted; NOVA's
-//     bool/int ambiguity means a `true`/`false` there would also read as int 0/1 -- MongoDB itself always
-//     sends ok as a numeric double or int32, never a BSON bool, so this is not a real-world ambiguity).
+//   - null/0 vs bool/int: the reply's "ok" field is read via type_of (float, int or bool all accepted).
+//     MongoDB itself sends ok as a numeric double or int32; a BSON bool there decodes to a NOVA bool
+//     (C-01 §8.61) and is read as 1.0/0.0.
 //
 // LIMITATIONS (documented, not silently ignored)
 //   - No OP_MSG checksum (flagBits bit0 / crc32c) support: never set on encode, not verified on decode.
@@ -269,6 +269,28 @@ fn _mg_read_reply(sock: int) -> any
         return err("mongodb: connection closed mid-response ({bytes_len(buf)} of {total} bytes)")
     ok(mongo_op_msg_decode(bytes_slice(buf, 0, total)))
 
+// mongo_reply_status: ok(rdoc) unless the reply's "ok" field reports failure (float, int or bool;
+// absent counts as success), then err with the server's errmsg when it sent one.
+fn mongo_reply_status(rdoc) -> any
+    let okf = 0.0
+    if "ok" in rdoc
+        let okval = rdoc["ok"]
+        if type_of(okval) == "float"
+            okf = okval
+        else if type_of(okval) == "int"
+            okf = okval * 1.0
+        else if type_of(okval) == "bool"
+            okf = 1.0 if okval else 0.0
+    else
+        okf = 1.0
+    if okf < 0.5
+        let msg = "mongodb: command failed"
+        if "errmsg" in rdoc
+            let em = str(rdoc["errmsg"])
+            msg = "mongodb: {em}"
+        return err(msg)
+    ok(rdoc)
+
 // mongo_command: send `command_doc` (a BSON-encodable dict, e.g. {"find":"c"}) as a command against
 // database `db`, wait for the framed reply, and return the reply's body document. Auto-fills "$db" via a
 // defensive copy. Validates the reply's responseTo echoes this request's id (guards against a desynced
@@ -290,19 +312,4 @@ fn mongo_command(sock: int, db: string, command_doc) -> any
     let rdoc = reply["doc"]
     if rdoc == null
         return err("mongodb: reply had no body document")
-    let okf = 0.0
-    if "ok" in rdoc
-        let okval = rdoc["ok"]
-        if type_of(okval) == "float"
-            okf = okval
-        else if type_of(okval) == "int"
-            okf = okval * 1.0
-    else
-        okf = 1.0
-    if okf < 0.5
-        let msg = "mongodb: command failed"
-        if "errmsg" in rdoc
-            let em = str(rdoc["errmsg"])
-            msg = "mongodb: {em}"
-        return err(msg)
-    ok(rdoc)
+    mongo_reply_status(rdoc)

@@ -1,0 +1,124 @@
+// Golden for bool edges (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.53), in both tag modes:
+//  - a `-> bool` function that returns a bool BOX (a computed module variable's cell, a field read
+//    whose declaring types disagree) handed the box to its caller, whose str()/f-string/`not` read
+//    any box as true;
+//  - a param declared `bool` receiving a uniform value (a box, a json element) read it raw, and
+//    str() of a declared bool param printed 1/0;
+//  - `let b: bool = <uniform value>` kept the int 0/1 and printed 0;
+//  - bool(x) did not exist (a call through a slot named "bool": segfault);
+//  - sorted()/sort() of bool boxes ordered them by address;
+//  - a bool passed to a builtin's float param went in as raw bits (sqrt(true) was a denormal).
+// Raw-bool, int and string controls, and a negative control, are included.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 36
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+// `done` is a bool in one type and a string in the other, at the same slot: an untyped read of it
+// comes back as a bool box (§8.35c).
+type BeItem
+    done: bool
+    name: string
+
+type BeLabel
+    done: string
+    name: string
+
+fn done_of(x)
+    x.done
+
+fn done_ret(x) -> bool
+    return done_of(x)
+
+// Computed module variables: their cells hold bool boxes.
+let BE_OFF = len("ab") > 5
+let BE_ON = len("ab") > 1
+
+fn off_flag() -> bool
+    return BE_OFF
+
+fn on_flag() -> bool
+    BE_ON
+
+fn show(b: bool) -> string
+    return str(b)
+
+fn yes_no(b: bool) -> string
+    if b
+        return "yes"
+    "no"
+
+fn truth(v) -> string
+    if v
+        return "yes"
+    "no"
+
+fn main()
+    let a = BeItem(false, "a")
+    let c = BeItem(true, "c")
+    let lbl = BeLabel("s", "l")
+    // 1. `-> bool` return edge.
+    check("ret module false str", str(off_flag()), "false")
+    check("ret module true str", str(on_flag()), "true")
+    check("ret module false fstring", f"{off_flag()}", "false")
+    check("ret module false not", str(not off_flag()), "true")
+    check("ret module false if", truth(off_flag()), "no")
+    check("ret field false str", str(done_ret(a)), "false")
+    check("ret field true str", str(done_ret(c)), "true")
+    check("ret field in list", str([done_ret(a), done_ret(c)]), "[false, true]")
+    check("ret field filter", str(len(filter([a, c, a], done_ret))), "1")
+    // 2. Declared bool params.
+    check("param raw true", show(true), "true")
+    check("param raw false", show(3 > 4), "false")
+    check("param box false", show(done_of(a)), "false")
+    check("param box false if", yes_no(done_of(a)), "no")
+    check("param box true if", yes_no(done_of(c)), "yes")
+    let js = json_parse("[false, true, 0, \"\", [], 2.5]")
+    check("param json false", show(js[0]) + yes_no(js[0]), "falseno")
+    check("param json true", show(js[1]) + yes_no(js[1]), "trueyes")
+    // 3. Annotated bool let.
+    let lf: bool = js[0]
+    check("let json false", str(lf), "false")
+    let lb: bool = done_of(a)
+    check("let box false", str(lb) + truth(lb), "falseno")
+    // 4. bool(x).
+    let zero = 0
+    check("bool int", str(bool(zero)) + str(bool(1)) + str(bool(-7)), "falsetruetrue")
+    check("bool float", str(bool(0.0)) + str(bool(0.25)), "falsetrue")
+    check("bool string", str(bool("")) + str(bool("x")), "falsetrue")
+    check("bool list dict", str(bool([])) + str(bool([0])) + str(bool({})) + str(bool({"k": 0})), "falsetruefalsetrue")
+    check("bool bool", str(bool(true)) + str(bool(1 > 2)), "truefalse")
+    check("bool json", str(bool(js[0])) + str(bool(js[2])) + str(bool(js[3])) + str(bool(js[4])) + str(bool(js[5])), "falsefalsefalsefalsetrue")
+    check("bool box", str(bool(done_of(a))) + str(bool(done_of(c))), "falsetrue")
+    check("bool string owner", str(bool(done_of(lbl))), "true")
+    // 5. Sorting bools.
+    check("sorted bool list", str(sorted([true, false, true, false])), "[false, false, true, true]")
+    let cs = [true, false, true]
+    sort(cs)
+    check("sort bool list", str(cs), "[false, true, true]")
+    check("sorted bool exprs", str(sorted([1 > 2, 3 > 2, 0 > 1])), "[false, false, true]")
+    check("sorted int control", str(sorted([3, 1, 2])), "[1, 2, 3]")
+    check("sorted str control", str(sorted(["b", "a"])), "[\"a\", \"b\"]")
+    // 6. A bool into a builtin's float param is 0.0/1.0.
+    let t = true
+    check("sqrt bool", str(sqrt(t)), "1.0")
+    check("hypot bools", str(hypot(t, false)), "1.0")
+    check("float bool", str(float(t)), "1.0")
+    // Negative controls: a true value stays true, and different values compare unequal.
+    check("unequal bool", str(bool(0) == bool(5)), "false")
+    check("raw false control", truth(false), "no")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

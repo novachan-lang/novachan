@@ -1,0 +1,169 @@
+// KAT: a NOVA bool through the std serializers (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.61).
+// Since §8.58 a bool in an `any` slot keeps its kind (type_of(v) == "bool"). These encoders
+// dispatched on type_of(v) == "int" with no bool branch, so a bool fell to their fallback: nil in
+// msgpack, int 0 in bplist, int 0/1 elsewhere. Each format's own boolean is checked against the
+// spec's bytes, the decoder must give back a bool, and an int 1 in the same place must still be an
+// int (negative control). Vectors:
+//   MessagePack spec "bool format family": false 0xc2, true 0xc3; positive fixint 1 is 0x01
+//   (std/encoding/messagepack is checked in _kat_bool_messagepack.nova: it cannot be imported
+//   beside std/data/msgpack, both define _mp_read_str).
+//   CBOR RFC 8949 Appendix A: false f4, true f5, 1 is 01; [true, false] is 82 f5 f4.
+//   BSON spec: element 0x08 e_name 0x00/0x01; {"a": true} is 09000000 08 6100 01 00.
+//   UBJSON spec: true 'T' (0x54), false 'F' (0x46).
+//   Apple bplist00: object marker 0x08 false, 0x09 true; the top object follows the 8-byte header.
+//   Avro spec: boolean is one byte 0x00/0x01.
+//   Thrift TBinaryProtocol: field header type 2 (BOOL), i16 id, then one byte; STOP 0x00.
+//   Bencode (BEP-0003) has no boolean: a bool is the integer convention i1e/i0e.
+//   EDN: the literals true / false.   YAML 1.2 core schema: true / false.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+import std/data/msgpack
+import std/data/cbor
+import std/encoding/bson
+import std/encoding/ubjson
+import std/encoding/plist
+import std/encoding/avro
+import std/encoding/thrift
+import std/data/bencode
+import std/data/edn
+import std/data/yamlemit
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 57
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+fn hx(b) -> string
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..bytes_len(b)
+        let v = bytes_get(b, i) & 0xFF
+        out += char_at(digits, v >> 4) + char_at(digits, v & 15)
+    out
+
+// "<type>:<value>" of a decoded value: the kind and the value in one string.
+fn kv(v) -> string
+    type_of(v) + ":" + str(v)
+
+fn unwrap(r: Result) -> any
+    let v = null
+    match r
+        Ok(x) =>
+            v = x
+        Err(e) =>
+            v = "Err(" + e + ")"
+    v
+
+fn test_msgpack()
+    check("msgpack true", hx(mp_encode(true)), "c3")
+    check("msgpack false", hx(mp_encode(false)), "c2")
+    check("msgpack int 1 control", hx(mp_encode(1)), "01")
+    check("msgpack list", hx(mp_encode([true, false, 1])), "93c3c201")
+    check("msgpack decode true", kv(unwrap(mp_decode(mp_encode(true)))), "bool:true")
+    check("msgpack decode false", kv(unwrap(mp_decode(mp_encode(false)))), "bool:false")
+    check("msgpack decode int control", kv(unwrap(mp_decode(mp_encode(1)))), "int:1")
+
+fn test_cbor()
+    check("cbor true", hx(cb_encode(true)), "f5")
+    check("cbor false", hx(cb_encode(false)), "f4")
+    check("cbor int 1 control", hx(cb_encode(1)), "01")
+    check("cbor array", hx(cb_encode([true, false])), "82f5f4")
+    check("cbor decode true", kv(cb_decode(cb_encode(true))), "bool:true")
+    check("cbor decode false", kv(cb_decode(cb_encode(false))), "bool:false")
+    check("cbor decode int control", kv(cb_decode(cb_encode(1))), "int:1")
+
+fn test_bson()
+    let dt = {}
+    dt["a"] = true
+    let df = {}
+    df["a"] = false
+    let di = {}
+    di["a"] = 1
+    check("bson true", hx(bson_encode(dt)), "090000000861000100")
+    check("bson false", hx(bson_encode(df)), "090000000861000000")
+    check("bson int 1 control", hx(bson_encode(di)), "0c0000001061000100000000")
+    check("bson decode true", kv(bson_decode(bson_encode(dt))["a"]), "bool:true")
+    check("bson decode false", kv(bson_decode(bson_encode(df))["a"]), "bool:false")
+    check("bson decode int control", kv(bson_decode(bson_encode(di))["a"]), "int:1")
+
+fn test_ubjson()
+    check("ubjson true", hx(ubjson_encode(true)), "54")
+    check("ubjson false", hx(ubjson_encode(false)), "46")
+    check("ubjson int 1 control is an int marker", str(bytes_get(ubjson_encode(1), 0) != 0x54), "true")
+    check("ubjson array", hx(ubjson_encode([true, false])), "5b54465d")
+    check("ubjson decode true", kv(unwrap(ubjson_decode(ubjson_encode(true)))), "bool:true")
+    check("ubjson decode false", kv(unwrap(ubjson_decode(ubjson_encode(false)))), "bool:false")
+    check("ubjson decode int control", kv(unwrap(ubjson_decode(ubjson_encode(1)))), "int:1")
+
+fn test_plist()
+    check("bplist true marker", hx(bytes_slice(plist_encode(true), 8, 9)), "09")
+    check("bplist false marker", hx(bytes_slice(plist_encode(false), 8, 9)), "08")
+    check("bplist int 1 control", hx(bytes_slice(plist_encode(1), 8, 10)), "1001")
+    check("bplist decode true", kv(plist_decode(plist_encode(true))), "bool:true")
+    check("bplist decode false", kv(plist_decode(plist_encode(false))), "bool:false")
+    check("bplist decode list", str(plist_decode(plist_encode([true, false, 1]))), "[true, false, 1]")
+    check("bplist decode int control", kv(plist_decode(plist_encode(1))), "int:1")
+
+fn test_avro()
+    check("avro true", hx(av_encode_boolean(true)), "01")
+    check("avro false", hx(av_encode_boolean(false)), "00")
+    check("avro decode true", kv(av_decode_boolean(av_encode_boolean(true), 0)[0]), "bool:true")
+    check("avro decode false", kv(av_decode_boolean(av_encode_boolean(false), 0)[0]), "bool:false")
+    check("avro decode truncated", kv(av_decode_boolean(bytes_create(0), 0)[0]), "bool:false")
+
+fn test_thrift()
+    let s = thrift_encode_struct([thrift_field_bool(3, true), thrift_field_i32(4, 1)])
+    check("thrift bool field", hx(s), "020003010800040000000100")
+    let fields = thrift_decode_struct(s, 0)[0]
+    check("thrift decode bool", kv(thrift_struct_get(fields, 3)["value"]), "bool:true")
+    check("thrift decode i32 control", kv(thrift_struct_get(fields, 4)["value"]), "int:1")
+    let f0 = thrift_decode_struct(thrift_encode_struct([thrift_field_bool(1, false)]), 0)[0]
+    check("thrift decode false", kv(thrift_struct_get(f0, 1)["value"]), "bool:false")
+
+fn test_bencode()
+    check("bencode true", bnc_encode(true), "i1e")
+    check("bencode false", bnc_encode(false), "i0e")
+    check("bencode int 1 control", bnc_encode(1), "i1e")
+    check("bencode list", bnc_encode([true, 5]), "li1ei5ee")
+
+fn test_edn()
+    check("edn write true", ed_write(true), "true")
+    check("edn write false", ed_write(false), "false")
+    check("edn write int 1 control", ed_write(1), "1")
+    check("edn write vector", ed_write([true, false, 1]), "[true false 1]")
+    check("edn parse true", kv(ed_parse("true")), "bool:true")
+    check("edn parse false", kv(ed_parse("false")), "bool:false")
+    check("edn parse vector", str(ed_parse("[true false 7]")), "[true, false, 7]")
+    check("edn parse symbol control", kv(ed_parse("truthy")), "string:truthy")
+
+fn test_yaml()
+    let d = {}
+    d["a"] = true
+    d["b"] = false
+    d["c"] = 0
+    check("yaml block", ye_emit(d), "a: true" + chr(10) + "b: false" + chr(10) + "c: 0" + chr(10))
+    check("yaml flow", ye_emit_flow([true, false, 1]), "[true, false, 1]")
+
+fn main()
+    test_msgpack()
+    test_cbor()
+    test_bson()
+    test_ubjson()
+    test_plist()
+    test_avro()
+    test_thrift()
+    test_bencode()
+    test_edn()
+    test_yaml()
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

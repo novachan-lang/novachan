@@ -29,15 +29,11 @@
 //             NOVA; the trailing ".0" is stripped so the canonical InfluxDB docs example
 //             `temp=82 1465839830100400200` reproduces byte-exact -- see _infl_fmt_float)
 //   string -> double-quoted, with backslash/quote/newline escaping (_infl_escape_field_string)
-//   other  -> (see BOOL/INT AMBIGUITY below, and the safe fallback at the end of this section)
+//   bool   -> InfluxDB's boolean literal `t`/`f` (unquoted, no suffix; C-01 §8.61: a NOVA bool
+//             keeps its kind in an `any`-typed dict slot, so type_of(v) == "bool")
+//   other  -> (see the wrapper and the safe fallback at the end of this section)
 //
-// THE BOOL/INT AMBIGUITY (fundamental NOVA limitation, not a module bug -- IDENTICAL to
-// std/encoding/bson.nova's documented limitation). `type_of(true) == "int"` once a bool value has
-// passed through an `any`-typed dict -- NOVA booleans are unboxed ints, indistinguishable from a
-// plain int once boxed into `fields[key]`. A generic formatter therefore cannot tell "the caller
-// wrote true" from "the caller wrote the int 1". A plain field value that started life as a NOVA
-// bool is rendered as an int field (`flag=1i`) by default. To force InfluxDB's real boolean literal
-// (`t`/`f`, unquoted, no suffix), wrap the value with influx_bool(v) before inserting it:
+// influx_bool(v) still forces `t`/`f` explicitly:
 //   let fields = {}
 //   fields["ok"] = influx_bool(true)
 // This uses the same reserved-single-key wrapper-dict technique as bson.nova's bson_bool
@@ -182,14 +178,14 @@ fn _infl_fmt_float(s: string) -> string
         out = slice(s, 0, len(s) - 2)
     out
 
-// influx_bool(v): wrap a real NOVA bool so a field renders as InfluxDB's `t`/`f` boolean literal
-// instead of the default int-field fallback (see THE BOOL/INT AMBIGUITY above for why this wrapper
-// is necessary at all). `v` is typed `bool` directly (not `any`), so the value is never boxed
-// through a generic container before this function reads it -- the ambiguity only exists once a
-// bool has been placed into an `any`-typed dict slot, which is exactly what this wrapper avoids by
-// encoding the true/false decision as an explicit int (1/0) under a reserved key instead.
+// influx_bool(v): wrap a NOVA bool so a field renders as InfluxDB's `t`/`f` boolean literal. A bare
+// bool field renders the same way (C-01 §8.61); the wrapper is kept for existing callers.
 fn influx_bool(v: bool) -> dict
     {"$influxBool": 1 if v else 0}
+
+// InfluxDB's boolean field literal for truth value b.
+fn _infl_fmt_bool(b) -> string
+    "t" if b else "f"
 
 // Dispatch a single field value to its line-protocol text (see FIELD VALUE TYPES above).
 // `v` is `any` and this function branches on type_of(v) -- every use of `v` below goes through the
@@ -204,6 +200,8 @@ fn _infl_fmt_field_value(v: any) -> string
     let out = ""
     if t == "int"
         out = str(v) + "i"
+    else if t == "bool"
+        out = _infl_fmt_bool(v)
     else if t == "float"
         out = _infl_fmt_float(str(v))
     else if t == "string"
@@ -212,11 +210,7 @@ fn _infl_fmt_field_value(v: any) -> string
     else if t == "dict"
         let ks = keys(v)
         if len(ks) == 1 and ks[0] == "$influxBool"
-            let bv = v["$influxBool"]
-            if bv != 0
-                out = "t"
-            else
-                out = "f"
+            out = _infl_fmt_bool(v["$influxBool"] != 0)
         else
             out = chr(34) + _infl_escape_field_string(str(v)) + chr(34)
     else

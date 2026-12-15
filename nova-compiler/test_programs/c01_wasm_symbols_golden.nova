@@ -1,0 +1,66 @@
+// Golden for runtime symbols the compiler declares but the runtime did not define with the same
+// signature (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.46, roadmap 1.7; tools/check_wasm_symbols.py).
+//   - weak_invalidate: the runtime's forward declaration was `static`, so the definition had internal
+//     linkage and the native link failed with an undefined reference (on wasm it became an import).
+//   - sleep and write_raw: declared `i64` by the compiler, defined `void` by the runtime. wasm-ld
+//     replaced every call with a signature-mismatch trap.
+//   - sqrt, fabs (float abs), floor, ceil, round, copysign, nextafter: the wasm runtime only declared
+//     them, so each became a host import (0 from a stub host). They now have exact wasm bodies.
+// Every value is compared as an int or a bool, so the check also means something on wasm, whose
+// float formatting is not exact yet.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 17
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+// weak_alive is read through `if`: truthiness is what this golden needs (its str() form is
+// checked by c01_weak_alive_bool_golden, §8.48).
+fn alive_word(w) -> string
+    if weak_alive(w)
+        return "alive"
+    return "dead"
+
+fn main()
+    let obj = [1, 2, 3]
+    let w = weak_create(obj)
+    check("weak alive before invalidate", alive_word(w), "alive")
+    weak_invalidate(obj)
+    check("weak dead after invalidate", alive_word(w), "dead")
+    sleep(0)
+    write_raw("")
+    check("sleep and write_raw return", "ok", "ok")
+    // Values read from a mixed dict are untyped, so these calls reach the runtime entries
+    // (nova_rt_sqrt, nova_rt_floor, ...) instead of being folded or inlined by the compiler.
+    let d = {"sixteen": 16.0, "neg": 0.0 - 1.5, "half": 2.5, "nhalf": 0.0 - 2.5, "under": 0.49999999999999994, "tag": "x"}
+    check("sqrt", str(sqrt(d["sixteen"]) == 4.0), "true")
+    // floor(x * 2) == 5 pins abs(-2.5) == 2.5 exactly, through an int.
+    check("abs of a float", str(floor(abs(d["nhalf"]) * 2.0)), "5")
+    check("floor of a negative", str(floor(d["neg"])), "-2")
+    check("ceil of a negative", str(ceil(d["neg"])), "-1")
+    check("round half away from zero", str(round(d["half"])), "3")
+    check("round negative half", str(round(d["nhalf"])), "-3")
+    check("round just under a half", str(round(d["under"])), "0")
+    check("min of floats", str(min(1.5, 0.0 - 2.5) == 0.0 - 2.5), "true")
+    check("max of floats", str(max(1.5, 0.0 - 2.5) == 1.5), "true")
+    check("copysign", str(copysign(3.0, 0.0 - 1.0) == 0.0 - 3.0), "true")
+    let up = nextafter(1.0, 2.0)
+    check("nextafter up", str(up > 1.0), "true")
+    // 4503599627370496.0 is 2^52, so one ulp of 1.0 (2^-52) times it is exactly 1.0.
+    check("nextafter is one ulp", str((up - 1.0) * 4503599627370496.0 == 1.0), "true")
+    check("nextafter back", str(nextafter(up, 0.0) == 1.0), "true")
+    check("nextafter from zero", str(nextafter(0.0, 1.0) > 0.0), "true")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

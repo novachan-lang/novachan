@@ -1,0 +1,244 @@
+// Golden for roadmap item 1.4, runtime higher-order egress (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md
+// §8.44). Every runtime builtin that calls a function value must hand the callback each element in
+// the form the callback reads, and take its result back in the form it returns. With
+// NOVA_EMIT_TAGS=1 an int in a shared slot is tagged, a typed int list stores raw ints and a float
+// list raw doubles, so a builtin that passed a raw element, or read a tagged result raw, prints a
+// wrong value. Each builtin runs over int, bool, float, string and struct elements, from a typed
+// list (a literal) and a generic list (every element passed through an untyped function), with
+// untyped lambdas, declared-type named functions and capturing closures. The expected strings are
+// what the gate-off build prints.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 18
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+type Pt
+    name: string
+    age: int
+    ok: bool
+
+fn id(x)
+    return x
+
+// A generic (shared-slot) copy of any list: each element passes through an untyped function.
+fn gen(xs)
+    let out = []
+    for x in xs
+        push(out, id(x))
+    return out
+
+// declared-type callbacks: the trampoline decodes the argument and encodes the result
+fn dbl(x: int) -> int
+    return x * 2
+fn odd(x: int) -> bool
+    return x % 2 == 1
+fn neg(x: int) -> int
+    return 0 - x
+fn add(a: int, b: int) -> int
+    return a + b
+fn not_b(b: bool) -> bool
+    return not b
+fn fhalf(x: float) -> float
+    return x / 2.0
+fn fbig(x: float) -> bool
+    return x > 2.0
+fn ffloor(x: float) -> int
+    return int(x)
+fn slen(s: string) -> int
+    return len(s)
+fn sup(s: string) -> string
+    return upper(s)
+fn page(p: Pt) -> int
+    return p.age
+fn pold(p: Pt) -> bool
+    return p.age > 30
+fn pname(p: Pt) -> string
+    return p.name
+fn pok(p: Pt) -> bool
+    return p.ok
+
+fn names(ps) -> string
+    let out = []
+    for p in ps
+        push(out, p.name)
+    return str(out)
+
+fn ints_typed(xs: list<int>) -> string
+    let k = 3
+    let r = ""
+    r = r + str(map(xs, dbl)) + str(map(xs, fn(v) v + k)) + str(map(xs, odd))
+    r = r + str(filter(xs, odd)) + str(filter(xs, fn(v) v > k)) + str(list_reject(xs, odd))
+    r = r + str(list_any(xs, fn(v) v == 4)) + str(list_all(xs, odd)) + str(list_none(xs, fn(v) v > 9))
+    r = r + str(list_find(xs, fn(v) v > 2) + 1) + str(list_count(xs, odd)) + str(list_count_if(xs, fn(v) v < k))
+    r = r + str(list_reduce(xs, 0, add)) + str(reduce(xs, fn(a, v) a * 10 + v, 0)) + str(list_reduce_right(xs, 0, fn(v, a) a * 10 + v))
+    r = r + str(list_scan(xs, 0, add)) + str(list_scan_left(xs, 1, fn(a, v) a * v))
+    r = r + str(list_min_by(xs, neg) + 1) + str(list_max_by(xs, neg) + 1) + str(list_sum_by(xs, dbl))
+    r = r + str(list_max_by_key(xs, fn(v) v % 3) + 1) + str(list_min_by_key(xs, fn(v) v % 3) + 1)
+    r = r + str(list_sorted_by(xs, neg)) + str(sort_by(xs, neg)) + str(list_sort_by(xs, fn(v) v % 3))
+    r = r + str(list_take_while(xs, odd)) + str(list_drop_while(xs, odd)) + str(list_span(xs, fn(v) v < k)) + str(list_span_while(xs, odd))
+    r = r + str(list_partition(xs, odd)) + str(list_flat_map(xs, fn(v) [v, v * 10])) + str(list_zip_with(xs, xs, add))
+    r = r + str(list_index_where(xs, fn(v) v == 4)) + str(list_first_where(xs, fn(v) v > k) + 1) + str(list_last_where(xs, odd) + 1) + str(list_find_last(xs, odd) + 1)
+    r = r + str(list_sum_where(xs, odd)) + str(list_count_by(xs, odd)) + str(any_match(xs, fn(v) v > 4)) + str(all_match(xs, fn(v) v > 0))
+    r = r + str(list_map_indexed(xs, fn(i, v) i * 100 + v)) + str(list_map_pairs(xs, fn(a, b) b - a)) + str(list_chunk_by(xs, odd))
+    let acc = []
+    list_for_each(xs, fn(v) push(acc, v + 1))
+    list_each_index(xs, fn(i, v) push(acc, i * v))
+    r = r + str(acc) + str(sum(acc))
+    return r
+
+fn bools(bs) -> string
+    let r = ""
+    r = r + str(map(bs, not_b)) + str(map(bs, fn(b) not b)) + str(filter(bs, not_b)) + str(filter(bs, fn(b) b))
+    r = r + str(list_count(bs, fn(b) b)) + str(list_any(bs, not_b)) + str(list_all(bs, fn(b) b)) + str(list_index_where(bs, not_b))
+    r = r + str(list_partition(bs, fn(b) b)) + str(list_take_while(bs, fn(b) b)) + str(list_reject(bs, not_b))
+    r = r + str(list_count(bs, not_b)) + str(list_find_last(bs, not_b) == false) + str(map(bs, fn(b) b))
+    return r
+
+fn floats(fs) -> string
+    let lim = 2.0
+    let r = ""
+    r = r + str(map(fs, fhalf)) + str(map(fs, fn(x) x + 1.0)) + str(map(fs, ffloor)) + str(map(fs, fbig))
+    r = r + str(filter(fs, fbig)) + str(filter(fs, fn(x) x > lim)) + str(list_count(fs, fbig)) + str(list_any(fs, fn(x) x < 1.0))
+    r = r + str(list_find(fs, fbig)) + str(list_reduce(fs, 0.0, fn(a, x) a + x)) + str(list_partition(fs, fbig))
+    r = r + str(list_sorted_by(fs, fn(x) 0 - int(x))) + str(list_min_by(fs, ffloor)) + str(list_zip_with(fs, fs, fn(a, b) a * b))
+    r = r + str(list_take_while(fs, fn(x) x < lim)) + str(list_flat_map(fs, fn(x) [x, x])) + str(list_sum_by(fs, ffloor))
+    // float keys and a float predicate result
+    r = r + str(list_sorted_by(fs, fn(x) id(0.0 - x))) + str(list_max_by(fs, fn(x) id(x))) + str(list_min_by_key(fs, fn(x) id((x - 2.0) * (x - 2.0))))
+    r = r + str(sort_by(fs, fn(x) id(4.0 - x))) + str(filter(fs, fn(x) x - 1.5)) + str(list_count(fs, fn(x) x - 0.5))
+    return r
+
+fn strs(ss) -> string
+    let pre = "a"
+    let r = ""
+    r = r + str(map(ss, sup)) + str(map(ss, slen)) + str(map(ss, fn(s) s + "!")) + str(filter(ss, fn(s) starts_with(s, pre)))
+    r = r + str(list_find(ss, fn(s) len(s) > 2)) + str(list_count(ss, fn(s) len(s) == 2)) + str(list_sorted_by(ss, slen))
+    r = r + str(list_max_by(ss, slen)) + str(list_reduce(ss, "", fn(a, s) a + s)) + str(list_sum_by(ss, slen))
+    r = r + str(list_group_by(ss, slen)) + str(list_flat_map(ss, fn(s) [s, s])) + str(list_zip_with(ss, ss, fn(a, b) a + b))
+    // string keys
+    r = r + str(list_sort_by(ss, fn(s) id(s + "z"))) + list_max_by(ss, fn(s) id(s)) + list_min_by(ss, fn(s) id(s + "z")) + list_max_by_key(ss, fn(s) id(sup(s)))
+    r = r + str(list_sorted_by(["cd", "b", "abc"], fn(s) id(s))) + str(sort_by(["cd", "b", "abc"], fn(s) id(sup(s))))
+    return r
+
+fn pts(ps) -> string
+    let lim = 30
+    let r = ""
+    r = r + str(map(ps, page)) + str(map(ps, pname)) + str(map(ps, pold)) + str(map(ps, fn(p) p.age + 1))
+    r = r + names(filter(ps, pold)) + names(filter(ps, fn(p) p.age < lim)) + names(filter(ps, pok)) + names(list_reject(ps, pok))
+    r = r + str(list_count(ps, pold)) + str(list_any(ps, pok)) + str(list_all(ps, fn(p) p.age > 0)) + list_find(ps, pold).name
+    r = r + str(list_sum_by(ps, page)) + list_min_by(ps, page).name + list_max_by(ps, page).name + names(list_sorted_by(ps, page))
+    r = r + names(sort_by(ps, fn(p) 0 - p.age)) + str(list_reduce(ps, 0, fn(a, p) a + p.age)) + str(list_index_where(ps, pold))
+    r = r + str(list_group_by(ps, pok)) + names(list_take_while(ps, fn(p) p.age < lim))
+    r = r + str(list_count(ps, pok)) + names(list_partition(ps, pok)[1]) + list_max_by(ps, fn(p) id(p.name)).name + names(list_sorted_by(ps, fn(p) id(p.name)))
+    return r
+
+fn dicts() -> string
+    let d = {"a": 1, "b": 2, "c": 3}
+    let k = 1
+    let r = ""
+    r = r + str(dict_filter(d, fn(key, v) v > k)) + str(dict_reject(d, fn(key, v) v > k)) + str(dict_map_values(d, dbl))
+    r = r + str(dict_map_values(d, fn(v) v * 10)) + str(dict_map_keys(d, fn(key) key + "!")) + str(dict_count(d, fn(key, v) v % 2 == 1))
+    r = r + str(dict_any(d, fn(key, v) v == 2)) + str(dict_all(d, fn(key, v) v > 0)) + str(dict_filter_keys(d, fn(key) key != "b"))
+    r = r + str(dict_keys_where(d, fn(key, v) v >= 2)) + str(dict_values_where(d, fn(key, v) v <= 2)) + str(dict_count_if(d, fn(key, v) v > k))
+    r = r + str(dict_reduce(d, 0, fn(a, key, v) a + v)) + str(dict_map_entries(d, fn(key, v) key + str(v))) + dict_min_by(d, fn(key, v) v) + dict_max_by(d, fn(key, v) v)
+    r = r + str(dict_merge_with(d, {"a": 10, "z": 5}, add))
+    let acc = []
+    dict_for_each(d, fn(key, v) push(acc, v * 2))
+    r = r + str(acc) + str(dict_group_by([1, 2, 3, 4], odd)) + str(list_group_by([1, 2, 3, 4], fn(v) v % 2))
+    let fd = {"x": 1.5, "y": 3.0}
+    r = r + str(dict_map_values(fd, fhalf)) + str(dict_filter(fd, fn(key, v) v > 2.0))
+    // string and float scores, bool values
+    r = r + dict_max_by(d, fn(key, v) id(key)) + dict_min_by(d, fn(key, v) id(0.5 * v)) + dict_max_by(fd, fn(key, v) id(v)) + dict_min_by(d, fn(key, v) id("x" + key))
+    let bd = {"p": true, "q": false, "r": true}
+    r = r + str(dict_count(bd, fn(key, v) v)) + str(dict_keys_where(bd, fn(key, v) not v)) + str(dict_filter(bd, fn(key, v) v))
+    return r
+
+fn iters(xs) -> string
+    let k = 2
+    let r = ""
+    r = r + str(iter_collect(iter_map(iter(xs), dbl))) + str(iter_collect(iter_filter(iter(xs), odd)))
+    r = r + str(iter_collect(iter_map(iter(xs), fn(v) v + k))) + str(iter_reduce(iter(xs), 0, add))
+    r = r + str(iter_any(iter(xs), fn(v) v == 3)) + str(iter_all(iter(xs), odd)) + str(unwrap(iter_find(iter(xs), fn(v) v > k)))
+    r = r + str(iter_collect(iter_flat_map(iter(xs), fn(v) iter_range(0, v)))) + str(iter_sum(iter_map(iter(xs), fn(v) v * 10)))
+    let acc = []
+    iter_for_each(iter(xs), fn(v) push(acc, v * 3))
+    r = r + str(acc)
+    return r
+
+fn results() -> string
+    let r = ""
+    let ok7 = ok(7)
+    let er = err(5)
+    r = r + str(unwrap(result_map(ok7, dbl)) + 1) + str(unwrap(result_map(ok7, odd))) + str(unwrap(result_map(ok7, fn(v) v * 3)) + 1)
+    r = r + str(unwrap_err(result_map_err(er, fn(e) e + 1)) + 1) + str(unwrap(and_then(ok7, fn(v) ok(v + 1))) + 1)
+    r = r + str(unwrap(or_else(er, fn(e) ok(e * 2))) + 1)
+    return r
+
+fn parallel(xs) -> string
+    let r = str(pmap(xs, dbl)) + str(pfilter(xs, odd)) + str(pmap(xs, fn(v) v > 2)) + str(pfilter(xs, fn(v) v % 2 == 0))
+    return r
+
+fn mixed() -> string
+    let r = ""
+    // ints decoded from JSON are shared values
+    let js = json_parse("[5, 6, 7, 8]")
+    r = r + str(map(js, dbl)) + str(filter(js, odd)) + str(list_reduce(js, 0, add)) + str(list_sum_by(js, fn(v) v))
+    r = r + str(list_find(js, fn(v) v > 6) * 2) + str(list_min_by(js, neg) + 1)
+    // an int key dict and a nested composition
+    let d = {1: 10, 2: 20, 3: 30}
+    r = r + str(dict_filter(d, fn(key, v) v > 10)) + str(dict_map_values(d, fn(v) v / 10)) + str(dict_reduce(d, 0, fn(a, key, v) a + v * 2))
+    r = r + str(list_reduce(map(filter([1, 2, 3, 4, 5], odd), dbl), 100, add))
+    r = r + str(list_sum_by(list_flat_map([1, 2], fn(v) [v, v + 1]), dbl))
+    // ints at the edge of the tag range
+    let big = [4611686018427387904, 0 - 4611686018427387905, 3]
+    r = r + str(map(big, fn(v) v - 1)) + str(filter(big, fn(v) v > 3)) + str(list_max_by(big, fn(v) v)) + str(list_sorted_by(big, fn(v) v))
+    // a declared int read back from a predicate count
+    let n: int = list_count([1, 2, 3], odd)
+    let m: int = list_index_where([4, 5, 6], fn(v) v == 6)
+    r = r + str(n * 10 + m)
+    // one element sorts to itself, and the result is a new list
+    let one = [5]
+    let so = list_sort_by(one, neg)
+    push(so, 6)
+    r = r + str(so) + str(one) + str(sort_by([7], neg)) + str(list_sorted_by([8], neg))
+    let bigs = gen(big)
+    r = r + str(sort_by(bigs, fn(v) v)) + str(list_min_by(bigs, fn(v) v)) + str(list_max_by_key(bigs, fn(v) 0 - v)) + str(dict_max_by({"a": 4611686018427387904, "b": 3}, fn(key, v) v))
+    return r
+
+fn main()
+    let xs = [1, 2, 3, 4]
+    check("int typed list", ints_typed(xs), "[2, 4, 6, 8][4, 5, 6, 7][true, false, true, false][1, 3][4][2, 4]truefalsetrue4221012344321[1, 3, 6, 10][1, 1, 2, 6, 24]522034[4, 3, 2, 1][4, 3, 2, 1][3, 1, 4, 2][1][2, 3, 4][[1, 2], [3, 4]][[1], [2, 3, 4]][[1, 3], [2, 4]][1, 10, 2, 20, 3, 30, 4, 40][2, 4, 6, 8]354442falsetrue[1, 102, 203, 304][1, 1, 1][[1], [2], [3], [4]][2, 3, 4, 5, 0, 2, 6, 12]34")
+    check("int generic list", ints_typed(gen(xs)), "[2, 4, 6, 8][4, 5, 6, 7][true, false, true, false][1, 3][4][2, 4]truefalsetrue4221012344321[1, 3, 6, 10][1, 1, 2, 6, 24]522034[4, 3, 2, 1][4, 3, 2, 1][3, 1, 4, 2][1][2, 3, 4][[1, 2], [3, 4]][[1], [2, 3, 4]][[1, 3], [2, 4]][1, 10, 2, 20, 3, 30, 4, 40][2, 4, 6, 8]354442falsetrue[1, 102, 203, 304][1, 1, 1][[1], [2], [3], [4]][2, 3, 4, 5, 0, 2, 6, 12]34")
+    check("bool typed list", bools([true, false, true]), "[false, true, false][false, true, false][false][true, true]2truefalse1[[true, true], [false]][true][true, true]1true[true, false, true]")
+    check("bool generic list", bools(gen([true, false, true])), "[false, true, false][false, true, false][false][true, true]2truefalse1[[true, true], [false]][true][true, true]1true[true, false, true]")
+    check("float typed list", floats([0.5, 1.5, 2.5, 3.5]), "[0.25, 0.75, 1.25, 1.75][1.5, 2.5, 3.5, 4.5][0, 1, 2, 3][false, false, true, true][2.5, 3.5][2.5, 3.5]2true2.58.0[[2.5, 3.5], [0.5, 1.5]][3.5, 2.5, 1.5, 0.5]0.5[0.25, 2.25, 6.25, 12.25][0.5, 1.5][0.5, 0.5, 1.5, 1.5, 2.5, 2.5, 3.5, 3.5]6[3.5, 2.5, 1.5, 0.5]3.51.5[3.5, 2.5, 1.5, 0.5][0.5, 2.5, 3.5]3")
+    check("float generic list", floats(gen([0.5, 1.5, 2.5, 3.5])), "[0.25, 0.75, 1.25, 1.75][1.5, 2.5, 3.5, 4.5][0, 1, 2, 3][false, false, true, true][2.5, 3.5][2.5, 3.5]2true2.58.0[[2.5, 3.5], [0.5, 1.5]][3.5, 2.5, 1.5, 0.5]0.5[0.25, 2.25, 6.25, 12.25][0.5, 1.5][0.5, 0.5, 1.5, 1.5, 2.5, 2.5, 3.5, 3.5]6[3.5, 2.5, 1.5, 0.5]3.51.5[3.5, 2.5, 1.5, 0.5][0.5, 2.5, 3.5]3")
+    check("string typed list", strs(["ab", "abc", "b", "cd"]), "[\"AB\", \"ABC\", \"B\", \"CD\"][2, 3, 1, 2][\"ab!\", \"abc!\", \"b!\", \"cd!\"][\"ab\", \"abc\"]abc2[\"b\", \"ab\", \"cd\", \"abc\"]abcababcbcd8\{\"2\":[\"ab\",\"cd\"],\"3\":[\"abc\"],\"1\":[\"b\"]\}[\"ab\", \"ab\", \"abc\", \"abc\", \"b\", \"b\", \"cd\", \"cd\"][\"abab\", \"abcabc\", \"bb\", \"cdcd\"][\"abc\", \"ab\", \"b\", \"cd\"]cdabccd[\"abc\", \"b\", \"cd\"][\"abc\", \"b\", \"cd\"]")
+    check("string generic list", strs(gen(["ab", "abc", "b", "cd"])), "[\"AB\", \"ABC\", \"B\", \"CD\"][2, 3, 1, 2][\"ab!\", \"abc!\", \"b!\", \"cd!\"][\"ab\", \"abc\"]abc2[\"b\", \"ab\", \"cd\", \"abc\"]abcababcbcd8\{\"2\":[\"ab\",\"cd\"],\"3\":[\"abc\"],\"1\":[\"b\"]\}[\"ab\", \"ab\", \"abc\", \"abc\", \"b\", \"b\", \"cd\", \"cd\"][\"abab\", \"abcabc\", \"bb\", \"cdcd\"][\"abc\", \"ab\", \"b\", \"cd\"]cdabccd[\"abc\", \"b\", \"cd\"][\"abc\", \"b\", \"cd\"]")
+    let ps = [Pt { name: "ann", age: 40, ok: true }, Pt { name: "bob", age: 20, ok: false }, Pt { name: "cy", age: 33, ok: false }]
+    check("struct typed list", pts(ps), "[40, 20, 33][\"ann\", \"bob\", \"cy\"][true, false, true][41, 21, 34][\"ann\", \"cy\"][\"bob\"][\"ann\"][\"bob\", \"cy\"]2truetrueann93bobann[\"bob\", \"cy\", \"ann\"][\"ann\", \"cy\", \"bob\"]930\{\"1\":[\{\"name\":\"ann\",\"age\":40,\"ok\":true\}],\"0\":[\{\"name\":\"bob\",\"age\":20,\"ok\":false\},\{\"name\":\"cy\",\"age\":33,\"ok\":false\}]\}[]1[\"bob\", \"cy\"]cy[\"ann\", \"bob\", \"cy\"]")
+    check("struct generic list", pts(gen(ps)), "[40, 20, 33][\"ann\", \"bob\", \"cy\"][true, false, true][41, 21, 34][\"ann\", \"cy\"][\"bob\"][\"ann\"][\"bob\", \"cy\"]2truetrueann93bobann[\"bob\", \"cy\", \"ann\"][\"ann\", \"cy\", \"bob\"]930\{\"1\":[\{\"name\":\"ann\",\"age\":40,\"ok\":true\}],\"0\":[\{\"name\":\"bob\",\"age\":20,\"ok\":false\},\{\"name\":\"cy\",\"age\":33,\"ok\":false\}]\}[]1[\"bob\", \"cy\"]cy[\"ann\", \"bob\", \"cy\"]")
+    check("dict builtins", dicts(), "\{\"b\":2,\"c\":3\}\{\"a\":1\}\{\"a\":2,\"b\":4,\"c\":6\}\{\"a\":10,\"b\":20,\"c\":30\}\{\"a!\":1,\"b!\":2,\"c!\":3\}2truetrue\{\"a\":1,\"c\":3\}[\"b\", \"c\"][1, 2]26[\"a1\", \"b2\", \"c3\"]ac\{\"a\":11,\"b\":2,\"c\":3,\"z\":5\}[2, 4, 6]\{\"1\":[1,3],\"0\":[2,4]\}\{\"1\":[1,3],\"0\":[2,4]\}\{\"x\":0.75,\"y\":1.5\}\{\"y\":3\}caya2[\"q\"]\{\"p\":true,\"r\":true\}")
+    check("iter typed list", iters(xs), "[2, 4, 6, 8][1, 3][3, 4, 5, 6]10truefalse3[0, 0, 1, 0, 1, 2, 0, 1, 2, 3]100[3, 6, 9, 12]")
+    check("iter generic list", iters(gen(xs)), "[2, 4, 6, 8][1, 3][3, 4, 5, 6]10truefalse3[0, 0, 1, 0, 1, 2, 0, 1, 2, 3]100[3, 6, 9, 12]")
+    check("iter bool list", str(iter_collect(iter_filter(iter([true, false, true]), not_b))) + str(iter_any(iter([false, false]), fn(b) b)), "[false]false")
+    check("result callbacks", results(), "15true227911")
+    check("parallel typed list", parallel(xs), "[2, 4, 6, 8][1, 3][false, false, true, true][2, 4]")
+    check("parallel generic list", parallel(gen(xs)), "[2, 4, 6, 8][1, 3][false, false, true, true][2, 4]")
+    check("shared and edge ints", mixed(), "[10, 12, 14, 16][5, 7]2626149\{\"2\":20,\"3\":30\}\{\"1\":1,\"2\":2,\"3\":3\}12011816[4611686018427387903, -4611686018427387906, 2][4611686018427387904]4611686018427387904[-4611686018427387905, 3, 4611686018427387904]22[5, 6][5][7][8][-4611686018427387905, 3, 4611686018427387904]-4611686018427387905-4611686018427387905a")
+
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] != 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)
+    print("c01_hof_egress_golden PASS")

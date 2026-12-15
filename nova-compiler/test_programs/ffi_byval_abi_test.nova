@@ -97,6 +97,31 @@ extern fn abi_r_i1(k: int) -> byval<RI1>
 extern fn abi_r_f3(k: float) -> byval<RF3>
 extern fn abi_r_i3(k: int) -> byval<RI3>
 
+// C-01 §8.66: mixed INTEGER+SSE structs (one register of each class on SysV), and structs that no
+// longer fit in the argument registers left, which C passes on the stack WHOLE. Before §8.66 the
+// classifier never counted the registers the earlier parameters took, so abi_p5's Pair went half in
+// R9 and half on the stack while the callee read both from the stack.
+@repr("C")
+type MixID
+    a: int
+    b: float
+
+@repr("C")
+type MixDI
+    a: float
+    b: int
+
+extern fn abi_mix_id(m: byval<MixID>) -> int
+extern fn abi_mix_di(m: byval<MixDI>) -> float
+extern fn abi_r_mix_id(k: int) -> byval<MixID>
+extern fn abi_r_mix_di(k: int) -> byval<MixDI>
+extern fn abi_p4(a: int, b: int, c: int, d: int, p: byval<Pair>) -> int
+extern fn abi_p5(a: int, b: int, c: int, d: int, e: int, p: byval<Pair>) -> int
+extern fn abi_p5z(a: int, b: int, c: int, d: int, e: int, p: byval<Pair>, z: int) -> int
+extern fn abi_v7(a: float, b: float, c: float, d: float, e: float, f: float, g: float, v: byval<Vec2>) -> float
+extern fn abi_mix_tail(a: float, b: float, c: float, d: float, e: float, f: float, g: float, m: byval<MixID>, v: byval<Vec2>) -> float
+extern fn abi_r_i3_p4(a: int, b: int, c: int, d: int, p: byval<Pair>) -> byval<RI3>
+
 fn main()
     // two-eightbyte SSE struct
     let s = unsafe abi_vec2_sum(Vec2(1.5, 2.25))
@@ -155,5 +180,30 @@ fn main()
     assert_eq(ri.a, 10)
     assert_eq(ri.b, 11)
     assert_eq(ri.c, 12)
+
+    // ── mixed classes and register exhaustion (C-01 §8.66) ──────────────
+    assert_eq(unsafe abi_mix_id(MixID(4, 2.75)), 42)
+    assert(unsafe abi_mix_di(MixDI(1.5, 2)) == 3.5, "by-value (double, i64) struct sums to 3.5")
+    let rmi = unsafe abi_r_mix_id(6)
+    assert_eq(rmi.a, 6)
+    assert(rmi.b == 6.5, "returned (i64, double) struct: second field")
+    let rmd = unsafe abi_r_mix_di(3)
+    assert(rmd.a == 3.25, "returned (double, i64) struct: first field")
+    assert_eq(rmd.b, 6)
+    // four ints + Pair: exactly fills the six INTEGER registers
+    assert_eq(unsafe abi_p4(1, 2, 3, 4, Pair(10, 3)), 710)
+    // five ints + Pair: one register left, so the whole Pair goes on the stack
+    assert_eq(unsafe abi_p5(1, 2, 3, 4, 5, Pair(10, 3)), 715)
+    // ...and the int after it still takes that last register
+    assert_eq(unsafe abi_p5z(1, 2, 3, 4, 5, Pair(10, 3), 9), 7009)
+    // seven doubles + Vec2: one SSE register left
+    assert(unsafe abi_v7(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, Vec2(10.5, 3.0)) == 758.0, "Vec2 after seven doubles goes on the stack")
+    // the {i64, double} takes the last SSE register, so the Vec2 after it goes on the stack
+    assert(unsafe abi_mix_tail(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, MixID(2, 0.5), Vec2(3.0, 0.25)) == 230.75, "Vec2 after the SSE registers run out")
+    // an sret return takes the first INTEGER register, so four ints + Pair no longer fit
+    let rp4 = unsafe abi_r_i3_p4(1, 2, 3, 4, Pair(10, 3))
+    assert_eq(rp4.a, 10)
+    assert_eq(rp4.b, 3)
+    assert_eq(rp4.c, 10)
 
     print("ffi_byval_abi_test passed")

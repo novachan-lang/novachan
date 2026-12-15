@@ -93,31 +93,24 @@
 // the value.
 //
 // NIL / BOOL / ERROR SENTINELS (encode-time forcing + decode-time in-band
-// errors). Since type_of(true) == "int" in NOVA, and a bare `null` value
-// degrades to raw int 0 the moment it crosses ANY function-call boundary
-// through an `any`-typed parameter (verified: msgpack_encode(v) sees
-// type_of(v) == "int" even for a literal `null`/`true`/`false` argument —
-// identical to the documented std/encoding/ubjson finding for its own
-// ubjson_encode(null)) — a generic encoder cannot tell "the caller wrote
-// true" from "the caller wrote 1", nor "the caller wrote null" from "the
-// caller wrote 0". The DEFAULT policy (matching this codebase's bson/ubjson
-// modules) is therefore: a plain NOVA int always encodes as one of the
-// fixint/uint*/int* formats — so msgpack_encode(0) and (by the same
-// call-boundary erasure) msgpack_encode(null) BOTH produce fixint 0x00, and
-// msgpack_encode(1)/msgpack_encode(true) both produce fixint 0x01. To force
-// an explicit nil (0xc0) or true/false (0xc3/0xc2), wrap the value with
-// msgpack_nil() / msgpack_bool(v) before passing it to msgpack_encode (or
-// inserting it into a list/dict that will be encoded) — e.g.:
+// errors). BOOL (C-01 §8.61): a NOVA bool keeps its kind through an `any`
+// parameter (C-01 §8.58: type_of(v) == "bool"), so msgpack_encode(true) /
+// msgpack_encode(false) write the format's own 0xc3/0xc2, in any position,
+// and a wire 0xc2/0xc3 decodes to false/true. msgpack_bool(v) still forces
+// 0xc3/0xc2 from an int (nonzero -> true). NIL: a bare `null` can still read
+// as raw int 0 once it crosses an `any`-typed parameter, so a generic encoder
+// cannot tell "the caller wrote null" from "the caller wrote 0"; the default
+// policy (matching this codebase's bson/ubjson modules) is that a plain NOVA
+// int always encodes as one of the fixint/uint*/int* formats. To force an
+// explicit nil (0xc0), wrap the value with msgpack_nil() before passing it to
+// msgpack_encode (or inserting it into a list/dict that will be encoded) —
+// e.g.:
 //   let d = {}
 //   d["deleted"] = msgpack_nil()
-//   d["active"]  = msgpack_bool(true)
 // DECODE never needs a sentinel to PRODUCE nil/bool — a wire 0xc0 decodes to
 // NOVA `null` directly (same call-boundary caveat then applies symmetrically
 // to whatever the CALLER does with that returned null, exactly as documented
-// for bson_decode/ubjson_decode's own null mapping — a NOVA-wide limitation,
-// not specific to this module) and 0xc2/0xc3 decode to plain int 0/1 (there
-// is no information lost versus a true bool literal, since NOVA can't
-// distinguish the two anyway).
+// for bson_decode/ubjson_decode's own null mapping).
 //
 // A malformed/truncated/hostile buffer NEVER crashes and NEVER calls exit():
 // every decode path that reads a declared length validates
@@ -422,6 +415,14 @@ fn _mp_encode_map(d) -> any
         out = _mp_append_bytes(out, msgpack_encode(d[k]))
     out
 
+// _mp_encode_bool: the one-byte true/false (0xc3/0xc2) for truth value b (a
+// NOVA bool, or the msgpack_bool() marker's value tested against 0).
+fn _mp_encode_bool(b) -> any
+    let bb = 0xc2
+    if b
+        bb = 0xc3
+    bytes_append(bytes_create(0), bb)
+
 // ── encode: top-level dispatch ─────────────────────────────────────────────
 // Dispatched via type_of(v) — NOT `v != null` (NOVA represents null as raw
 // 0, so `0 != null` is FALSE and a real int/float 0 would silently fall into
@@ -444,14 +445,14 @@ fn msgpack_encode(v) -> any
         if _mp_is_nil_marker(v) == 1
             out = bytes_append(bytes_create(0), 0xc0)
         else if _mp_is_bool_marker(v) == 1
-            if v["$mpBool"] != 0
-                out = bytes_append(bytes_create(0), 0xc3)
-            else
-                out = bytes_append(bytes_create(0), 0xc2)
+            out = _mp_encode_bool(v["$mpBool"] != 0)
         else
             out = _mp_encode_map(v)
     else if t == "int"
         out = _mp_encode_int(v)
+    else if t == "bool"
+        // C-01 §8.61: a bool is the format's own true/false (0xc3/0xc2).
+        out = _mp_encode_bool(v)
     // Any other/unsupported NOVA type (struct/process/channel handle) keeps
     // the safe nil fallback set above — same catch-all policy bson.nova and
     // ubjson.nova use.
@@ -609,10 +610,10 @@ fn msgpack_decode_at(b, pos) -> list
             val = null
             next = cur
         else if byte0 == 0xc2
-            val = 0
+            val = false
             next = cur
         else if byte0 == 0xc3
-            val = 1
+            val = true
             next = cur
         else if byte0 == 0xc4
             let lr = _mp_read_len8(b, cur)

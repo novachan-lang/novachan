@@ -1,0 +1,82 @@
+// Golden for handle builtins given an int that is not a live handle of their kind
+// (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.55). The pq, deque, sorted-map, lru and ring-buffer
+// builtins cast any int straight to their struct, weak_alive dereferenced it, and bytes_equal read
+// it as a byte buffer: deque_is_empty(12345) segfaulted, pq_is_empty of a deque read the deque's
+// head as the pq's size, and smap_has of an lru walked the lru's fields as a key array. Each now
+// gives the answer it already gave the 0 handle. The first half is the negative control: real
+// handles must still answer both ways, and a mutator handed the wrong handle must not corrupt it.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 30
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+// Untyped on purpose: a value of another kind reaches the builtin the way a stray `any` would.
+fn stray(x)
+    return x
+
+fn main()
+    // Negative control: live handles of the right kind, both answers.
+    let d = deque_create()
+    check("deque empty", str(deque_is_empty(d)), "true")
+    deque_push_back(d, 7)
+    check("deque not empty", str(deque_is_empty(d)), "false")
+    let q = pq_create()
+    check("pq empty", str(pq_is_empty(q)), "true")
+    pq_push(q, 1, 10)
+    check("pq not empty", str(pq_is_empty(q)), "false")
+    let rb = ringbuf_create(1)
+    check("ringbuf not full", str(ringbuf_is_full(rb)), "false")
+    ringbuf_push(rb, 5)
+    check("ringbuf full", str(ringbuf_is_full(rb)), "true")
+    let m = smap_create()
+    smap_set(m, "k", 1)
+    check("smap has", str(smap_has(m, "k")), "true")
+    check("smap has not", str(smap_has(m, "z")), "false")
+    let c = lru_create(4)
+    lru_put(c, 3, 30)
+    check("lru has", str(lru_has(c, 3)), "true")
+    check("lru has not", str(lru_has(c, 4)), "false")
+    let obj = [1, 2, 3]
+    let w = weak_create(obj)
+    check("weak alive", str(weak_alive(w)), "true")
+    let b1 = str_to_bytes("abc")
+    let b2 = str_to_bytes("abc")
+    check("bytes equal", str(bytes_equal(b1, b2)), "true")
+    check("bytes differ", str(bytes_equal(b1, str_to_bytes("abd"))), "false")
+    // Plain ints that are no handle at all (each used to be dereferenced as an address).
+    check("deque of int", str(deque_is_empty(12345)), "true")
+    check("pq of int", str(pq_is_empty(12345)), "true")
+    check("ringbuf of int", str(ringbuf_is_full(12345)), "false")
+    check("smap of int", str(smap_has(12345, "k")), "false")
+    check("lru of int", str(lru_has(12345, 3)), "false")
+    check("weak of int", str(weak_alive(12345)), "false")
+    check("bytes of int", str(bytes_equal(12345, b1)), "false")
+    // Live handles of ANOTHER kind (each used to be read through the wrong struct layout).
+    check("pq of a deque", str(pq_is_empty(d)), "true")
+    check("deque of a pq", str(deque_is_empty(q)), "true")
+    check("smap of an lru", str(smap_has(c, "k")), "false")
+    check("lru of an smap", str(lru_has(m, 3)), "false")
+    check("ringbuf of a deque", str(ringbuf_is_full(d)), "false")
+    check("weak of a list", str(weak_alive(stray(obj))), "false")
+    check("bytes of a string", str(bytes_equal(stray("abc"), b1)), "false")
+    // A mutator handed the wrong handle leaves both alone.
+    deque_push_back(q, 99)
+    check("pq after a deque push", str(pq_len(q)) + "," + str(pq_peek(q)), "1,10")
+    smap_set(c, "x", 1)
+    check("lru after an smap set", str(lru_len(c)) + "," + str(lru_get(c, 3)), "1,30")
+    check("deque intact", str(deque_len(d)) + "," + str(deque_front(d)), "1,7")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)
