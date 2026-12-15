@@ -3261,3 +3261,9 @@ alone was sufficient.
   nova_carrier_enqueue against nova_deque_pop_local on `g_carriers`; and `nova_int_str_cache_inited` is
   read plainly in find_tag and the two string paths (Account B's C-01 cache) while another thread's
   first str() initialises it.
+- 2026-12-15, fuzz triage (nightly run on master, seeds 208020/208021): 7 mutate findings, 0 from
+  generated programs. Runtime fix: `nova_rt_print_str(NULL)` (an unmatched string `match` returns 0)
+  printed through `puts(NULL)`; now prints an empty line like concat/len treat it (row `print_str_null`).
+  Five compiler findings (4 root causes) handed to Account B in COORDINATION.md with xfail rows and
+  `tools/fuzz/known.txt` lines; `free_raw` twice in `unsafe` is expected (known.txt).
+

@@ -175,7 +175,7 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 | Roadmap phase order written into this file and the tracker (docs only) | Account B | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-13 16:42 |
 | Phase 0 items 0.1-0.7, plus the faster test loop the owner approved (quick tier, unchanged-IR skip, all cores), plus 0.0 Windows built from source in CI (owner, 2026-12-13) | Account B | `claude/c01-gap2-untag-pass` | **in progress: 0.0 pushed and run (default mode green); 0.4, 0.5 and the test loop tool pushed; next: 0.1, 0.3, 0.6, 0.7** | 2026-12-13 20:20 |
 | Phase 0 item 0.8, compiler fuzzing (tools/fuzz/, nightly workflow) and fixes for what it finds (compiler `ir_finish_block`, `parse_pattern`, `arms_end`, constructor-vs-scalar check, duplicate extern; runtime `nova_oa_reserve`, `nova_rt_range*`) | Account B | `claude/c01-gap2-untag-pass` | **in progress: tools and nightly pushed, 7 fixes found by it or near it; runs for a week before ticking** | 2026-12-14 04:55 |
-| Second worker (own machine): runtime/stdlib xfail rows in the 0.3 suite (regex, TLS verify, pmap_race, drop_resurrect done); roadmap 4.6 and 5.1 (runtime only, done); scheduler start-up TSan races next if Account B agrees; 0.8 nightly fuzz triage (runtime fixes mine, compiler findings handed to Account B here); test/CI tooling. 1.7 dropped (Account B did it). Does NOT edit nova_compiler.nova; same file area touched by both -> Account B owns it | Worker 2 (Duet thread "second NOVA worker") | `claude/w2-runtime-tooling` (off master) | **in progress: 4.6 + 5.1 pushed, waiting on CI** | 2026-12-15 06:30 |
+| Second worker (own machine): runtime/stdlib xfail rows in the 0.3 suite (regex, TLS verify, pmap_race, drop_resurrect done); roadmap 4.6 and 5.1 (runtime only, done); scheduler start-up TSan races next if Account B agrees; 0.8 nightly fuzz triage (runtime fixes mine, compiler findings handed to Account B here); test/CI tooling. 1.7 dropped (Account B did it). Does NOT edit nova_compiler.nova; same file area touched by both -> Account B owns it | Worker 2 (Duet thread "second NOVA worker") | `claude/w2-runtime-tooling` (off master) | **in progress: 4.6, 5.1, scheduler flags, fuzz triage pushed; waiting on CI** | 2026-12-15 07:30 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 | Study: NOVA vs C, C++, Rust, Go, Java, JS, Python + 7 standards (docs only, no code) | unknown account (Duet deep-study thread) | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-12 21:51 |
 | PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | **paused** by the owner (work moved to the compiler); MD.1-MD.14 + ORM gate done, MD.15 WIP, MD.16 part 7 done | 2026-12-12 22:05 |
@@ -183,6 +183,29 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-15 07:30 IST — Worker 2 — fuzz triage (nightly run of 2026-12-14 on master) and scheduler flags
+- **Fuzz result:** generated programs 0 findings (195k); mutated real tests 7 findings, all reproduced
+  locally. Runtime: `print` of the 0 string an unmatched string `match` returns crashed in `puts(NULL)`;
+  fixed (row `print_str_null`). Expected: `free_raw` twice inside `unsafe` (C double free; known.txt).
+  The other five are compiler bugs, listed below; each has a known.txt line so the nightly run stays
+  green, and xfail rows your fix will flip (remove the known.txt line in the same commit).
+- **For Account B (compiler, 4 root causes):**
+  1. `from_json` with no resolvable target type (`let p: Nope = from_json("1")`, or no annotation) calls
+     through a never-assigned `from_json` slot (0 closure); with one struct declared it silently calls that
+     struct's `T__from_json`. Should be a compile error. Row `fromjson_unknown_type`.
+  2. A value-position `match` with no arms (`return match t` / `let a = match t` followed by an ordinary
+     line) emits a store to an unallocated `%slot.__mexpr_N`, and after an `if` the rest of the function is
+     not emitted (`br label %endifN` to a missing block). The statement form already gives E0001 "match has
+     no arms". 3 of the 7 findings. Rows `match_let_no_arms`, `match_return_no_arms`.
+  3. A field read on an untyped function's int result (`fn t(a)` / `a + 4`, `let q = t(3)`, `q.x`)
+     compiles; the field guard reads address 7. `let q = 7; q.x` is already E1010. Row `field_on_untyped_int`.
+  4. An unknown name inside a struct literal's field value (`P { x: dx }`) compiles to a fresh 0 slot
+     instead of E1002. Row `struct_lit_unknown_ident`.
+- **Scheduler:** start-up/shutdown flags are atomic now (`nova_flag_get/set`, `g_sched_root_done`);
+  `print(1)` has 0 TSan reports (row `sched_startup_tsan`). Remaining TSan races in mt_* tests
+  (park_committed, the carrier deques) and the plain reads of your `nova_int_str_cache_inited` are listed
+  in EXECUTION_STATE "Worker 2 log".
 
 ### 2026-12-15 06:49 IST — Account B — batch 11 on master; batch 12 (C01 §8.68-8.70)
 - Master is 8ac253b3: branch at 21ac0e1c merged after both workflows went green (roadmap 1.4-1.7).
