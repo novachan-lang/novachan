@@ -11644,6 +11644,18 @@ fn _wb6_is_result_box_alloc(fname: string) -> bool
 fn _rb_is_box_call(e: IrEmitter, fname: string) -> bool
     _wb6_is_result_box_alloc(fname) or contains(e.ire_s5_byval, "@fresh_result@" + fname)
 
+// C-01 §8.75 fix: can this runtime call hand back one of its arguments (so its result aliases that
+// argument's slot)? Not when its result is a scalar: an int or bool by its registration (@bret@,
+// e.g. len -> nova_rt_len_any) or raw double bits. Not a receive: every runtime receive returns the
+// data taken out of the endpoint (a message, bytes), never the endpoint, and the message's count
+// moves to the receiver. Without this, `let n = len(d)` and `let w = receive(c)` pinned d and c,
+// and FULLRC stopped dropping a rebound dict or channel (leak_baseline_test: 2000 kept).
+fn _rb_call_may_return_arg(e: IrEmitter, fname: string) -> bool
+    let rk = ir_builtin_result_kind(e.ire_frt_snapshot, fname)
+    if rk == "int" or rk == "bool" or ir_builtin_returns_raw_double(fname)
+        return false
+    find(fname, "recv") == -1
+
 // Runtime calls that READ a box at args[0] (its tag or its payload) and neither keep it nor return
 // it: the four predicates, unwrap, unwrap_err, result_tag, and unwrap_or, which returns its argument
 // only when that is not a Result (never so for a proven box). result_map, map_err, and_then and
@@ -29846,7 +29858,7 @@ fn ire_emit_function(e: IrEmitter, func: IrFunction)
                                         // Before, `let t = str_zfill(s, 2)` then `keep = t` kept s's string while
                                         // s's rebind freed it. A call proven to allocate (_wb6_is_fresh_alloc, a
                                         // fresh box) returns a new object and aliases nothing.
-                                        if _fao == "call" and _fad != "" and starts_with(_fav, "nova_rt_") and not _wb6_is_fresh_alloc(_fav) and not _rb_is_box_call(e, _fav)
+                                        if _fao == "call" and _fad != "" and starts_with(_fav, "nova_rt_") and not _wb6_is_fresh_alloc(_fav) and not _rb_is_box_call(e, _fav) and _rb_call_may_return_arg(e, _fav)
                                             match _fat
                                                 IrType(_fptk, _fptn, _fptp, _fptid) =>
                                                     if _fptk == "str" or _fptk == "any"
