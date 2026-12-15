@@ -1,0 +1,183 @@
+// Golden for bare unit variants and compiler-generated names (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md
+// §8.72). A unit variant named bare in value position (`let e = Empty`, `rd(Empty)`, `return Empty`,
+// `[Empty, Full(1)]`) was typed as the constructor FUNCTION and compiled to the value 0: an untyped
+// parameter took it, a match found no arm and print gave 0. Only `Empty()` worked; the same for bare
+// `none`. A bare unit variant is now that variant's value everywhere, in both tag modes; a variant
+// with a payload named bare stays its constructor function (`map(xs, Full)`), which used to crash.
+// Second part: the derived struct helpers bound ordinary names (`one`, `out`, `r`, `d`, `rows`, and
+// `b`/`val` in @builder), so a program that also defined a function of that name got a false type
+// error. Every compiler-generated binding now has a name no program can write (_hyg_name).
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+import c01_nullary_fixture
+
+enum Box
+    Empty
+    Full(n: int)
+
+enum Maybe<T>
+    Nothing
+    Just(v: T)
+
+type Holder
+    b: Box
+    tag: string
+
+type Pt
+    x: int
+    y: int
+
+@builder
+type Cfg
+    host: string
+    port: int
+
+// User functions named like the old helper locals: each made the program fail to compile.
+fn one() -> int
+    1
+
+fn out(s: string) -> string
+    "<" + s + ">"
+
+fn r(n: int) -> int
+    n * 2
+
+fn d() -> int
+    4
+
+fn rows() -> int
+    5
+
+fn b() -> int
+    6
+
+fn val() -> int
+    7
+
+fn name() -> string
+    "nm"
+
+fn e() -> int
+    8
+
+@memo
+fn fib(n: int) -> int
+    if n < 2
+        n
+    else
+        fib(n - 1) + fib(n - 2)
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 38
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+// Untyped on purpose: this is where the 0 a bare variant used to be found no arm.
+fn rd(x) -> string
+    match x
+        Empty => return "empty"
+        Full(n) => return "full " + str(n)
+    return "nomatch"
+
+fn rdt(x: Box) -> string
+    match x
+        Empty => "empty"
+        Full(n) => "full " + str(n)
+
+fn mm(m) -> string
+    match m
+        Nothing => "nothing"
+        Just(v) => "just " + str(v)
+
+fn mk(flag: bool) -> Box
+    if flag
+        return Empty
+    Full(9)
+
+fn mk_untyped(flag)
+    if flag
+        return Empty
+    return Full(3)
+
+fn rd_all(xs) -> string
+    let parts = []
+    for x in xs
+        push(parts, rd(x))
+    join(parts, ",")
+
+fn opt_name(o) -> string
+    match o
+        Some(v) => "some " + str(v)
+        None => "none"
+
+// The same uses inside a function (top-level code and function bodies are lowered apart).
+fn in_fn()
+    let e2 = Empty
+    check("fn let", rd(e2), "empty")
+    check("fn arg", rd(Empty), "empty")
+    check("fn list", rd_all([Full(2), Empty]), "full 2,empty")
+    check("fn typed param", rdt(Empty), "empty")
+    check("fn return", rd(mk_untyped(true)), "empty")
+    check("fn eq", str(Empty == Empty()), "true")
+    let n0 = none
+    check("fn none", opt_name(n0), "none")
+    check("fn generic", mm(Nothing), "nothing")
+    check("fn payload map", rd_all([5, 6].map(Full)), "full 5,full 6")
+    check("fn module unit", lt_name(Off), "off")
+    let cl = fn() Empty
+    check("fn closure", rd(cl()), "empty")
+
+fn main()
+    let e1 = Empty
+    check("let", rd(e1), "empty")
+    check("arg", rd(Empty), "empty")
+    check("list", rd_all([Empty, Full(1)]), "empty,full 1")
+    check("return untyped", rd(mk_untyped(true)), "empty")
+    check("return typed", rdt(mk(true)), "empty")
+    check("typed param", rdt(Empty), "empty")
+    check("eq call", str(Empty == Empty()), "true")
+    check("ne payload", str(Full(1) == Empty), "false")
+    let dd = {"a": Empty, "b": Full(4)}
+    check("dict value", rd(dd["a"]) + " " + rd(dd["b"]), "empty full 4")
+    check("field ctor", rdt(Holder(Empty, "t").b), "empty")
+    check("field literal", rdt(Holder { b: Empty, tag: "u" }.b), "empty")
+    let jm: Maybe<int> = Nothing
+    check("generic annotated", mm(jm), "nothing")
+    check("generic payload", mm(Just(3)), "just 3")
+    let o1 = none
+    check("none bare", opt_name(o1), "none")
+    check("none is_none", str(is_none(o1)), "true")
+    let o2: Option<int> = none
+    check("none annotated", str(is_none(o2)), "true")
+    check("none call", opt_name(none()), "none")
+    let mkf = Full
+    check("payload fn value", rd(mkf(7)), "full 7")
+    check("payload map", rd_all([3, 4].map(Full)), "full 3,full 4")
+    check("module unit", lt_name(Off) + " " + lt_name(lt_default()), "off off")
+    in_fn()
+    // Hygiene: the helpers must not see the user functions above.
+    let p = Pt(one(), r(2))
+    check("user fns", out(str(p.x + p.y)), "<5>")
+    let ps = Pt__from_dict_list([{"x": "1", "y": "2"}, {"x": "3", "y": "4"}])
+    check("from_dict_list", str(len(ps)) + " " + str(ps[1].y), "2 4")
+    check("from_json", str(Pt__from_json(json_decode("\{\"x\": 9, \"y\": 1\}")).x), "9")
+    let cb = Cfg__set_port(Cfg__builder(), 80)
+    check("builder", str(Cfg__build(cb).port), "80")
+    check("other user fns", str(d() + rows() + b() + val() + e()) + name(), "30nm")
+    check("memo", str(fib(20)), "6765")
+    let sa = 1
+    let sb = 2
+    sa, sb = sb, sa
+    check("multi-assign", str(sa) + str(sb), "21")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

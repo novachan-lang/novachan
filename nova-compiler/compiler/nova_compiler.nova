@@ -2685,11 +2685,11 @@ fn parse_stmt(tokens: list, pos: int, pe: list) -> StmtParseResult
                 let _mab = []
                 let _mi = 0
                 while _mi < len(_ma_rhs)
-                    push(_mab, Stmt("assign", "_ma" + str(ln) + "_" + str(_mi), _ma_rhs[_mi], [], [], [], [], ln))
+                    push(_mab, Stmt("assign", _hyg_name("ma" + str(ln) + "_" + str(_mi)), _ma_rhs[_mi], [], [], [], [], ln))
                     _mi = _mi + 1
                 _mi = 0
                 while _mi < len(_ma_lhs)
-                    push(_mab, Stmt("assign", "", Expr("ident", "_ma" + str(ln) + "_" + str(_mi), 0, [], [], ln), [], [], [], [_ma_lhs[_mi]], ln))
+                    push(_mab, Stmt("assign", "", Expr("ident", _hyg_name("ma" + str(ln) + "_" + str(_mi)), 0, [], [], ln), [], [], [], [_ma_lhs[_mi]], ln))
                     _mi = _mi + 1
                 StmtParseResult(Stmt("multi_assign", "", null_expr(), _mab, [], [], [], ln), p)
             else if tk(tokens, p) == "OP" and (tv(tokens, p) == "+=" or tv(tokens, p) == "-=" or tv(tokens, p) == "*=" or tv(tokens, p) == "/=" or tv(tokens, p) == "%=" or tv(tokens, p) == "**=")
@@ -3973,14 +3973,14 @@ fn parse_receive_stmt(tokens: list, pos: int, pe: list) -> StmtParseResult
         // sentinel never lives in the message value-space), else match as usual.
         //   __recv_begin_timed(<ms>)
         //   while true:
-        //       let __recv_m = __recv_next_timed()
+        //       let _$recv_m = __recv_next_timed()     (C-01 §8.72: _hyg_name)
         //       if __recv_timed_out(): <after_body>; break
-        //       match __recv_m: <arms>
-        let _letm = Stmt("assign", "__recv_m", Expr("call", "__recv_next_timed", 0, [], [], ln), [], [], [], [], ln)
+        //       match _$recv_m: <arms>
+        let _letm = Stmt("assign", _hyg_name("recv_m"), Expr("call", "__recv_next_timed", 0, [], [], ln), [], [], [], [], ln)
         let _tbrk = Stmt("break", "", null_expr(), [], [], [], [], ln)
         let _to_body = after_body + [_tbrk]
         let _ifto = Stmt("if", "", Expr("call", "__recv_timed_out", 0, [], [], ln), _to_body, [], [], [], ln)
-        let _matcht = Stmt("match", "", Expr("ident", "__recv_m", 0, [], [], ln), arms, [], [], [], ln)
+        let _matcht = Stmt("match", "", Expr("ident", _hyg_name("recv_m"), 0, [], [], ln), arms, [], [], [], ln)
         let _loopt = Stmt("while", "", Expr("bool", "true", 1, [], [], ln), [_letm, _ifto, _matcht], [], [], [], ln)
         let _begint = Stmt("expr", "", Expr("call", "__recv_begin_timed", 0, [timeout_expr], [], ln), [], [], [], [], ln)
         return StmtParseResult(Stmt("block", "", null_expr(), [_begint, _loopt], [], [], [], ln), p2)
@@ -4085,6 +4085,19 @@ fn parse_import_stmt(tokens: list, pos: int) -> StmtParseResult
         p = p + 1
     StmtParseResult(Stmt("import", module_name, null_expr(), [], [], [], [alias], ln), p)
 
+// C-01 §8.72: the hygiene rule for every name the compiler itself binds inside code it generates
+// (the derived struct helpers below, @builder/@memo helpers, the @test runner, the timed-receive
+// and multi-assign desugarings, and the lambda a bare payload constructor lowers to). Such a
+// name is built here and nowhere else: "_$" + base. `$` is not an identifier character (the lexer
+// reads [A-Za-z_][A-Za-z0-9_]*), so no user binding, function, module variable or const can ever
+// equal one, while LLVM takes `$` in a plain local name (%slot._$out). Before, the helpers used
+// ordinary names (`out`, `one`, `r`, `d`, ...): assigning `one` in <S>__from_dict_list in a
+// program that also defined `fn one()` re-bound the user's function and failed type checking.
+// The receiver `self` is the one exception: the language reads a first parameter named `self` as
+// the method receiver, and as a parameter it is a fresh binding, so it cannot clash.
+fn _hyg_name(base: string) -> string
+    "_$" + base
+
 // ── Automatic structural rendering (Structural Value Identity, D1) ────────────
 // EVERY record struct gets a compiler-synthesized <Type>__show that renders it as
 // "TypeName { field: value, ... }" — zero annotation (NOVA has no @derive). It is built
@@ -4174,8 +4187,8 @@ fn _make_to_json_method(tname: string, fields: list, jsonset: dict, redacted: di
                     let les_j = _list_struct_elem(ftype, jsonset)
                     if les_j != ""
                         // list<Struct>: "[" + join(map(self.f, fn(e) <Elem>__to_json(e)), ",") + "]"
-                        let jlam_body = Expr("call", les_j + "__to_json", 0, [Expr("ident", "e", 0, [], [], ln)], [], ln)
-                        let jlam = Expr("lambda", "", 0, [jlam_body], [Expr("ident", "e", 0, [], [], ln)], ln)
+                        let jlam_body = Expr("call", les_j + "__to_json", 0, [Expr("ident", _hyg_name("e"), 0, [], [], ln)], [], ln)
+                        let jlam = Expr("lambda", "", 0, [jlam_body], [Expr("ident", _hyg_name("e"), 0, [], [], ln)], ln)
                         let jmap = Expr("call", "map", 0, [memb, jlam], [], ln)
                         let jjoin = Expr("call", "join", 0, [jmap, Expr("str", ",", 0, [], [], ln)], [], ln)
                         jval = Expr("binop", "+", 0, [Expr("binop", "+", 0, [Expr("str", "[", 0, [], [], ln), jjoin], [], ln), Expr("str", "]", 0, [], [], ln)], [], ln)
@@ -4238,17 +4251,17 @@ fn _make_from_json_method(tname: string, fields: list, structset: dict, ln: int)
     // int/list/string, and contains(d, field) on a non-dict wild-derefs (strstr on a fake pointer --
     // the int/pointer CVE class). Coerce a non-dict `d` to {} up front so every contains/index below
     // runs on a dict -> all fields safely default. Remote-crash fix (a client controls req.body).
-    let _nd_cond = Expr("binop", "!=", 0, [Expr("call", "type_name", 0, [Expr("ident", "d", 0, [], [], ln)], [], ln), Expr("str", "dict", 0, [], [], ln)], [], ln)
-    push(body, Stmt("if", "", _nd_cond, [Stmt("assign", "d", Expr("dict", "", 0, [], [], ln), [], [], [], [], ln)], [], [], [], ln))
+    let _nd_cond = Expr("binop", "!=", 0, [Expr("call", "type_name", 0, [Expr("ident", _hyg_name("d"), 0, [], [], ln)], [], ln), Expr("str", "dict", 0, [], [], ln)], [], ln)
+    push(body, Stmt("if", "", _nd_cond, [Stmt("assign", _hyg_name("d"), Expr("dict", "", 0, [], [], ln), [], [], [], [], ln)], [], [], [], ln))
     let ctor_args = []
     let i = 0
     let n = len(fields)
     while i < n
         match fields[i]
             Param(fname, ftype, fdef) =>
-                let local = "_fj_" + fname
+                let local = _hyg_name("fj_" + fname)
                 let key = Expr("str", fname, 0, [], [], ln)
-                let elem = Expr("index", "", 0, [Expr("ident", "d", 0, [], [], ln), key], [], ln)
+                let elem = Expr("index", "", 0, [Expr("ident", _hyg_name("d"), 0, [], [], ln), key], [], ln)
                 let real = elem
                 if contains(structset, ftype)
                     real = Expr("call", ftype + "__from_json", 0, [elem], [], ln)
@@ -4261,19 +4274,19 @@ fn _make_from_json_method(tname: string, fields: list, structset: dict, ln: int)
                     let les = _list_struct_elem(ftype, structset)
                     if les != ""
                         // list<Struct>: map(d[f], fn(e) <Elem>__from_json(e))
-                        let lam_body = Expr("call", les + "__from_json", 0, [Expr("ident", "e", 0, [], [], ln)], [], ln)
-                        let lam = Expr("lambda", "", 0, [lam_body], [Expr("ident", "e", 0, [], [], ln)], ln)
+                        let lam_body = Expr("call", les + "__from_json", 0, [Expr("ident", _hyg_name("e"), 0, [], [], ln)], [], ln)
+                        let lam = Expr("lambda", "", 0, [lam_body], [Expr("ident", _hyg_name("e"), 0, [], [], ln)], ln)
                         real = Expr("call", "map", 0, [elem, lam], [], ln)
                 // _fj_<f> = <default> ; if contains(d, "<f>"): _fj_<f> = <real>   (missing -> safe default)
                 push(body, Stmt("assign", local, _fj_default(ftype, structset, ln), [], [], [], [], ln))
-                let has = Expr("call", "contains", 0, [Expr("ident", "d", 0, [], [], ln), key], [], ln)
+                let has = Expr("call", "contains", 0, [Expr("ident", _hyg_name("d"), 0, [], [], ln), key], [], ln)
                 let setreal = Stmt("assign", local, real, [], [], [], [], ln)
                 push(body, Stmt("if", "", has, [setreal], [], [], [], ln))
                 push(ctor_args, Expr("ident", local, 0, [], [], ln))
         i = i + 1
     let ctor = Expr("call", tname, 0, ctor_args, [], ln)
     push(body, Stmt("return", "", ctor, [], [], [], [], ln))
-    Stmt("fn", tname + "__from_json", null_expr(), body, [Param("d", "dict", null_expr())], [], [], ln)
+    Stmt("fn", tname + "__from_json", null_expr(), body, [Param(_hyg_name("d"), "dict", null_expr())], [], [], ln)
 
 // <T>__from_json_safe(s) -- the VALIDATING counterpart of the unsafe from_json. It parses, then
 // REQUIRES a JSON object (dict); non-object / empty / garbage input -> Err(message) instead of a
@@ -4285,9 +4298,9 @@ fn _make_from_json_method(tname: string, fields: list, structset: dict, ln: int)
 // SUM-typed so `match r { Ok(t) => .. Err(e) => .. }` tag-dispatches.
 fn _make_from_json_safe_method(tname: string, fields: list, structset: dict, ln: int) -> Stmt
     let body = []
-    let dec = Expr("call", "json_decode", 0, [Expr("ident", "_fjss", 0, [], [], ln)], [], ln)
-    push(body, Stmt("assign", "_fjsd", dec, [], [], [], [], ln))
-    let cond = Expr("binop", "!=", 0, [Expr("call", "type_name", 0, [Expr("ident", "_fjsd", 0, [], [], ln)], [], ln), Expr("str", "dict", 0, [], [], ln)], [], ln)
+    let dec = Expr("call", "json_decode", 0, [Expr("ident", _hyg_name("fjss"), 0, [], [], ln)], [], ln)
+    push(body, Stmt("assign", _hyg_name("fjsd"), dec, [], [], [], [], ln))
+    let cond = Expr("binop", "!=", 0, [Expr("call", "type_name", 0, [Expr("ident", _hyg_name("fjsd"), 0, [], [], ln)], [], ln), Expr("str", "dict", 0, [], [], ln)], [], ln)
     let errret = Stmt("return", "", Expr("call", "err", 0, [Expr("str", "expected a JSON object for " + tname, 0, [], [], ln)], [], ln), [], [], [], [], ln)
     push(body, Stmt("if", "", cond, [errret], [], [], [], ln))
     let fi = 0
@@ -4296,37 +4309,37 @@ fn _make_from_json_safe_method(tname: string, fields: list, structset: dict, ln:
         match fields[fi]
             Param(fname, ftype, fdef) =>
                 let key = Expr("str", fname, 0, [], [], ln)
-                let dref = Expr("ident", "_fjsd", 0, [], [], ln)
+                let dref = Expr("ident", _hyg_name("fjsd"), 0, [], [], ln)
                 let has = Expr("call", "contains", 0, [dref, key], [], ln)
-                let valexpr = Expr("index", "", 0, [Expr("ident", "_fjsd", 0, [], [], ln), key], [], ln)
+                let valexpr = Expr("index", "", 0, [Expr("ident", _hyg_name("fjsd"), 0, [], [], ln), key], [], ln)
                 let got = Expr("call", "type_name", 0, [valexpr], [], ln)
                 let inner = []
                 if ftype == "int" or ftype == "Int"
                     let bad = Expr("binop", "!=", 0, [got, Expr("str", "int", 0, [], [], ln)], [], ln)
-                    let emsg = Expr("binop", "+", 0, [Expr("str", "field '" + fname + "': expected int, got ", 0, [], [], ln), Expr("call", "type_name", 0, [Expr("index", "", 0, [Expr("ident", "_fjsd", 0, [], [], ln), key], [], ln)], [], ln)], [], ln)
+                    let emsg = Expr("binop", "+", 0, [Expr("str", "field '" + fname + "': expected int, got ", 0, [], [], ln), Expr("call", "type_name", 0, [Expr("index", "", 0, [Expr("ident", _hyg_name("fjsd"), 0, [], [], ln), key], [], ln)], [], ln)], [], ln)
                     push(inner, Stmt("if", "", bad, [Stmt("return", "", Expr("call", "err", 0, [emsg], [], ln), [], [], [], [], ln)], [], [], [], ln))
                 else if ftype == "float" or ftype == "Float"
-                    let gotf = Expr("call", "type_name", 0, [Expr("index", "", 0, [Expr("ident", "_fjsd", 0, [], [], ln), key], [], ln)], [], ln)
+                    let gotf = Expr("call", "type_name", 0, [Expr("index", "", 0, [Expr("ident", _hyg_name("fjsd"), 0, [], [], ln), key], [], ln)], [], ln)
                     let notfloat = Expr("binop", "!=", 0, [gotf, Expr("str", "float", 0, [], [], ln)], [], ln)
-                    let gotf2 = Expr("call", "type_name", 0, [Expr("index", "", 0, [Expr("ident", "_fjsd", 0, [], [], ln), key], [], ln)], [], ln)
+                    let gotf2 = Expr("call", "type_name", 0, [Expr("index", "", 0, [Expr("ident", _hyg_name("fjsd"), 0, [], [], ln), key], [], ln)], [], ln)
                     let notint = Expr("binop", "!=", 0, [gotf2, Expr("str", "int", 0, [], [], ln)], [], ln)
                     let both = Expr("binop", "and", 0, [notfloat, notint], [], ln)
-                    let emsg = Expr("binop", "+", 0, [Expr("str", "field '" + fname + "': expected float, got ", 0, [], [], ln), Expr("call", "type_name", 0, [Expr("index", "", 0, [Expr("ident", "_fjsd", 0, [], [], ln), key], [], ln)], [], ln)], [], ln)
+                    let emsg = Expr("binop", "+", 0, [Expr("str", "field '" + fname + "': expected float, got ", 0, [], [], ln), Expr("call", "type_name", 0, [Expr("index", "", 0, [Expr("ident", _hyg_name("fjsd"), 0, [], [], ln), key], [], ln)], [], ln)], [], ln)
                     push(inner, Stmt("if", "", both, [Stmt("return", "", Expr("call", "err", 0, [emsg], [], ln), [], [], [], [], ln)], [], [], [], ln))
                 else if ftype == "string" or ftype == "String"
                     let bad = Expr("binop", "!=", 0, [got, Expr("str", "string", 0, [], [], ln)], [], ln)
-                    let emsg = Expr("binop", "+", 0, [Expr("str", "field '" + fname + "': expected string, got ", 0, [], [], ln), Expr("call", "type_name", 0, [Expr("index", "", 0, [Expr("ident", "_fjsd", 0, [], [], ln), key], [], ln)], [], ln)], [], ln)
+                    let emsg = Expr("binop", "+", 0, [Expr("str", "field '" + fname + "': expected string, got ", 0, [], [], ln), Expr("call", "type_name", 0, [Expr("index", "", 0, [Expr("ident", _hyg_name("fjsd"), 0, [], [], ln), key], [], ln)], [], ln)], [], ln)
                     push(inner, Stmt("if", "", bad, [Stmt("return", "", Expr("call", "err", 0, [emsg], [], ln), [], [], [], [], ln)], [], [], [], ln))
                 else if contains(structset, ftype)
                     let bad = Expr("binop", "!=", 0, [got, Expr("str", "dict", 0, [], [], ln)], [], ln)
-                    let emsg = Expr("binop", "+", 0, [Expr("str", "field '" + fname + "': expected object, got ", 0, [], [], ln), Expr("call", "type_name", 0, [Expr("index", "", 0, [Expr("ident", "_fjsd", 0, [], [], ln), key], [], ln)], [], ln)], [], ln)
+                    let emsg = Expr("binop", "+", 0, [Expr("str", "field '" + fname + "': expected object, got ", 0, [], [], ln), Expr("call", "type_name", 0, [Expr("index", "", 0, [Expr("ident", _hyg_name("fjsd"), 0, [], [], ln), key], [], ln)], [], ln)], [], ln)
                     push(inner, Stmt("if", "", bad, [Stmt("return", "", Expr("call", "err", 0, [emsg], [], ln), [], [], [], [], ln)], [], [], [], ln))
                 if len(inner) > 0
                     push(body, Stmt("if", "", has, inner, [], [], [], ln))
         fi = fi + 1
-    let okval = Expr("call", "ok", 0, [Expr("call", tname + "__from_json", 0, [Expr("ident", "_fjsd", 0, [], [], ln)], [], ln)], [], ln)
+    let okval = Expr("call", "ok", 0, [Expr("call", tname + "__from_json", 0, [Expr("ident", _hyg_name("fjsd"), 0, [], [], ln)], [], ln)], [], ln)
     push(body, Stmt("return", "", okval, [], [], [], [], ln))
-    Stmt("fn", tname + "__from_json_safe", null_expr(), body, [Param("_fjss", "string", null_expr())], [], [], ln)
+    Stmt("fn", tname + "__from_json_safe", null_expr(), body, [Param(_hyg_name("fjss"), "string", null_expr())], [], [], ln)
 
 // A list literal of the given string values -- the bool accept-set for <T>__from_dict, tested with a
 // single `contains([..], raw)` membership call (one builtin, no multi-block `or` short-circuit chain).
@@ -4344,8 +4357,8 @@ fn _fd_str_list(values: list, ln: int) -> Expr
 // uses parse_float_safe for the Err gate. Uses match Ok/Err (no is_ok/unwrap) so the shadow surface stays ok/err.
 fn _fd_coerce_field(local: string, fname: string, ftype: string, structset: dict, ln: int) -> list
     let stmts = []
-    let rawname = "_fdraw_" + fname
-    let rawget = Expr("index", "", 0, [Expr("ident", "d", 0, [], [], ln), Expr("str", fname, 0, [], [], ln)], [], ln)
+    let rawname = _hyg_name("fdraw_" + fname)
+    let rawget = Expr("index", "", 0, [Expr("ident", _hyg_name("d"), 0, [], [], ln), Expr("str", fname, 0, [], [], ln)], [], ln)
     push(stmts, Stmt("assign", rawname, rawget, [], [], [], [], ln))
     let errprefix = "field '" + fname + "': "
     if ftype == "string" or ftype == "String"
@@ -4353,8 +4366,8 @@ fn _fd_coerce_field(local: string, fname: string, ftype: string, structset: dict
         return stmts
     let inner = []
     if ftype == "int" or ftype == "Int"
-        let vn = "_fdv_" + fname
-        let en = "_fde_" + fname
+        let vn = _hyg_name("fdv_" + fname)
+        let en = _hyg_name("fde_" + fname)
         let okp = Expr("pat_ctor", "Ok", 0, [Expr("pat_var", vn, 0, [], [], ln)], [], ln)
         let oka = Stmt("arm", "", okp, [Stmt("assign", local, Expr("ident", vn, 0, [], [], ln), [], [], [], [], ln)], [], [], [null_expr()], ln)
         let erp = Expr("pat_ctor", "Err", 0, [Expr("pat_var", en, 0, [], [], ln)], [], ln)
@@ -4362,8 +4375,8 @@ fn _fd_coerce_field(local: string, fname: string, ftype: string, structset: dict
         let era = Stmt("arm", "", erp, [Stmt("return", "", Expr("call", "err", 0, [emsg], [], ln), [], [], [], [], ln)], [], [], [null_expr()], ln)
         push(inner, Stmt("match", "", Expr("call", "parse_int_safe", 0, [Expr("ident", rawname, 0, [], [], ln)], [], ln), [oka, era], [], [], [], ln))
     else if ftype == "float" or ftype == "Float"
-        let vn = "_fdv_" + fname
-        let en = "_fde_" + fname
+        let vn = _hyg_name("fdv_" + fname)
+        let en = _hyg_name("fde_" + fname)
         let okp = Expr("pat_ctor", "Ok", 0, [Expr("pat_var", vn, 0, [], [], ln)], [], ln)
         let oka = Stmt("arm", "", okp, [Stmt("assign", local, Expr("call", "float", 0, [Expr("ident", rawname, 0, [], [], ln)], [], ln), [], [], [], [], ln)], [], [], [null_expr()], ln)
         let erp = Expr("pat_ctor", "Err", 0, [Expr("pat_var", en, 0, [], [], ln)], [], ln)
@@ -4396,25 +4409,25 @@ fn _fd_coerce_field(local: string, fname: string, ftype: string, structset: dict
 // Missing key OR empty value -> the field's type-correct default (absence != malformed; NULL-safe).
 fn _make_from_dict_method(tname: string, fields: list, structset: dict, ln: int) -> Stmt
     let body = []
-    let nd_cond = Expr("binop", "!=", 0, [Expr("call", "type_name", 0, [Expr("ident", "d", 0, [], [], ln)], [], ln), Expr("str", "dict", 0, [], [], ln)], [], ln)
-    push(body, Stmt("if", "", nd_cond, [Stmt("assign", "d", Expr("dict", "", 0, [], [], ln), [], [], [], [], ln)], [], [], [], ln))
+    let nd_cond = Expr("binop", "!=", 0, [Expr("call", "type_name", 0, [Expr("ident", _hyg_name("d"), 0, [], [], ln)], [], ln), Expr("str", "dict", 0, [], [], ln)], [], ln)
+    push(body, Stmt("if", "", nd_cond, [Stmt("assign", _hyg_name("d"), Expr("dict", "", 0, [], [], ln), [], [], [], [], ln)], [], [], [], ln))
     let ctor_args = []
     let i = 0
     let n = len(fields)
     while i < n
         match fields[i]
             Param(fname, ftype, fdef) =>
-                let local = "_fd_" + fname
+                let local = _hyg_name("fd_" + fname)
                 push(body, Stmt("assign", local, _fj_default(ftype, structset, ln), [], [], [], [], ln))
                 let key = Expr("str", fname, 0, [], [], ln)
-                let has = Expr("call", "contains", 0, [Expr("ident", "d", 0, [], [], ln), key], [], ln)
+                let has = Expr("call", "contains", 0, [Expr("ident", _hyg_name("d"), 0, [], [], ln), key], [], ln)
                 let coerce = _fd_coerce_field(local, fname, ftype, structset, ln)
                 push(body, Stmt("if", "", has, coerce, [], [], [], ln))
                 push(ctor_args, Expr("ident", local, 0, [], [], ln))
         i = i + 1
     let ctor = Expr("call", tname, 0, ctor_args, [], ln)
     push(body, Stmt("return", "", Expr("call", "ok", 0, [ctor], [], ln), [], [], [], [], ln))
-    Stmt("fn", tname + "__from_dict", null_expr(), body, [Param("d", "dict", null_expr())], [], [], ln)
+    Stmt("fn", tname + "__from_dict", null_expr(), body, [Param(_hyg_name("d"), "dict", null_expr())], [], [], ln)
 
 // Forge T2.4: <T>__from_dict_list(rows) -> list<T>. A TYPED loop (no HOF) that maps the
 // Result-returning <T>__from_dict over each row dict and collects the Ok payloads, skipping
@@ -4423,22 +4436,22 @@ fn _make_from_dict_method(tname: string, fields: list, structset: dict, ln: int)
 // (like db_find's __from_dict). All nodes are fresh (no shared Expr).
 fn _make_from_dict_list_method(tname: string, ln: int) -> Stmt
     let body = []
-    push(body, Stmt("assign", "out", Expr("list", "", 0, [], [], ln), [], [], [], [], ln))
+    push(body, Stmt("assign", _hyg_name("out"), Expr("list", "", 0, [], [], ln), [], [], [], [], ln))
     let lb = []
-    push(lb, Stmt("assign", "one", Expr("call", tname + "__from_dict", 0, [Expr("ident", "r", 0, [], [], ln)], [], ln), [], [], [], [], ln))
-    let push_ok = Stmt("expr", "", Expr("call", "push", 0, [Expr("ident", "out", 0, [], [], ln), Expr("call", "unwrap", 0, [Expr("ident", "one", 0, [], [], ln)], [], ln)], [], ln), [], [], [], [], ln)
+    push(lb, Stmt("assign", _hyg_name("one"), Expr("call", tname + "__from_dict", 0, [Expr("ident", _hyg_name("r"), 0, [], [], ln)], [], ln), [], [], [], [], ln))
+    let push_ok = Stmt("expr", "", Expr("call", "push", 0, [Expr("ident", _hyg_name("out"), 0, [], [], ln), Expr("call", "unwrap", 0, [Expr("ident", _hyg_name("one"), 0, [], [], ln)], [], ln)], [], ln), [], [], [], [], ln)
     // A row that fails to map used to VANISH with no signal at all. That is DATA LOSS wearing the
     // costume of a short result: one nullable integer column once made whole rows disappear from a
     // typed read while orm_count still saw them, and nothing anywhere reported a problem. The mapping
     // stays lenient (one bad row must not abort a page of results), but it is no longer SILENT -- the
     // drop is announced with the struct name and the mapper's own reason, so the failure is findable.
     let _fdl_msg = Expr("str", "[nova] " + tname + "__from_dict_list: DROPPED an unmappable row: ", 0, [], [], ln)
-    let _fdl_why = Expr("call", "unwrap_err", 0, [Expr("ident", "one", 0, [], [], ln)], [], ln)
+    let _fdl_why = Expr("call", "unwrap_err", 0, [Expr("ident", _hyg_name("one"), 0, [], [], ln)], [], ln)
     let _fdl_warn = Stmt("expr", "", Expr("call", "print", 0, [Expr("binop", "+", 0, [_fdl_msg, _fdl_why], [], ln)], [], ln), [], [], [], [], ln)
-    push(lb, Stmt("if", "", Expr("call", "is_ok", 0, [Expr("ident", "one", 0, [], [], ln)], [], ln), [push_ok], [], [_fdl_warn], [], ln))
-    push(body, Stmt("for", "r", Expr("ident", "rows", 0, [], [], ln), lb, [], [], [], ln))
-    push(body, Stmt("return", "", Expr("ident", "out", 0, [], [], ln), [], [], [], [], ln))
-    Stmt("fn", tname + "__from_dict_list", null_expr(), body, [Param("rows", "list", null_expr())], [], [], ln)
+    push(lb, Stmt("if", "", Expr("call", "is_ok", 0, [Expr("ident", _hyg_name("one"), 0, [], [], ln)], [], ln), [push_ok], [], [_fdl_warn], [], ln))
+    push(body, Stmt("for", _hyg_name("r"), Expr("ident", _hyg_name("rows"), 0, [], [], ln), lb, [], [], [], ln))
+    push(body, Stmt("return", "", Expr("ident", _hyg_name("out"), 0, [], [], ln), [], [], [], [], ln))
+    Stmt("fn", tname + "__from_dict_list", null_expr(), body, [Param(_hyg_name("rows"), "list", null_expr())], [], [], ln)
 
 // ── Multi-clause function heads (Erlang/Elixir-style guard dispatch) ──────────
 // Several same-name/same-arity `fn f(...) when <guard>` heads are fused into ONE
@@ -4665,8 +4678,8 @@ fn inject_memo(stmts: list) -> list
                                 Param(ppn, ppt, ppd) =>
                                     push(arg_idents, Expr("ident", ppn, 0, [], [], sline))
                         let cache_init = Expr("call", "memo_cache", 0, [Expr("str", name, 0, [], [], sline)], [], sline)
-                        let cache_bind = Stmt("assign", "__mc", cache_init, [], [], [], [], sline)
-                        let cache_id = Expr("ident", "__mc", 0, [], [], sline)
+                        let cache_bind = Stmt("assign", _hyg_name("mc"), cache_init, [], [], [], [], sline)
+                        let cache_id = Expr("ident", _hyg_name("mc"), 0, [], [], sline)
                         let memo_key = null_expr()
                         if len(params) == 1
                             memo_key = Expr("call", "str", 0, [arg_idents[0]], [], sline)
@@ -4693,19 +4706,19 @@ fn inject_memo(stmts: list) -> list
                         // across the compute -> recursive @memo is deadlock-free, and the only TOCTOU (a
                         // benign double-compute of a pure fn) just re-stores the same value. Each lock call
                         // is a FRESH node (never share Expr nodes in a generator).
-                        let hit_bind = Stmt("assign", "__memo_v", cache_get, [], [], [], [], sline)
+                        let hit_bind = Stmt("assign", _hyg_name("memo_v"), cache_get, [], [], [], [], sline)
                         let hit_unlock = Stmt("expr", "", Expr("call", "memo_unlock", 0, [], [], sline), [], [], [], [], sline)
-                        let hit_ret = Stmt("return", "", Expr("ident", "__memo_v", 0, [], [], sline), [], [], [], [], sline)
+                        let hit_ret = Stmt("return", "", Expr("ident", _hyg_name("memo_v"), 0, [], [], sline), [], [], [], [], sline)
                         let check_stmt = Stmt("if", "", has_check, [hit_bind, hit_unlock, hit_ret], [], [], [], sline)
                         let lock_a = Stmt("expr", "", Expr("call", "memo_lock", 0, [], [], sline), [], [], [], [], sline)
                         let unlock_a = Stmt("expr", "", Expr("call", "memo_unlock", 0, [], [], sline), [], [], [], [], sline)
                         let call_impl = Expr("call", impl_name, 0, arg_idents, [], sline)
-                        let bind_result = Stmt("assign", "__memo_r", call_impl, [], [], [], [], sline)
+                        let bind_result = Stmt("assign", _hyg_name("memo_r"), call_impl, [], [], [], [], sline)
                         let lock_b = Stmt("expr", "", Expr("call", "memo_lock", 0, [], [], sline), [], [], [], [], sline)
                         let cache_lhs = Expr("index", "", 0, [cache_id, memo_key], [], sline)
-                        let store_stmt = Stmt("assign", "", Expr("ident", "__memo_r", 0, [], [], sline), [], [], [], [cache_lhs], sline)
+                        let store_stmt = Stmt("assign", "", Expr("ident", _hyg_name("memo_r"), 0, [], [], sline), [], [], [], [cache_lhs], sline)
                         let unlock_b = Stmt("expr", "", Expr("call", "memo_unlock", 0, [], [], sline), [], [], [], [], sline)
-                        let ret_stmt = Stmt("return", "", Expr("ident", "__memo_r", 0, [], [], sline), [], [], [], [], sline)
+                        let ret_stmt = Stmt("return", "", Expr("ident", _hyg_name("memo_r"), 0, [], [], sline), [], [], [], [], sline)
                         push(out, Stmt("fn", name, ret_expr, [cache_bind, lock_a, check_stmt, unlock_a, bind_result, lock_b, store_stmt, unlock_b, ret_stmt], params, [], other_anns, sline))
         if not handled
             push(out, s)
@@ -4759,42 +4772,42 @@ fn inject_tests(stmts: list, pe: list) -> list
     let rbody = []
     let _one = Expr("int", "1", 1, [], [], ln)
     let _zero = Expr("int", "0", 0, [], [], ln)
-    push(rbody, Stmt("assign", "__t_pass", Expr("int", "0", 0, [], [], ln), [], [], [], [], ln))
-    push(rbody, Stmt("assign", "__t_fail", Expr("int", "0", 0, [], [], ln), [], [], [], [], ln))
-    push(rbody, Stmt("assign", "__t_skip", Expr("int", "0", 0, [], [], ln), [], [], [], [], ln))
-    push(rbody, Stmt("assign", "__t_filter", Expr("call", "env", 0, [Expr("str", "NOVA_TEST_FILTER", 0, [], [], ln)], [], ln), [], [], [], [], ln))
+    push(rbody, Stmt("assign", _hyg_name("t_pass"), Expr("int", "0", 0, [], [], ln), [], [], [], [], ln))
+    push(rbody, Stmt("assign", _hyg_name("t_fail"), Expr("int", "0", 0, [], [], ln), [], [], [], [], ln))
+    push(rbody, Stmt("assign", _hyg_name("t_skip"), Expr("int", "0", 0, [], [], ln), [], [], [], [], ln))
+    push(rbody, Stmt("assign", _hyg_name("t_filter"), Expr("call", "env", 0, [Expr("str", "NOVA_TEST_FILTER", 0, [], [], ln)], [], ln), [], [], [], [], ln))
     let _ti = 0
     while _ti < len(test_names)
         let tn = test_names[_ti]
         let tln = test_lines[_ti]
         let callc = Expr("call", tn, 0, [], [], tln)
-        let inc_p = Stmt("assign", "", Expr("binop", "+", 0, [Expr("ident", "__t_pass", 0, [], [], ln), _one], [], ln), [], [], [], [Expr("ident", "__t_pass", 0, [], [], ln)], ln)
-        let inc_f = Stmt("assign", "", Expr("binop", "+", 0, [Expr("ident", "__t_fail", 0, [], [], ln), _one], [], ln), [], [], [], [Expr("ident", "__t_fail", 0, [], [], ln)], ln)
-        let inc_s = Stmt("assign", "", Expr("binop", "+", 0, [Expr("ident", "__t_skip", 0, [], [], ln), _one], [], ln), [], [], [], [Expr("ident", "__t_skip", 0, [], [], ln)], ln)
+        let inc_p = Stmt("assign", "", Expr("binop", "+", 0, [Expr("ident", _hyg_name("t_pass"), 0, [], [], ln), _one], [], ln), [], [], [], [Expr("ident", _hyg_name("t_pass"), 0, [], [], ln)], ln)
+        let inc_f = Stmt("assign", "", Expr("binop", "+", 0, [Expr("ident", _hyg_name("t_fail"), 0, [], [], ln), _one], [], ln), [], [], [], [Expr("ident", _hyg_name("t_fail"), 0, [], [], ln)], ln)
+        let inc_s = Stmt("assign", "", Expr("binop", "+", 0, [Expr("ident", _hyg_name("t_skip"), 0, [], [], ln), _one], [], ln), [], [], [], [Expr("ident", _hyg_name("t_skip"), 0, [], [], ln)], ln)
         let pass_msg = Stmt("expr", "", Expr("call", "print", 0, [Expr("binop", "+", 0, [Expr("str", "  PASS ", 0, [], [], ln), Expr("str", tn, 0, [], [], ln)], [], ln)], [], ln), [], [], [], [], ln)
         let fail_msg = Stmt("expr", "", Expr("call", "print", 0, [Expr("binop", "+", 0, [Expr("str", "  FAIL ", 0, [], [], ln), Expr("str", tn, 0, [], [], ln)], [], ln)], [], ln), [], [], [], [], ln)
         let then_pass = [inc_p, pass_msg]
         let then_fail = [inc_f, fail_msg]
         let inner_if = Stmt("if", "", callc, then_pass, [], then_fail, [], ln)
-        let filter_empty = Expr("binop", "==", 0, [Expr("call", "len", 0, [Expr("ident", "__t_filter", 0, [], [], ln)], [], ln), _zero], [], ln)
-        let filter_match = Expr("call", "contains", 0, [Expr("str", tn, 0, [], [], ln), Expr("ident", "__t_filter", 0, [], [], ln)], [], ln)
+        let filter_empty = Expr("binop", "==", 0, [Expr("call", "len", 0, [Expr("ident", _hyg_name("t_filter"), 0, [], [], ln)], [], ln), _zero], [], ln)
+        let filter_match = Expr("call", "contains", 0, [Expr("str", tn, 0, [], [], ln), Expr("ident", _hyg_name("t_filter"), 0, [], [], ln)], [], ln)
         let filter_cond = Expr("binop", "or", 0, [filter_empty, filter_match], [], ln)
         push(rbody, Stmt("if", "", filter_cond, [inner_if], [], [inc_s], [], ln))
         _ti = _ti + 1
-    let total_expr = Expr("binop", "+", 0, [Expr("ident", "__t_pass", 0, [], [], ln), Expr("ident", "__t_fail", 0, [], [], ln)], [], ln)
-    let pass_str = Expr("call", "str", 0, [Expr("ident", "__t_pass", 0, [], [], ln)], [], ln)
+    let total_expr = Expr("binop", "+", 0, [Expr("ident", _hyg_name("t_pass"), 0, [], [], ln), Expr("ident", _hyg_name("t_fail"), 0, [], [], ln)], [], ln)
+    let pass_str = Expr("call", "str", 0, [Expr("ident", _hyg_name("t_pass"), 0, [], [], ln)], [], ln)
     let total_str = Expr("call", "str", 0, [total_expr], [], ln)
     let m1 = Expr("binop", "+", 0, [pass_str, Expr("str", "/", 0, [], [], ln)], [], ln)
     let m2 = Expr("binop", "+", 0, [m1, total_str], [], ln)
     let m3 = Expr("binop", "+", 0, [m2, Expr("str", " tests passed", 0, [], [], ln)], [], ln)
     push(rbody, Stmt("expr", "", Expr("call", "print", 0, [m3], [], ln), [], [], [], [], ln))
-    let skip_gt0 = Expr("binop", ">", 0, [Expr("ident", "__t_skip", 0, [], [], ln), _zero], [], ln)
-    let skip_str = Expr("call", "str", 0, [Expr("ident", "__t_skip", 0, [], [], ln)], [], ln)
+    let skip_gt0 = Expr("binop", ">", 0, [Expr("ident", _hyg_name("t_skip"), 0, [], [], ln), _zero], [], ln)
+    let skip_str = Expr("call", "str", 0, [Expr("ident", _hyg_name("t_skip"), 0, [], [], ln)], [], ln)
     let sm1 = Expr("binop", "+", 0, [Expr("str", "  (", 0, [], [], ln), skip_str], [], ln)
     let sm2 = Expr("binop", "+", 0, [sm1, Expr("str", " skipped by filter)", 0, [], [], ln)], [], ln)
     let skip_print = Stmt("expr", "", Expr("call", "print", 0, [sm2], [], ln), [], [], [], [], ln)
     push(rbody, Stmt("if", "", skip_gt0, [skip_print], [], [], [], ln))
-    push(rbody, Stmt("return", "", Expr("ident", "__t_pass", 0, [], [], ln), [], [], [], [], ln))
+    push(rbody, Stmt("return", "", Expr("ident", _hyg_name("t_pass"), 0, [], [], ln), [], [], [], [], ln))
     let runner = Stmt("fn", "__nova_run_tests", Expr("rettype", "int", 0, [], [], ln), rbody, [], [], [], ln)
     let has_main = false
     let out = []
@@ -4926,20 +4939,20 @@ fn _make_field_get_method(tname: string, fields: list, ln: int) -> Stmt
     // Returns the value of field `name` from `self`. Because fields may have
     // different types (string/int/bool), we push the value into a temp list (which
     // type-erases to `any`) and return list[0], avoiding HM unification conflicts.
-    let box_var = "_fg_box"
+    let box_var = _hyg_name("fg_box")
     let box_init = Stmt("assign", box_var, Expr("list", "", 0, [], [], ln), [], [], [], [], ln)
     let body = [box_init]
     let box_id = Expr("ident", box_var, 0, [], [], ln)
     for f in fields
         match f
             Param(fname, ftype, fdef) =>
-                let cond = Expr("binop", "==", 0, [Expr("ident", "name", 0, [], [], ln), Expr("str", fname, 0, [], [], ln)], [], ln)
+                let cond = Expr("binop", "==", 0, [Expr("ident", _hyg_name("name"), 0, [], [], ln), Expr("str", fname, 0, [], [], ln)], [], ln)
                 let memb = Expr("member", fname, 0, [Expr("ident", "self", 0, [], [], ln)], [], ln)
                 let do_push = Stmt("expr", "", Expr("call", "push", 0, [box_id, memb], [], ln), [], [], [], [], ln)
                 let do_ret = Stmt("return", "", Expr("index", "", 0, [box_id, Expr("int", "0", 0, [], [], ln)], [], ln), [], [], [], [], ln)
                 push(body, Stmt("if", "", cond, [do_push, do_ret], [], [], [], ln))
     push(body, Stmt("return", "", Expr("null", "", 0, [], [], ln), [], [], [], [], ln))
-    Stmt("fn", tname + "__field_get", null_expr(), body, [Param("self", tname, null_expr()), Param("name", "string", null_expr())], [], [], ln)
+    Stmt("fn", tname + "__field_get", null_expr(), body, [Param("self", tname, null_expr()), Param(_hyg_name("name"), "string", null_expr())], [], [], ln)
 
 fn _make_field_types_method(tname: string, fields: list, ln: int) -> Stmt
     let elems = []
@@ -5483,31 +5496,31 @@ fn inject_builder(stmts: list) -> list
                         Param(pn, pt, pd) =>
                             push(field_names, pn)
                             push(field_types, pt)
-                let init_stmts = [Stmt("assign", "b", Expr("dict", "", 0, [], [], ln), [], [], [], [], ln)]
+                let init_stmts = [Stmt("assign", _hyg_name("b"), Expr("dict", "", 0, [], [], ln), [], [], [], [], ln)]
                 let fi = 0
                 while fi < len(field_names)
                     let key = Expr("str", field_names[fi], 0, [], [], ln)
                     let val = Expr("str", "", 0, [], [], ln)
-                    let idx = Expr("index", "", 0, [Expr("ident", "b", 0, [], [], ln), key], [], ln)
+                    let idx = Expr("index", "", 0, [Expr("ident", _hyg_name("b"), 0, [], [], ln), key], [], ln)
                     push(init_stmts, Stmt("assign", "", val, [], [], [], [idx], ln))
                     fi = fi + 1
-                push(init_stmts, Stmt("return", "", Expr("ident", "b", 0, [], [], ln), [], [], [], [], ln))
+                push(init_stmts, Stmt("return", "", Expr("ident", _hyg_name("b"), 0, [], [], ln), [], [], [], [], ln))
                 push(generated, Stmt("fn", name + "__builder", null_expr(), init_stmts, [], [], [], ln))
                 let si = 0
                 while si < len(field_names)
                     let fname = field_names[si]
-                    let set_params = [Param("b", "dict", null_expr()), Param("val", "any", null_expr())]
+                    let set_params = [Param(_hyg_name("b"), "dict", null_expr()), Param(_hyg_name("val"), "any", null_expr())]
                     let set_key = Expr("str", fname, 0, [], [], ln)
-                    let set_idx = Expr("index", "", 0, [Expr("ident", "b", 0, [], [], ln), set_key], [], ln)
-                    let set_body = [Stmt("assign", "", Expr("ident", "val", 0, [], [], ln), [], [], [], [set_idx], ln), Stmt("return", "", Expr("ident", "b", 0, [], [], ln), [], [], [], [], ln)]
+                    let set_idx = Expr("index", "", 0, [Expr("ident", _hyg_name("b"), 0, [], [], ln), set_key], [], ln)
+                    let set_body = [Stmt("assign", "", Expr("ident", _hyg_name("val"), 0, [], [], ln), [], [], [], [set_idx], ln), Stmt("return", "", Expr("ident", _hyg_name("b"), 0, [], [], ln), [], [], [], [], ln)]
                     push(generated, Stmt("fn", name + "__set_" + fname, null_expr(), set_body, set_params, [], [], ln))
                     si = si + 1
-                let build_params = [Param("b", "dict", null_expr())]
+                let build_params = [Param(_hyg_name("b"), "dict", null_expr())]
                 let build_args = []
                 let bi = 0
                 while bi < len(field_names)
                     let bkey = Expr("str", field_names[bi], 0, [], [], ln)
-                    push(build_args, Expr("index", "", 0, [Expr("ident", "b", 0, [], [], ln), bkey], [], ln))
+                    push(build_args, Expr("index", "", 0, [Expr("ident", _hyg_name("b"), 0, [], [], ln), bkey], [], ln))
                     bi = bi + 1
                 let build_call = Expr("call", name, 0, build_args, [], ln)
                 let build_body = [Stmt("return", "", build_call, [], [], [], [], ln)]
@@ -12538,6 +12551,10 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                 // over a const; b.ir_consts is program-wide, so it also holds other functions' consts.
                 if contains(b.ir_consts, value) and not contains(b.ir_locals, value)
                     return ir_lower_expr(b, b.ir_consts[value])
+                // C-01 §8.72: a bare constructor name (`Empty`, `none`, `Full`).
+                let _crk = ir_ctor_ref_kind(b, value)
+                if _crk != 0
+                    return ir_lower_expr(b, ir_ctor_ref_expr(b, value, _crk, eline))
                 let dest = ir_fresh_reg(b)
                 ir_emit_inst(b, "slot_load", dest, ir_type_any(), [], value, 0)
                 return dest
@@ -14009,6 +14026,39 @@ fn ir_resolve_pattern(b: IrBuilder, pat: Expr) -> Expr
                 return Expr("pat_ctor", pv, 0, [], [], pl)
     pat
 
+// C-01 §8.72: the lowering's half of ti_unit_ctor_value. What a bare identifier `name` that is not
+// a local, function, module variable or const names: 1 a constructor that takes no argument (a
+// unit variant, or the builtin `none`) -- the expression is its value; 2 a variant with a payload --
+// the expression is the constructor as a function; 0 neither. Both used to fall through to a
+// `slot_load` of a slot nothing wrote: the value 0, and a call through it crashed.
+fn ir_ctor_ref_kind(b: IrBuilder, name: string) -> int
+    if contains(b.ir_locals, name) or list_contains(b.ir_fnames, name) or ir_is_mvar(b, name) or contains(b.ir_consts, name)
+        return 0
+    if contains(b.ir_enum_variants, name)
+        if len(b.ir_sdefs[name]) == 0
+            return 1
+        return 2
+    if name == "none"
+        return 1
+    0
+
+// C-01 §8.72: a bare constructor name as an expression, the same AST its explicit forms give: a
+// unit one is its call (`Empty` is `Empty()`), a payload variant the function `fn(a, b) Full(a, b)`
+// (lowered as any lambda is, so map/filter/sort_by take it). The lambda's parameters are named by
+// the hygiene rule (_hyg_name), so they cannot capture or shadow a user name.
+fn ir_ctor_ref_expr(b: IrBuilder, name: string, kind: int, ln: int) -> Expr
+    if kind == 1
+        return Expr("call", name, 0, [], [], ln)
+    let params = []
+    let args = []
+    let i = 0
+    while i < len(b.ir_sdefs[name])
+        let pn = _hyg_name("p" + str(i))
+        push(params, Expr("ident", pn, 0, [], [], ln))
+        push(args, Expr("ident", pn, 0, [], [], ln))
+        i = i + 1
+    Expr("lambda", "", 0, [Expr("call", name, 0, args, [], ln)], params, ln)
+
 // C-01 §8.63: what one match pattern needs of the subject: 1 a value compare (a literal, string,
 // range, or-pattern or binder), 2 the subject's type hash (a constructor), 0 nothing (a wildcard).
 // A match reads the hash unless its arms' needs OR to exactly 1 (value patterns only). Before, the
@@ -14206,6 +14256,9 @@ fn ir_expr_struct_type(b: IrBuilder, expr: Expr) -> string
             // high. That is silent field corruption, not a compile error.
             if et == "unsafe" and len(ec) >= 1
                 return ir_expr_struct_type(b, ec[0])
+            // C-01 §8.72: a bare unit constructor (`Empty`) has the type of its call (`Empty()`).
+            if et == "ident" and ir_ctor_ref_kind(b, ev) == 1
+                return ir_expr_struct_type(b, ir_ctor_ref_expr(b, ev, 1, eln))
             if et == "struct_init" and contains(b.ir_sdefs, ev)
                 return ev
             if et == "call" and contains(b.ir_sdefs, ev)
@@ -18727,6 +18780,36 @@ fn ti_has_name(st: TiState, vname: string) -> int
         return 1
     return 0
 
+// The index of the innermost scope frame that binds `vname` (0 is the program's own top level),
+// or -1 when only the builtins (or nothing) define it.
+fn ti_binding_frame(st: TiState, vname: string) -> int
+    let i = len(st.ti_scope) - 1
+    while i >= 0
+        if contains(st.ti_scope[i], vname)
+            return i
+        i = i - 1
+    0 - 1
+
+// C-01 §8.72: a bare name of a constructor that takes no argument -- a unit enum variant (`Empty`
+// of `enum Box  Empty  Full(n: int)`) or the builtin `none` -- used as a value IS that value, as in
+// Rust, Swift and Kotlin and as §8.63 made it in a pattern. `t` is the name's looked-up type; the
+// result is the value's type: the constructor's result when `name` is such a constructor (its
+// declaration, not a parameter or local of the same name, and taking no argument), else `t`.
+// Before, `let e = Empty` was typed as the constructor FUNCTION, an untyped parameter accepted it,
+// and the IR lowered the name to 0, so a match found no arm and print gave 0. A variant WITH a
+// payload named bare stays its constructor function (`map(xs, Full)`); ir_ctor_ref_kind is the
+// lowering's half of this rule and must agree with it.
+fn ti_unit_ctor_value(st: TiState, name: string, t: NType) -> NType
+    let frame = ti_binding_frame(st, name)
+    let declared = (contains(st.ti_variant_enum, name) and frame == 0) or (name == "none" and frame == 0 - 1)
+    if not declared
+        return t
+    match ti_walk(st, t)
+        NType(k, n, ps, _i) =>
+            if k == "fn" and len(ps) == 1
+                return ps[0]
+    t
+
 // C-01 §8.59: record a struct (or enum variant) declaration for ti_infer_struct_init: its generic
 // parameter names, its field Params in declaration order, and the type a literal of it has (the
 // struct itself, or the enclosing enum for a variant -- as the positional constructor returns).
@@ -19272,7 +19355,7 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                     return ti_infer_expr(st, children[0])
                 return nt_any()
             if tag == "ident"
-                let _hv_t = ti_lookup(st, value, eline)
+                let _hv_t = ti_unit_ctor_value(st, value, ti_lookup(st, value, eline))
                 // C-22: log every identifier READ for the LSP's real-semantics hover/go-to-def --
                 // this is the single choke point every variable/param/fn reference passes through
                 // during inference, so it captures the call-site-INSTANTIATED type (a generic name

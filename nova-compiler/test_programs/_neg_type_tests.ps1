@@ -177,6 +177,14 @@ Test-ShouldReject "correctness\struct_lit_type.nova"          "expected int, fou
 Test-ShouldReject "correctness\struct_lit_unknown_type.nova"  "unknown struct type 'Pointt'; did you mean 'Point'"
 Test-ShouldReject "correctness\struct_lit_dup.nova"           "field 'x' is given twice"
 
+# C-01 §8.72: a bare unit variant (or bare `none`) is that variant's value, so a typed slot that
+# cannot hold it names its enum (it used to name the constructor function), and a payload variant
+# named bare stays a function. The rows live in correctness/ with their .errre patterns.
+Test-ShouldReject "correctness\nullary_int_slot.nova"       "expected int, found Box"
+Test-ShouldReject "correctness\nullary_int_param.nova"      "expected int, found Box"
+Test-ShouldReject "correctness\nullary_payload_value.nova"  "expected Box, found \(int\) -> Box"
+Test-ShouldReject "correctness\nullary_none_int.nova"       "expected int, found"
+
 # 2.9: NESTED-pattern exhaustiveness. 2.1 made nested ctor patterns work at runtime, but the
 # exhaustiveness check remained OUTER-level only -- Wrap(IntVal(n)) + Empty() names both Outer
 # variants so it passed, while a Wrap(StrVal(...)) value matched no arm and fell through to "".
