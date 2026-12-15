@@ -9,6 +9,10 @@ $NOVA_HOME/lib and std/ is copied to $NOVA_HOME/std, in a scratch NOVA_HOME unde
 
 usage: run_kat_dir.py --compiler PATH --runtime nova_runtime.c|.o [--dir prism/kat] [--cc clang]
                       [--work DIR] [--jobs N] [--only NAME]
+
+Tag mode (roadmap 1.8): tags are on by default. With NOVA_EMIT_TAGS=0 in the environment the KATs
+are compiled tags off and a nova_runtime.c given as --runtime is built with -DNOVA_TAGS_ACTIVE=0 to
+match (a prebuilt .o must already be in that mode).
 """
 import argparse, glob, os, re, shutil, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
@@ -82,7 +86,9 @@ def main():
     rt_obj = os.path.abspath(a.runtime)
     if rt_obj.endswith(".c"):
         obj = os.path.join(a.work, "nova_runtime.o")
-        rc, out, err = run([a.cc, "-O2", "-w", "-c", "-o", obj, rt_obj], 600)
+        tags_off = os.environ.get("NOVA_EMIT_TAGS", "").startswith("0")
+        mode = ["-DNOVA_TAGS_ACTIVE=0"] if tags_off else []
+        rc, out, err = run([a.cc, "-O2", "-w", "-c"] + mode + ["-o", obj, rt_obj], 600)
         if rc != 0:
             print("KAT GATE FAILED: runtime build failed: " + err.strip()[-300:])
             return 1

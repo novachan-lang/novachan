@@ -1,3 +1,7 @@
+> **Status (2026-12-14, roadmap 1.8):** both gates are ON by default (`NOVA_EMIT_TAGS` unset or
+> `1`, runtime `NOVA_TAGS_ACTIVE` 1); the tags-off build is `NOVA_EMIT_TAGS=0` with a
+> `-DNOVA_TAGS_ACTIVE=0` runtime, supported until roadmap 1.9. See `C01_GAP2_UNTAG_PASS.md` §8.74.
+>
 > **Status pointer (2026-12-13):** the Stage 2 work on the gate-on edges (calls, returns, builtins,
 > compares, struct fields, callbacks, bools and `null`) is recorded in
 > `C01_GAP2_UNTAG_PASS.md` §8.7–§8.22, with the full-corpus sweep numbers there. Read that before

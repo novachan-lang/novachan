@@ -7,7 +7,10 @@ WHAT IT CHECKS (per program, the same checks the hand-run sweeps of C01 §8.14-�
      NOVA_NO_FULLRC=1). SAME / DIFF / FAILSAME (both refuse to compile, same message) / FAILDIFF /
      EXIT (one compiles, the other does not).  --gate-off-run: when the IR differs (an intended
      gate-off change), link and run both and compare the output (OFF-SAMEOUT / OFF-CHANGED).
-  2. Gate on (NOVA_EMIT_TAGS=1 + the NOVA_TAGS_ACTIVE runtime): baseline and candidate outputs
+     Gate off is NOVA_EMIT_TAGS=0 with the RT_OFF.o runtime (-DNOVA_TAGS_ACTIVE=0: since roadmap
+     1.8 the default is tags on).
+  2. Gate on (NOVA_EMIT_TAGS=1, the default since roadmap 1.8, + the RT_ON.o runtime, built with
+     the default NOVA_TAGS_ACTIVE=1): baseline and candidate outputs
      against the candidate's gate-off output (the reference):
         SAMEOUT  candidate prints what the baseline printed
         FIXED    candidate now prints the reference; the baseline did not
@@ -377,8 +380,10 @@ class Sweep:
         e.update({"NOVA_NO_CACHE": "1", "NOVA_HOME": self.home})
         e.update(self.a.env_kv)  # --env: set for every compile and run, and part of every cache key
         e.update(extra)
-        if tags:
-            e["NOVA_EMIT_TAGS"] = "1"
+        # Roadmap 1.8 (C-01 §8.74): tags are on by default, so the gate-off side must say
+        # NOVA_EMIT_TAGS=0; both sides are explicit, so a compiler from before or after the flip
+        # builds the mode asked for. RT_OFF.o must be built with -DNOVA_TAGS_ACTIVE=0.
+        e["NOVA_EMIT_TAGS"] = "1" if tags else "0"
         return e
 
     # ---- compile -------------------------------------------------------------------------
@@ -571,7 +576,7 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGINT) + ((signal.SIGHUP,) if hasattr(signal, "SIGHUP") else ()):
         signal.signal(sig, stop_children)
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--base", required=True, help="COMPILER,RT_OFF.o,RT_ON.o of the last verified build")
+    ap.add_argument("--base", required=True, help="COMPILER,RT_OFF.o,RT_ON.o of the last verified build (RT_OFF.o: -DNOVA_TAGS_ACTIVE=0)")
     ap.add_argument("--cand", required=True, help="COMPILER,RT_OFF.o,RT_ON.o of the build under test")
     ap.add_argument("--tier", choices=["quick", "full"], default="quick")
     ap.add_argument("names", nargs="*", help="extra programs for the quick tier")

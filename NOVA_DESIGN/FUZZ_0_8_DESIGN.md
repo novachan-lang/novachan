@@ -44,9 +44,9 @@ the reducer can cut a file to one unit. Batching amortises the compile and link 
 
 | # | Compiler | Tags | clang |
 | --- | --- | --- | --- |
-| 1 | new | off | -O0 |
+| 1 | new | off (`NOVA_EMIT_TAGS=0` + runtime `-DNOVA_TAGS_ACTIVE=0`) | -O0 |
 | 2 | new | off | -O2 |
-| 3 | new | on (`NOVA_EMIT_TAGS=1` + runtime `-DNOVA_TAGS_ACTIVE=1`) | -O0 |
+| 3 | new | on (`NOVA_EMIT_TAGS=1` + the runtime's default, tags on since roadmap 1.8) | -O0 |
 | 4 | new | on | -O2 |
 | 5 | previous | off | -O2 |
 | 6 | previous | on | -O2 |
@@ -60,9 +60,10 @@ memory to 2 GiB (`hard_rss_limit_mb`), with `allocator_may_return_null` so the r
 out-of-memory paths are exercised. Running out of memory is the program's own error, not a finding;
 a crash after a NULL from the allocator still is.
 
-Gate-on findings are expected while Phase 1 is open (the gate-on trial is known to differ). They are
-recorded as **known gate-on** with their reduced form, not dropped, and counted separately, so the
-"0 unexplained differences" gate means: every difference is either fixed or filed with a reduced repro.
+Every difference is a finding in either tag mode, so the "0 unexplained differences" gate means:
+every difference is either fixed or filed with a reduced repro. (Until roadmap 1.8 made tags on the
+default build, 2026-12-14, a difference only tags-on builds showed was classed **known gate-on** and
+counted apart; the mutate mode now builds the default, tags on, too.)
 
 ## Shrinking (C-Reduce idea, done on the AST)
 

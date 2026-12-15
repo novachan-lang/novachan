@@ -202,7 +202,8 @@ def main():
     ap.add_argument("--san-cc", default="gcc", help="builds sanitized runtimes and links sanitized programs")
     ap.add_argument("--runtime-src", default=None, help="runtime .c for rows that need their own build")
     ap.add_argument("--runtime-cflags", default="", help="C flags for every runtime this script builds; "
-                    "-DNOVA_TAGS_ACTIVE=1 is added when NOVA_EMIT_TAGS=1, as the tagged programs need it")
+                    "-DNOVA_TAGS_ACTIVE=0 is added when NOVA_EMIT_TAGS=0 (tags are on by default since "
+                    "roadmap 1.8), as the untagged programs need it")
     ap.add_argument("--work", default="_correctness_work")
     ap.add_argument("--manifest", default=None)
     ap.add_argument("--only", default=None)
@@ -218,8 +219,8 @@ def main():
                                     os.path.join(here, "..", "..", "compiler", "nova_runtime.c")))
     a.rt_cache = {}
     a.base_cflags = a.runtime_cflags.split()
-    if os.environ.get("NOVA_EMIT_TAGS") == "1" and "-DNOVA_TAGS_ACTIVE=1" not in a.base_cflags:
-        a.base_cflags.append("-DNOVA_TAGS_ACTIVE=1")
+    if os.environ.get("NOVA_EMIT_TAGS", "").startswith("0") and "-DNOVA_TAGS_ACTIVE=0" not in a.base_cflags:
+        a.base_cflags.append("-DNOVA_TAGS_ACTIVE=0")
     if rt_obj.endswith(".c"):
         obj = os.path.join(a.work, "nova_runtime.o")
         rc, _, err = run([a.cc, "-O2", "-w", "-c", "-o", obj, rt_obj] + a.base_cflags, LINK_S)

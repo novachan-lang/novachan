@@ -4,9 +4,11 @@
 1. Static: every env("NOVA_...") read in nova_compiler.nova is either in nova_cache_key's `keyed`
    list (it can change the emitted .ll, so its value is part of the key) or in NOT_KEYED below
    (it only names where files and tools are). A new read in neither fails.
-2. With --compiler: a program is built with the cache on, then rebuilt with NOVA_EMIT_TAGS=1 and
-   with NOVA_NO_FULLRC=1 into the same output; each rebuild must equal a cache-off build under the
-   same flag, and a repeat build under the same flags must be served from the cache (key unchanged).
+2. With --compiler: a program is built with the cache on, then rebuilt with NOVA_EMIT_TAGS=0 (tags
+   are on by default since roadmap 1.8) and with NOVA_NO_FULLRC=1 into the same output; each
+   rebuild must equal a cache-off build under the same flag, and a repeat build under the same
+   flags must be served from the cache (key unchanged). Each flag's cache-off build must also differ
+   from a cache-off default build, or the check could not tell a stale .ll from a fresh one.
 
 usage: check_cache_key.py [--source nova_compiler.nova] [--compiler PATH] [--work DIR]
 """
@@ -49,19 +51,25 @@ def dynamic_check(compiler, work):
     open(src, "w").write(PROGRAM)
     out, errs = os.path.join(work, "p.ll"), []
     read = lambda p: open(p, encoding="utf-8", errors="replace").read() if os.path.isfile(p) else None
-    for flag in ({"NOVA_EMIT_TAGS": "1"}, {"NOVA_NO_FULLRC": "1"}):
+    for flag in ({"NOVA_EMIT_TAGS": "0"}, {"NOVA_NO_FULLRC": "1"}):
         ref = os.path.join(work, "ref.ll")
         for f, x in ((out, {}), (ref, dict(flag, NOVA_NO_CACHE="1")), (out, flag)):
             e = build(compiler, src, f, x)
             if e:
                 return ["build %s %s: %s" % (os.path.basename(f), x, e)]
-        name = list(flag)[0]
+        name = "%s=%s" % list(flag.items())[0]
+        default = os.path.join(work, "default.ll")
+        e = build(compiler, src, default, {"NOVA_NO_CACHE": "1"})
+        if e:
+            return ["build default.ll: %s" % e]
+        if read(ref) == read(default):  # else the check below could not tell the two .ll apart
+            errs.append("%s builds the same .ll as the default: the check has no teeth" % name)
         if read(out) != read(ref):
-            errs.append("%s=1 after a default build: the cached default .ll was served" % name)
+            errs.append("%s after a default build: the cached default .ll was served" % name)
         key_before, mt_before = read(out + ".key"), os.path.getmtime(out)
         e = build(compiler, src, out, flag)
         if e or key_before is None or read(out + ".key") != key_before or os.path.getmtime(out) != mt_before:
-            errs.append("%s=1 twice: the second build was not served from the cache" % name)
+            errs.append("%s twice: the second build was not served from the cache" % name)
         print("dynamic %s: %s" % (name, "ok" if not errs else "FAIL"))
     return errs
 

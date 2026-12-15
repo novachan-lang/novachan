@@ -96,6 +96,7 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
   - [ ] Gate-on problems found once forge tests compiled (4c30c4af vs pre-branch, tags on only; tags
     off is identical on all 4,478 programs): `_forge_readiness` BROKEN; `_exf_forge`,
     `forge_2sat_test`, `forge_omap_test` BOTHWRONG-WORSE. Must be fixed before the flip (1.8).
+    2026-12-14 (C01 §8.74): all four print the same tags on and off at the flip.
   - [x] 0.1 bench gate fails on a wrong checksum or a 0 ms result (done 2026-12-13). Every bench
     prints `check=<exact answer>` and `bench/expected.txt` holds the answers, worked out in Python.
     `bench/bench_gate.py` (and `run_bench.ps1`, same rules) fails a compile/link/run failure, a
@@ -194,7 +195,8 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     an OS service fail) and `name.setup` (one command run in the work dir first; tls_verify makes a
     throwaway certificate with it, so no key is committed). A sidecar that cannot be built or run
     is a FAIL even on an xfail row, so a missing tool never passes as the known bug. In
-    gate-on runs (NOVA_EMIT_TAGS=1) every runtime the script builds gets -DNOVA_TAGS_ACTIVE=1.
+    tags-off runs (NOVA_EMIT_TAGS=0; tags are on by default since roadmap 1.8) every runtime the
+    script builds gets -DNOVA_TAGS_ACTIVE=0.
     Rows: `pmap_race` xfail (ThreadSanitizer, 9 reports in nova_pmap_worker on 3 of 3 runs;
     setting the multithreaded flag alone left 9, from the stats counters and find_tag, so 5.1 must
     cover those); `drop_resurrect` xfail (stops with "not a struct" after the drop stored self;
@@ -489,7 +491,16 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     no Phase 1 symbol was missing; tools/check_wasm_symbols.py (in CI now) found 51 other problems
     per tag mode (a static weak_invalidate, tls_connect_insecure, void vs i64 sleep/write_raw, libm
     host imports, silent 0.0 lgamma/erf) and all are fixed or trap loudly.
-  - [ ] 1.8 flip `NOVA_EMIT_TAGS` and `NOVA_TAGS_ACTIVE` together (waits on 1.1-1.7)
+  - [x] 1.8 flip `NOVA_EMIT_TAGS` and `NOVA_TAGS_ACTIVE` together
+    2026-12-14 (C01 §8.74): done locally, waits on CI. Tags are on unless NOVA_EMIT_TAGS starts
+    with "0"; the runtime defaults to NOVA_TAGS_ACTIVE 1 (-DNOVA_TAGS_ACTIVE=0 builds the off
+    runtime) and nova link/run build the runtime in the program's mode (nova_runtime_tags0.o for
+    off). Seeds regenerated; fixpoint 89c88643f8c91794 (off: 38cc82614fb99525). Fixed on the way: a
+    field write through a receiver inferred `any` lost the field's declared type (a bool stored raw
+    read back false with tags on; the tags-on compiler rejected _hetreturn_test), and the int
+    list append did three address lookups (list_push_1m 1.60x instructions, now 0.91x). Tooling
+    and CI say NOVA_EMIT_TAGS=0 for off; CI keeps a `tagsoff` Linux regression lane. POSIX suite
+    3576/3576 both memory modes and explicit off.
   - [ ] 1.9 address sniffers (`nova_mem_find_tag`, `nova_is_readable_str`) off every typed path
   - Gate: gate-on output correct on all programs; every C-01 golden passes in both modes; 0 sniffer calls from typed code; no benchmark slower.
 - **Phase 2, one type system and monomorphization (C-23)**: structured HM types in the IR,

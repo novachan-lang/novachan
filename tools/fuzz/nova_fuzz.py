@@ -9,6 +9,7 @@ mutate  small edits to real test programs, built with sanitizers; a compiler tha
 
     nova_fuzz.py gen --new NEW --prev PREV --rt-off rt_off.o --rt-on rt_on.o \\
         --seeds 1-200 --units 25 --jobs 4 --out fz_out --reduce
+    (rt_off.o is built with -DNOVA_TAGS_ACTIVE=0, rt_on.o with the runtime's default: tags on.)
     nova_fuzz.py mutate --new NEW --rt-san rt_asan.o --tests nova-compiler/test_programs \\
         --count 500 --seed 1 --jobs 4 --out fz_mut
 
@@ -87,10 +88,10 @@ def run(cmd, cwd, timeout, env=None, mem=MEM_LIMIT):
 
 
 def compile_ll(compiler, src, ll, cwd, tags):
-    env = dict(os.environ, NOVA_NO_CACHE="1")
-    env.pop("NOVA_EMIT_TAGS", None)
-    if tags:
-        env["NOVA_EMIT_TAGS"] = "1"
+    # Roadmap 1.8 (C-01 §8.74): tags are on by default, so both modes are named explicitly: a
+    # compiler from before the flip and one after it build the same mode. A tags-off build must be
+    # linked with a -DNOVA_TAGS_ACTIVE=0 runtime (--rt-off).
+    env = dict(os.environ, NOVA_NO_CACHE="1", NOVA_EMIT_TAGS="1" if tags else "0")
     # The output name is reused for every candidate the reducer tries, so a stale .ll from the
     # previous candidate must not stand in for one that failed to compile (that is how a reduced
     # finding once ended in a `for` with an empty body, a program the compiler rejects).
@@ -287,18 +288,14 @@ def gen_one(cfg, seed):
         prog = nova_gen.make_file(seed, cfg.units)
         names = list(range(len(prog["units"])))
         bad = check_program(cfg, prog, names, wd)
-        # Gate-on (tags) builds are known to be wrong until roadmap Phase 1 lands; a difference that
-        # only tags-on builds show is classed "gate-on" so it is counted apart from new bugs.
-        off_bad = any(not b.tags for b in builds(cfg.prev is not None) if b.name in bad)
+        # Roadmap 1.8: tags on is the default build, so a difference only tags-on builds show is a
+        # bug like any other (it used to be classed "gate-on" and counted apart).
         found = []
         reduced_units = set()
         for bname, (kind, wrong, detail) in sorted(bad.items()):
-            tags = bname.split("-")[1] == "on"
-            cls = "gate-on" if tags and not off_bad else "bug"
             rec = {"mode": "gen", "seed": seed, "units": cfg.units, "build": bname, "kind": kind,
-                   "class": cls, "bad_units": wrong, "detail": detail}
-            want_reduce = cfg.reduce and wrong and kind in ("mismatch", "run-crash", "timeout") and (
-                cls == "bug" or seed in cfg.reduce_gate_on)
+                   "class": "bug", "bad_units": wrong, "detail": detail}
+            want_reduce = cfg.reduce and wrong and kind in ("mismatch", "run-crash", "timeout")
             if want_reduce and wrong[0] not in reduced_units:
                 n = wrong[0]
                 reduced_units.add(n)
@@ -372,7 +369,8 @@ def san_build_run(cfg, text, wd):
             os.remove(os.path.join(wd, f))
     with open(os.path.join(wd, "m.nova"), "w") as f:
         f.write(text)
-    kind, detail = compile_ll(cfg.new, "m.nova", "m.ll", wd, False)
+    # The default build (tags on since roadmap 1.8); --rt-san is built with the runtime's default.
+    kind, detail = compile_ll(cfg.new, "m.nova", "m.ll", wd, True)
     if kind:
         return kind, detail, None
     # The runtime is built with gcc's sanitizers, so the program is instrumented by clang and
@@ -446,8 +444,6 @@ def main():
     g.add_argument("--seeds", required=True, help="A-B, inclusive")
     g.add_argument("--units", type=int, default=25)
     g.add_argument("--reduce", action="store_true")
-    g.add_argument("--reduce-gate-on", type=int, default=3,
-                   help="also shrink gate-on-only findings from the first N seeds (they recur)")
     g.add_argument("--budget", type=float, default=0, help="stop starting files after N seconds")
     m = sub.add_parser("mutate")
     m.add_argument("--new", required=True)
@@ -487,7 +483,6 @@ def main():
     findings, attempted, programs = [], 0, 0
     if cfg.mode == "gen":
         jobs = list(parse_range(cfg.seeds))
-        cfg.reduce_gate_on = set(jobs[:cfg.reduce_gate_on])
         fn = gen_one
     else:
         tests = sorted(os.path.join(cfg.tests, f) for f in os.listdir(cfg.tests)
@@ -528,15 +523,16 @@ def main():
     count = programs if cfg.mode == "gen" else attempted
     print("attempted %d files; %d %s in %.0f s (%.1f per second); findings %d" % (
         attempted, count, unit, secs, count / max(secs, 1e-9), len(findings)))
-    bugs = [r for r in findings if r.get("class") not in ("gate-on", "known")]
+    bugs = [r for r in findings if r.get("class") != "known"]
     if cfg.mode == "mutate":
         print("already filed (tools/fuzz/known.txt): %d; new findings: %d" % (
             len(findings) - len(bugs), len(bugs)))
     if cfg.mode == "gen":
-        print("gate-on-only differences (known, roadmap Phase 1): %d; other findings: %d" % (
-            len(findings) - len(bugs), len(bugs)))
+        on = sum(1 for r in findings if r["build"].split("-")[1] == "on")
+        print("findings by tag mode: tags on (default) %d; tags off (NOVA_EMIT_TAGS=0) %d" % (
+            on, len(findings) - on))
     for rec in findings:
-        if rec.get("class") == "known" or (rec.get("class") == "gate-on" and "reduced" not in rec):
+        if rec.get("class") == "known":
             continue
         print("FINDING %s" % json.dumps({k: v for k, v in rec.items() if k != "text"})[:600])
     if not cfg.budget and attempted != len(jobs):

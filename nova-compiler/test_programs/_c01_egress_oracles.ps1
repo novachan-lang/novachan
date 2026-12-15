@@ -15,7 +15,9 @@ Assert-NoConcurrentNovaRun "the C-01 egress oracle run"
 Stop-StrayCompilers
 
 $env:NOVA_NO_CACHE = "1"
-Remove-Item Env:\NOVA_EMIT_TAGS -ErrorAction SilentlyContinue   # compiler-side gate OFF
+# Tags OFF on both sides. Since roadmap 1.8 both default on, so the compiler gets NOVA_EMIT_TAGS=0
+# and the runtime -DNOVA_TAGS_ACTIVE=0 (a mixed pair misreads every int in a uniform slot).
+$env:NOVA_EMIT_TAGS = "0"
 
 $seed = (Resolve-Path ".\gen3_test.exe").Path
 $rt   = (Resolve-Path "..\compiler\nova_runtime.c").Path
@@ -33,7 +35,7 @@ foreach ($oracle in @("value_model_ptr_golden", "int_ptr_soundness_repro")) {
     }
 
     $lk = Invoke-Timed -FilePath $ClangPath `
-        -Arguments "-O2 -o $exe $ll `"$rt`" -lws2_32 -ladvapi32 -D_CRT_SECURE_NO_WARNINGS -w" `
+        -Arguments "-O2 -DNOVA_TAGS_ACTIVE=0 -o $exe $ll `"$rt`" -lws2_32 -ladvapi32 -D_CRT_SECURE_NO_WARNINGS -w" `
         -TimeoutMs 300000
     if ($lk.TimedOut -or $lk.ExitCode -ne 0 -or !(Test-Path $exe)) {
         Write-Host "FAIL link $oracle (timedout=$($lk.TimedOut) exit=$($lk.ExitCode))"

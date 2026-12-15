@@ -25,6 +25,9 @@ name: NOVA Windows from source
 #   4. linux-regression runs the full posix suite (.github/scripts/posix_full_suite.sh) with the
 #                    Linux compiler built from the branch's source in step 1, both memory modes,
 #                    8 runners each, with NOVA_STRICT_OUTFAIL=1 so wrong output fails there too.
+#                    A third mode, tagsoff, runs it with NOVA_EMIT_TAGS=0 and a -DNOVA_TAGS_ACTIVE=0
+#                    runtime (default memory mode): tags are on by default since roadmap 1.8
+#                    (2026-12-14), and the tags-off build stays supported until roadmap 1.9.
 #   5. shard-totals  checks that nothing was dropped by the split: for each platform and mode, all
 #                    8 shards reported, they agree on the full test count, their counts add up to
 #                    it, and each shard's result line accounts for every test it was given. It is
@@ -36,6 +39,10 @@ name: NOVA Windows from source
 # 2026-12-14: this workflow now also runs on master, and replaces cross-platform.yml's two Windows
 # jobs (windows-full-regression, windows-fullrc), which ran the stale gen3_test.exe and could not
 # compile current code. The second memory mode is NOVA_NO_FULLRC=1 (roadmap 0.4).
+#
+# 2026-12-14, roadmap 1.8 (C-01 §8.74): every job here builds and runs the DEFAULT, which is now
+# tags on (the compiler's NOVA_EMIT_TAGS and the runtime's NOVA_TAGS_ACTIVE both default on), so
+# the main lanes test tagged ints. linux-regression's tagsoff mode is the one explicit tags-off lane.
 
 on:
   push:
@@ -97,12 +104,17 @@ jobs:
           timeout -k 10 300 "$N" test >/dev/null 2>&1; check "nova test (one failing test)" $? 1
           NOVA_RUNTIME="$T/broken_rt.c" timeout -k 10 300 "$N" run r0.nova >/dev/null 2>&1; check "nova run (failed link)" $? 1
           NOVA_RUNTIME="$T/broken_rt.c" timeout -k 10 300 "$N" build r0.nova >/dev/null 2>&1; check "nova build (failed link)" $? 1
+          # Roadmap 1.8 (C-01 §8.74): tags are on by default, and `nova run` must link a runtime
+          # built in the tag mode it compiled in; the golden fails on a mixed pair (5 reads as 2).
+          cp "$GITHUB_WORKSPACE/nova-compiler/test_programs/c01_tags_default_golden.nova" tags.nova
+          timeout -k 10 300 "$N" run tags.nova >/dev/null 2>&1; check "nova run (tags on, the default)" $? 0
+          NOVA_EMIT_TAGS=0 timeout -k 10 300 "$N" run tags.nova >/dev/null 2>&1; check "nova run (NOVA_EMIT_TAGS=0)" $? 0
           exit $fail
         timeout-minutes: 15
       # Roadmap 0.4: the compiler's .ll build cache is keyed on the compiler binary, the target and
       # every NOVA_* flag that can change the .ll, so a .ll built in one memory or tag mode is never
       # served to a build in another. Static half: every env("NOVA_...") read is keyed or listed
-      # as file/tool-only. Dynamic half: rebuilds under NOVA_EMIT_TAGS=1 / NOVA_NO_FULLRC=1 after
+      # as file/tool-only. Dynamic half: rebuilds under NOVA_EMIT_TAGS=0 / NOVA_NO_FULLRC=1 after
       # a default build must equal a cache-off build, and a repeat must be served from the cache.
       - name: Build cache key (roadmap 0.4)
         run: |
@@ -150,8 +162,11 @@ jobs:
       # wall time, so a shared runner's noise does not hide a 10% loss) by the compiler and runtime
       # of the commit before this push and by this one; more than 1.10x the base's instructions
       # fails, in both memory modes. The base compiler is the base's nova_compiler.nova built by
-      # this push's gen5 and linked with the base's runtime. If the base cannot be built (first
-      # push of a branch, or a base the new compiler rejects) the step warns and passes.
+      # this push's gen5 and linked with the base's runtime, both in tags-off mode (NOVA_EMIT_TAGS=0
+      # and -DNOVA_TAGS_ACTIVE=0), which every runtime since C-01 Stage 1 honours, so the base
+      # binary never pairs tagged code with an untagged runtime (C-01 §8.74). The base then builds
+      # the benches in its own default mode with its own runtime's default. If the base cannot be
+      # built (first push of a branch, or a base the new compiler rejects) the step warns and passes.
       - name: Slowdown gate (roadmap 0.1)
         env:
           BEFORE: ${{ github.event.before }}
@@ -169,8 +184,8 @@ jobs:
              || ! git show "$BASE:nova-compiler/compiler/nova_runtime.c" > "$B/nova_runtime.c" 2>/dev/null; then
             echo "::warning title=roadmap 0.1::no base commit to compare against ($BASE); slowdown gate skipped"; exit 0
           fi
-          ( cd "$B" && timeout -k 10 1800 "$N" nova_compiler.nova base.ll > emit.log 2>&1 \
-            && timeout -k 10 1200 clang -O2 -o nova_base base.ll nova_runtime.c -lpthread -ldl -lm -Wno-everything )
+          ( cd "$B" && NOVA_EMIT_TAGS=0 timeout -k 10 1800 "$N" nova_compiler.nova base.ll > emit.log 2>&1 \
+            && timeout -k 10 1200 clang -O2 -DNOVA_TAGS_ACTIVE=0 -o nova_base base.ll nova_runtime.c -lpthread -ldl -lm -Wno-everything )
           if [ ! -x "$B/nova_base" ]; then
             echo "::warning title=roadmap 0.1::base $BASE did not build with this compiler; slowdown gate skipped"; exit 0
           fi
@@ -444,7 +459,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [fullrc, nofullrc]
+        mode: [fullrc, nofullrc, tagsoff]
         shard: [0, 1, 2, 3, 4, 5, 6, 7]
     env:
       NOVA_SHARD_INDEX: ${{ matrix.shard }}
@@ -465,6 +480,9 @@ jobs:
           mv nova_gen5 nova && chmod +x nova   # the suite runs nova-compiler/compiler/nova
           cd ../..
           if [ "${{ matrix.mode }}" = "nofullrc" ]; then export NOVA_NO_FULLRC=1; fi
+          # Roadmap 1.8: tags are on by default; tagsoff is the explicit tags-off lane. The suite
+          # builds its runtime with -DNOVA_TAGS_ACTIVE=0 when NOVA_EMIT_TAGS=0.
+          if [ "${{ matrix.mode }}" = "tagsoff" ]; then export NOVA_EMIT_TAGS=0; fi
           bash .github/scripts/posix_full_suite.sh 2>&1 | tee posix.log
           code=${PIPESTATUS[0]}
           grep -E '^SHARDLIST |=== POSIX FULL SUITE:' posix.log > summary.txt || true
@@ -494,8 +512,9 @@ jobs:
           python3 - <<'PY'
           import glob, os, re, sys
           bad = []
+          modes = {"windows": ("fullrc", "nofullrc"), "linux": ("fullrc", "nofullrc", "tagsoff")}
           for plat in ("windows", "linux"):
-              for mode in ("fullrc", "nofullrc"):
+              for mode in modes[plat]:
                   shards, fulls, mine_sum = set(), set(), 0
                   for d in glob.glob("sums/sum-%s-%s-*" % (plat, mode)):
                       i = int(d.rsplit("-", 1)[1])

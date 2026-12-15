@@ -71,8 +71,9 @@ def main():
     decls = declared(open(a.compiler_src).read())
     if not decls:
         print("FAIL: no readonly/readnone runtime declarations found; the parser no longer matches"); return 1
-    modes = {"tags off": inferred_effects(a.cc, a.runtime, []),
-             "tags on": inferred_effects(a.cc, a.runtime, ["-DNOVA_TAGS_ACTIVE=1"])}
+    # Roadmap 1.8: tags on is the runtime's default; tags off needs -DNOVA_TAGS_ACTIVE=0.
+    modes = {"tags off": inferred_effects(a.cc, a.runtime, ["-DNOVA_TAGS_ACTIVE=0"]),
+             "tags on": inferred_effects(a.cc, a.runtime, [])}
 
     debt = {}
     if os.path.exists(a.debt):

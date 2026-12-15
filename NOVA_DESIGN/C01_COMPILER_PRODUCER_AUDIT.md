@@ -3,6 +3,10 @@
 **Status: AUDIT + GATE INFRASTRUCTURE ONLY. No producer/tag-emission logic added. No gate
 flipped. `NOVA_EMIT_TAGS` stays unset (=off) everywhere.**
 
+> **Update 2026-12-14 (roadmap 1.8, C01_GAP2_UNTAG_PASS.md §8.74):** both gates are now ON by
+> default. Unset `NOVA_EMIT_TAGS` means tags on; `NOVA_EMIT_TAGS=0` with a `-DNOVA_TAGS_ACTIVE=0`
+> runtime is the tags-off build, supported until roadmap 1.9. The text below is the 2026-09 state.
+
 This is the COMPILER-side counterpart to `C01_RUNTIME_TAG_SAFETY_AUDIT.md` (the runtime side,
 closed 2026-09-18). That document proved the runtime is tag-*correct* once every `any`-bound int
 arrives tagged. This document answers the question the runtime audit could not: **where, in

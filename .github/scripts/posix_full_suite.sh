@@ -150,10 +150,16 @@ echo "pre-compiling runtime + sqlite3 ..."
 # CI cycle plus a documentation lookup, for what turned out to be one undefined symbol
 # (SSL_set1_ip_asc, which does not exist in OpenSSL). A gate that says only "it broke" is barely
 # better than no gate; the first `error:` lines are what make it actionable.
-# NOVA_RT_CFLAGS (optional) adds flags to the RUNTIME object only, e.g. -DNOVA_TAGS_ACTIVE=1 to run
-# the suite with tags on (C-01 §8.68: the compiler side is NOVA_EMIT_TAGS=1 in the environment).
-# It is kept off EXTRA_CFLAGS because that also builds the tests' own LINK_SOURCE C files.
-clang -c -O2 $EXTRA_CFLAGS ${NOVA_RT_CFLAGS:-} "$RUNTIME_SRC" -o "$OUT/nova_runtime.o" -w 2>"$OUT/_rt.log" \
+# Tag mode (roadmap 1.8, C-01 §8.74): tags are on by default in the compiler and the runtime. With
+# NOVA_EMIT_TAGS=0 in the environment the compiler emits tags off, and the runtime object is built
+# with -DNOVA_TAGS_ACTIVE=0 to match (a mixed pair misreads every int in a uniform slot).
+# NOVA_RT_CFLAGS (optional) adds flags to the RUNTIME object only (e.g. -DNOVA_TAGS_ACTIVE=0, which
+# the line below already adds under NOVA_EMIT_TAGS=0). It is kept off EXTRA_CFLAGS because that
+# also builds the tests' own LINK_SOURCE C files.
+RT_MODE=""
+case "${NOVA_EMIT_TAGS:-}" in 0*) RT_MODE="-DNOVA_TAGS_ACTIVE=0" ;; esac
+echo "tag mode: NOVA_EMIT_TAGS=${NOVA_EMIT_TAGS:-<unset, on>} runtime flags: ${RT_MODE} ${NOVA_RT_CFLAGS:-}"
+clang -c -O2 $EXTRA_CFLAGS $RT_MODE ${NOVA_RT_CFLAGS:-} "$RUNTIME_SRC" -o "$OUT/nova_runtime.o" -w 2>"$OUT/_rt.log" \
   || { RTERR="$(grep -m3 -E 'error:' "$OUT/_rt.log" | tr '\n' '|' | cut -c1-500)"
        echo "::error title=posix-full runtime pre-compile::${RTERR:-no 'error:' line found; see the step log}"
        echo "----- nova_runtime.c compile log (last 25) -----"; tail -25 "$OUT/_rt.log"; exit 1; }

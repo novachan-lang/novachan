@@ -8,7 +8,7 @@ zero-returning stub answers every call with 0. That is how `i % 2` was always 0 
 2026-08-15) and how fmod and sqrt silently returned 0 (C-01 §8.46). A wrong signature is the same
 hazard in another form: wasm-ld replaces the call with a stub that traps.
 
-What this check does, in both tag modes (NOVA_TAGS_ACTIVE off and on):
+What this check does, in both tag modes (NOVA_TAGS_ACTIVE=0, and the default on):
   1. Reads every `declare` the live IR emitter writes (`ire_line(e, "declare ...")` in
      nova_compiler.nova). The emit/cg copy of the list is in emit_runtime_declarations, which
      nothing calls, so it is not read.
@@ -212,7 +212,8 @@ def main():
         print(f"declared={len(decls)} called={called}" + ("" if called == len(decls) else "  MISMATCH"))
         if called != len(decls):
             problems.append("the probe does not call every declared function")
-        for label, defines in (("tags off", []), ("tags on", ["-DNOVA_TAGS_ACTIVE=1"])):
+        # Roadmap 1.8: tags on is the runtime's default; tags off needs -DNOVA_TAGS_ACTIVE=0.
+        for label, defines in (("tags off", ["-DNOVA_TAGS_ACTIVE=0"]), ("tags on", [])):
             mode = check_mode(a.cc, a.wasm_runtime, probe_o, canary_o, defines, work, label.replace(" ", "_"))
             print(f"{label}: {len(mode)} problem(s)")
             problems += [f"[{label}] {p}" for p in mode]

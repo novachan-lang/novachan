@@ -24565,30 +24565,28 @@ fn ir_builtin_tvar_param(name: string, idx: int) -> int
     0
 
 // ── C-01 STAGE 2 GATE (compiler side) ────────────────────────────────────────────────────
-// Mirrors nova_runtime.c's `#define NOVA_TAGS_ACTIVE 0` (NOVA_DESIGN/
-// C01_TAGGED_VALUES_MIGRATION_PLAN.md). Purpose: future producer edits (tagging an int at
-// every widen point into `any`) can be added and COMMITTED INCREMENTALLY with this gate OFF —
-// each edit provably behaviour-neutral, full-arc verifiable — instead of being held in one
-// giant uncommitted change. Flip to "1" only once EVERY producer tags (see
-// NOVA_DESIGN/C01_COMPILER_PRODUCER_AUDIT.md); a partial flip mixes tagged and raw ints in the
-// same `any` slot, which is the exact corruption Stage 1 proved empirically.
+// Mirrors nova_runtime.c's NOVA_TAGS_ACTIVE (NOVA_DESIGN/C01_TAGGED_VALUES_MIGRATION_PLAN.md):
+// does the emitted code store an int in a uniform (`any`) slot as the tag (n<<1)|1 (a box past
+// 63 bits)? The two halves must agree -- a tagged program linked with a tags-off runtime (or the
+// reverse) mixes tagged and raw ints in the same slot, the corruption Stage 1 proved empirically.
+//
+// Roadmap 1.8 / C-01 §8.74 (2026-12-14): ON BY DEFAULT. Every producer tags and the whole suite
+// passed with tags on in both memory modes (§8.68), so the default build now emits tags, and
+// nova_runtime.c defaults NOVA_TAGS_ACTIVE to 1 the same day. NOVA_EMIT_TAGS=0 turns them off
+// (any value starting with "0"; unset or anything else is on); that mode stays supported until
+// roadmap 1.9 removes it and must be linked with a runtime built with -DNOVA_TAGS_ACTIVE=0
+// (nova_link does that by itself, see nova_rt_mode_cflags).
 //
 // DELIBERATELY NOT a bare module-level `let NOVA_EMIT_TAGS = 0`: verified empirically (compiled
 // a probe program with a module-level int `let` gating an `if`) that NOVA's own compiler
-// CONSTANT-FOLDS the branch away entirely — the guarded code is not merely unreached, it is
-// ABSENT from the emitted IR (no icmp/br, no literals from inside the branch, nothing). That
-// would be safe for THIS pass (byte-identical output is exactly what "gate off" must guarantee)
-// but it means the flag could only ever be flipped by editing the source and rebuilding — never
-// exercised via an env var against an already-built compiler, unlike every other build-affecting
-// switch in this file (NOVA_TI_STRICT, NOVA_EXPLAIN_ANY, NOVA_CHECK_IMPORTS, NOVA_NO_SROA,
-// NOVA_NO_TRACK8, NOVA_EXP_NOMARK, ...). This mirrors THAT idiom instead: env() is an opaque
-// runtime call whose result NOVA's own compiler cannot know at ITS compile time, so it can never
-// be folded. It also lets Stage 2 development flip the flag against one already-built compiler
-// binary per test run — exactly how NOVA_TI_STRICT was rolled out (opt-in env var first, default
-// flipped in source only once proven — see ti_new_named's `_ti_strict` above).
+// CONSTANT-FOLDS the branch away entirely -- the guarded code is ABSENT from the emitted IR. A
+// constant could only be flipped by editing the source and rebuilding; env() is an opaque runtime
+// call whose result NOVA's own compiler cannot know at ITS compile time, so it is never folded and
+// one already-built compiler serves both modes, like every other build-affecting switch in this
+// file (NOVA_TI_STRICT, NOVA_EXPLAIN_ANY, NOVA_NO_SROA, NOVA_NO_TRACK8, ...).
 fn nova_emit_tags_active() -> bool
     let _net_v = env("NOVA_EMIT_TAGS")
-    len(_net_v) > 0 and _net_v[0] == "1"
+    not (len(_net_v) > 0 and _net_v[0] == "0")
 
 // ── C-01 GAP 2 CONSUMER helper: decode a register PROVEN to hold a uniform (`any`) value ──────
 // Emits `call @nova_rt_untag_int(a)` (runtime: odd -> arithmetic shift, NOVA_BOX_INT -> payload,
@@ -25236,7 +25234,7 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 // a statically-proven RAW int channel/mailbox payload must be tagged,
                                 // mirroring the float-box arm above, so recv()/recv_msg() reads it
                                 // back as a tagged int rather than an ambiguous raw one. Gated --
-                                // inert while NOVA_EMIT_TAGS is unset. Fixed, non-FFI callee names
+                                // inert with NOVA_EMIT_TAGS=0. Fixed, non-FFI callee names
                                 // (NOVA's own channel/mailbox runtime) -- no raw-pointer exclusion
                                 // needed here, unlike row 1's ptr_*/memcpy_unsafe family.
                                 let p_tag = ir_tag_int_call(rt, new_insts, args[1], line)
@@ -25278,7 +25276,7 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 // above, so a later read (str interpolation / unwrap) sees a tagged
                                 // int rather than an ambiguous raw one. Same arg0-only, arg1-passthrough
                                 // shape as the float branch (format_one keeps its arg1 spec; ok/err/some
-                                // have no arg1). Gated -- inert while NOVA_EMIT_TAGS is unset.
+                                // have no arg1). Gated -- inert with NOVA_EMIT_TAGS=0.
                                 // C-01 §8.40b: a `bool` arg0 too (`ok(true)`, `ok(score >= t)`). It is
                                 // the raw 0/1 gate off stores, so unwrap read it as a tag (1 -> 0) and
                                 // `unwrap(r) == 1` / `if unwrap(r)` were false. Made uniform the way
@@ -25383,7 +25381,7 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                     // statically-proven RAW int arg must be tagged, mirroring the
                                     // float-box arm above, else the trampoline reads a raw int where
                                     // a tagged any is expected. A bool is the int 0/1 it is gate off
-                                    // (§8.22 B1). Gated -- inert while NOVA_EMIT_TAGS is unset.
+                                    // (§8.22 B1). Gated -- inert with NOVA_EMIT_TAGS=0.
                                     let dtag = ir_tag_int_call(rt, new_insts, da, line)
                                     push(dc_args, dtag)
                                 else
@@ -25433,7 +25431,7 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                         // the runtime audit flagged as upstream of nova_rt_add/sub/mul/
                                         // div/mod's own Stage-1 decode-in logic: that logic only fires
                                         // correctly on a value that WAS actually tagged going in. Gated
-                                        // -- inert while NOVA_EMIT_TAGS is unset (nova_emit_tags_active()
+                                        // -- inert with NOVA_EMIT_TAGS=0 (nova_emit_tags_active()
                                         // is env()-backed, never compiler-constant-folded).
                                         let a_tag = ir_tag_int_call(rt, new_insts, aa, line)
                                         push(a_args, a_tag)
@@ -25488,7 +25486,7 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 // so a later load reads a tagged int, not an ambiguous raw one.
                                 // Gated: nova_emit_tags_active() is an env()-backed runtime check,
                                 // never compiler-constant-folded (see its own comment), so with
-                                // NOVA_EMIT_TAGS unset this branch is a live but always-false
+                                // NOVA_EMIT_TAGS=0 this branch is a live but always-false
                                 // check -- the `if` runs, picks this `else`, and emits nothing
                                 // different from before. ir_tag_int_call boxes an out-of-range int (gap 3),
                                 // so no top bit is dropped (C01_GAP2_UNTAG_PASS.md §8.11).
@@ -25518,7 +25516,7 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                             // case just above: that one UNBOXES (float fields stay raw bits always);
                             // this one TAGS (any fields stay in the tagged-or-boxed `any` domain).
                             // Gated: nova_emit_tags_active() is env()-backed, never constant-folded
-                            // (see its own comment) -- inert while NOVA_EMIT_TAGS is unset.
+                            // (see its own comment) -- inert with NOVA_EMIT_TAGS=0.
                             let mk_need = false
                             let mk_ck = 0
                             for mk_ca in args
@@ -25591,7 +25589,18 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                             // `any` (boxed) v to raw bits, mirroring the make_struct narrow.
                             let fs_sty = ir_reg_type(rt, args[0])
                             let fs_ft = ""
-                            if fs_sty != "" and fs_sty != "any" and fs_sty != "val"
+                            // C-01 §8.74: the field's declared type comes first from the builder,
+                            // which put it in typ's kind (CORE_GAP 0.8) from the receiver's DECLARED
+                            // type -- the type that chose the slot index and that the read side
+                            // (ir_emit_field_read) reads the field by. The receiver register's
+                            // inferred type is only the fallback: it can be any/val where the
+                            // declaration is known (a `st: TiState` param whose callers pass a
+                            // shared value), and then a bool written raw was read back through
+                            // nova_rt_to_bool as a tag (true read as false) with tags on.
+                            match typ
+                                IrType(fs_dk, fs_dn, fs_dp, fs_di) =>
+                                    fs_ft = fs_dk
+                            if fs_ft == "" and fs_sty != "" and fs_sty != "any" and fs_sty != "val"
                                 let fs_key = "@sf@" + fs_sty + "." + value
                                 if contains(frt, fs_key)
                                     fs_ft = frt[fs_key]
@@ -25617,9 +25626,8 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 // §5.1 resolved): `obj.x = v` where x is declared `any` and v is a
                                 // statically-proven RAW int must tag v before the store -- the
                                 // field_set counterpart to row 7's make_struct fix, same reasoning.
-                                // fs_ft is only ever resolved when fs_sty is a KNOWN struct name
-                                // (the `!= "any" and != "val"` receiver guard above), so this reads
-                                // the field's OWN declared type, not the receiver's.
+                                // fs_ft is the field's OWN declared type (the builder's, or a
+                                // KNOWN receiver struct's, §8.74), not the receiver's.
                                 let fs_tag = ir_tag_int_call(rt, new_insts, args[1], line)
                                 push(new_insts, IrInst(op, dest, typ, [args[0], fs_tag], value, num, effect, line))
                                 handled = true
@@ -27302,7 +27310,7 @@ type IrEmitter
                                 // rationale: a literal's int-ness can never be invalidated by a later
                                 // reassignment the way a slot-typed register's static type can go
                                 // stale). Feeds the eq/neq/lt/le/gt/ge dynamic-comparison tagging
-                                // below. EMPTY (never populated) while NOVA_EMIT_TAGS is unset --
+                                // below. EMPTY (never populated) with NOVA_EMIT_TAGS=0 --
                                 // the map is filled unconditionally (cheap bookkeeping, mirrors
                                 // ire_const_float which is also filled unconditionally), but every
                                 // SITE that reads it to change codegen is itself gated on
@@ -27929,7 +27937,7 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                                 // an int LITERAL compared against an `any` value (x == 5) must be
                                 // tagged before nova_rt_eq, mirroring the float-box arm above at the
                                 // identical narrowness (literal-only, for the same staleness reason
-                                // documented there). Gated -- inert while NOVA_EMIT_TAGS is unset. A
+                                // documented there). Gated -- inert with NOVA_EMIT_TAGS=0. A
                                 // register can never be in both ire_const_float and ire_const_int
                                 // (each is set at its own distinct literal-producing op), so this
                                 // else-if never competes with the float arm above.
@@ -28000,8 +28008,8 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                                 ire_indent(e, _nea0 + " = call i64 @nova_rt_box_float(i64 " + args[0] + ")")
                             else if nova_emit_tags_active() and contains(e.ire_const_int, args[0])
                                 // C-01 Stage 2 producer row 16 (C01_COMPILER_PRODUCER_AUDIT.md §3):
-                                // mirrors eq's int-tag arm above. Gated -- inert while NOVA_EMIT_TAGS
-                                // is unset.
+                                // mirrors eq's int-tag arm above. Gated -- inert with
+                                // NOVA_EMIT_TAGS=0.
                                 _nea0 = ire_emit_tag_int(e, args[0], dest + ".itg0")
                             if contains(e.ire_const_float, args[1])
                                 _nea1 = dest + ".bx1"
@@ -28083,8 +28091,8 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                             ire_indent(e, dest + " = zext i1 " + tmp + " to i64")
                         else if tk == "any"
                             // C-01 Stage 2 producer row 17 (C01_COMPILER_PRODUCER_AUDIT.md §3):
-                            // mirrors lt's int-tag arm above. Gated -- inert while NOVA_EMIT_TAGS
-                            // is unset.
+                            // mirrors lt's int-tag arm above. Gated -- inert with
+                            // NOVA_EMIT_TAGS=0.
                             let _lea0 = args[0]
                             let _lea1 = args[1]
                             if nova_emit_tags_active() and contains(e.ire_const_int, args[0])
@@ -28125,8 +28133,8 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                             ire_indent(e, dest + " = zext i1 " + tmp + " to i64")
                         else if tk == "any"
                             // C-01 Stage 2 producer row 17 (C01_COMPILER_PRODUCER_AUDIT.md §3):
-                            // mirrors lt's int-tag arm above. Gated -- inert while NOVA_EMIT_TAGS
-                            // is unset.
+                            // mirrors lt's int-tag arm above. Gated -- inert with
+                            // NOVA_EMIT_TAGS=0.
                             let _gta0 = args[0]
                             let _gta1 = args[1]
                             if nova_emit_tags_active() and contains(e.ire_const_int, args[0])
@@ -28167,8 +28175,8 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                             ire_indent(e, dest + " = zext i1 " + tmp + " to i64")
                         else if tk == "any"
                             // C-01 Stage 2 producer row 17 (C01_COMPILER_PRODUCER_AUDIT.md §3):
-                            // mirrors lt's int-tag arm above. Gated -- inert while NOVA_EMIT_TAGS
-                            // is unset.
+                            // mirrors lt's int-tag arm above. Gated -- inert with
+                            // NOVA_EMIT_TAGS=0.
                             let _gea0 = args[0]
                             let _gea1 = args[1]
                             if nova_emit_tags_active() and contains(e.ire_const_int, args[0])
@@ -30683,7 +30691,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     // unconditional like the fbox/bbox declares above: the PREAMBLE is written for every
     // compiled program regardless of whether any producer branch fires, so an unconditional
     // declare would change EVERY program's emitted .ll the moment this line lands, even with
-    // NOVA_EMIT_TAGS unset -- violating the "byte-identical while the gate is off" requirement
+    // NOVA_EMIT_TAGS=0 -- violating the "byte-identical while the gate is off" requirement
     // (caught by the before/after oracle diff: an earlier unconditional version of this declare
     // block failed that check).
     if nova_emit_tags_active()
@@ -32808,7 +32816,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
         _at_esc[_at_e[1]] = 1
     // C-01 GAP 2 (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md): the per-function ABI facts the untag pass
     // needs, threaded through frt exactly like @extern@/@anyp@ above (ir_infer_block is handed
-    // frt, not the builder). GATED: with NOVA_EMIT_TAGS unset only the @bret@ result kinds below are
+    // frt, not the builder). GATED: with NOVA_EMIT_TAGS=0 only the @bret@ result kinds below are
     // added (§8.51: they hold in both modes).
     //   @pdecl@<fn>#<i>  the DECLARED kind of param i when it is concrete (int/str/list/dict).
     //                    This is the kind the callee's OWN body uses (ir_infer_types' `ek` rule:
@@ -34571,15 +34579,29 @@ fn nova_run_exe_cmd(exe: string) -> string
         pprefix = ""
     return "'" + replace(pprefix + exe, "'", "'\\''") + "'"
 
+// C-01 §8.74 (roadmap 1.8): the runtime must be compiled in the tag mode the IR is emitted in
+// (see nova_emit_tags_active). Tags on is the runtime's own default, so that build adds nothing and
+// keeps the old object name; NOVA_EMIT_TAGS=0 compiles it with -DNOVA_TAGS_ACTIVE=0 into an object
+// of its own, so a cached object of one mode is never linked into a program of the other.
+fn nova_rt_mode_cflags() -> string
+    if nova_emit_tags_active()
+        return ""
+    " -DNOVA_TAGS_ACTIVE=0"
+
+fn nova_rt_obj_path(rt: string) -> string
+    if nova_emit_tags_active()
+        return replace(rt, ".c", ".o")
+    replace(rt, ".c", "_tags0.o")
+
 fn nova_warmup_runtime() -> int
     let rt = nova_find_runtime()
-    let rt_o = replace(rt, ".c", ".o")
+    let rt_o = nova_rt_obj_path(rt)
     let c_mt = build_file_mtime(rt)
     let o_mt = build_file_mtime(rt_o)
     if o_mt >= 0 and c_mt <= o_mt
         return 0
     let clang = nova_find_clang()
-    let cc = "\"" + clang + "\" -c -O2 -w -D_CRT_SECURE_NO_WARNINGS"
+    let cc = "\"" + clang + "\" -c -O2 -w -D_CRT_SECURE_NO_WARNINGS" + nova_rt_mode_cflags()
     // See the matching comment in nova_link()'s rt_cc: nova_runtime.c's __try/__except
     // (fiber stack-overflow containment) needs -fms-extensions to compile at all on
     // Windows, confirmed by direct testing against the bundled mingw toolchain.
@@ -34653,11 +34675,11 @@ fn nova_link(ll_path: string, exe_path: string, opt_level: string, target: strin
             return 1
     let use_ssl_define = needs_ssl == 1 and target_is_windows(resolved) == 0
     if not is_cross and use_ssl_define == 0
-        let rt_o = replace(rt, ".c", ".o")
+        let rt_o = nova_rt_obj_path(rt)
         let c_mt = build_file_mtime(rt)
         let o_mt = build_file_mtime(rt_o)
         if o_mt < 0 or c_mt > o_mt
-            let rt_cc = "\"" + clang + "\" -c -O2 -w -D_CRT_SECURE_NO_WARNINGS"
+            let rt_cc = "\"" + clang + "\" -c -O2 -w -D_CRT_SECURE_NO_WARNINGS" + nova_rt_mode_cflags()
             if target_is_windows(resolved) == 1
                 // nova_runtime.c uses __try/__except (SEH) to catch a fiber's hardware
                 // stack overflow and contain it to that task instead of crashing the
@@ -34676,7 +34698,9 @@ fn nova_link(ll_path: string, exe_path: string, opt_level: string, target: strin
                 rt_link = rt_o
         else
             rt_link = rt_o
-    let cmd = "\"" + clang + "\" " + opt_level + " -w"
+    // nova_rt_mode_cflags: rt_link is nova_runtime.c itself on the cross and OpenSSL paths, which
+    // this command compiles (a -D is ignored for the .ll and .o inputs).
+    let cmd = "\"" + clang + "\" " + opt_level + " -w" + nova_rt_mode_cflags()
     if opt_level == "-O0"
         cmd = cmd + " -g"
     if is_cross

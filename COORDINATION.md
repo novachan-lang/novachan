@@ -78,7 +78,8 @@ PowerShell), say so in the commit message and the handoff entry.
 
 One tool runs safety-contract checks 2-4 (gate-off IR byte-identical, gate-on differential, both
 memory modes) for a candidate compiler against a base compiler. Each build is `COMPILER,RT_OFF.o,RT_ON.o`
-(build the tags-on runtime with `-DNOVA_TAGS_ACTIVE=1`, roadmap 0.5).
+(since roadmap 1.8, 2026-12-14, tags are on by default: build RT_OFF.o with `-DNOVA_TAGS_ACTIVE=0`
+and RT_ON.o with no flag; the sweep passes `NOVA_EMIT_TAGS=0` and `=1` itself).
 
 - **After each change: the quick tier** (48 programs: every `*golden*` plus `tools/sweep_quick.txt`;
   add `--grep REGEX` or program names to cover what the change touches). About 8 s cold, 2 s warm.

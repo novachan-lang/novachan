@@ -2015,27 +2015,28 @@ static inline int nova_unbox_cannot_be_box(int64_t handle) {
     return ((uintptr_t)handle - base) >= span;
 }
 
-/* ── C-01 Stage 1: tag-tolerant runtime scaffold (emits NOTHING) ──────────────────────────
+/* ── C-01: tagged ints in uniform slots (Stage 1 scaffold, live since roadmap 1.8) ──────────
    NOVA_DESIGN/C01_TAGGED_VALUES_MIGRATION_PLAN.md Stages 1-2. Convention (Stage 2, once live):
    a 63-bit-range int `n` stored in an `any` slot is represented as the ODD i64 (n<<1)|1 --
    exactly nova_task_encode's existing PID trick (~line 11668: `(gen<<N)|(slot<<1)|1`), generalised
    from the narrow scheduler-handle space to ordinary integers. An `n` outside [-2^62, 2^62-1]
    cannot be tagged and must be boxed instead (NOVA_BOX_INT, above) -- Stage 2's job, not this one's.
 
-   ⛔ NOVA_TAGS_ACTIVE MUST STAY 0 IN THIS COMMIT. Every dynamic int in an `any` slot is stored
-   RAW and UNTAGGED today ("int stays raw" -- only bool/float/null are boxed, see the comment
-   above NovaBox), so an ORDINARY, perfectly legal odd integer (5, -3, 16787058750000's many odd
-   partial sums, ...) flows through nova_rt_add/cmp/eq/etc. constantly --
-   int_ptr_soundness_repro.nova's `x+i` terms are half odd by construction. A bare, ungated
-   `if (val & 1)` would misinterpret every one of those as a Stage-2 tagged encoding (decoding
-   plain 5 as 5>>1==2) and corrupt exactly the arithmetic this migration exists to make sound --
-   the opposite of a no-op, and an instant oracle failure. Gating every new branch behind this
-   compile-time-constant-false is what makes them PROVABLY dead (the optimizer folds
-   `NOVA_TAGS_ACTIVE && (val & 1)` to `0` and removes the block) rather than merely "untested" --
-   matching the plan's "gated halves" framing: Stage 1 builds the (inert) mechanism, Stage 2 flips
-   this the SAME DAY the compiler starts emitting (n<<1)|1 at every any-widen point and STOPS
-   handing raw ints to these functions. Flipping it without that compiler-side change is the
-   flag-day this staging exists to avoid -- do not flip it here.
+   NOVA_TAGS_ACTIVE is a compile-time constant and must match the compiler that emitted the
+   program: nova_compiler.nova's nova_emit_tags_active() (NOVA_EMIT_TAGS). Every branch it gates
+   reads `(val & 1)` as "this is a tagged int", which is right only when every int the compiler
+   puts in an `any` slot is tagged -- with a raw-int (tags off) program an ordinary odd int (5,
+   -3) would be decoded as 5>>1==2. That is why each gated branch is written
+   `NOVA_TAGS_ACTIVE && ...`: with the constant 0 the optimizer folds it away, so a tags-off build
+   is byte-identical to the code before the branch existed.
+
+   History: Stage 1 built these branches while the constant had to stay 0 (the compiler still
+   stored raw ints). Roadmap 0.5 (2026-12-13) made it overridable with -DNOVA_TAGS_ACTIVE=1 for
+   gate-on test builds. Roadmap 1.8 / C-01 §8.74 (2026-12-14): every producer tags and the whole
+   suite passed with tags on in both memory modes (§8.68), so the default is now 1, flipped the
+   same day as the compiler's NOVA_EMIT_TAGS default. -DNOVA_TAGS_ACTIVE=0 builds the tags-off
+   runtime, which a program compiled with NOVA_EMIT_TAGS=0 must link with (nova_link in the
+   compiler does this itself); that mode stays supported until roadmap 1.9 removes it.
 
    C-01-S2-RT: this block used to sit AFTER nova_rt_unbox below (between it and
    nova_rt_unbox_elem), which is why Stage 1 never gated nova_rt_unbox itself --
@@ -2043,13 +2044,9 @@ static inline int nova_unbox_cannot_be_box(int64_t handle) {
    Moved here (before every caller, including nova_rt_unbox/nova_rt_unbox_slow)
    so the macro and helpers are declared before first use -- C has no forward
    references for object-like macros or non-prototyped inline functions used in
-   an expression. Purely a reordering; no behaviour changes (NOVA_TAGS_ACTIVE is
-   still 0). */
-/* Roadmap 0.5 (2026-12-13): overridable with -DNOVA_TAGS_ACTIVE=1 for gate-on test builds, so
-   nobody has to edit a copy of this file to test tags. The default stays 0 (see the warning above);
-   a default build is byte-identical to the plain #define it replaces. */
+   an expression. */
 #ifndef NOVA_TAGS_ACTIVE
-#define NOVA_TAGS_ACTIVE 0
+#define NOVA_TAGS_ACTIVE 1
 #endif
 
 /* Decode a tagged 63-bit int. `>>` on a negative int64_t is technically implementation-defined
@@ -2073,8 +2070,7 @@ static inline int64_t nova_tag_decode(int64_t tagged) { return tagged >> 1; }
    fully defined for every input; the round-trip back to int64_t is the same two's-complement
    reinterpretation nova_tag_decode already documents its reliance on, and C23 standardised it.
    The emitted BITS are identical on every supported target, so this is a UB fix, not a
-   behaviour change -- and it is reached only from gated call sites plus nova_rt_tag_int below,
-   which nothing calls yet. */
+   behaviour change; it is reached from the gated call sites and nova_rt_tag_int below. */
 static inline int64_t nova_tag_encode(int64_t n) { return (int64_t)(((uint64_t)n << 1) | 1u); }
 /* C-01-P1: the tag-range predicate, factored out so the "does it fit in 63 bits" test has
    exactly ONE definition. Two copies of this bound (one in nova_tag_or_box, one in
@@ -2124,9 +2120,9 @@ static inline int64_t nova_tag_or_box(int64_t n) {
        are the hottest dynamic-value paths in the runtime, and an untaken branch there is still a
        branch.
 
-   ⚠ RESIDUAL HAZARD, stated rather than hidden: the mixed configuration NOVA_EMIT_TAGS=1 (compiler
-   emits tags) with NOVA_TAGS_ACTIVE=0 (runtime ignores them) leaves these consumers folded away
-   while nova_rt_list_append_itag / nova_rt_dict_set_itag -- which are
+   ⚠ RESIDUAL HAZARD, stated rather than hidden: the mixed configuration of a compiler that emits
+   tags (the default since roadmap 1.8) with NOVA_TAGS_ACTIVE=0 (runtime ignores them) leaves
+   these consumers folded away while nova_rt_list_append_itag / nova_rt_dict_set_itag -- which are
    deliberately UNGATED -- can still mint a NOVA_BOX_INT. That configuration is already incoherent
    by design (the staging's whole premise is that both gates flip the same day; a tagged int would
    be mis-decoded by every S1 branch long before an overflow box mattered), so this is not a new
@@ -3871,6 +3867,25 @@ int64_t nova_rt_list_create_filled(int64_t count, int64_t value) {
     return (int64_t)(uintptr_t)list;
 }
 
+/* Store one word at the end of a list already known to be a list, growing it when full. No
+   retain: the callers decide (nova_rt_list_append retains, nova_rt_list_append_itag stores a raw
+   int that owns no heap). Returns 0, or nonzero with the error set when the grow failed (R-04: the
+   capacity is not committed then). */
+static int nova_list_store_word(NovaList* list, int64_t elem) {
+    if (list->size >= list->cap) {
+        int64_t old_cap = list->cap;
+        int64_t new_cap = old_cap * 2;
+        int64_t* nd = (int64_t*)nova_back_grow((void*)list,
+            (size_t)old_cap * sizeof(int64_t),
+            (size_t)new_cap * sizeof(int64_t), list->data);
+        if (!nd) { nova_set_error("list_append: out of memory"); return 1; }
+        list->cap = new_cap;
+        list->data = nd;
+    }
+    list->data[list->size++] = elem;
+    return 0;
+}
+
 int64_t nova_rt_list_append(int64_t handle, int64_t elem) {
     if (nova_mem_find_tag((void*)(uintptr_t)handle) != NOVA_MEM_LIST) return handle;  /* SOUNDNESS: push to a non-list -> no-op, no wild deref */
     NovaList* list = (NovaList*)(uintptr_t)handle;
@@ -3878,17 +3893,7 @@ int64_t nova_rt_list_append(int64_t handle, int64_t elem) {
        first -- storing a non-double into a kind=2 list would make the kind-aware reader misread the
        inline bits. This is the escape-appends-a-conflicting-kind safety net. */
     if (list->elem_kind == 2 || (NOVA_TAGS_ACTIVE && list->elem_kind == 1)) nova_list_deopt(handle);
-    if (list->size >= list->cap) {
-        int64_t old_cap = list->cap;
-        int64_t new_cap = old_cap * 2;
-        int64_t* nd = (int64_t*)nova_back_grow((void*)list,
-            (size_t)old_cap * sizeof(int64_t),
-            (size_t)new_cap * sizeof(int64_t), list->data);
-        if (!nd) { nova_set_error("list_append: out of memory"); return handle; }  /* R-04: don't commit cap on a failed grow */
-        list->cap = new_cap;
-        list->data = nd;
-    }
-    list->data[list->size++] = elem;
+    if (nova_list_store_word(list, elem)) return handle;
     nova_rc_inc(elem);
     return 0;
 }
@@ -4078,23 +4083,19 @@ int64_t nova_rt_list_append_bbox(int64_t handle, int64_t v) {
    attribute contract spelled out at nova_rt_tag_int.) */
 int64_t nova_rt_list_append_itag(int64_t handle, int64_t n) {
     /* C-01 gap 2 M2 §7.3 point 4: a raw int appended to a kind-1 (raw int64) list stays raw and
-       the list stays kind 1. Flip the kind to 0 around the plain append so it does not deopt;
-       the store is a verbatim i64 write and rc_inc of a raw int is a no-op either way. */
+       the list stays kind 1: the int is stored as a verbatim i64 word, with no deopt. */
     /* C-01 gap 2 M2 §8 (typed int writes, mirroring S4.2's typed float append): the runtime, not
        the compiler's slot type, decides the storage. An EMPTY kind-0 list is promoted to kind 1,
        the way append_fraw promotes an empty list to kind 2. A non-empty kind-0 list stays uniform
        and gets a tagged int. */
-    if (NOVA_TAGS_ACTIVE && nova_mem_find_tag((void*)(uintptr_t)handle) == NOVA_MEM_LIST
-            && ((NovaList*)(uintptr_t)handle)->elem_kind == 0
-            && ((NovaList*)(uintptr_t)handle)->size == 0)
-        ((NovaList*)(uintptr_t)handle)->elem_kind = 1;
-    if (NOVA_TAGS_ACTIVE && nova_mem_find_tag((void*)(uintptr_t)handle) == NOVA_MEM_LIST
-            && ((NovaList*)(uintptr_t)handle)->elem_kind == 1) {
+    /* C-01 §8.74 (speed, tags on by default since roadmap 1.8): one address lookup per append, and
+       the raw int is stored without nova_rt_list_append's retain, which only sniffed the int as a
+       possible heap address (a raw int owns no heap). It was three lookups and a retain:
+       list_push_1m ran 1.60x the tags-off instructions. */
+    if (NOVA_TAGS_ACTIVE && nova_mem_find_tag((void*)(uintptr_t)handle) == NOVA_MEM_LIST) {
         NovaList* l = (NovaList*)(uintptr_t)handle;
-        l->elem_kind = 0;
-        int64_t r = nova_rt_list_append(handle, n);
-        l->elem_kind = 1;
-        return r;
+        if (l->elem_kind == 0 && l->size == 0) l->elem_kind = 1;
+        if (l->elem_kind == 1) return nova_list_store_word(l, n) ? handle : 0;
     }
     return nova_rt_list_append(handle, nova_rt_tag_int(n));
 }
@@ -9747,14 +9748,14 @@ static int nova_rt_cmp(int64_t a, int64_t b) {
 /* C01 §8.21 NULL EDGE: `x == null` for a uniform x under the gate. null is a raw 0, and the
    gate-off meaning is `x == 0`: true for none, raw `false`, an int 0 (tagged), a float 0.0 and a
    bool box `false`. nova_rt_eq covers every tagged-0 pairing; a raw 0 is checked first. Emitted
-   only with NOVA_EMIT_TAGS=1. */
+   only with tags on (the default; not with NOVA_EMIT_TAGS=0). */
 int64_t nova_rt_eq_null(int64_t a) { return (a == 0 || nova_rt_eq(a, nova_int_to_uniform(0))) ? 1 : 0; }
 int64_t nova_rt_neq_null(int64_t a) { return nova_rt_eq_null(a) ? 0 : 1; }
 /* C01 §8.21: `u == n` for a uniform u and a RAW int n (a typed-int register, never a bool) under
    the gate. A tagged u decodes and compares exactly; a raw 0 u (none, a missing key, a raw `false`)
    is the int 0 gate off; anything else (a float or bool box, a pointer) goes through nova_rt_eq
    with n tagged. n is tagged only after the overflow-safe check in nova_int_to_uniform. Emitted
-   only with NOVA_EMIT_TAGS=1. */
+   only with tags on (the default; not with NOVA_EMIT_TAGS=0). */
 int64_t nova_rt_eq_int(int64_t u, int64_t n) {
     if (u == 0) return n == 0 ? 1 : 0;
     return nova_rt_eq(u, nova_int_to_uniform(n));
@@ -25077,7 +25078,8 @@ static int64_t nova_assert_ne_report(int eq, int64_t actual) {
    key, a unit result or a raw `false`: the int 0 with the gate off, so it equals the known int
    exactly when that int is 0 (nova_rt_eq_int's rule for `u == n`). nova_rt_eq alone cannot apply
    it, because beside a tagged 0 a raw 0 may be a raw `false` and the tagged 0 a raw `true`. Any
-   other pairing is nova_rt_eq. Emitted only with NOVA_EMIT_TAGS=1. */
+   other pairing is nova_rt_eq. Emitted only with tags on (the default; not with
+   NOVA_EMIT_TAGS=0). */
 static int nova_assert_eq_known(int64_t actual, int64_t expected, int64_t k) {
     if ((k & 1) && expected == 0) return nova_uniform_to_int(actual) == 0;
     if ((k & 2) && actual == 0) return nova_uniform_to_int(expected) == 0;
@@ -29059,7 +29061,7 @@ int64_t nova_rt_is_null(int64_t ptr) {
     if (g_false_box != 0 && ptr == g_false_box) return 1;
     return 0;
 }
-/* C-01 §8.41c: is_null of a UNIFORM value (the compiler emits it, with NOVA_EMIT_TAGS=1 only, when
+/* C-01 §8.41c: is_null of a UNIFORM value (the compiler emits it, with tags on only, when
    the argument is typed any). Gate off null is the int 0, so is_null(0) is true; under the gate the
    int 0 in a uniform slot is the tag pattern 1, which the raw-address test above reports as not
    null. Matches the tag of 0 too, as nova_rt_eq_null does for `x == null`. Gate off it is
