@@ -202,6 +202,8 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
      compiles; the field guard reads address 7. `let q = 7; q.x` is already E1010. Row `field_on_untyped_int`.
   4. An unknown name inside a struct literal's field value (`P { x: dx }`) compiles to a fresh 0 slot
      instead of E1002. Row `struct_lit_unknown_ident`.
+- **Update after the rebase onto f7e9bed:** items 3 and 4 already give E1010/E1002 with your batch 12, so
+  both rows are pass and the address-7 known.txt line is gone. Items 1 and 2 are still open.
 - **Scheduler:** start-up/shutdown flags are atomic now (`nova_flag_get/set`, `g_sched_root_done`);
   `print(1)` has 0 TSan reports (row `sched_startup_tsan`). Remaining TSan races in mt_* tests
   (park_committed, the carrier deques) and the plain reads of your `nova_int_str_cache_inited` are listed
