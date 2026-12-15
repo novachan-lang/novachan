@@ -14,50 +14,16 @@
 // is imported and called first on a fresh receiver (a known compiler gap;
 // see std/core/query.nova's COMPILER NOTE for the canonical repro).
 //
-// GENERICS — WHY THIS MODULE USES BARE `Result`/`Option`, NOT `Result<T,E>`/
-// `Option<T>` (a real compiler gap found and isolated while writing this):
-//
-//   `Result<T,E>` / `Option<T>` as declared PARAMETER types on a generic
-//   function DO work — but only for calls resolved IN THE SAME FILE that
-//   declares the function. The instant such a function is put in a module
-//   and IMPORTED, the type parameter fails to freshen per call site: the
-//   checker reports `type mismatch: expected T, found int` (etc.) — as if
-//   the imported function's `T`/`E` were treated as a single unification
-//   variable pinned by the FIRST use rather than re-instantiated fresh at
-//   the call site, or possibly failed to seed a substitution at all.
-//   Reproduced with the SMALLEST possible cases (verified before writing
-//   this module; `_probe_result_generic.nova` = same-file, PASSES;
-//   `_probe_result_generic2.nova` = same-file with nested generics
-//   (`list<Result<T,E>>`, `Result<list<T>,E>`, error-type-changing
-//   `map_err`/`or_else`), also PASSES — so the mechanism is sound in
-//   principle, just not wired up across the import boundary):
-//     // in an IMPORTED module:
-//     fn <T, E> r_is_ok(r: Result<T, E>) -> bool
-//         match r
-//             Ok(v) => return true
-//             Err(e) => return false
-//     // at the call site, in a DIFFERENT file that imports the module:
-//     r_is_ok(ok(1))
-//     //   error[E1001]: type mismatch: expected T, found int
-//   The SAME failure reproduces for the plain (non-Result) case too — a
-//   bare bare-`T` PARAMETER (not wrapped in a container) on an imported
-//   generic function also fails to freshen:
-//     fn <T> f1(x: T) -> T           // FAILS when imported: f1(5) ->
-//                                    //   "expected T, found int"
-//     fn <T> f2(xs: list<T>) -> T    // WORKS when imported: T only ever
-//                                    //   appears wrapped in `list<T>`
-//   So the working boundary is precise: a type parameter that appears ONLY
-//   inside a `list<T>` (or similar container) parameter survives import
-//   (this is exactly the seq.nova / collect.nova pattern, and it is why
-//   THOSE modules' generics work when imported); a type parameter that is
-//   itself the direct/bare declared type of a parameter — whether spelled
-//   `x: T` directly or wrapped one level as `Result<T,E>` / `Option<T>` —
-//   does not. Every function below therefore keeps `Result`/`Option` bare
-//   (matching std/core/result.nova / opt.nova's existing, proven-safe
-//   convention) and spells a same-type default/attached-error parameter as
-//   `any` (e.g. `default: any`, matching `result_unwrap_or`'s existing
-//   precedent) rather than `default: T` — both because it is the honest
-//   type NOVA can currently express here, not a stylistic choice.
+// GENERICS — imported generic functions are instantiated at each call site,
+// whether called bare (`r_is_ok(ok(1))`) or through the module name
+// (`re.r_is_ok(ok(1))`), so `fn <T, E> f(r: Result<T, E>, d: T) -> T` works
+// across the import boundary at a different T in every call. (The bare form
+// was fixed by finding #4; the module-qualified form pinned T at its first
+// call until C-01 §8.73, which is what this header used to document.) The
+// functions below keep their bare `Result`/`Option` parameters and `any`
+// defaults: they are an existing API whose callbacks are untyped, and they
+// accept a default of another kind than the payload (`r_unwrap_or(r, none())`).
+// Tightening them to `Result<T, E>`/`default: T` is an API change, not a fix.
 //
 // API:
 //   Result:

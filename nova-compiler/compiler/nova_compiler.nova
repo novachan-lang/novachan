@@ -3321,6 +3321,11 @@ fn parse_trait_decl(tokens: list, pos: int, pe: list) -> StmtParseResult
             p2 = p2 + 1
     StmtParseResult(Stmt("trait", name, null_expr(), methods, [], [], [], ln), p2)
 
+// C-01 §8.73: the scalar type names a positional enum payload item may be (`Ready(int)`): the
+// four the IR reads as typed fields (ir_type_of_field_decl).
+fn _is_scalar_type_name(w: string) -> bool
+    w == "int" or w == "float" or w == "string" or w == "bool"
+
 fn parse_enum_decl(tokens: list, pos: int, pe: list) -> StmtParseResult
     let ln = tl(tokens, pos)
     let p = pos + 1
@@ -3354,9 +3359,10 @@ fn parse_enum_decl(tokens: list, pos: int, pe: list) -> StmtParseResult
                                     break
                             // A payload item is `name: Type` or positional. C-01 §8.70: a type may carry
                             // arguments (`b: Box<int>` was E0001). A positional item keeps its first word as
-                            // the field name and stays `any` (`NoKey(string)`), unless it is plainly a type:
-                            // it has arguments (`Full(Box<int>)`) or names a generic of this enum
-                            // (`Node(T, Tree<T>)`); then it has that type.
+                            // the field name and stays `any`, unless it is plainly a type: it has arguments
+                            // (`Full(Box<int>)`), names a generic of this enum (`Node(T, Tree<T>)`), or
+                            // (C-01 §8.73) is a scalar type name (`NoKey(string)`, `Ready(int)`); then it has
+                            // that type, so the payload is checked and read as a typed field.
                             let fname = tv(tokens, p2)
                             p2 = p2 + 1
                             let ftype = "any"
@@ -3368,7 +3374,7 @@ fn parse_enum_decl(tokens: list, pos: int, pe: list) -> StmtParseResult
                                 let vpt = parse_type_args_tail(tokens, p2, fname)
                                 ftype = vpt.ann
                                 p2 = vpt.pos
-                            else if list_contains(enum_gp.names, fname)
+                            else if list_contains(enum_gp.names, fname) or _is_scalar_type_name(fname)
                                 ftype = fname
                             push(vfields, Param(fname, ftype, null_expr()))
                         p2 = expect(tokens, p2, ")", pe)
@@ -19487,10 +19493,10 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                             if rtag == "ident" and contains(st.ti_modules, rval)
                                 let mod_fns = st.ti_modules[rval]
                                 if contains(mod_fns, value)
-                                    // finding #4: freshen the module fn's type per call site so a
-                                    // polymorphic imported fn (now carrying generic vars) is NOT pinned
-                                    // by the first mod.func call. Non-generic types generalize to [] = no-op.
-                                    let mfn_t = ti_instantiate(st, ti_generalize(st, mod_fns[value]))
+                                    // finding #4 / C-01 §8.73: instantiate the module fn's import-time
+                                    // scheme per call site, so a generic imported fn is not pinned by
+                                    // the first mod.func call. A non-generic fn's scheme is mono.
+                                    let mfn_t = ti_instantiate(st, mod_fns[value])
                                     // 1.9 NAMED ARGS (TI side). ti_fn_pnames records the callee's
                                     // declared param ORDER; the same-file path reorders an
                                     // out-of-order call BEFORE unification, this one did not -- so
@@ -21485,11 +21491,17 @@ fn ti_infer_program_named(stmts: list, source_lines: list, filename: string, mod
                                             // finding #4: generic imported fns get a POLYMORPHIC scheme
                                             // (quantify the fresh generic vars, freshened per call site)
                                             // exactly like same-file fns (13593-13595); non-generic stay mono.
+                                            // C-01 §8.73: the bare name and the module-qualified name
+                                            // (`mod.f`, via ti_modules) share this ONE scheme. The
+                                            // qualified path used to keep the raw fn type and
+                                            // re-generalize it at each call; its generic vars are free
+                                            // in the bare name's scheme body (ti_scope_fv collects
+                                            // them), so nothing was quantified and the first
+                                            // `mod.f(...)` pinned T for every later one.
+                                            let mod_scheme = ti_mono(fn_type)
                                             if len(mod_gnames) > 0
-                                                let mod_resolved = ti_zonk(st, fn_type)
-                                                ti_define(st, mname, ti_generalize(st, mod_resolved))
-                                            else
-                                                ti_define(st, mname, ti_mono(fn_type))
+                                                mod_scheme = ti_generalize(st, ti_zonk(st, fn_type))
+                                            ti_define(st, mname, mod_scheme)
                                             let _im_min_ar = 0
                                             for _im_mp in mparams
                                                 match _im_mp
@@ -21528,7 +21540,7 @@ fn ti_infer_program_named(stmts: list, source_lines: list, filename: string, mod
                                                             st.ti_variadic[mname] = _im_fix
                                                             st.ti_min_arity[mname] = _im_fix
                                                             st.ti_min_arity[mod_alias + "." + mname] = _im_fix
-                                            mod_fn_types[mname] = fn_type
+                                            mod_fn_types[mname] = mod_scheme
                                             // L11/finding-#2: an imported `Type__method` fn must ALSO register in
                                             // ti_type_methods, exactly like a main-file method (~14507), so the
                                             // method-call resolver finds it. Without this, an imported method

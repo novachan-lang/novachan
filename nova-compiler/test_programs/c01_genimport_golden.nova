@@ -1,0 +1,84 @@
+// Golden for imported generic functions called through the module name, and for positional
+// scalar enum payloads (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.73).
+// 1. `mod.f(...)` re-generalized the imported function's raw type at each call; its type
+//    variables were also free in the bare name's scheme, so nothing was quantified and the first
+//    call fixed T for the program: `gm.gi_id("x")` then `gm.gi_id(4) + 1` was a false error.
+// 2. A positional payload naming a scalar type (`GiCount(int)`, `Ready(float)`) was typed `any`:
+//    unchecked, and read through the uniform field path. It now has its declared type.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+import _c01_genimport_mod
+import _c01_genimport_mod as gm
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 24
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+enum Job
+    Ready(int)
+    Rate(float)
+    Named(string)
+    Done(bool)
+    Both(int, float)
+    Idle
+
+fn job_val(j: Job) -> float
+    match j
+        Ready(n) => float(n + 1)
+        Rate(r) => r * 2.0
+        Named(s) => float(len(s))
+        Done(b) => if b then 1.0 else 0.0
+        Both(n, r) => float(n) + r
+        Idle => 0.0
+
+// Untyped on purpose: the payload goes through a uniform parameter and back.
+fn through(x)
+    x
+
+fn main()
+    // 1. module-qualified generic calls at two types, through both names of the module
+    check("qual id str", gm.gi_id("x") + "y", "xy")
+    check("qual id int", str(gm.gi_id(4) + 1), "5")
+    check("qual id float", str(gm.gi_id(1.5) * 2.0), "3.0")
+    check("full name id", str(_c01_genimport_mod.gi_id(40) + 2), "42")
+    check("full name id str", _c01_genimport_mod.gi_id("a") + "b", "ab")
+    check("qual box int", str(gm.gi_box(41).v + 1), "42")
+    check("qual box str", gm.gi_box("s").v + "!", "s!")
+    check("qual unbox", str(gm.gi_unbox(GiBox(7)) * 3), "21")
+    check("qual unbox str", gm.gi_unbox(GiBox("q")) + "r", "qr")
+    check("qual tree int", str(gm.gi_root(gm.gi_one(9), 0) + 1), "10")
+    check("qual tree str", gm.gi_root(gm.gi_one("n"), "") + "!", "n!")
+    check("qual option", str(gm.gi_or(some(3), 4) + gm.gi_or(none(), 5)), "8")
+    check("qual option str", gm.gi_or(none(), "d") + gm.gi_or(some("e"), "f"), "de")
+    check("qual result", str(gm.gi_is_ok(ok(1))) + str(gm.gi_is_ok(err("e"))) + str(gm.gi_is_ok(ok("s"))), "truefalsetrue")
+    // 2. positional scalar payloads, same file and imported
+    check("payload int", str(job_val(Ready(41))), "42.0")
+    check("payload float", str(job_val(Rate(1.25))), "2.5")
+    check("payload str", str(job_val(Named("abc"))), "3.0")
+    check("payload bool", str(job_val(Done(true)) + job_val(Done(false))), "1.0")
+    check("payload two", str(job_val(Both(2, 0.5))), "2.5")
+    let jobs = [Ready(1), Rate(0.5), Idle(), Both(3, 0.25)]
+    let tot = 0.0
+    for j in jobs
+        tot = tot + job_val(through(j))
+    check("payloads in a list", str(tot), "6.25")
+    let m = {"a": Ready(9)}
+    match m["a"]
+        Ready(n) => check("payload from dict", str(n * n), "81")
+        _ => check("payload from dict", "other", "81")
+    check("imported payloads", gi_describe(GiKey("k")) + "," + gi_describe(gm.gi_count(21)) + "," + gi_describe(GiRatio(0.75)) + "," + gi_describe(GiFlag(false)) + "," + gi_describe(GiPair(1, "z")), "key k,count 42,ratio 1.5,flag true,pair 2z")
+    check("payload print", str(Ready(5)) + " " + str(GiCount(6)) + " " + str(Both(1, 2.0)) + " " + json_stringify(Ready(3)), "Ready \{ int: 5 \} GiCount \{ int: 6 \} Both \{ int: 1, float: 2.0 \} \{\"int\":3\}")
+    check("payload equality", str(Ready(5) == Ready(5)) + str(Ready(5) == Ready(6)) + str(Named("a") == Named("a")), "truefalsetrue")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)
