@@ -1,0 +1,287 @@
+// Golden for Result/Option boxes that compiled code never released (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md
+// §8.75). A box made by ok/err/some/none and returned by a function was kept on every path: `f()?`,
+// `let r = f()` rebound in a loop, `f() else d`, `unwrap(f())`, `is_ok(f())` and `match f()` each left
+// one live object per evaluation. The LEAK checks count live objects across 500 rounds. The KEEP
+// checks hold payloads, aliases and boxes past the point where a box is released and read them
+// later: a release must never free a payload or a box that is still named elsewhere.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 24
+let ROUNDS = 500
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+// A leak check passes when the rounds kept at most `slack` objects. The rebind loop keeps two: the
+// slot's last box, and the sum's own box, which its caller cannot release (the function returns
+// `?`'s error value through a slot, so it is not proven to return a fresh box).
+fn check_live(label: string, before: int, slack: int)
+    let kept = live_count() - before
+    if kept <= slack
+        check(label, "ok", "ok")
+    else
+        check(label, str(kept) + " objects kept", "at most " + str(slack))
+
+type Holder
+    r: Result<int>
+
+fn step(i: int) -> Result<int>
+    if i < 0
+        return err("neg " + str(i))
+    ok(i + 1)
+
+// Returns another function's box: a fresh box only if `step` returns one.
+fn relay(i: int) -> Result<int>
+    step(i)
+
+fn find(i: int) -> Option<int>
+    if i % 3 == 0
+        return none()
+    some(i)
+
+fn name_of(i: int) -> Result<string>
+    ok("n" + str(i))
+
+fn twice(x) -> int
+    x * 2
+
+fn sum_try(n: int) -> Result<int>
+    let mut s = 0
+    let mut i = 0
+    while i < n
+        s = s + step(i)?
+        i = i + 1
+    ok(s)
+
+fn sum_rebind(n: int) -> Result<int>
+    let mut s = 0
+    let mut i = 0
+    while i < n
+        let r = step(i)
+        s = s + r?
+        i = i + 1
+    ok(s)
+
+fn sum_relay(n: int) -> Result<int>
+    let mut s = 0
+    let mut i = 0
+    while i < n
+        s = s + relay(i)?
+        i = i + 1
+    ok(s)
+
+fn sum_parse(n: int) -> Result<int>
+    let mut s = 0
+    let mut i = 0
+    while i < n
+        s = s + parse_int_safe("7")?
+        i = i + 1
+    ok(s)
+
+fn count_some(n: int) -> Option<int>
+    let mut s = 0
+    let mut i = 1
+    while i < n
+        if i % 3 != 0
+            s = s + find(i)?
+        i = i + 1
+    some(s)
+
+// Payloads taken out of boxes that `?` releases, kept and read after the loop.
+fn keep_names(n: int) -> Result<string>
+    let mut names = []
+    let mut i = 0
+    while i < n
+        let v = name_of(i)?
+        names.push(v)
+        i = i + 1
+    ok(join(names, ","))
+
+// Reads a box twice through `?`: the slot must not be released by the first read.
+fn double_read(i: int) -> Result<int>
+    let r = step(i)
+    let a = r?
+    let b = r?
+    ok(a + b)
+
+// Every box below stays named elsewhere after its slot is rebound; none may be released.
+fn keep_list() -> string
+    let mut kept = []
+    let mut i = 0
+    while i < 6
+        let r = step(2 - i)
+        kept.push(r)
+        i = i + 1
+    let mut ks = ""
+    for k in kept
+        ks = ks + str(unwrap_or(k, -1)) + " "
+    ks
+
+fn keep_alias() -> string
+    let mut alias = step(0)
+    let mut i = 0
+    while i < 6
+        let r = step(2 - i)
+        if i == 3
+            alias = r
+        i = i + 1
+    unwrap_err(alias)
+
+// result_map returns the box itself for an Err.
+fn keep_map() -> string
+    let mut last = step(0)
+    let mut i = 0
+    while i < 6
+        let r = step(2 - i)
+        let m = result_map(r, fn(x) x + 100)
+        if i == 3
+            last = m
+        i = i + 1
+    unwrap_err(last)
+
+let g_stash = []
+
+fn stash(r: Result<int>)
+    g_stash.push(r)
+
+fn keep_stash() -> string
+    let mut i = 0
+    while i < 6
+        let r = step(2 - i)
+        if i == 3 or i == 0
+            stash(r)
+        i = i + 1
+    unwrap_err(g_stash[1]) + "|" + str(unwrap(g_stash[0]))
+
+fn keep_holders() -> string
+    let mut holders = []
+    let mut i = 0
+    while i < 6
+        holders.push(Holder(step(i)))
+        i = i + 1
+    str(unwrap(holders[0].r) + unwrap(holders[5].r))
+
+// str_zfill hands back its argument when it is already wide enough, so t names the same string
+// as s. Dropping s on its rebind freed the string that keep still held (the next allocations
+// reused it): a runtime call that may return an argument must keep that argument's slot alive.
+fn keep_passthrough() -> string
+    let mut keep = ""
+    let mut n = 0
+    let mut i = 0
+    while i < 4
+        let s = "abc" + str(i)
+        let t = str_zfill(s, 2)
+        if i == 0
+            keep = t
+        let z = "zzzz" + str(i)
+        n = n + len(z)
+        i = i + 1
+    keep
+
+// A list's element bound to a slot is an uncounted borrow: if a box pushed into the list were moved
+// there (the list holding its only count), `xs[0] = xs[3]` would free the box t still names, and
+// the 50 boxes made next would reuse it.
+fn keep_swap() -> string
+    let xs = []
+    let mut i = 0
+    while i < 4
+        xs.push(ok(10 + i))
+        i = i + 1
+    let t = xs[0]
+    xs[0] = xs[3]
+    xs[3] = t
+    let ys = []
+    while i < 54
+        ys.push(err("e" + str(i)))
+        i = i + 1
+    let mut s = ""
+    for x in xs
+        s = s + str(is_ok(x)) + str(unwrap_or(x, -1)) + " "
+    s
+
+fn main()
+    // LEAK checks
+    let b1 = live_count()
+    let t1 = unwrap(sum_try(ROUNDS))
+    check_live("leak: f()? in a loop", b1, 0)
+    check("value: f()? in a loop", str(t1), "125250")
+    let b2 = live_count()
+    let t2 = unwrap(sum_rebind(ROUNDS))
+    check_live("leak: let r = f() rebound", b2, 2)
+    check("value: let r = f() rebound", str(t2), "125250")
+    let b3 = live_count()
+    let mut s3 = 0
+    let mut i = 0
+    while i < ROUNDS
+        let d = step(i) else 0
+        s3 = s3 + d
+        s3 = s3 + unwrap(step(i))
+        if is_ok(step(i))
+            s3 = s3 + 1
+        match step(i)
+            Ok(v) => s3 = s3 + v
+            Err(e) => s3 = s3 - 1
+        i = i + 1
+    check_live("leak: else, unwrap, is_ok, match on a call", b3, 0)
+    check("value: else, unwrap, is_ok, match on a call", str(s3), "376250")
+    let b4 = live_count()
+    let t4 = unwrap(sum_relay(ROUNDS))
+    check_live("leak: a box relayed through a second fn", b4, 0)
+    let b5 = live_count()
+    let t5 = unwrap(sum_parse(ROUNDS))
+    check_live("leak: parse_int_safe(s)?", b5, 0)
+    check("value: parse_int_safe(s)?", str(t5), "3500")
+    let b6 = live_count()
+    let t6 = unwrap(count_some(ROUNDS))
+    check_live("leak: Option ? in a loop", b6, 0)
+    check("value: relayed box and Option ?", str(t4) + "/" + str(t6), "125250/83167")
+    // KEEP checks
+    check("keep: string payloads from released boxes", unwrap(keep_names(4)), "n0,n1,n2,n3")
+    check("keep: boxes pushed into a list", keep_list(), "3 2 1 -1 -1 -1 ")
+    check("keep: a box aliased by let", keep_alias(), "neg -1")
+    check("keep: a box handed back by result_map", keep_map(), "neg -1")
+    check("keep: a box passed to a fn that keeps it", keep_stash(), "neg -1|3")
+    check("keep: boxes in struct fields", keep_holders(), "7")
+    check("keep: err payload through ?", unwrap_err(sum_try_from(-2)), "in sum_try_from at line 285: neg -2")
+    check("keep: two ? on one slot", str(unwrap(double_read(4))), "10")
+    let mut moved = []
+    i = 0
+    while i < 4
+        moved.push(ok("m" + str(i)))
+        i = i + 1
+    check("keep: boxes moved into a list", unwrap(moved[0]) + unwrap(moved[3]), "m0m3")
+    let mut mt = 0
+    i = 0
+    while i < 5
+        let r = step(i)
+        match r
+            Ok(v) => mt = mt + v
+            Err(e) => mt = mt - 100
+        mt = mt + unwrap(r)
+        i = i + 1
+    check("keep: a slot read by match and again after it", str(mt), "30")
+    let f = fn(x) x + unwrap(step(x))
+    check("keep: a call result read in a lambda", str(f(4) + twice(3)), "15")
+    check("keep: a string returned as-is by a builtin", keep_passthrough(), "abc0")
+    check("keep: boxes swapped in a list through a held element", keep_swap(), "true13 true11 true12 true10 ")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)
+
+fn sum_try_from(start: int) -> Result<int>
+    let mut s = 0
+    let mut i = start
+    while i < 3
+        s = s + step(i)?
+        i = i + 1
+    ok(s)

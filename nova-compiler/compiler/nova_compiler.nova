@@ -11625,6 +11625,219 @@ fn _wb6_is_fresh_alloc(fname: string) -> bool
 fn _wb6_is_fresh_handle(fname: string) -> bool
     find("|nova_rt_pq_create|nova_rt_deque_create|nova_rt_smap_create|nova_rt_lru_create|nova_rt_ringbuf_create|nova_rt_buffer_create|nova_rt_buffer_create_cap|nova_rt_weak_upgrade|", "|" + fname + "|") != -1
 
+// ── C-01 §8.75: Result/Option boxes are released ──────────────────────────────────────────────
+// A box made by ok/err/some/none and returned by a user fn was never dropped by compiled code, on
+// any path and in either memory mode: `f()?`, `let r = f()` rebound in a loop, `f() else d`,
+// `unwrap(f())` and `match f()` each kept one box (46 bytes) per evaluation, 460 MB at 10M.
+
+// Runtime calls that return a NEW box on every path. ok/err/some/none build it with nova_sum_pack
+// (a non-hashed 2- or 3-slot struct whose count is 1), and the three parsers return nothing but
+// ok(...)/err(...). Freeing such a box releases its header and never reads its slots (nova_rc_free
+// on a non-hashed struct), so a drop can never free a payload that is still named elsewhere.
+// tools/check_builtin_kinds.py (check 5) fails when a name here has a return that is not a fresh
+// box, or when a runtime function returns only fresh boxes and is not named here.
+fn _wb6_is_result_box_alloc(fname: string) -> bool
+    find("|nova_rt_ok|nova_rt_err|nova_rt_some|nova_rt_none|nova_rt_parse_int_safe|nova_rt_parse_float_safe|nova_rt_decode_utf8|", "|" + fname + "|") != -1
+
+// A call that returns a fresh box: a builtin above, or a user fn whose every return is one
+// (@fresh_result@, proven in compile_ir_core_named from _rb_return_needs).
+fn _rb_is_box_call(e: IrEmitter, fname: string) -> bool
+    _wb6_is_result_box_alloc(fname) or contains(e.ire_s5_byval, "@fresh_result@" + fname)
+
+// Runtime calls that READ a box at args[0] (its tag or its payload) and neither keep it nor return
+// it: the four predicates, unwrap, unwrap_err, result_tag, and unwrap_or, which returns its argument
+// only when that is not a Result (never so for a proven box). result_map, map_err, and_then and
+// or_else are absent: each returns the box itself for one of the tags.
+fn _rb_is_reader_call(fname: string) -> bool
+    find("|nova_rt_is_ok|nova_rt_is_err|nova_rt_is_some|nova_rt_is_none|nova_rt_unwrap|nova_rt_unwrap_err|nova_rt_unwrap_or|nova_rt_result_tag|", "|" + fname + "|") != -1
+
+// IR ops that read a box at args[0] and never keep it: `?` (try_unwrap_value returns the payload,
+// or the box itself only on the error path, where its result feeds is_error alone; wrap_error_ctx
+// is that path's value and is returned at once), a match's tag and payload reads (field_get), and
+// the release point itself.
+fn _rb_is_reader_op(op: string) -> bool
+    op == "try_unwrap_value" or op == "wrap_error_ctx" or op == "field_get" or op == "result_release"
+
+fn _rb_count(d: dict, k: string)
+    if contains(d, k)
+        d[k] = d[k] + 1
+    else
+        d[k] = 1
+
+// The slot a register's box lives in: follow copies to the root, which is a slot_load of that slot
+// or a box def stored into it. "" when neither.
+fn _rb_group(copyof: dict, loadof: dict, storeslot: dict, r: string) -> string
+    let cur = r
+    let n = 0
+    while contains(copyof, cur) and n < 64
+        cur = copyof[cur]
+        n = n + 1
+    if contains(loadof, cur)
+        return loadof[cur]
+    if contains(storeslot, cur)
+        return storeslot[cur]
+    ""
+
+// Mark this function's droppable boxes in e.ire_fullrc_drop (both memory modes: the proof needs no
+// ownership of anything but the box). A box is released only when every use of it is a reader
+// (_rb_is_reader_op / _rb_is_reader_call), so nothing can still hold it:
+//   - a temp box read by one `?` or one sum match: "@resv@" + reg, dropped at that construct's
+//     result_release (start of try_ok; the match exit);
+//   - a temp box read once by a reader call: "@tmpv@" + reg, dropped right after that call;
+//   - a slot all of whose stores are box defs stored nowhere else, whose loaded values are only
+//     read: the slot name, so its old box is dropped when it is overwritten (as FULLRC slots are).
+// A box that is copied, stored twice, passed on, returned or captured is never released here.
+// Nor is a box pushed into a list or dict moved there: the container would then hold its only
+// count, and `let t = xs[0]` then `xs[0] = xs[3]` frees it while t still names it (a slot bound
+// to an element is an uncounted borrow; fresh strings in containers have the same hole).
+fn ire_mark_result_box_drops(e: IrEmitter, blocks: list)
+    let defs = {}
+    let copyof = {}
+    let loadof = {}
+    let storeslot = {}
+    let slot_bad = {}
+    let uses = {}
+    let nonread = {}
+    let rcall = {}
+    let released = {}
+    let copied = {}
+    let stores = []
+    for blk in blocks
+        match blk
+            IrBlock(lbl, insts, term) =>
+                for inst in insts
+                    match inst
+                        IrInst(op, dest, typ, args, value, num, eff, ln) =>
+                            if op == "call" and dest != "" and _rb_is_box_call(e, value)
+                                defs[dest] = 1
+                            if op == "slot_load" and dest != ""
+                                loadof[dest] = value
+                            if op == "slot_addr"
+                                slot_bad[value] = 1
+                            if op == "copy" and dest != "" and len(args) == 1
+                                copyof[dest] = args[0]
+                            if op == "slot_store" and len(args) >= 1
+                                push(stores, [args[0], value])
+                            let ai = 0
+                            while ai < len(args)
+                                let r = args[ai]
+                                _rb_count(uses, r)
+                                if op == "result_release" and ai == 0
+                                    _rb_count(released, r)
+                                else if op == "call" and ai == 0 and _rb_is_reader_call(value)
+                                    rcall[r] = 1
+                                else if op == "copy" or (op == "slot_store" and ai == 0)
+                                    copied[r] = 1
+                                else if not (ai == 0 and _rb_is_reader_op(op))
+                                    nonread[r] = 1
+                                ai = ai + 1
+                match term
+                    IrInst(top, tdest, ttyp, targs, tval, tnum, teff, tln) =>
+                        for tr in targs
+                            _rb_count(uses, tr)
+                            nonread[tr] = 1
+    // A box def's first store makes it that slot's value; any other store (a second store of the box,
+    // a store of a copy or a load, a store of a non-box) disqualifies the receiving slot and the
+    // slot the stored value already lives in.
+    let own = {}
+    let si = 0
+    while si < len(stores)
+        let sa = stores[si][0]
+        if contains(defs, sa) and not contains(storeslot, sa)
+            storeslot[sa] = stores[si][1]
+            own[str(si)] = 1
+        si = si + 1
+    si = 0
+    while si < len(stores)
+        if not contains(own, str(si))
+            slot_bad[stores[si][1]] = 1
+            let sg = _rb_group(copyof, loadof, storeslot, stores[si][0])
+            if sg != ""
+                slot_bad[sg] = 1
+        si = si + 1
+    for nr in keys(nonread)
+        let ng = _rb_group(copyof, loadof, storeslot, nr)
+        if ng != ""
+            slot_bad[ng] = 1
+    for d in keys(defs)
+        if contains(storeslot, d)
+            let ds = storeslot[d]
+            if not contains(slot_bad, ds)
+                e.ire_fullrc_drop[ds] = 1
+        else if not contains(nonread, d) and not contains(copied, d)
+            if contains(released, d) and released[d] == 1 and not contains(rcall, d)
+                e.ire_fullrc_drop["@resv@" + d] = 1
+            else if not contains(released, d) and contains(rcall, d) and uses[d] == 1
+                e.ire_fullrc_drop["@tmpv@" + d] = 1
+
+
+// C-01 §8.75: does every `return` of a function hand back a Result/Option box that it made and keeps
+// no other reference to? "" when not; otherwise the callees those boxes come from that are not
+// _wb6_is_result_box_alloc builtins, as "|f|g|" ("|" for none): the function returns a fresh box
+// iff each of them does (the fixpoint in compile_ir_core_named). A returned register qualifies when
+// the return is its only use and it is a call, or it is the error value of `?` (wrap_error_ctx,
+// which returns its operand or a new box) whose operand is a call that only that `?` reads.
+fn _rb_return_needs(blocks: list) -> string
+    let def_call = {}
+    let def_wrap = {}
+    let uses = {}
+    let other = {}
+    for blk in blocks
+        match blk
+            IrBlock(lbl, insts, term) =>
+                for inst in insts
+                    match inst
+                        IrInst(op, dest, typ, args, value, num, eff, ln) =>
+                            if op == "call" and dest != ""
+                                def_call[dest] = value
+                            if op == "wrap_error_ctx" and dest != "" and len(args) >= 1
+                                def_wrap[dest] = args[0]
+                            let ai = 0
+                            while ai < len(args)
+                                _rb_count(uses, args[ai])
+                                if not (ai == 0 and (op == "try_unwrap_value" or op == "wrap_error_ctx" or op == "result_release"))
+                                    other[args[ai]] = 1
+                                ai = ai + 1
+                match term
+                    IrInst(top, tdest, ttyp, targs, tval, tnum, teff, tln) =>
+                        for tr in targs
+                            _rb_count(uses, tr)
+                            other[tr] = 1
+    let needs = "|"
+    let n = 0
+    for blk2 in blocks
+        match blk2
+            IrBlock(lbl2, insts2, term2) =>
+                match term2
+                    IrInst(top2, tdest2, ttyp2, targs2, tval2, tnum2, teff2, tln2) =>
+                        if top2 == "return"
+                            n = n + 1
+                            if len(targs2) == 0
+                                return ""
+                            let rr = targs2[0]
+                            if not contains(uses, rr) or uses[rr] != 1
+                                return ""
+                            let src = rr
+                            if contains(def_wrap, rr)
+                                src = def_wrap[rr]
+                                if contains(other, src)
+                                    return ""
+                            if not contains(def_call, src)
+                                return ""
+                            let callee = def_call[src]
+                            if not _wb6_is_result_box_alloc(callee) and find(needs, "|" + callee + "|") == -1
+                                needs = needs + callee + "|"
+    if n == 0
+        return ""
+    needs
+
+// C-01 §8.75: are all the callees _rb_return_needs listed proven to return fresh boxes?
+fn _rb_needs_met(e: IrEmitter, needs: string) -> bool
+    for nm in split(needs, "|")
+        if nm != "" and not contains(e.ire_s5_byval, "@fresh_result@" + nm)
+            return false
+    true
+
 // Wave-B #6 — CONSUMER whitelist. Does this call READ its arguments without retaining them?
 // Verified against the runtime: nova_rt_str_concat/_safe pull both args through nova_str_safe and
 // allocate a NEW buffer, keeping no reference to either. RETAINING consumers (list_append,
@@ -13623,6 +13836,10 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                 ir_emit_side(b, "raise_error", "", ir_type_void(), [], "", 0)
                 ir_finish_block(b, IrInst("return", "", ir_type_void(), [_wrapped], "", 0, "pure", b.ir_cur_line))
                 ir_start_block(b, ok_label)
+                // C-01 §8.75: the Ok path is done with the box; ire_mark_result_box_drops decides
+                // whether it is a temp nothing else holds (then this drops it). On the error path
+                // the box, or its wrapped copy, is what the function returns.
+                ir_emit_side(b, "result_release", "", ir_type_void(), [inner], "", 0)
                 return unwrapped
             else if tag == "catch"
                 let tried = ir_lower_expr(b, children[0])
@@ -13702,12 +13919,14 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                 let m_slot = "__mexpr_" + str(b.ir_lc)
                 b.ir_lc = b.ir_lc + 1
                 let m_need = 0
+                let m_sum = false
                 let m_si = 1
                 while m_si < len(children)
                     match children[m_si]
                         Expr(m_at, m_av, m_an, m_ac, m_af, m_aln) =>
                             if len(m_ac) >= 1
                                 m_need = m_need | ir_pattern_need(b, m_ac[0])
+                                m_sum = m_sum or ir_pattern_is_sum(b, m_ac[0])
                     m_si = m_si + 1
                 let m_hash = ""
                 if m_need != 1
@@ -13851,6 +14070,9 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                 ir_emit_inst(b, "slot_store", "", ir_type_void(), [m_zero], m_slot, 0)
                 ir_finish_block(b, IrInst("goto", "", ir_type_void(), [], m_exit, 0, "pure", b.ir_cur_line))
                 ir_start_block(b, m_exit)
+                // C-01 §8.75: as the match statement does, release a Result/Option subject here.
+                if m_sum
+                    ir_emit_side(b, "result_release", "", ir_type_void(), [m_subject], "", 0)
                 let m_result = ir_fresh_reg(b)
                 ir_emit_inst(b, "slot_load", m_result, ir_type_any(), [], m_slot, 0)
                 return m_result
@@ -14149,6 +14371,16 @@ fn ir_lower_or_pattern(b: IrBuilder, subject: string, hash: string, alts: list, 
 fn ir_is_builtin_sum_ctor(b: IrBuilder, name: string) -> bool
     if name == "Ok" or name == "Err" or name == "Some" or name == "None"
         return not contains(b.ir_enum_variants, name)
+    false
+
+// C-01 §8.75: is this match pattern Ok/Err/Some/None (an inference-verified sum match, or an
+// unshadowed builtin ctor: the two cases ir_ctor_expected_tag gives the fixed sum tag)? A match with
+// one releases its subject after the arms (result_release).
+fn ir_pattern_is_sum(b: IrBuilder, pat: Expr) -> bool
+    match ir_resolve_pattern(b, pat)
+        Expr(pt, pv, pn, pch, pf, pln) =>
+            if pt == "pat_ctor" and (pn == 1 or ir_is_builtin_sum_ctor(b, pv))
+                return true
     false
 
 // 2.1: the runtime tag a ctor pattern must match. `pn == 1` means inference marked this
@@ -15080,10 +15312,12 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                 let subject = ir_lower_expr(b, expr)
                 let exit_label = ir_fresh_label(b, "match_exit")
                 let sm_need = 0
+                let sm_sum = false
                 for sm_scan in body
                     match sm_scan
                         Stmt(sm_at, sm_an, sm_pat, sm_ab, sm_ap, sm_ae, sm_aa, sm_sl) =>
                             sm_need = sm_need | ir_pattern_need(b, sm_pat)
+                            sm_sum = sm_sum or ir_pattern_is_sum(b, sm_pat)
                 let hash_reg = ""
                 if sm_need != 1
                     hash_reg = ir_fresh_reg(b)
@@ -15218,6 +15452,10 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                     ir_emit_side(b, "call", mf_r, ir_type_int(), [mf_msg], "nova_rt_match_fail", 0)
                     ir_finish_block(b, IrInst("goto", "", ir_type_void(), [], exit_label, 0, "pure", b.ir_cur_line))
                 ir_start_block(b, exit_label)
+                // C-01 §8.75: every arm has read the subject's tag and payload by here; a Result or
+                // Option subject that is a temp nothing else holds is dropped (ire_mark_result_box_drops).
+                if sm_sum
+                    ir_emit_side(b, "result_release", "", ir_type_void(), [subject], "", 0)
             else if tag == "spawn"
                 let sp_bound = []
                 for sp_p in params
@@ -29227,6 +29465,11 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                     ire_indent(e, dest + " = call i64 @nova_rt_try_unwrap_value(i64 " + args[0] + ")")
                 else
                     ire_indent(e, "call i64 @nova_rt_try_unwrap_value(i64 " + args[0] + ")")
+            else if op == "result_release"
+                // C-01 §8.75: drop a Result/Option box once its `?` or match has read it, when
+                // ire_mark_result_box_drops proved nothing else holds it; otherwise nothing.
+                if contains(e.ire_fullrc_drop, "@resv@" + args[0])
+                    ire_indent(e, "call i64 @nova_rt_rc_drop_temp(i64 " + args[0] + ")")
             e.ire_dbg_loc = saved_loc
 
 fn ire_is_loop_header(label: string) -> int
@@ -29545,6 +29788,7 @@ fn ire_emit_function(e: IrEmitter, func: IrFunction)
                 let _frc_owned = {}
                 let _frc_loadof = {}
                 let _frc_reg2slot = {}
+                let _frc_mbad = {}
                 for _fa_b in blocks
                     match _fa_b
                         IrBlock(_fa_lbl, _fa_insts, _fa_term) =>
@@ -29595,10 +29839,33 @@ fn ire_emit_function(e: IrEmitter, func: IrFunction)
                                                 _frc_loadof[_fad] = _frc_loadof[_faa[0]]
                                             if contains(_frc_reg2slot, _faa[0])
                                                 _frc_loadof[_fad] = _frc_reg2slot[_faa[0]]
+                                        // C-01 §8.75: a runtime call whose result is a string or an `any` may HAND
+                                        // BACK an argument: str_zfill/str_truncate return their input when there is
+                                        // nothing to do, unwrap_or its default, dict_get a borrowed element. The
+                                        // result then aliases a droppable slot it was given, like the borrow above.
+                                        // Before, `let t = str_zfill(s, 2)` then `keep = t` kept s's string while
+                                        // s's rebind freed it. A call proven to allocate (_wb6_is_fresh_alloc, a
+                                        // fresh box) returns a new object and aliases nothing.
+                                        if _fao == "call" and _fad != "" and starts_with(_fav, "nova_rt_") and not _wb6_is_fresh_alloc(_fav) and not _rb_is_box_call(e, _fav)
+                                            match _fat
+                                                IrType(_fptk, _fptn, _fptp, _fptid) =>
+                                                    if _fptk == "str" or _fptk == "any"
+                                                        for _fpa in _faa
+                                                            let _fps = ""
+                                                            if contains(_frc_loadof, _fpa)
+                                                                _fps = _frc_loadof[_fpa]
+                                                            else if contains(_frc_reg2slot, _fpa)
+                                                                _fps = _frc_reg2slot[_fpa]
+                                                            if _fps != ""
+                                                                // two slots behind one result: neither can be dropped
+                                                                if contains(_frc_loadof, _fad) and _frc_loadof[_fad] != _fps
+                                                                    _frc_mbad[_fps] = 1
+                                                                    _frc_mbad[_frc_loadof[_fad]] = 1
+                                                                _frc_loadof[_fad] = _fps
                                         if _fao == "slot_store" and len(_faa) >= 1 and contains(_frc_owned, _faa[0])
                                             _frc_reg2slot[_faa[0]] = _fav
                 let _frc_stored = {}
-                let _frc_bad = {}
+                let _frc_bad = _frc_mbad
                 for _fc_b in blocks
                     match _fc_b
                         IrBlock(_fc_lbl, _fc_insts, _fc_term) =>
@@ -29764,6 +30031,8 @@ fn ire_emit_function(e: IrEmitter, func: IrFunction)
                             // could never reach it. Each consuming emit site just asks "is this
                             // argument marked?" after emitting.
                             e.ire_fullrc_drop["@tmpv@" + _w6reg] = 1
+            // C-01 §8.75: Result/Option boxes, in BOTH memory modes (outside the FULLRC gate above).
+            ire_mark_result_box_drops(e, blocks)
             // #15 S5 ABI: build a lookup for this function's by-value param info
             // _s5_pmap[pi] = struct_name iff param pi is by-value eligible
             let _s5_pmap = {}
@@ -33196,6 +33465,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     // that identifies it as a fresh allocation is assigned by ir_infer_types, so the prover must
     // run on the TYPED form — otherwise `return "item-" + str(i)` looks like a plain add and the
     // function is (silently, safely) rejected. Same typing the emit loop applies.
+    let _rb_need = {}
     for _fr_f0 in all_fns
         let _fr_f = ir_infer_types(_fr_f0, frt, fpt)
         match _fr_f
@@ -33230,6 +33500,19 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                                                 _fr_ok = 0
                     if _fr_ok == 1 and _fr_n > 0
                         e.ire_s5_byval["@fresh@" + _fr_name] = 1
+                    let _rb_n = _rb_return_needs(_fr_blocks)
+                    if _rb_n != ""
+                        _rb_need[_fr_name] = _rb_n
+    // C-01 §8.75: user fns that return a fresh Result/Option box on every path (@fresh_result@), so a
+    // caller may release one. Least fixpoint over the callees each relies on: a fn joins once all of
+    // them have (a recursive fn never does, which is only a missed release).
+    let _rb_more = true
+    while _rb_more
+        _rb_more = false
+        for _rbf in keys(_rb_need)
+            if not contains(e.ire_s5_byval, "@fresh_result@" + _rbf) and _rb_needs_met(e, _rb_need[_rbf])
+                e.ire_s5_byval["@fresh_result@" + _rbf] = 1
+                _rb_more = true
     // Track 8 escape analysis + W3 RC elision: ON by default (the perf moat).
     // NOVA_NO_TRACK8=1 disables both for bisection / backward-compat. The
     // existing NOVA_TRACK8=1 env still works (now also enables W4 strict

@@ -16,6 +16,10 @@ hand-kept kinds are the commented exceptions in ir_builtin_kind_exception. This 
   5. (C-01 §8.69) a runtime nova_rt_ function makes a handle with nova_coll_alloc (a kinded object
      nova_rc_free releases) but is not on the compiler's fresh-handle list (_wb6_is_fresh_handle),
      so compiled code would never drop what it returns, or a name on that list has no definition.
+     (C-01 §8.75) The same two-way check for fresh Result/Option boxes (_wb6_is_result_box_alloc):
+     a listed name must return a new box on every path of every definition (NOTBOX), proven from
+     the runtime source by fresh_returns() below, and a function proven so must be listed
+     (UNLISTED), or compiled code never drops its result.
 
 Usage: python3 tools/check_builtin_kinds.py [--compiler-src F] [--runtime F]
 Prints one line per problem and PASS / FAIL. Exit 0 on PASS, 1 on FAIL.
@@ -190,6 +194,110 @@ def is_bool_form(expr, bool_syms, bodies, seen=()):
     return False
 
 
+# C-01 §8.75: the proof behind _wb6_is_result_box_alloc. A function returns a FRESH object when every
+# `return` is one of: a call to a base constructor (an allocation whose count the caller owns), a call
+# to a function already proven fresh, 0/NULL (nothing to drop), a ternary both of whose arms are
+# fresh, a cast of one of those, or a local variable every assignment of which is fresh, whose
+# address is never taken and which is never stepped (++, +=). A parameter, a literal, a cache slot
+# or anything else fails, so the proof is fail-closed.
+BOX_BASE = {"nova_sum_pack", "nova_result_pack"}  # a new Result/Option cell (exits on OOM)
+CAST = re.compile(r"^\((?:const\s+)?(?:unsigned\s+)?\w+\s*\**\s*\)\s*")
+
+
+def c_defs(rt):
+    """function -> [(parameter names, body)], one entry per definition: a function defined once per
+    platform or build (#ifdef) has several, and a proof must hold for each of them."""
+    clean = strip_c(rt)
+    out = {}
+    for m in re.finditer(r"^(?:static\s+)?(?:inline\s+)?int64_t\s+(\w+)\s*\(([^;{)]*)\)\s*\{", clean, re.M):
+        names = set()
+        for piece in m.group(2).split(","):
+            w = re.findall(r"\w+", piece)
+            if w and w[-1] != "void":
+                names.add(w[-1])
+        depth = 0
+        for j in range(m.end() - 1, len(clean)):
+            if clean[j] == "{":
+                depth += 1
+            elif clean[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    out.setdefault(m.group(1), []).append((names, clean[m.end():j]))
+                    break
+    return out
+
+
+def strip_outer(e):
+    e = e.strip()
+    while e.startswith("(") and balanced(e, 0) == len(e) - 1:
+        e = e[1:-1].strip()
+    return e
+
+
+def split_ternary(e):
+    """(then, else) for a top-level `c ? a : b`, else None."""
+    depth, q = 0, -1
+    for i, c in enumerate(e):
+        if c in "([":
+            depth += 1
+        elif c in ")]":
+            depth -= 1
+        elif depth == 0 and c == "?" and q < 0:
+            q = i
+        elif depth == 0 and c == ":" and q >= 0:
+            return e[q + 1:i], e[i + 1:]
+    return None
+
+
+def fresh_form(expr, params, body, proven, base, seen):
+    e = strip_outer(expr)
+    if e in ("0", "NULL"):
+        return True
+    t = split_ternary(e)
+    if t:
+        return all(fresh_form(x, params, body, proven, base, seen) for x in t)
+    while CAST.match(e) and CAST.sub("", e, count=1):
+        e = strip_outer(CAST.sub("", e, count=1))
+    m = re.match(r"(\w+)\s*\(", e)
+    if m and balanced(e, m.end() - 1) == len(e) - 1:
+        f = m.group(1)
+        return f in base or f in proven
+    if re.fullmatch(r"[A-Za-z_]\w*", e):
+        if e in params or e in seen:
+            return False
+        if re.search(r"&\s*" + e + r"\b|\b" + e + r"\s*(\+\+|--|[-+*/%&|^]=|<<=|>>=)|(\+\+|--)\s*" + e + r"\b", body):
+            return False
+        rhs = re.findall(r"(?<![\w.>])" + e + r"\s*=(?!=)\s*([^;]*);", body)
+        return bool(rhs) and all(fresh_form(r, params, body, proven, base, seen | {e}) for r in rhs)
+    return False
+
+
+def fresh_returns(defs, base):
+    """The functions (least fixpoint) every return of every definition of which is a fresh object."""
+    proven, more = set(), True
+    while more:
+        more = False
+        for f, variants in defs.items():
+            if f in proven:
+                continue
+            ok = True
+            for params, body in variants:
+                rs = returns(body)
+                # at least one return must allocate: a function that only returns 0 makes nothing
+                if not any(strip_outer(r) not in ("0", "NULL") for r in rs) or \
+                        not all(fresh_form(r, params, body, proven, base, frozenset()) for r in rs):
+                    ok = False
+                    break
+            if ok:
+                proven.add(f)
+                more = True
+    return proven
+
+
+def list_names(src, fn):
+    return set(re.findall(r"\b(nova_rt_\w+)\b", fn_text(src, fn)))
+
+
 NON_INT = re.compile(r"\bf2i\s*\(|nova_rt_box_float|nova_box_|g_true_box|g_false_box")
 
 
@@ -248,6 +356,25 @@ def check(src, rt):
         if sym.startswith("nova_rt_") and "nova_coll_alloc(" in bodies[sym] and sym not in fresh:
             problems.append(f"NOTFRESH {sym}: returns a nova_coll_alloc handle but is not on "
                             "_wb6_is_fresh_handle, so compiled code never drops it")
+
+    # 5b. (C-01 §8.75) fresh Result/Option boxes, both ways
+    proven = fresh_returns(c_defs(rt), BOX_BASE)
+    fn = "_wb6_is_result_box_alloc"
+    listed = list_names(src, fn)
+    if not listed:
+        problems.append(f"PARSER: {fn} not found or empty")
+    for sym in sorted(listed):
+        if sym not in bodies:
+            problems.append(f"NOBODY {sym}: on {fn} but no runtime definition")
+        elif sym not in proven:
+            problems.append(f"NOTBOX {sym}: on {fn}, but a return is not a fresh Result/Option box, "
+                            "so a drop could free a box still named elsewhere")
+        if re.search(r"declare i64 @" + sym + r"\([^\n]*\b(readonly|readnone)\b", src):
+            problems.append(f"READONLY {sym}: on {fn} but declared readonly, so LLVM may merge "
+                            "two calls and both results would be dropped")
+    for sym in sorted(p for p in proven - listed if p.startswith("nova_rt_")):
+        problems.append(f"UNLISTED {sym}: returns a fresh Result/Option box on every path but is "
+                        f"not on {fn}, so compiled code never drops it")
     return problems, len(regs), sum(1 for k in verdict.values() if k in ("int", "bool")), len(exc)
 
 
