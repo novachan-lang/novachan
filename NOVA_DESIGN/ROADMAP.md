@@ -330,7 +330,7 @@ Phase 4 makes reference counts exact, collects cycles automatically and stops th
 | [ ] 4.3 String append reuses the buffer when the count is 1 (amortised growth, as Python, Rust and Go do); intermediates are freed | `nova_rt_str_concat` (4,188), `nova_fat_str_concat` (3,248) | 4.1 |
 | [ ] 4.4 Sound escape analysis (today only send and spawn count as escapes), then stack allocation and scalar replacement for structs that do not escape | `ir_escape_analysis` (21,564), `ir_stackable_structs` (21,820) | Phase 2 types |
 | [ ] 4.5 Automatic, incremental cycle collection only for types that can form cycles, safe with more than one carrier; optional \`weak\` references for experts | `nova_cyc_analyze` (17,362), `nova_rt_cycle_collect` (17,628) | 4.1, 4.2 |
-| [ ] 4.6 Destructor pin value no longer equals the arena bit; `pmap` stops calling `realloc` on arena memory; arenas get bounds checks | runtime destructors, `pmap` (15,173), `nova_arena_bump` (26,740) | Nothing |
+| [x] 4.6 Destructor pin value no longer equals the arena bit; `pmap` stops calling `realloc` on arena memory; arenas get bounds checks (done 2026-12-15, Worker 2: rows drop_resurrect, drop_resurrect_once, pmap_arena, arena_alloc_bounds) | runtime destructors, `pmap` (15,173), `nova_arena_bump` (26,740) | Nothing |
 
 **Gate:** 0 leaks under LeakSanitizer and 0 errors under AddressSanitizer on the full suite; peak memory within 1.5 times of Rust on every benchmark; string append 50k within 2 times of C and the 200k run completes; structs within 2 times of C.
 
@@ -375,7 +375,7 @@ Phase 5 removes the global scheduler lock, adds work stealing, makes `select` pa
 
 | Item | Where | Waits on |
 | --- | --- | --- |
-| [ ] 5.1 `async`, `pmap`, `pfilter` and `pfor` set `nova_is_multithreaded` | `nova_rt_async` (23,810), `pmap/pfilter/pfor` (15,173 to 15,338) | Nothing, do first |
+| [x] 5.1 `async`, `pmap`, `pfilter` and `pfor` set `nova_is_multithreaded` (done 2026-12-15, Worker 2: rows pmap_race, par_builtins_race; the scheduler's own start-up flags still race in every program, see EXECUTION_STATE) | `nova_rt_async` (23,810), `pmap/pfilter/pfor` (15,173 to 15,338) | Nothing, do first |
 | [ ] 5.2 Work stealing between carriers; tasks may migrate only through the `park_committed` handshake (pinning was the fix for an earlier N>1 deadlock) | green scheduler (11,475 to 13,410), run queues 11,763 to 11,990 | 5.1 |
 | [ ] 5.3 Replace the global `g_sched_lock` with per-carrier locks | scheduler, carrier loop 13,409 | 5.2 |
 | [ ] 5.4 `select` parks the task and is woken by the channel | `nova_rt_channel_select` (10,033) | 5.3 |

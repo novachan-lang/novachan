@@ -3230,4 +3230,26 @@ alone was sufficient.
 - 1.7 (wasm runtime symbols) was also done by Account B (C-01 §8.46, `tools/check_wasm_symbols.py`),
   so Worker 2's duplicate was dropped. Worker 2's real libm port (musl 1.2.4, <=1 ulp for the 27
   functions that trap on wasm today) is offered to Account B, see COORDINATION.md.
-
+- 2026-12-15, roadmap 4.6 (runtime only): a destructor now runs under the pin `NOVA_RC_DROP_PIN`
+  (0x10000000), which cannot be read as the arena bit, so `push(keep, self)` inside `drop` counts. A
+  destructor that stores `self` resurrects the object; it runs at most once (Python's PEP 442 rule),
+  so a resurrected object is freed later without a second call. The destructor now runs before weak
+  references are cleared (Python's order: a weak ref still reads live inside `drop`). `pmap` grows its
+  result through `nova_back_grow` (arena-safe; was `realloc` on arena memory, which aborted inside
+  `arena_enter`). `nova_arena_bump` rejects sizes above SIZE_MAX/4 (negative int64 sizes) and checks room
+  as `sz > cap - used` (the sum could wrap); `arena_alloc` calls it instead of a second copy whose mask
+  cut sizes to 32 bits. Rows: drop_resurrect -> pass, new drop_resurrect_once, pmap_arena,
+  arena_alloc_bounds. Under NOVA_NO_FULLRC=1 no destructor ever runs (also true of `_kat_drop` on master),
+  so the two drop rows only prove something in the default and tags-on modes. Open: a resurrecting
+  destructor run by the cycle collector is untested; the at-most-once record is a linear list.
+- 2026-12-15, roadmap 5.1 (runtime only): `nova_mt_engage()` sets `nova_is_multithreaded` (sticky, like
+  spawn) before pmap/pfilter/pfor start threads and in `nova_pool_init` (async). The live/total/heap-profile
+  counters are atomic when there is more than one carrier OR the flag is set (they tested the carrier
+  count only). Count reads that race with atomic inc/dec (rc_inc/rc_dec arena test, find_tag's rc >= 1
+  test) are relaxed atomic loads (same instruction on x86-64/AArch64/wasm32). Rows: pmap_race -> pass, new
+  par_builtins_race (20 ThreadSanitizer reports in the pfilter/pfor/pool workers on master, 0 now).
+  `run_correctness.py` runs TSan with exitcode=0 so a report the row's regex filters out cannot fail the
+  row through exit status 66. **Still open (5.2/5.3 area):** every program, even `print(1)`, has 3 to 5
+  TSan reports at scheduler start-up and shutdown: `nova_sched_running` written by each carrier,
+  `nova_sched_root_task->status` read by idle carriers, and `g_poller_stop` / `g_sched_shutdown` written
+  by main_dispatch without atomics.
