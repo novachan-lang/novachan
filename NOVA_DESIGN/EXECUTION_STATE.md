@@ -483,6 +483,15 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     collection block sizes are checked; format buffers are released (§8.71). Roadmap 1.8: tags are
     on by default in compiler and runtime, seeds regenerated (§8.74). Fixpoint (tags on)
     485e752d7fbaac1b; whole POSIX suite 3576/3576 normal, leak-checking and tags off.
+    Batch 14: bare unit variants are values, hygienic generated names (§8.72); imported generics per
+    call, typed positional scalar payloads (§8.73); Result/Option boxes released after their last read,
+    462 MB -> 11 MB on the try-loop rows (§8.75); C-ABI narrow ints with tags on (§8.74a).
+    Batch 15: a local bound to a container element holds a count when a release can reach it (§8.76,
+    a wrong answer under FULLRC; self-compile +8%, accepted for correctness, two faster rules listed);
+    builtins are function values, generated code always reaches the builtin (§8.77); module-qualified
+    constructors, E1012 for a function defined twice, generic let-lambdas (§8.78). Merged with master
+    647c300a. Fixpoint (tags on) 2864a7ede17ad338; whole POSIX suite 3576/3576 normal, leak-checking
+    and tags off.
   - [ ] 1.6 module variables phase B and C, real storage (write rule = option 1)
     2026-12-14 (C01 §8.45, MODULE_STORAGE §11): phase B (main file) done locally, waits on CI: one
     runtime cell per computed top-level variable a function names; read-before-let stops with a

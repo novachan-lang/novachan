@@ -5906,3 +5906,908 @@ the gates as off; the committed `gen3_test.exe` is a tags-off-era compiler, so p
 new runtime default needs `-DNOVA_TAGS_ACTIVE=0`; `bench/bench_gate.py`, `bench/instr_gate.py` and
 `bench/gate_selftest.py` build the runtime in its default mode and so assume `NOVA_EMIT_TAGS` is
 unset (true in CI).
+
+### 8.72 A bare unit variant is its value; compiler-generated names cannot meet user names (Phase 1, 2026-12-14)
+
+**Found by** the nullary task. Reproduced with the e95 build (rc_e95 + rt70), tags off and on alike
+(a checker and lowering bug, not a representation one):
+
+- `enum Box  Empty  Full(n: int)`, `fn rd(b)` matching `Empty` / `Full(n)`: `rd(Empty)`,
+  `let e = Empty; rd(e)`, `rd(mk(true))` where `mk` does `return Empty`, and the `Empty` of
+  `[Empty, Full(1)]` all found no arm ("unmatched match" warning, fall-through value);
+  `print(Empty)` and `print(none)` printed `0`. Only `Empty()` / `none()` worked.
+- In a typed position the bare name was rejected with the wrong type: `return Empty` in a
+  `-> Box` function, `rdt(Empty)` with `rdt(x: Box)`, `Empty == Empty()`, `Holder(Empty, "t")`,
+  `let o: Option<int> = none` were all E1001 "found () -> Box" (11 such errors in the golden).
+- A payload variant named bare as a function, `[1, 2].map(Full)` or `let mk = Full; mk(7)`,
+  type-checked (it is the constructor function) and then SEGFAULTED: the name lowered to 0 and
+  the call went through it.
+- Any struct plus a user function named `one`, `out` or `r` (likewise `d`, `rows`, `e`, `name`
+  for the other derived helpers, `b`/`val` with @builder): false E1001 inside
+  `<S>__from_dict_list` / `<S>__builder` (20 errors in the golden), e.g.
+  `expected (string) -> string, found List<any> (in function 'Pt__from_dict_list')`.
+
+**Cause.** Two, one per part.
+
+1. A bare identifier is typed by `ti_lookup` and lowered by `ir_lower_expr`'s `ident` case. For a
+   variant name `ti_lookup` returns the constructor's scheme, `() -> Box` for a unit variant, and
+   nothing in the lowering knew a constructor name: it is not a local, function (`ir_fnames`),
+   module variable or const, so it fell through to `slot_load` of a slot nothing wrote -- the
+   value 0. §8.63 had made a bare unit variant mean the variant in a PATTERN; value position never
+   got the same rule.
+2. The derived struct helpers (`expand_derives`: `__from_json`, `__from_json_safe`,
+   `__from_dict`, `__from_dict_list`, `__to_json`, `__field_get`; and @builder's helpers) are
+   ordinary AST fed through the normal pipeline, and they bound ordinary names. In NOVA an
+   assignment to a name visible in an outer scope rebinds it, so `one = <S>__from_dict(r)` in a
+   program with `fn one() -> int` assigned to the user's function and failed unification. The
+   @memo wrapper (`__mc`, `__memo_v`, `__memo_r`), the @test runner (`__t_pass`, ...), the timed
+   `receive` desugaring (`__recv_m`) and the multi-assign temporaries (`_ma<line>_<i>`) used
+   names a program can also write.
+
+**Fix.**
+
+1. One rule in two halves that must agree. Type checker: `ti_unit_ctor_value` (called on every
+   `ident` read) gives a name that is a unit-variant constructor declared at the program's top
+   level (`ti_variant_enum`, bound in scope frame 0 to a zero-parameter function), or the builtin
+   `none` not shadowed by any binding (`ti_binding_frame` = -1), the type of the constructor's
+   RESULT instead of the function type. A local, parameter or user function of the same name keeps
+   its own type. IR: `ir_ctor_ref_kind` (a name that is not a local, function, module variable or
+   const; 1 = unit variant or `none`, 2 = payload variant) and `ir_ctor_ref_expr`, which rewrites
+   the bare name to the AST its explicit form gives: `Empty` -> `Empty()`, and `Full` ->
+   `fn(_$p0) Full(_$p0)` (an ordinary lambda, so map/filter/sort_by and a stored function value all
+   take it; constructors are in `ir_sdefs`, so the lambda captures nothing).
+   `ir_expr_struct_type` gives the bare unit name its call's struct type, so `let e = Empty` types
+   the slot as the enum. Decision (the lead's): a bare unit-variant name in value position IS that
+   value everywhere, in both tag modes, as Rust/Swift/Kotlin and §8.63's patterns; a payload
+   variant named bare stays the constructor function.
+2. `_hyg_name(base) = "_$" + base`, the single place a compiler-generated binding name is made.
+   `$` is not an identifier character (the lexer reads `[A-Za-z_][A-Za-z0-9_]*`), so no user
+   binding, function, module variable or const can equal one; LLVM accepts `$` in a plain local
+   name (`%slot._$out`). Applied to every name the derived helpers bind (locals, parameters, loop
+   and match binders, lambda parameters), @builder, @memo, the @test runner, the timed-receive and
+   multi-assign desugarings, and the payload-constructor lambda above. Chosen over a reserved
+   prefix (`__x`): a prefix is still writable, so it narrows the clash instead of removing it. Two
+   names stay as they are on purpose because they are part of the language, not hidden helpers:
+   `self` (a first parameter named `self` is the method receiver; as a parameter it is a fresh
+   binding and cannot clash) and @ensures' `result` (the postcondition refers to it by name).
+
+**Evidence.**
+- Golden `test_programs/c01_nullary_golden.nova` (+ fixture module `c01_nullary_fixture.nova`
+  for a variant declared in an imported module): 38 checks -- bare unit variant as let, argument,
+  list element, untyped and typed return, typed parameter, `==`, dict value, struct field
+  (positional and literal), generic `Nothing` (annotated and not), bare `none` (plain, annotated,
+  matched), payload variant as a function value and as map's argument, a closure returning
+  `Empty`, an imported module's `Off`; the same inside a function; and user functions named
+  `one out r d rows b val name e` beside derived `__from_dict_list`, `__from_json`, @builder and
+  @memo, plus a multi-assign. Old build (rc_e95 + rt70): does not compile, 31 errors (11 bare
+  variant, 20 helper names), tags off and on. New: `attempted=38 expected=38`, exit 0, tags off
+  and on, clang -O0 and -O2, and NOVA_NO_FULLRC=1 in both modes.
+- The untyped-only probe on the old build ran to wrong output: six "nomatch", `print(e)` and
+  `print(none)` gave `0`, and `map(Full)` segfaulted; on the new build it matches the explicit
+  forms in both modes.
+- Negative rows (correctness/ with `.errre`, also listed in `_neg_type_tests.ps1`):
+  `nullary_int_slot` (`let n: int = Empty` -> "expected int, found Box"), `nullary_int_param`,
+  `nullary_none_int` (an int parameter given bare `none` -> "found ?T | unit"), and
+  `nullary_payload_value` (`let b: Box = Full` -> "found (int) -> Box"). The first three fail on
+  the old build (its message named the constructor function); all four pass on the new one.
+- All 71 `c01_*_golden` programs, tags off and on: 70 pass with attempted == expected;
+  `c01_hot_call_golden` needs the hot-reload plugins the CI harness builds and fails the same way
+  without them on any build.
+- Fixpoint: RECONVERGED 1532c285d2cf05ab.
+- Sweep (quick tier, `--grep '(?m)^enum |none\b|__from_dict'`, attempted 315 = expected 315,
+  gate-off run): gate off 294 SAMEOUT, 15 FAILSAME, 3 OFF-CHANGED (elapsed_ms timings in
+  _f31_scalar_det, _kat_ini_parse_audit, _kat_properties_audit), 3 EXIT (the new golden and its
+  fixture, and _prism_dom_patch_tree, a module the old build rejected for `prism_gap(none)` and
+  which now compiles; its importer _prism_dom_patch_html prints the same in both builds and both
+  modes); tags on 291 SAMEOUT, 22 SKIP (base-rejected or needing sqlite), 2 BOTHWRONG (timing).
+  ORM/SQLite sweep (`forge_db|forge_orm|sqlite`, -lsqlite3, 171 programs): 160 SAMEOUT, 2
+  FAILSAME, 8 OFF-CHANGED all explained (backtrace addresses of programs that fail the same way
+  on both builds without a database server; _kat_orm_batch identical when its .db is fresh), 1
+  EXIT (the new golden); tags on 160 SAMEOUT, 8 BOTHWRONG (the same address-only programs).
+  Correctness suite (tags off): attempted 91 of 91, PASS 84, XFAIL 7, FAIL 0. The
+  `_neg_type_tests.ps1` rows (49, checked on Linux by their fragments): all still rejected.
+
+**Effect on speed, memory and safety.** A bare unit variant compiles to exactly the code of
+`Empty()` (one constructor call), so no cost against the explicit form; a bare payload variant
+costs one capture-free closure record per use site, as `fn(a) Full(a)` would. Hygienic names
+change only slot names in the IR; no instruction changes. Safety: a value that used to be a
+silent 0 (a wrong-arm match, or a call through 0 that crashed) is now the right value, and a typed
+slot that cannot hold it gets an error naming the real type.
+
+**Feeds and limits later phases.**
+- Any later compiler-generated AST that binds a name must use `_hyg_name`; a plain or `__`
+  name reintroduces this class.
+- Not fixed (found while testing, separate causes): a BUILTIN function named bare as a value,
+  `map([1, 2], str)`, segfaults in both modes (the same fall-through to 0, for builtins, which
+  have no `__fnref_` trampoline); derived helpers still CALL builtins by name (`str`, `map`,
+  `push`, `contains`, `type_name`, `float`, `parse_int_safe`, `json_stringify`, `print`, `join`),
+  so a user function shadowing one of those still changes a helper (only ok/err/is_ok/unwrap/
+  unwrap_err are gated); `let Empty = 5` inside a function assigns to the top-level constructor
+  (E1001, unchanged from the old build); `print` of an enum value prints `<struct>`.
+
+### 8.73 Imported generic functions instantiate at every module-qualified call; positional scalar enum payloads are typed (Phase 1, 2026-12-15)
+
+**Found by** §8.70, which listed both as open; reproduced with the e96 build (rc_e96 + rt71), tags
+off and on alike (checker and parser, so both modes compile the same accepted program):
+
+- `import advmod2` with `fn<T> ab_id(x: T) -> T` and `fn<T> ab_one(x: T) -> ABox<T>`:
+  `advmod2.ab_id("x")` then `advmod2.ab_id(4) + 1` is a false `expected string, found int`; the
+  same for `advmod2.ab_one(41).v + 1` after a string call, for `gm.pick(none(), "z")` after
+  `gm.pick(some(3), 4)` with `fn <T> pick(o: Option<T>, d: T) -> T`, and for a generic enum
+  (`gm.gi_root(gm.gi_one("n"), "")` after an int call). The same calls WITHOUT the module name
+  (`ab_id("x")`, `ab_id(4)`) were already fine (finding #4). A module imported twice
+  (`import gm2` and `import gm2 as g`) failed only through the second name.
+- `enum Job  Ready(int)  Named(string)`: `Ready("s")`, `match j  Named(s) => s + 1` and a
+  `Rate(r) => r` arm in a `-> string` function were all accepted (the payload was `any`); 86
+  such payloads exist (78 `string`, 8 `int`) in 17 forge modules and `_adtty`.
+- std/core/result_ext.nova and std/core/validate.nova documented the first as a limit (their
+  claim that bare imported calls also fail was stale since finding #4).
+
+**Cause.**
+
+1. The import scan registers an imported function twice: under its bare name, as a scheme that
+   quantifies its generic variables (finding #4), and under `alias.name` in `ti_modules`, as the
+   RAW function type. The module-call rule (`mod.f(...)`) then did
+   `ti_instantiate(ti_generalize(raw))` at each call. Generalizing at the call site subtracts the
+   free variables of the environment, and `ti_scope_fv` collects every variable of every scheme
+   body in scope, quantified or not, so the bare name's scheme (whose body holds the very same
+   variables) put all of them "in scope": nothing was quantified, the instantiation was the
+   identity, and the first `mod.f(...)` bound T for the program. A second import of the same
+   module redefines the bare name with new variables, which is why `gm2.f` worked and `g.f` did
+   not in the two-import case.
+2. `parse_enum_decl` gave a positional payload item the type `any` unless it had type arguments
+   or named a generic of the enum (§8.70 left scalar names out on purpose, to keep its IR
+   unchanged).
+
+**Fix.** (`nova_compiler.nova`, comments tagged C-01 §8.73.)
+
+- The import scan builds ONE scheme per imported function (generalized when it has generic
+  names, mono otherwise) and stores it under both names: `ti_define(name, scheme)` and
+  `ti_modules[alias][name] = scheme`. The module-call rule instantiates that scheme directly,
+  so each `mod.f(...)` gets fresh variables, exactly like a bare call. Named arguments,
+  variadics and default-padding on that path are unchanged (they read the instantiated type).
+- A positional enum payload item that is a scalar type name (`int`, `float`, `string`, `bool`:
+  the four `ir_type_of_field_decl` reads as typed fields; new helper `_is_scalar_type_name`) has
+  that type, like `name: int`. The field name stays the word, so values print as before
+  (`Ready { int: 5 }`). Same-file and imported enums take it from the same parser, and the
+  checker (constructor, binders, nested patterns) and the IR (field types, struct bitmaps, typed
+  reads) already handled typed named payloads.
+- std/core/result_ext.nova and validate.nova: the header that documented the limit now says
+  imported generics instantiate per call (bare and module-qualified).
+
+Decisions taken (owner preference: ordinary decisions made here and reported):
+- Only the four scalar names are typed. A bare struct name (`Full(Box)`) and sized names
+  (`u16`, `i32`, `byte`) stay `any`: the IR reads only the four scalars as typed fields, and no
+  positional payload in the corpus uses the others.
+- result_ext / validate keep their bare `Result`/`Option` parameters and `any` defaults: they
+  are an existing API that accepts a default of another kind than the payload; tightening them
+  to `Result<T, E>` / `default: T` is an API change, not part of this fix.
+- `ti_scope_fv` still counts a scheme's quantified variables as free. With every imported
+  function now instantiated from its scheme, no path unifies a scheme body directly, so the
+  over-count only makes generalization conservative; changing it would touch every
+  generalization in the checker and was not needed here.
+
+**Evidence.**
+- Golden `test_programs/c01_genimport_golden.nova` (24 checks) with fixture
+  `test_programs/_c01_genimport_mod.nova`: module-qualified calls of `fn <T> gi_id`, a generic
+  struct returner and unboxer, a generic enum builder and reader, `Option<T>`/`T` and
+  `Result<T, E>` parameters, each at two or three types and through both the full module name
+  and an alias; positional `int`/`float`/`string`/`bool`/two-item payloads same-file and
+  imported, read in typed functions, through an untyped parameter, from a list and a dict,
+  printed, JSON-serialized and compared. Old build: fails to compile (19 false errors), tags
+  off and on. New build: `attempted=24 expected=24`, exit 0, tags off and on, -O0 and -O2, and
+  NOVA_NO_FULLRC=1 in both modes.
+- Negative tests (must fail to compile; all rejected by the new build at the offending line):
+  `_negty_genimport_payload_arg` (`Ready("s")`), `_payload_binder`, `_payload_float`,
+  `_imported_payload` (an imported enum's int payload given a string) — all four ACCEPTED by
+  the old build — and `_qual_ret`, `_qual_box`, `_qual_mixed`, `_qual_tree` (real mismatches
+  through a module-qualified generic call; the old build rejected them only because the first
+  call happened to pin the same type).
+- Adversarial pass (/tmp/work/h_genimport/adv: 12 positive and 11 negative shapes, plus 3 that
+  exposed pre-existing limits, listed below): positive —
+  named arguments and a defaulted parameter on a qualified generic call at two types, a
+  variadic `T...` qualified call at two types, qualified calls inside plain, generic and lambda
+  bodies, duplicate positional field names (`Two(int, int)`, `Mix(string, int, string)`),
+  payloads built from untyped parameters and from `list<any>` elements, a generic enum with a
+  scalar payload beside `Val(T)`, nested `Some(Ready(n))` patterns, an int literal into a
+  `float` payload (converted, as for float fields), equality, dict and list round trips,
+  closures over payload readers: every one prints the same old and new where the old build
+  compiled it, and the same tags off and on. Negative — named-arg and variadic mismatches, a
+  qualified result into a `string` parameter, `gm.gi_id(1) + gm.gi_id("s")`, an imported
+  payload binder misused, `Two(1, "s")`, a payload binder returned at the wrong type,
+  `Code("x")` in a generic enum, `let b: GiBox<int> = gm.gi_box("s")`, a qualified generic
+  result into a typed `let`, `Rate("1.5")`: all rejected (five of them accepted by the old
+  build). `Done(b) => b + 1` is accepted in both builds, as `b + 1` is for any bool.
+- Compile census, tags on, old vs new, home with forge and prism in lib: every test program
+  with an `import` or an `enum` line (3048): 2997 byte-identical IR, 30 fail to compile with
+  both builds (same errors), 0 changed from accepted to rejected or back, and 21 with different
+  IR — exactly the 21 programs whose import closure reaches a positional scalar payload
+  (`_adtty`, 12 forge `_kat_*`, `_exf_forge_pwgen`, `forge_cassandra_kat`, 7 forge_obs tests).
+  Their diffs are the payload reads and constructor stores (no tag/untag on an int payload,
+  `int_to_str` in place of `any_to_str`, a non-escaping variant now SROA'd to the stack) and
+  the field-type registration (`int` for `any`, no pointer bitmap for an int-only variant).
+- The 17 forge modules with scalar payloads (three of which no test imports) were also compiled
+  with NOVA_CHECK_IMPORTS=1 (body checking): the same errors old and new (pre-existing
+  unknown-identifier noise in forge_obs and forge_cassandra), so body checking found no payload
+  of the wrong kind.
+- Fixpoint: RECONVERGED on 2f2b544a1e2c90d2.
+- Sweep `--grep '(?m)^enum |^import _c01_genimport_mod|_negty_genimport|_kat_result_ext'` plus
+  the 32 programs of the import-closure list (178 programs, attempted=expected=178): tags on
+  SAMEOUT 154, SKIP 23 (negatives, and the golden the old build cannot compile), 1 NOISE
+  (`_f31_scalar_det`, prints elapsed ms; IR byte-identical old vs new in both modes). Gate off:
+  OFF-SAMEOUT 154/155, FAILSAME 18, and the only differences are the new files: the four
+  payload negatives EXIT (the old build accepted them) and the golden EXIT (the old build cannot
+  compile it); `_f31_scalar_det` OFF-CHANGED in one mode (timing).
+  ORM/SQLite sweep `--grep '(?m)forge_db|forge_orm|sqlite'`, sqlite3 linked (174 programs,
+  attempted=expected=174): tags on SAMEOUT 163, BOTHWRONG 7, FIXED 1 (`_f31_scalar_det`,
+  timing), SKIP 3; gate off OFF-CHANGED 7 = `_bdiag _copybench _kat_orm_batch _mydiag _myzero
+  _nulldrop _orm_probe2` (the same 7 as §8.67: timings and .db state), whose IR is
+  byte-identical old vs new in both modes, and EXIT 1 (the golden).
+- The 33 programs of the import-closure list plus `_kat_result_ext`, new build: all exit 0
+  with no FAIL line, tags off and on, the same output in both modes.
+- Prism KATs: 134 of 134 passed, tags off and on, in both memory modes.
+
+**Effect on speed, memory and safety.** The import fix is checker-only: no IR change in the
+census except through payloads. Typed payloads: a payload read is a typed field read and a
+constructor stores the raw scalar, so with tags on the tag/untag pair at each construction and
+read is gone, and a variant that does not escape can be kept on the stack. A micro-benchmark
+(`/tmp/work/h_genimport/adv/bench_payload.nova`, 4M iterations of build-and-match over `Tick(int)`/`Rate(float)`/
+`Note(string)`, -O2, tags on): 300 ms old, 85 ms new, same output. The perf programs (dyn and
+the five benches) use no enum and no import: their IR is byte-identical old vs new, and
+/tmp/work/perf/run.sh gives the same times (dyn 115 ms, bench_dict/list_ops/string/typed_ir
+14 ms, bench_track8 24 ms, best of 5) and outputs for both. Tags off, the micro-benchmark is
+465 ms old, 98 ms new. Safety: payload kinds are now checked
+at construction and at every binder, and module-qualified generic calls are checked per call
+instead of being pinned by the first one (which rejected correct programs and, for a second
+call at a compatible type, inferred from the wrong instance).
+
+**Feeds and limits later phases.**
+- A module-qualified constructor (`gm.GiBox(1)`, `gm.GiCount(3)`) is `module 'gm' has no
+  exported function` (pre-existing; the bare `GiBox(1)` works).
+- A same-file function with the name of an imported one compiles and then fails at link
+  (`invalid redefinition of function 'am_plain'`); the L11 check covers two modules only.
+- `let f = fn(v) Box(v)` is monomorphic: `f(1)` then `f("w")` is a type error (a let-bound
+  lambda is not generalized; same-file and imported alike).
+- `let o: Option<J> = some(Ready(9))` then `match o  Some(Ready(n)) => ...  _ => ...` is a
+  false E1000 "non-exhaustive nested match" (the wildcard arm is not counted); the same match
+  on an unannotated option is accepted. Pre-existing, found here, not changed.
+- result_ext / validate / result / opt could now offer typed signatures
+  (`fn <T, E> r_unwrap_or(r: Result<T, E>, d: T) -> T`); that is an API decision.
+
+### 8.75 Result/Option boxes made by a call are released (Phase 1, 2026-12-15)
+
+**Found by** the correctness rows `try_loop_memory` and `result_rebind_memory` (xfail since they
+were written, `.memlimit` 320 MiB): `s = s + step(i)?` and `let r = step(i)` in a 10M loop held
+462 MB at exit, one 46-byte box per call.
+
+**Cause.** A Result/Option box made by ok/err/some/none (nova_sum_pack: a non-hashed 2-slot struct,
+3 slots with the §8.71 Option marker, count 1) and handed back by a user fn was never dropped by
+compiled code, in either memory mode. The FULLRC slot pass and the Wave-B #6 temp pass only knew
+fresh strings and the §8.69 handles; NO_FULLRC dropped nothing. So `f()?`, a rebound `let r = f()`,
+`f() else d`, `unwrap(f())`, `is_ok(f())` and `match f()` each kept one live object per evaluation.
+
+**Fix** (nova_compiler.nova; the runtime is unchanged).
+- What is a fresh box: `_wb6_is_result_box_alloc` (ok, err, some, none, parse_int_safe,
+  parse_float_safe, decode_utf8) and user fns proven to return one on every path
+  (`@fresh_result@`): `_rb_return_needs` accepts a fn whose every `return` hands back a call result
+  used nowhere else (or `?`'s error value whose operand is such a call), listing its non-builtin
+  callees; a least fixpoint in `compile_ir_core_named` admits a fn once all of them are admitted
+  (a recursive fn never is: only a missed release).
+- Release points in the IR: `?` emits `result_release inner` at the start of its Ok block; a match
+  statement and a match expression with an Ok/Err/Some/None pattern (`ir_pattern_is_sum`) emit
+  `result_release subject` at their exit block. The op emits nothing unless the box was proven
+  droppable.
+- The proof, `ire_mark_result_box_drops`, runs per function in BOTH memory modes. A box is
+  released only when every use of it is a reader: `?` (try_unwrap_value, wrap_error_ctx),
+  field_get (match tag/payload), result_release, or a reader builtin (is_ok/is_err/is_some/
+  is_none, unwrap, unwrap_err, unwrap_or, result_tag). Then: a temp read by one `?`/match is
+  dropped at its result_release (`@resv@`); a temp read once by a reader call is dropped after the
+  call (`@tmpv@`, the Wave-B #6 site); a slot all of whose stores are box defs stored nowhere else
+  and whose loads are only read is dropped on rebind (the FULLRC slot drop). A box that is copied,
+  stored twice, passed to any other call, returned, captured or put in a field or list is never
+  released. Releasing a box frees its header only (nova_rc_free never walks a non-hashed struct's
+  slots), so a payload is never freed by it.
+- Not moved into containers: a box pushed into a list or dict keeps its extra count (it still
+  leaks, as before), because a list holding a box's ONLY count is unsound today (below).
+- Pre-existing hole fixed on the way (FULLRC slot pass): a runtime call returning a string or
+  `any` that is not proven fresh may hand back an argument (str_zfill/str_truncate return their
+  input when there is nothing to do, unwrap_or its default, dict_get a borrowed element). Its
+  result now aliases the slot of every argument, like the index_get/field_get borrow; when one
+  result aliases two slots, neither is dropped. Before, `let s = "abc"+str(i); let t =
+  str_zfill(s, 2); if i == 0 keep = t` printed `abc3` (s's rebind freed keep's string).
+
+**tools/check_builtin_kinds.py check 5** (extended). For `_wb6_is_result_box_alloc` it proves from
+the runtime source that every return of EVERY definition (each #ifdef variant; c_defs keeps them
+all) is a fresh box: nova_sum_pack/nova_result_pack, a function already proven (least fixpoint), a
+ternary or cast of those, 0/NULL, or a local variable every assignment of which is fresh (not a
+parameter, no &v, no ++/compound). At least one return must allocate. Failures: NOBODY, NOTBOX,
+READONLY (declared readonly/readnone in the emitter), UNLISTED (a nova_rt_ function proven to return
+only fresh boxes but not listed). Negative controls: listing result_map instead of decode_utf8
+fails NOTBOX + UNLISTED decode_utf8; dropping parse_int_safe fails UNLISTED. PASS (1312
+registrations).
+
+**Fresh-string builtins: NOT added (blocked by a pre-existing FULLRC hole).** The same proof, with
+nova_fat_str_create and nova_heap_alloc(..., NOVA_MEM_RAW) as base allocators, proves 74 string
+builtins fresh on every path of every #ifdef variant (trim, upper, lower, join, chr, char_at, repeat,
+read_file, json_stringify, ...; the list and the checker variant are kept in the helper's scratch
+as fresh_str.txt and check_builtin_kinds.with_strings.py). Listing them in `_wb6_is_fresh_alloc` is
+sound for the strings themselves, but it broke `_kat_crossmod_bool` under FULLRC (tags on and off):
+std/text/anagram's an_sort_key pushes `chr(...)` into a list and insertion-sorts it with
+`let key = chars[i]` ... `chars[j + 1] = chars[j]` ... `chars[j + 1] = key`. Once chr's string is
+dropped after the push, the list holds its only count; `chars[j + 1] = chars[j]` (list_set: inc
+new, dec old) frees the string `key` still names, and `listen` sorts to `llst`. The hole is older
+than this section: the base build already prints `llst` when the pushed value is `char_at(s, i) +
+""` (a concat, which is already on the fresh list), and `ys[0] <-> ys[3]` through a held `q =
+ys[0]` on a list of `"p" + str(i)` loses p0. The root fix is to count a slot bound to a container
+element (retain on bind, drop on rebind and scope exit) or to stop list_set from freeing an element
+a slot may name; it touches every `let x = xs[i]`, so it is its own RED item. Until it lands, every
+name added to the fresh list widens it, so none was added. The same hole is why boxes are not moved
+into containers (keep_swap in the golden fails with the move).
+
+**Evidence.**
+- Golden `c01_result_release_golden.nova` (EXPECTED_CHECKS=23): 6 LEAK checks (live_count over
+  500 rounds: `f()?`, rebound `let r = f()`, else/unwrap/is_ok/match on a call, a box relayed
+  through a second fn, `parse_int_safe(s)?`, Option `?`) and 17 KEEP/value checks that hold
+  payloads, aliases (`alias = r`), result_map pass-through, boxes passed to a fn that keeps them,
+  boxes in struct fields and lists, the err payload through `?`, two `?` on one slot, a slot read
+  by match and again after it, a call result in a lambda, and a string returned as-is by str_zfill.
+  Old build (rc_e96 + rt71_on, tags on): 7 FAIL (kept 501, 501, 2000, 501, 501, 334 objects;
+  `abc3` for `abc0`), attempted=23. New: 23/23 PASS for tags on/off x -O0/-O2 x FULLRC/NO_FULLRC
+  (8 runs). ASAN (gcc runtime + program): 0 reports in both memory modes. Negative control: a
+  hand-inserted drop of the aliased slot in keep_alias makes the golden abort.
+- Correctness rows try_loop_memory and result_rebind_memory flipped xfail -> pass in MANIFEST.txt;
+  the full correctness suite: attempted 93 of 93, PASS 86, FAIL 0, XFAIL 7, XPASS 0 in all four
+  of tags on/off x FULLRC/NO_FULLRC.
+- Peak RSS / time (10M iterations, -O2, best of 3), old -> new, both memory modes:
+  try_loop_memory 462.6 MB 0.36 s -> 11.1 MB 0.34 s; result_rebind_memory 462.5 MB 0.36 s ->
+  11.1 MB 0.35 s. Output identical.
+- perf/run.sh (private copy): dyn 115/115 ms, bench_dict 14/14, bench_list_ops 14/14,
+  bench_string 14/14, bench_typed_ir 14/14 (re-run, noise), bench_track8 24/24; outputs identical
+  except bench_track8's own elapsed_ms line.
+- Match expression probe (100 iterations): `let x = match step(i)` kept 100 boxes on the old
+  build, 0 now; `if let Ok(v) = step(i)` 0; a match on a slot keeps only the last box.
+- Sweeps: three construct sweeps (s1-s3) and the ORM sweep: every change is the new golden, timing lines or stack-trace addresses.
+- Fixpoint: `RECONVERGED on e5398215546570dc` (gen5 built by gen4 with the new drops applied to
+  the compiler itself).
+
+**Decisions made.** (0) Fresh-string list held back and box move into containers left out, for the
+hole above: a correctness regression in existing stdlib code outweighs the leak it would fix. (1) Boxes are released in BOTH memory modes, including NOVA_NO_FULLRC=1, which
+otherwise drops nothing: the rows must pass in both modes, and the box proof needs no ownership
+of anything but the box (its release never touches a payload), so it carries none of the risk the
+FULLRC string drops do. (2) The box list is a checked name list rather than a registration flag, the same shape as
+§8.69, so the checker proves each name from the runtime body.
+
+**Effect on speed, memory and safety.** Memory: one box (46 B) per evaluation no longer leaks:
+460 MB -> 11 MB on the rows. Speed: no change measured (one drop call per released box, on the
+paths that already read it). Safety: a box is released only when every use reads it; the payload
+is never released by it; ASAN clean; the pass-through alias hole above is closed.
+
+**Feeds and limits later phases.**
+- Payloads are still never owned by a box (nova_sum_pack does not take a count), so a fresh string
+  payload made only for the box (`ok("x" + str(i))`) still leaks after the box is released. That
+  needs the box to own its payload (count on pack, dec on free) and every reader to borrow.
+- `?` on the error path when wrap_error_ctx makes a NEW box (context added) leaks the original.
+- Not released: a returned match (`match f()` as the fn's value), match arms that leave by
+  break/continue/return (they skip the exit block), recursive fns (never @fresh_result@), `catch`
+  slots, boxes passed through result_map/map_err/and_then/or_else (pass-through by design).
+
+**Follow-up fix (2026-12-21, found by the combined whole-suite run).** The alias rule above made every
+runtime call returning a string or `any` alias its arguments' slots; `len_any` and `channel_recv`
+return `any`, so `let n = len(d)` and `let w = receive(c)` pinned d and c and FULLRC stopped dropping a
+rebound dict, channel or struct (leak_baseline_test, _struct_field_leak_test, _move6_insert_leak_test).
+`_rb_call_may_return_arg`: a call whose registered result is int/bool or raw double, or a receive
+(it returns the data taken out, never the endpoint), aliases nothing. Lesson recorded in the helper
+brief: every helper now runs the whole POSIX suite before reporting.
+
+### 8.76 A slot bound to a container element holds a count when a release can reach it (Phase 1, 2026-12-21)
+
+**Found by** §8.75 ("Fresh-string builtins: NOT added"): listing chr's string as fresh broke
+`_kat_crossmod_bool` under FULLRC, and the base build already printed `llst` for std/text/anagram's
+an_sort_key when the pushed value was `char_at(s, i) + ""`; a swap through a held `q = ys[0]` on a
+list of `"p" + str(i)` lost p0.
+
+**Cause.** Under FULLRC a container can hold an element's ONLY count: a fresh string pushed or stored
+into it is moved in (Wave-B #6 part 3). A local bound to that element (`let key = chars[i]`, `let q =
+ys[0]`, `for y in ys`, a match binding of a field, `let v = pick(ys)?`, `let q = first(ys)`) held an
+uncounted borrow. Anything that released the container's count while the local was live freed the
+string the local still named: list_set over it (`chars[j + 1] = chars[j]`: inc new, dec old), a swap
+through a held value, dict_set over it, remove / list_remove_at / dict_delete, a field write over a
+held field value, a call to a user fn that did one of these (`clobber(xs)`), a borrowed argument
+whose container the callee overwrote (`f(xs, xs[0])`). A struct literal or field write from an
+element MOVEd the borrow into the struct (it was not a load, so not SHARED), and the struct's drop
+freed the container's element (`Person(xs[0], k)` printed "p0,,,J0"). The old build fails 17 of the
+27 golden checks (wrong text read from freed memory, reused by later allocations).
+
+**Fix.** (nova_compiler.nova `ire_mark_elem_slots` and helpers, runtime `nova_rt_rc_rebind`.)
+- *Candidates.* A slot is a candidate when a store into it may be a borrow (`_eh_may_borrow`: an
+  element / field / payload read, a closure or by-name call, a call not proven to return a fresh
+  allocation, a fresh box or a scalar), or a load of a candidate; a non-scalar parameter is one when a caller may pass it a
+  borrow (below).
+- *Counted only where needed.* A candidate is COUNTED when one of its variables (the slot, and the
+  registers stored into it or loaded from it: the IR forwards a store to later uses) is live right
+  after an instruction that may release a count (`_eh_release_reach`, one backward liveness pass per
+  function). Releases are fail-closed (`_eh_inst_releases`): an element or field write (not a write of
+  a declared int/float/bool field or a proven int list), a closure or by-name call, a user fn not
+  proven `@relfree@`, a runtime call not on the proven release-free list, an unknown op. A store that
+  drops a slot's old value (a FULLRC-owned or a counted slot) reaches a candidate only through its
+  OWNER CHAIN (`_eh_owner_chains`: `cell = row[1]`, `row = grid[0]` -> {row, grid}; "*" when a link is
+  a call result): while each link keeps its count the object keeps one too. A read loop (`for s in
+  xs`, `let v = d[k]`, `klen(xs[i])` with klen releasing nothing) counts nothing.
+- *Counting.* A counted slot's every store calls `nova_rt_rc_rebind(old, new, keep)` (inc new, then
+  release old; a self-store does nothing), every return releases it, and a counted parameter takes a
+  count at entry. `@elemk@` (a value that may leave the frame uncounted: returned, a box payload, a
+  closure capture, a struct field, an argument a call may keep) makes the release keep a last count:
+  a leak at worst, never a dangling value. A module-local `alwaysinline` front
+  (`nova_rc_rebind_inl`) skips the no-op rebinds (0 -> 0 at a return, the same value again): 110M of
+  347M calls when the compiler compiles itself.
+- *No guard at the call.* A parameter a caller may pass a borrow to (`@bp@`, `_eh_mark_borrow_params`:
+  a least fixpoint over direct calls; every parameter of a function with callers that are not all
+  visible: a closure or function-pointer target, @export/@cdecl, address-taken, no direct caller,
+  or any function once a by-name call exists) is a candidate in the callee, which sees its own
+  releases and counts it only when one can reach it.
+- *`@relfree@`* (compile_ir_core_named): a user fn whose own instructions release nothing and whose
+  user callees are all `@relfree@` (greatest fixpoint) is no release point for its callers.
+- *Release-free runtime calls* (`_eh_rt_release_free_names`, 148 names): proven from the runtime
+  source by **tools/check_builtin_kinds.py check 6**: a least fixpoint over every function and
+  function-like macro; a function releases when it is a release primitive (nova_rc_dec,
+  nova_rc_free, the drops), decrements NOVA_RC_COUNT itself, names a function that releases (called
+  or passed as a callback), makes a call the proof cannot follow (a function pointer, i.e. a
+  closure; an external not on EXTERNAL_OK), or has a body whose braces do not balance within it
+  (#if branches; never trusted). One audited exception, `exit` (never returns). Negative controls:
+  listing dict_set / list_map / an unknown name, or adding an `nova_rc_dec(s)` to trim's body, each
+  fails the check.
+- *SHARE, not MOVE* (`@bv@`): make_struct and field_set take a count of a value that may be a borrow.
+- *Then, with the hole closed (the two §8.75 left out):* the 74 string builtins §8.75 proved fresh
+  are listed (`_wb6_is_fresh_string`, check 5b proves each and fails on an unlisted fresh string
+  builtin; negative controls: listing str_zfill gives NOTFRESHSTR, dropping bin gives UNLISTED), and
+  a fresh Result/Option box moves into a list or dict (Wave-B #6 part 3 now takes `_rb_is_box_call`
+  results as owned temps).
+
+**Evidence.**
+- Golden `c01_elemhole_golden.nova` (EXPECTED_CHECKS=27): an_sort_key twice, swap through a held
+  value and through `first(ys)`, dict_set over a held value, remove, dict_delete then return, for-each
+  overwrite, `?` payload held and through a box, alias returned, parameter rebound, struct literal and
+  field write from an element, a released row, a release inside a callee, a callee that releases
+  nothing, a borrowed argument the callee overwrites, list_remove_at, a field write over a held
+  field, the container slot rebound, boxes moved into a list then swapped, a counted owner slot
+  rebound under a held cell, and 2 leak checks with their values (a held element rebound 500 times,
+  a returned counted slot; no allocation inside the loop, so they hold in both memory modes). Old build (rc_e100 + rt71_on): 17 FAIL,
+  attempted=27. New: 27/27 for tags on/off x -O0/-O2 x FULLRC/NO_FULLRC (8 runs). ASAN (gcc runtime
+  + program): 0 reports, both memory modes.
+- `_kat_crossmod_bool` (std/text/anagram through forge_anagram) passes with the fresh-string list,
+  tags on/off x FULLRC/NO_FULLRC.
+- FULLRC-only leak probes (not in the suite, since NO_FULLRC drops nothing by design): boxes pushed
+  into a list rebound 2000 times, 4201 -> 601 objects kept; a held dict value replaced 500 times,
+  2 -> 3 kept (no per-round leak either way); the other shapes keep what the base keeps (a slot with
+  both fresh and borrowed stores, a list made per round and walked, a struct per round), and the
+  value total matches NO_FULLRC (21069), which the base's does not (18572).
+- Codegen on typed and read paths: perf/run.sh's six programs and the eh_bench probe (foreach over
+  strings, indexed reads, `klen(xs[i])`, dict reads, an int foreach) compile to IR identical to the
+  base's except one declare and the inline front; outputs identical (bench_track8 differs only in
+  its own elapsed_ms line). Times equal within noise.
+- Every c01_ golden, tags on and off (final compiler): 160 runs, 2 failed, both c01_hot_call_golden,
+  which needs the suite harness's plugins and fails the same way on the base.
+- Sweep 1 (quick tier + every program with an element copy at i +/- 1, a swap, remove /
+  list_remove_at / dict_delete, a box pushed, insertion/bubble/anagram/swap): attempted 213 of
+  213; gate off FULLRC 206 OFF-SAMEOUT, 4 OFF-CHANGED, 3 FAILSAME; NO_FULLRC 207 / 3 / 3; tags on
+  205 SAMEOUT, 1 FIXED (this golden), 1 BOTHWRONG, 1 BOTHWRONG-WORSE-NOISE, 5 SKIP. Every
+  OFF-CHANGED explained: this golden (the fix, tags off was wrong too), _f31_scalar_det and
+  _kat_csv_parse_audit (elapsed_ms lines only; the base varies between its own runs),
+  hot_reload_test (needs the harness's plugins). Sweep 2 (forge_db / forge_orm / sqlite, linked
+  with -lsqlite3): attempted 177 of 177; gate off FULLRC 166 / 9 / 2, NO_FULLRC 168 / 7 / 2; tags on
+  167 SAMEOUT, 1 FIXED, 7 BOTHWRONG (no MySQL/Postgres server), 2 SKIP; every OFF-CHANGED re-run
+  base vs new from a clean database: only stack-trace addresses of the same connection failure
+  (_bdiag, _copybench, _mydiag, _myzero, _nulldrop, _orm_probe2) or timing (_kat_orm_batch).
+- Prism KATs (run_kat_dir.py, final compiler, the runtime source): 134 of 134 passed tags on
+  FULLRC, tags on NO_FULLRC and tags off.
+- KATs that call a now-fresh string builtin or import anagram, tags off with forge in lib: attempted
+  64, 62 pass, 2 do not compile on the base either (_kat_json_pretty: `repr`; _kat_pdf_gen:
+  forge_pdf names).
+- tools/check_builtin_kinds.py PASS (checks 5b and 6 above), check_ir_attrs 0 problems,
+  check_wasm_symbols PASS.
+- Whole POSIX suite (fresh worktree of the commit, final compiler, tags on, normal memory mode):
+  `=== POSIX FULL SUITE: 3576 PASS, 0 FAIL (of 3576) ===`.
+- Fixpoint: `RECONVERGED on 4a319259b89ab59f` (gen5 built by gen4 with the counting applied to
+  the compiler itself).
+
+**Effect on speed, memory and safety.** Safety: a slot bound to a container element can no longer
+be freed under it by a release in its own frame or a callee; ASAN clean. Speed: nothing on typed
+and read paths (identical IR; perf/run.sh dyn 116/116 ms, bench_dict 15/15, bench_list_ops 15/15,
+bench_string 15/12, bench_typed_ir 15/15, bench_track8 25/25, outputs identical). The compiler compiling itself (dict-heavy, untyped `match` bindings
+across dict writes and non-relfree calls) is the worst case: 28,070 rebind sites, ~200M rebind
+calls per self-compile, +8% (FULLRC) to +10% (NO_FULLRC) wall time, median of 3 interleaved runs on
+a shared machine (25.6 -> 27.7 s, 22.9 -> 25.3 s); the analysis itself is ~0.9 s of that; peak RSS
+6.0 -> 6.3 GB. Memory elsewhere: fresh strings and boxes that were kept are now released.
+
+**Decisions made.** (1) Count only where a release can reach a live borrow, not on every bind:
+counting every bind cost 2-2.5x on string read loops (eh_bench). (2) The callee counts a parameter,
+not the caller around each call: guards cost 112M calls per self-compile; with `@bp@` the callee's
+own liveness decides. (3) A fiber switch is not a release by the parked task (for_iter_init draining
+a channel parks): another task releasing a container this frame borrows from is a race between
+tasks, unsafe at N>1 carriers whatever this frame holds; wait_all is still not listed. (4) A counted
+value that may have left the frame uncounted keeps its last count (leak over use-after-free).
+
+**Feeds and limits later phases.**
+- Residual cost on dynamic code (the compiler): most counted slots there are match bindings of a call
+  result (`match ir_infer_one(...) IrInst(op, ...)`) live across a dict write. Two precise rules
+  would remove most: a call result's chain through its arguments for fns proven to return a fresh
+  value or one of their arguments, and a kind rule (a dict write cannot release a list or struct
+  chain; needs field declared kinds for `any`-typed field reads).
+- A borrow held only in a register (never stored in a slot) and live across a release is not
+  covered (`f(xs[0], g(xs))` with g overwriting xs[0]); rare in practice.
+- Another task mutating a shared container while this one is parked is not covered (see decision 3).
+- A slot with both fresh and borrowed stores counts its fresh values too, so they still leak as in
+  the base (`s = "m" + str(r)` then `s = base[k]`).
+
+### 8.77 Builtins are function values; generated code always reaches the builtin; a program's own fn of a builtin's name is called (Phase 1, 2026-12-21)
+
+**Found by** the builtinval task (the open items §8.72 recorded). Reproduced with the base build
+(rc_e100 + rt71), tags off and on alike (a lowering and naming bug, not a representation one):
+
+- A builtin named bare as a value -- `map([1, 2], str)`, `let f = len; f("abc")`,
+  `apply(upper, "x")`, `filter(rs, is_ok)`, `sort_by(xs, len)` -- type-checked as the function and
+  then SEGFAULTED: the name fell through `ir_lower_expr`'s `ident` case to `slot_load` of a slot
+  nothing wrote, the value 0, and the call went through it. The same happened to `input()`
+  (registered, never lowered) and to a registered builtin with no runtime function whose special
+  lowering did not apply (`fields(x)` with no static struct type).
+- Code the compiler writes called builtins by their plain names: the derived `__show`, `__to_json`,
+  `__from_json`, `__from_json_safe`, `__from_dict`, `__from_dict_list`, `__field_get`, @memo,
+  @ensures, `requires`, the @test runner, @deprecated, @log, the comprehension, set/dict literal,
+  `?.`, `else`, destructuring and `receive` desugarings, and a few IR rewrites. A program's own
+  `fn str`, `map`, `join`, `contains`, `type_name`, `float`, `json_stringify`, `parse_int_safe`,
+  `push`, `flatten`, ... was called instead (`"{p}"` printed `U`, a list comprehension returned
+  `[]`), or the helper failed to type-check (`fn type_name(p: P)` made every `P__from_dict` E1001).
+  Only ok/err/is_ok/unwrap/unwrap_err were guarded, by not generating the Result helpers at all.
+- The other direction: a program's own function with a builtin's name was not called where a
+  builtin special form, a parser alias or the builtin's result kind took the call first:
+  `fn type_of(x: int)` (folded to "int"), `fn is_int(x: int) -> string` (folded, and its result
+  read as a raw int: printed an address), `fn error(msg)` (lowered as the function-error form:
+  printed 0), `fn select(a, b)` (lowered as a channel select: segfault), `fn str(p: P)` with a
+  struct argument (re-routed to `P__show`), `fn strip(s)` and a one-argument `fn min(xs)` /
+  `fn max(xs)` (rewritten by the parser to trim / list_min / list_max before any name was known;
+  this also made forge's own validation rule constructors `fn min(n: int)` / `fn max(n: int)`
+  unreachable inside forge.nova).
+- Enum, Option and Result values inside JSON (`print({"k": Red})`, `json_stringify(none)`,
+  `json_stringify([Red, Circle(1)])`, a `Color` field's `to_json`) printed the value's ADDRESS
+  (`{"k":70368744181464}`); an empty record printed an address too. Plain `print` of an enum value
+  already printed by name after §8.71 (checked: unit, payload, nested, in a list, Option/Result,
+  through `any`).
+- `let Empty = 5` inside a function, with `Empty` a variant: an unrelated E1001
+  (`expected Shape, found int`).
+
+**Cause.** One naming rule was missing, in four places.
+
+1. Value position: §8.72 taught the `ident` case constructor names (`ir_ctor_ref_kind`); builtin
+   names had no case, and builtins have no `__fnref_` trampoline.
+2. Generated code is ordinary AST resolved by ordinary name lookup, so a call it writes means
+   whatever the program binds under that name. §8.72's `_hyg_name` fixed the names generated code
+   BINDS; the names it CALLS had no equivalent.
+3. `ir_lower_expr`'s `call` case tries every builtin special form (`move`, `type_of`, `is_*`,
+   `cfg`, `fn_ptr`, the element-HOF fast path, `str`/`print`/`json_stringify` of a struct, `fields`,
+   `type_name`, `field_types`, `field_names`, `asm`, `field_get`, `error`, `select`,
+   `select_timeout`) by the callee's name before it asks whether the program binds that name.
+   `parse_call_args` rewrote the aliases `strip`, `reversed`, one-argument `min`/`max` while
+   parsing. `ir_seed_builtin_abi` recorded result and parameter kinds (`@bret@`, `@bpint@`) under
+   the builtin's own name when it has no runtime function, so they applied to a program function
+   of that name.
+4. `json_stringify_value` (runtime) had no case for a Result/Option cell, a unit variant (a record
+   with no fields that is a variant) or an empty record, so they reached the integer tail.
+
+**Fix.** One rule: a name means the builtin exactly when nothing in the program binds it; code the
+compiler writes always means the builtin.
+
+1. Builtins as values. Type checker: a builtin named bare has its registered type (it already
+   did); `builtin_value_refusal` names the few that cannot be values, each a compile error E1019
+   with the reason -- the raw-memory builtins (`_is_unsafe_builtin`: a value could be called
+   outside `unsafe`), `cfg`/`fn_ptr` (literal arguments), `from_json`/`from_json_safe`/`form_as`
+   (result type from the annotation at the call), `fields`/`field_get` (resolved from the
+   argument's struct type), `select_timeout` (any number of channels) and `error` (sets the error
+   of the function it is written in). IR: `ir_builtin_value_arity` (registered with a function
+   type, not bound by a local) and `ir_eta_lambda`, which rewrites the name to
+   `fn(_$p0, ..) $name(_$p0, ..)` -- the §8.72 payload-constructor lambda, now shared
+   (`ir_ctor_ref_expr` calls it). `print` and `move` are ordinary fixed-arity builtins and are
+   values too. `ir_stop_unlowered_builtin`: a call that would go through the slot of a registered
+   builtin with no runtime function is E1019 instead of a crash; `input` lowers to read_line.
+2. Generated code. `_bi_call(name, ..)` builds a call whose callee is `_bi_ref(name)` =
+   `"$" + name` (`$` is not an identifier character, as for `_hyg_name`), and `_bi_of` reads it
+   back. Every generated call listed above uses it (about 90 sites). The type checker reads a
+   marked call as the plain call when nothing in scope binds the name, else checks it against the
+   builtin's registration (`ti_infer_builtin_call`); the IR lowers it as the builtin, looking the
+   marked name (never matching) up in the program's own tables (`_ukey`: fns, defaults, externs,
+   structs, locals); `collect_free_vars_inner` never captures it; `fmt_rp_expr` prints the source
+   name; comptime (`ce_eval_call`) evaluates the builtin. The ok/err/is_ok/unwrap/unwrap_err
+   gates in `expand_derives` are gone: the Result helpers are now generated for every struct.
+3. Program functions with builtin names. `ir_name_is_user_bound` (the program's fn, struct, local
+   or module variable); when it holds for an unmarked callee, `_bspec` is "" and no builtin
+   special form applies. The type checker's variadic `select` typing applies only to the builtin.
+   The call aliases moved from the parser to `_resolve_call_aliases`, run first in
+   `parse_program` on the file's statements: a call alias is rewritten unless the file defines a
+   top-level fn of that name (`_call_alias` is the one table). `ir_seed_builtin_abi` records no
+   kinds under a builtin name that has no runtime function. `filter_captures` no longer captures
+   a registered builtin that no local binds: a builtin with no runtime function called inside a
+   closure (`[field_get(r, nm) for nm in names]` in forge_orm) was captured as a variable -- a
+   slot nothing wrote -- which made the name a local inside the closure, so the new rule read the
+   call as a program binding (the first ORM sweep caught it: the ORM KATs returned 0 rows).
+4. Runtime `json_stringify_value`: Some(x) is x and None is null (an optional field, as most JSON
+   APIs); Ok(x) is `{"Ok":x}` and Err(e) is `{"Err":e}` (distinguishable); a unit variant is its
+   name as a string (serde's default for unit variants); a record with no fields is `{}`.
+5. `let <constructor name> = ..`: E1020 "'Empty' is a constructor of enum 'Shape'; a variable
+   cannot take its name" (`ti_ctor_name_kind`). Decision: reject. In a pattern the name always
+   tests the constructor (§8.63) and a bare read of it is the constructor's value (§8.72), so a
+   local of that name could never be matched or read as itself; letting it shadow would make the
+   same name mean two things inside one function. Reversible: lifting the error later breaks no
+   program.
+
+Decisions taken here (ordinary, reversible): the JSON shapes in 4; E1020 in 5; the E1019 list in 1;
+a program's top-level fn blocks a call alias only within its own file (an imported module's
+`fn min(n)` does not change `min(xs)` in the importer, as before).
+
+**Evidence.**
+- Golden `test_programs/c01_builtinval_golden.nova`, 30 checks: builtins as values (`map str`,
+  `let f = len`, `apply(upper)`, `twice(str)`, `map len`, `filter is_ok`, `let h = max`,
+  `sort_by len`, `map type_name`, `map str` of structs, `map sqrt`, a closure passing `abs`,
+  `let m = move`); `field_get` / `type_name` called inside a comprehension and a lambda; program
+  fns `type_of`, `is_int`, `select`, `error`, `strip`, `reversed`, `min`
+  (and builtin `max([..])` beside them); enum/Option/Result in str and JSON. Old build: does not
+  compile (E1001: the one-argument `fn min` call was rewritten to list_min); without those three
+  rows it segfaults on the first check. New: `attempted=30 expected=30`, exit 0.
+- Golden `test_programs/c01_builtinval_shadow_golden.nova`, 13 checks: a program defining `str
+  join map filter flatten contains push type_name float json_stringify dict_from_pairs
+  parse_int_safe ok err is_ok is_err unwrap unwrap_err unwrap_or`, with derived __show, __to_json
+  (with a list-of-struct field), __from_json, __from_json_safe, __from_dict, __from_dict_list,
+  `else` fallback, list/filtered/nested/dict comprehensions and @memo. Old build: does not compile
+  (4 errors: `P__from_json_safe`, `Row__from_dict`, `Row__from_dict_list` not generated). New:
+  `attempted=13 expected=13`, exit 0.
+- Both goldens: tags off and on, clang -O0 and -O2, and NOVA_NO_FULLRC=1 in both modes: all pass.
+- Negative rows (correctness/ with `.errre`, also in `_neg_type_tests.ps1`):
+  `builtinval_fields_value` (E1019), `builtinval_unsafe_value` (E1019), `ctor_local_name` (E1020)
+  fail on the old build (it compiled the first two and segfaulted; E1001 for the third) and pass
+  on the new; `builtinval_wrong_arg` (`let f = upper; f(5)`, E1001 expected string, found int) and
+  `builtinval_hof_mismatch` (`use_fn(upper, 5)`, E1001) guard the builtin value's type and pass on
+  both.
+- All 78 `c01_*_golden` programs, tags off and on: 77 pass with attempted == expected, no FAIL line and exit 0;
+  `c01_hot_call_golden` needs the hot-reload plugins the CI harness builds (fails the same without
+  them on any build).
+- Fixpoint: RECONVERGED 7acab7b019daeb44 (tags on, bootstrapped from rc_e100).
+- check_ir_attrs 0 problems; check_wasm_symbols PASS; check_builtin_kinds PASS.
+- Sweep (quick tier, base rc_e100 + rt71, `--grep` for programs that define a fn named like a
+  builtin, pass a bare builtin as an argument, call `strip`/`reversed`, or json_stringify a sum
+  value; attempted 299 = expected 299, gate-off run): gate off 274 OFF-SAMEOUT, 21 FAILSAME,
+  2 EXIT (the two new goldens, which the base build cannot compile), 2 OFF-CHANGED explained
+  (`_f31_scalar_det` elapsed_ms; `hot_reload_test` backtrace addresses, it needs the CI plugins
+  and fails the same on both builds); tags on 272 SAMEOUT, 25 SKIP, 2 BOTHWRONG (the same two).
+  ORM/SQLite sweep (`forge_db|forge_orm|sqlite`, -lsqlite3, 178 programs): gate off 166
+  OFF-SAMEOUT, 2 FAILSAME, 2 EXIT (the goldens), 8 OFF-CHANGED all identical once addresses and
+  timings are masked and each runs on a fresh database (`_bdiag _copybench _f31_scalar_det
+  _kat_orm_batch _mydiag _myzero _nulldrop _orm_probe2`); tags on 167 SAMEOUT, 7 BOTHWRONG
+  (the same address/timing programs), 4 SKIP. (The first ORM sweep, before the
+  `filter_captures` fix, had 23 OFF-CHANGED: the ORM KATs' predicate queries returned 0 rows.)
+- KATs that touch json_stringify / to_json (10, tags off, forge home): 9 pass, `_kat_json_pretty`
+  fails to compile on both builds (`repr` is not a builtin). Prism KATs (`run_kat_dir.py`, tags
+  off): 134 of 134 passed, normal and NOVA_NO_FULLRC=1.
+- Whole POSIX suite (tags on, normal memory mode, this compiler, fresh worktree of the commit):
+  `POSIX FULL SUITE: 3576 PASS, 0 FAIL (of 3576)`.
+
+**Effect on speed, memory and safety.** Programs that bind none of the names: the marked call is
+lowered exactly as the plain one, so their IR is unchanged: of 250 sampled test programs compiled by
+the base and the new compiler, 183 give byte-identical LLVM IR, 65 fail to compile on both (they
+need forge in NOVA_HOME), and the 2 that differ (`_setops_test`, `_it_partition_test`) differ only
+in their `flatten` calls (3 and 1) -- a desugared spread/comprehension that called the imported std/core/collect
+`flatten` now calls the builtin, the fix itself; their output is the same. A builtin named as a
+value costs one capture-free closure record per use site, as `fn(x) str(x)` would. Safety: a call
+through 0 (segfault) is now a working call or a compile error with a reason; generated helpers can
+no longer be redirected by a program's names; JSON never prints a heap address for a sum value.
+
+**Feeds and limits later phases.**
+- Any later compiler-generated CALL of a builtin must use `_bi_call` (and any generated binding
+  `_hyg_name`); a plain name reintroduces this class.
+- A builtin special form added to `ir_lower_expr`'s call case must test `_bspec`, not `fn_name`.
+- Not fixed (found, separate): function-type annotations (`f: fn(int) -> string`, `(int) ->
+  string`) do not parse -- only a bare `fn` (= any) -- so "a builtin value where `(int) -> string`
+  is expected" is checked through inference (`use_fn(upper, 5)` is rejected), not an annotation;
+  `map` / `filter` type their callback loosely, so `map([1, 2], upper)` is accepted for a builtin
+  value exactly as for `fn(s) upper(s)`; a program that imports forge and calls `min(3)` (the
+  validation rule) still gets list_min(3) (aliases are per file; forge's own calls are now right);
+  a program fn named `trim`/`reverse`/`list_min` still receives the alias calls (`strip(s)` calls
+  the program's `trim`); the codes E1019 and E1020 are new here and should be checked against other batches by
+  the lead; a marked call (`$contains`) whose first argument has a struct type with a program
+  method of that name still dispatches to the method through `ir_method_dispatch` (left as is: it
+  is the language's call-to-method rule, not a name clash).
+
+### 8.78 Module-qualified constructors; one namespace for functions across modules; let-bound lambdas generalize; a catch-all ends the nested-match check (Phase 1, 2026-12-21)
+
+**Found by** §8.73 (listed as open there, all present before it); reproduced with the e100 build
+(rc_e100 + rt71), tags off and on alike (parser and checker, so both modes reject or compile the
+same program):
+
+1. `gm.McPt(3, 4)` (a struct or enum variant reached through the module name) is
+   `error[E1000]: module 'gm' has no exported function 'McPt'`; a qualified pattern
+   `gm.McRect(w, h) =>` is a parse error (`expected '=>' in match arm but found '.'`), and so is
+   a struct literal `gm.McPt { x: 5, y: 6 }`. NOVA_LANGUAGE_FEATURES.md §7 trap 11 documented
+   the qualified call as a limit.
+2. `import _c01_modctor_base as mb` plus a same-file `fn mcb_show(n: int)` (a name the module
+   also defines) compiles, then clang fails with `invalid redefinition of function 'mcb_show'`.
+   The same for a module's `_private` function and for two modules defining one name. Three
+   existing programs hit it (`_kat_lfu_cache`, `_kat_query_builder`, `_kat_state_machine`: the
+   forge "thin wrapper" modules redefine the std function they import as
+   `fn lfu_new(c) return lfu_new(c)`); none is in the regression list, and all three already
+   failed at link.
+3. `let f = fn(v) Box(v)` then `f(1)` and `f("w")`: `expected int, found string`; a let-bound
+   lambda was monomorphic, unlike a nested `fn`.
+4. `let o: Option<Job> = some(Ready(9))`, `match o  Some(Ready(n)) => ...  _ => ...`:
+   `E1000 non-exhaustive nested match: 'Some' is only matched with Ready(...)`, although `_`
+   covers everything.
+
+**Cause.**
+
+1. Constructors of an imported type are only reachable by their bare name. The module-call rule
+   (`mod.f(...)`) looks the member up in the module's exported functions, and a constructor is
+   not one; `parse_pattern` and the struct-literal rule of `parse_expr` accept only a plain
+   identifier as the constructor name.
+2. Every NOVA function is one LLVM symbol named after it, whichever file defines it (module
+   functions are not mangled). The checker's duplicate-definition check sees the main file and
+   its direct imports' public functions only, so a clash with a transitive import, a `_private`
+   function or between two modules reached the linker.
+3. `ti_infer_stmt` bound every `let` with `ti_mono(rhs)`; only `fn` declarations were
+   generalized.
+4. `ti_check_nested_exhaustive` built its outer-ctor -> inner-ctor table from the ctor arms
+   only and never looked at a wildcard or binder arm, so a catch-all after `Some(Ready(n))`
+   still left `Some(Wait)` "uncovered".
+
+**Fix.** (`nova_compiler.nova`, comments tagged C-01 §8.78.)
+
+- New pass `resolve_module_ctors` (with `McCtx` and `_mc_*` helpers) right after a file is
+  parsed, in `compile_ir_core_named`, `compile_module_ir` (each imported module's own
+  qualified uses), `nova_check_file`, the LSP inference and diagnostics paths, and the
+  `NOVA_CHECK_IMPORTS` body check. For each import it reads the constructors the module
+  declares at top level (structs not starting with `_`, and every enum variant), through the
+  per-compilation parse cache, and rewrites `alias.Ctor(...)` (method-call shape) to the call
+  `Ctor(...)`, `alias.Unit` (member) to the identifier, and the qualified `pat_ctor` /
+  `struct_init` names (which the parser now keeps as `"alias.Ctor"`) to the bare name. Every
+  later pass (inference, move check, IR, capture/escape analysis) already handles the bare
+  constructor of an imported type, so the qualified form is typed and lowered exactly like it.
+  The parser accepts `alias.Ctor(...)` / `alias.Unit` in patterns and `alias.Type { ... }` for
+  an upper-case member of a plain name.
+  Errors (E1002, in the usual diagnostic shape through the new `fmt_diag`, which
+  `ti_error_full` and `ti_warn_full` now also format through instead of two copies of it): the
+  qualified name also names a type declared in this file, or two imported modules declare it
+  (type names share ONE namespace, so the qualifier cannot keep them apart and the compiler
+  says so instead of picking one); a qualified pattern or struct literal naming no constructor
+  of the module or a name that is not an import. A qualified CALL or member that names no
+  constructor keeps its existing path (exported function, or its existing E1000).
+- `ir_register_fn_origin` (new field `IrBuilder.ir_fn_origin`): every function definition, of
+  the main file and of every imported module in compile order, registers `file:line`; a second
+  definition stops the compile with `error[E1012]: function 'f' is defined twice: at A:n and at
+  B:m` and a help line. E1012 is the existing "duplicate function definition" code.
+- `ti_count_writes` (new field `TiState.ti_let_writes`, set per function body) counts the writes
+  of each name, nested blocks and nested functions included. `let f = <lambda literal>` is
+  generalized (`ti_solve`, then `ti_generalize(ti_zonk(rhs))`) when f is written exactly once in
+  the function, has no annotation, and the lambda's body made no "open" operation: a field read
+  an index, or a call of a method several types define, whose operand was still an unresolved
+  type variable (new counter `TiState.ti_open_ops`, bumped in the `member`, `index` and
+  ambiguous `method_call` rules). Such a use constrains
+  nothing, so quantifying would let `g(5)` through `let g = fn(v) v.x` (a segfault at run time);
+  the lambda stays monomorphic there and its first call fixes the type, as before.
+- `ti_check_nested_exhaustive` returns at once when an arm is `_` or a binder that is not a
+  variant name (a guarded catch-all counts, as a guarded ctor arm already does there).
+
+Decisions taken (owner preference: ordinary decisions made here and reported):
+- **Same name in this file and an import is a compile error, not shadowing.** Python lets a
+  later `def` shadow a `from m import *` name and Rust lets a local item shadow a glob import,
+  but both keep `m.f` meaning the module's f through separate symbols. NOVA has one flat symbol
+  space: shadowing would need per-module mangling of every function, and `mod.f` would silently
+  stop meaning the module's f (the forge wrappers above would become infinite recursion). Go
+  and Rust (for an explicit `use m::f` plus a local `fn f`) reject the clash, and an error is
+  the reversible choice: a later move to shadowing accepts every program accepted now, the
+  reverse would not. The message names both places. This is user-visible but matches what the
+  linker already did (no program that linked before is rejected now: module functions, generic
+  ones included, were always emitted, so every clash was already a link error; checked with an
+  unused generic module function too).
+- **A qualified constructor whose name another type also has is an error, not a pick.** Type
+  names are one namespace (a bare `McPt` is one symbol program-wide), so `gm.McPt` while this
+  file or another import declares `McPt` would claim a distinction the program cannot keep.
+- **No `Type.Variant` syntax.** NOVA variants are bare names (no test or doc uses
+  `Shape.Circle(...)`), so the qualified forms are `mod.Variant` / `mod.Struct`.
+- **Value restriction by write count, not by syntax.** NOVA `let` variables can be reassigned;
+  a lambda assigned once is a value and is generalized, one written again stays monomorphic
+  (`let f = fn(v) v` then `f = fn(v) v + 1` must not check `f("s")` against a fresh instance).
+- **Top-level script lambdas stay monomorphic.** Statements outside any function have no write
+  count, so the rule does not fire there; that only keeps the old behaviour.
+
+**Evidence.**
+- Golden `test_programs/c01_modctor_golden.nova` (27 checks) with fixtures
+  `_c01_modctor_mod.nova` (a generic struct, a struct, an enum with float/int-pair/string/unit
+  variants, a generic recursive enum, and functions that build and match another module's
+  variants through its name) and `_c01_modctor_base.nova`: qualified calls, unit variants,
+  struct literals, the full module name, qualified patterns (also nested, inside `Some(...)`,
+  through an untyped parameter), equality with the bare form, printing, dict and lambda uses;
+  let-bound lambdas at two or three types (identity, two params, a qualified generic ctor),
+  with a capture, and a field-reading lambda kept monomorphic; nested matches with `_` and a
+  binder arm. Old build: fails to compile (the fixture's qualified patterns are a parse error;
+  each item separately: E1000 "no exported function", E1001 for the second lambda call, E1000
+  false non-exhaustive, link error for the clash), tags off and on. New build:
+  `attempted=27 expected=27`, exit 0, tags on and off at -O0 and -O2, and NOVA_NO_FULLRC=1.
+- Negative tests (14, `_negty_modctor_*`, in `_neg_type_tests.ps1`): a qualified ctor with a
+  wrong argument, a qualified pattern binder misused, a qualified generic field misused, an
+  ambiguous qualified name (two modules), a clash with a same-file type, an unknown qualified
+  pattern, a function clash with a module's public and with a transitive module's private
+  function (E1012), and four soundness guards for the lambda rule (a parameter tied to a
+  captured variable, a generalized instance misused, a reassigned lambda, a field-reading
+  lambda and an ambiguous-method lambda called with an int) plus a nested match with no
+  catch-all that must still fail. New build rejects all 14 with the expected message; the whole
+  `_neg_type_tests` list attempted=59 rejected=59 (old: 51; the 8 it misses are the
+  new-feature negatives, which it cannot compile at all or which fail only at link). The six
+  lambda/nested guards are also rejected by the old build (negative controls: the old
+  soundness is kept).
+- Adversarial probes (/tmp/work/h_modctor/adv): `fn(v) v.x`, `v[0]`, `v["k"]` and
+  `v.area()` (a method two types define) lambdas called at a second type are rejected as before
+  (the first version of this fix accepted them; `v.x` then segfaulted, which is what added
+  `ti_open_ops`); `v + 1`, `v * 2.0`, `v.upper()`, `v(1)`
+  and `[x * 2 for x in v]` lambdas are rejected at a wrong second type; `str(v) + "!"` at four
+  types runs. `len(v)` and `v.contains(...)` lambdas accept any argument, exactly as `len(5)` and
+  `contains(5, "a")` written directly do.
+- All 80 `c01_*` goldens, tags on and off (160 runs): 158 pass; the two misses are
+  `c01_hot_call_golden` both modes, which needs the `_hot_*` plugin shared objects the harness
+  builds (the old build fails it the same way here).
+- Fixpoint: RECONVERGED on ff01797e3c994002 (`reconverge_mode.sh ... on`, seeded by rc_e100).
+- Sweep `--grep '(?m)^\s*let \w+ = fn\s*\(|^\s*Some\(\w+\(|\b[a-z_]\w*\.[A-Z]\w*\(|^import _|modctor|genimport'`
+  (let-bound lambdas, nested `Some(Ctor(`, qualified upper-case members, local module
+  fixtures; 171 programs, attempted=expected=171): tags on SAMEOUT 146, SKIP 25 (negatives and
+  the new files the old build cannot compile). Gate off (both memory modes): SAME 148,
+  FAILSAME 13, and the only differences are the new files: 8 negatives FAILDIFF (the old build
+  rejects them for another reason: the fixture does not parse, or it reaches the linker) and
+  EXIT for the golden and the `_c01_modctor_mod` fixture (the old build cannot parse them).
+  ORM/SQLite sweep `--grep '(?m)forge_db|forge_orm|sqlite'`, sqlite3 linked (177 programs,
+  attempted=expected=177): tags on SAMEOUT 174, SKIP 3; gate off SAME 174, FAILSAME 2, EXIT 1
+  (the golden).
+- Compile census, tags on, home with forge and prism in lib: (a) every test program up to
+  `_simpson_test` in name order (2572), old (rc_e98) against this fix before its last two
+  checker refinements: 2456 compile with both to byte-identical IR, 112 fail with both, 1 newly
+  compiles (the `_c01_modctor_mod` fixture), 3 newly rejected: `_kat_lfu_cache`,
+  `_kat_query_builder`, `_kat_state_machine`, E1012 where the old build's IR failed at link
+  (`invalid redefinition`; none is in the regression list). (b) the remaining 921 programs that
+  import a module or write a qualified upper-case member, final build: 920 compile, 1 fails
+  with the same error as the old build (`_xm_exhaustive_neg`, an intended negative). The last
+  refinements only make generalization fall back to the old monomorphic rule, so they cannot
+  add a rejection the old build did not have.
+- Prism KATs (run_kat_dir): 134 of 134 passed, and 134 of 134 with NOVA_NO_FULLRC=1.
+- Whole POSIX suite (tags on, normal memory mode, this compiler, fresh worktree of the commit):
+  `=== POSIX FULL SUITE: 3576 PASS, 0 FAIL (of 3576) ===`.
+
+**Effect on speed, memory and safety.** The constructor pass runs once per file and returns the
+same list untouched when nothing is rewritten; the qualified form lowers to exactly the IR of
+the bare form, so there is no run-time cost. The function registry is one dict insert per
+function. Generalized lambdas are the same closure as before (one body, uniform parameters);
+only the checker changes. Safety: a clash that reached the linker is now a compile error naming
+both places; qualified constructors are type-checked like the bare ones; the lambda rule keeps
+the value restriction (one write) and refuses to quantify over a variable the body uses
+without constraining.
+
+**Feeds and limits later phases.**
+- Pre-existing, not fixed here: a field read on an unconstrained parameter of a NAMED function
+  is `any` and constrains nothing, so `fn g(v)  v.x` then `g(5)` compiles and segfaults at run
+  time (tags on; the same hole for a nested `fn`). Indexing an unconstrained parameter is the
+  same, but returns 0 at run time. The real fix is a "has field x" constraint on the variable
+  (row-polymorphic record types, or rejecting a field read whose receiver stays a variable at
+  generalization); `ti_open_ops` is the hook that marks those sites.
+- The three forge wrappers (`forge_lfu_cache`, `forge_query_builder`, `forge_state_machine`)
+  define the very functions they import from std, so their `_kat_*` programs are now E1012 (they
+  were link errors). They need their forwarding functions removed or renamed; left to their
+  owner (library code outside this fix).
+- NOVA_LANGUAGE_FEATURES.md §7 trap 11 ("constructors are file-local", both bare and qualified
+  failing) is now stale: bare works since §8.73, qualified since this section.
+- `ti_scope_fv` still counts quantified variables of schemes as free (noted in §8.73); the lambda
+  rule inherits that conservative over-count.
+
+### 8.74a Tags on by default: the C boundary (Phase 1 follow-up to roadmap 1.8, 2026-12-21)
+
+**Found by** CI on batch 13 (windows-subgates, CDECL ABI gate), then reproduced on Linux:
+`narrow_i32(-7, 3)` returned -5 through its @cdecl wrapper. A sized-int param (`a: i32`) is not a typed
+int in the IR, so the body reads it uniform (tagged with tags on), and the wrapper passed C's raw word;
+the return narrowing was also skipped for C-ABI fns, so a uniform result left tagged.
+**Fix.** The wrapper tags a widened narrow-int argument unless the body reads that param raw
+(`ir_tramp_param_raw`) and decodes a uniform int result before truncating; an @export/@cdecl fn whose
+callers read `int` untags its uniform result at `ret` (a C host reads raw). `_kat_cdecl` passes tags on
+and off. `_move_gate.ps1` now prints the program's output when an expected line is missing (it failed
+on Windows CI with no detail; Linux gives the right output with `nova build`).
+
