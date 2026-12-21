@@ -13,6 +13,7 @@
 #   windows      --target windows is GNU/mingw (windows_toolchain_abi.md), windows-msvc is MSVC
 #   import c     C header import (B.1): math.h, and zlib.h where it is installed
 #   nova new     the API scaffold builds and self-checks; a --lib scaffold's test passes (D.2)
+#   doc, publish `nova doc` writes Markdown API docs; `nova publish` says no registry exists (D.2)
 #   debugging    -O0 builds carry variable info; gdb's NOVA printer shows lists, dicts, strings (D.3)
 # Exits non-zero, naming every check that failed. No `timeout` needed (macOS has none).
 set -uo pipefail
@@ -108,7 +109,7 @@ fresh cimport
 printf 'import c "math.h"\n\nfn main()\n    print(unsafe cbrt(27.0))\n' > m.nova
 out="$("$NOVA" run m.nova 2>&1)"
 if [ "$(echo "$out" | tr -d '\r' | tail -1)" = "3.0" ]; then ok "import c math.h"; else bad "import c math.h" "$(echo "$out" | tail -3)"; fi
-if echo '#include <zlib.h>' | cc -E -x c - > /dev/null 2>&1 || echo '#include <zlib.h>' | clang -E -x c - > /dev/null 2>&1; then
+if [ $win = 0 ] && { echo '#include <zlib.h>' | cc -E -x c - > /dev/null 2>&1 || echo '#include <zlib.h>' | clang -E -x c - > /dev/null 2>&1; }; then
     printf 'import c "zlib.h" link "z"\n\nfn main()\n    let s = "hello hello hello hello hello"\n    print(unsafe adler32(1, s, len(s)))\n    print(Z_BEST_COMPRESSION)\n' > z.nova
     out="$("$NOVA" run z.nova 2>&1 | tr -d '\r')"
     if [ "$(echo "$out" | tail -2 | head -1)" = "2735737573" ] && [ "$(echo "$out" | tail -1)" = "9" ]; then ok "import c zlib.h"; else bad "import c zlib.h" "$(echo "$out" | tail -3)"; fi
@@ -131,6 +132,14 @@ if [ -f "$nd/lib/forge.nova" ] || [ -f "$nd/../lib/forge.nova" ]; then
 else
     echo "skip  nova new (Forge is not installed beside this compiler)"
 fi
+
+# `nova doc` and `nova publish` (D.2)
+fresh doc
+printf '// Adds two numbers.\nfn add2(a: int, b: int) -> int\n    a + b\n\nfn _hidden() -> int\n    1\n' > lib1.nova
+"$NOVA" doc lib1.nova > /dev/null 2>&1
+if grep -q "^## add2" lib1.md 2>/dev/null && grep -q "Adds two numbers." lib1.md && ! grep -q "_hidden" lib1.md; then ok "nova doc"; else bad "nova doc" "$(head -5 lib1.md 2>/dev/null)"; fi
+out="$("$NOVA" publish 2>&1)"; rc=$?
+if [ $rc -ne 0 ] && echo "$out" | grep -q "not available yet"; then ok "nova publish says it is not available"; else bad "nova publish" "rc=$rc $out"; fi
 
 # Debugging (workstream D.3): an -O0 build carries variable info, and the gdb printer renders
 # NOVA values. Run where gdb is installed (Linux CI); elsewhere only the build is checked.

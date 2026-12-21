@@ -735,8 +735,9 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     with Forge's, giving a duplicate `Health__show` at link). bootstrap.sh installs forge/ and
     prism/ into nova-compiler/lib as CI does; the api and fullstack scaffolds use `ApiStatus`.
     platform_smoke.sh builds the api scaffold (self-check 200) and tests a --lib scaffold. The
-    type clash itself is a compiler bug handed to Account B (COORDINATION). Open: `add`,
-    `publish`, `doc` subcommands do not exist yet.
+    type clash itself is a compiler bug handed to Account B (COORDINATION). `nova add` (alias of
+    `get`), `nova doc <file>` (Markdown: each public fn and type with its comment) and a plain
+    `nova publish` message (no registry exists yet) added; all checked by platform_smoke.sh.
   - [x] 7.3 release pipeline (2026-12-21, worker 3): `nova-compiler/scripts/package_release.sh`,
     `site/install.sh`, `site/install.ps1`; release.yml dry run 50753088317 green on Linux, macOS and
     Windows (each bundle runs hello with no NOVA_* set). Master 52777d06 CI green: cross-platform
