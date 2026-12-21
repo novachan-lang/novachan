@@ -23819,12 +23819,693 @@ fn ti_infer_program_named(stmts: list, source_lines: list, filename: string, mod
         st.ti_fn_sig_ir[d_fn_name] = ti_to_ir_type(d_resolved)
     ti_export_ir_types(st)
     ti_check_bounds(st)
+    // C-01 §8.88 (null safety stage 1): warnings only, after the program's types are final.
+    nf_check_program(st, stmts)
     // C-06c: opt-in post-pass -- infer every cleanly-parsed imported module's function bodies and
     // report their errors, naming the module. `_ic_pending` is empty (and this is a no-op) unless
     // NOVA_CHECK_IMPORTS=1; see ti_check_imported_bodies for the full contract.
     if st.ti_check_imports
         ti_check_imported_bodies(st, _ic_pending)
     st
+
+// ── Null flow analysis: null safety stage 1, warnings only (C-01 §8.88) ──────────────────────
+// ROADMAP "Null safety in three stages", stage 1. After inference, one walk over the main file's
+// functions tracks which locals can hold null and WARNS (W1005, never an error) where such a value
+// reaches an operation that needs a value: a field read, an index, a method call, arithmetic, an
+// argument to a parameter declared non-null, or a raw pointer read/write. Nothing it does reaches the
+// IR or the exit code, so every program compiles and runs exactly as before.
+//
+// Sources of null (stage 1): the `null` literal and `none`; a read `d[k]` of a dict local (a missing
+// key reads as null, §8.83); a call to a function whose type returns an optional (`-> T?`,
+// `Option<T>`), and a parameter declared `T?`; a C pointer from an `extern fn` that returns an
+// @opaque handle or a struct pointer, and `null_ptr()`.
+// Narrowing (as Kotlin's smart checks): `x != null` / `x == null` (also against `none`, and against 0
+// for a C pointer), `is_some` / `is_none` / `is_null`, truthiness `if x`, `not`, `and` / `or` (also
+// inside one expression), an early exit (`return`, `break`, `continue`, `panic`, `exit`), `assert`,
+// a `match` arm `Some(v)`, `??` and `?.` (they lower to that match), `unwrap` / `unwrap_or` / `?`, and
+// for a dict read `k in d`, `contains(d, k)`, `d[k] = v` and `for k in d` / `for k in keys(d)`.
+// One warning per name and origin in a function: one null warns once, not at every use.
+//
+// The state is a dict per program point: key -> origin, where a key is a local's name or a path
+// (`p.next`, `d[k]`, see nf_key) and the origin is "" (not null) or a kind letter (N literal/none,
+// K missing key, O optional, P C pointer) followed by the text the warning prints. A local that is
+// absent is not null; a path that is absent takes its default (a dict read can miss). Branches are
+// walked on copies and joined (nf_join: null on either side is null). A loop body is walked once
+// quietly from the entry state and the result is joined into the entry before the reporting walk,
+// so a null assigned late in the body is seen at its top (one round; a null that needs more rounds
+// to reach a use is not reported).
+//
+// Not done in stage 1: struct fields as sources (a field declared `T?`), returns into a non-null
+// return type, `x!` (the operator does not exist yet), imported module bodies (they are checked
+// when compiled on their own), and top-level code reading dicts (no local types there).
+
+type NfCtx
+    st: TiState
+    params: dict      // callee name -> list of 0/1 per parameter: 1 = declared non-null
+    ffi_fns: dict     // extern fn name -> 1 when it returns a C pointer that can be NULL
+    opt_cache: dict   // callee name -> 1 when its type returns an optional, else 0
+    fname: string     // the function being walked ("" at top level)
+    quiet: bool       // the quiet loop walk: compute states, report nothing
+    seen: dict        // warnings already reported (see nf_sink)
+
+fn nf_check_program(st: TiState, stmts: list)
+    let ctx = NfCtx(st, {}, {}, {}, "", false, {})
+    for s in stmts
+        match s
+            Stmt(t, name, ex, body, params, eb, anns, sl) =>
+                if t == "fn"
+                    ctx.params[name] = nf_fn_param_flags(st, params, ti_extract_generics(anns), false)
+                else if t == "extern_fn"
+                    ctx.params[name] = nf_fn_param_flags(st, params, [], true)
+                    match ex
+                        Expr(rt, rv, rn, rc, rf, rl) =>
+                            if rt == "rettype" and (contains(st.ti_ptr_extern_fns, name) or contains(st.ti_structs, rv))
+                                ctx.ffi_fns[name] = 1
+    let top = {}
+    for s in stmts
+        match s
+            Stmt(t, name, ex, body, params, eb, anns, sl) =>
+                if t == "fn"
+                    nf_fn(ctx, s)
+                else if t != "extern_fn" and t != "type" and t != "enum" and t != "trait" and t != "import" and t != "type_alias"
+                    nf_stmt(ctx, top, s)
+
+// Per parameter: 1 when its annotation says it can never be null. A user function's parameter
+// with a concrete annotation (not `T?`, `Option`, `any`, a generic name or a variadic); an extern's
+// parameter that takes an @opaque handle or a struct pointer.
+fn nf_fn_param_flags(st: TiState, params: list, generics: list, is_extern: bool) -> list
+    let flags = []
+    for p in params
+        match p
+            Param(pn, pt, pd) =>
+                let resolved = pt
+                let guard = 0
+                while contains(st.ti_aliases, resolved) and guard < 64
+                    resolved = st.ti_aliases[resolved]
+                    guard = guard + 1
+                let f = 0
+                if is_extern
+                    if contains(st.ti_opaque_types, resolved) or contains(st.ti_structs, resolved)
+                        f = 1
+                else if resolved != "" and resolved != "any" and not ends_with(resolved, "?") and not ends_with(resolved, "...") and not starts_with(resolved, "Option") and not nf_in(generics, resolved)
+                    f = 1
+                push(flags, f)
+    flags
+
+fn nf_in(xs: list, s: string) -> bool
+    for x in xs
+        if x == s
+            return true
+    false
+
+fn nf_fn(ctx: NfCtx, s: Stmt)
+    match s
+        Stmt(t, name, ex, body, params, eb, anns, sl) =>
+            let saved_fn = ctx.fname
+            let saved_in = ctx.st.ti_in_fn
+            ctx.fname = name
+            ctx.st.ti_in_fn = name
+            let env = {}
+            for p in params
+                match p
+                    Param(pn, pt, pd) =>
+                        if ends_with(pt, "?") or starts_with(pt, "Option")
+                            env[pn] = "Othe parameter '" + pn + "' declared " + pt + " (line " + str(sl) + ")"
+            nf_stmts(ctx, env, body)
+            ctx.fname = saved_fn
+            ctx.st.ti_in_fn = saved_in
+
+// Walks a statement list; true when it always leaves (the code after it is unreachable).
+fn nf_stmts(ctx: NfCtx, env: dict, body: list) -> bool
+    for s in body
+        if nf_stmt(ctx, env, s)
+            return true
+    false
+
+fn nf_stmt(ctx: NfCtx, env: dict, s: Stmt) -> bool
+    match s
+        Stmt(t, name, ex, body, params, eb, anns, sl) =>
+            if t == "fn"
+                nf_fn(ctx, s)
+                return false
+            if t == "assign" or t == "const"
+                let ao = nf_expr(ctx, env, ex)
+                if name != ""
+                    nf_assign(env, name, ao)
+                else if len(anns) > 0
+                    nf_target(ctx, env, anns[0])
+                    let ak = nf_key(anns[0])
+                    if ak != ""
+                        nf_assign(env, ak, ao)
+                return false
+            if t == "compound_assign"
+                let co = nf_expr(ctx, env, ex)
+                nf_sink(ctx, env, ex, co, "arithmetic (" + name + ")", sl)
+                if len(anns) > 0
+                    let cto = nf_expr(ctx, env, anns[0])
+                    nf_sink(ctx, env, anns[0], cto, "arithmetic (" + name + ")", sl)
+                    let ck = nf_key(anns[0])
+                    if ck != ""
+                        nf_assign(env, ck, "")
+                return false
+            if t == "multi_assign" or t == "block" or t == "unsafe_block"
+                return nf_stmts(ctx, env, body)
+            if t == "expr"
+                nf_expr(ctx, env, ex)
+                return nf_after_call(ctx, env, ex)
+            if t == "return"
+                nf_expr(ctx, env, ex)
+                return true
+            if t == "break" or t == "continue"
+                return true
+            if t == "yield" or t == "defer"
+                nf_expr(ctx, env, ex)
+                return false
+            if t == "spawn"
+                nf_stmts(ctx, nf_copy(env), body)
+                return false
+            if t == "if"
+                nf_expr(ctx, env, ex)
+                let et = nf_copy(env)
+                nf_narrow(ctx, et, ex, true)
+                let xt = nf_stmts(ctx, et, body)
+                let ee = nf_copy(env)
+                nf_narrow(ctx, ee, ex, false)
+                let xe = false
+                if len(eb) > 0
+                    xe = nf_stmts(ctx, ee, eb)
+                if xt and xe
+                    return true
+                if xt
+                    nf_replace(env, ee)
+                else if xe
+                    nf_replace(env, et)
+                else
+                    nf_replace(env, nf_join(et, ee))
+                return false
+            if t == "while"
+                nf_expr(ctx, env, ex)
+                nf_loop(ctx, env, ex, true, "", "", body)
+                if len(eb) > 0
+                    nf_stmts(ctx, nf_copy(env), eb)
+                return false
+            if t == "for"
+                nf_expr(ctx, env, ex)
+                nf_loop(ctx, env, ex, false, name, nf_iter_dict(ctx, ex), body)
+                if len(eb) > 0
+                    nf_stmts(ctx, nf_copy(env), eb)
+                return false
+            if t == "match"
+                let mo = nf_expr(ctx, env, ex)
+                let mk = nf_key(ex)
+                let outs = []
+                for arm in body
+                    match arm
+                        Stmt(at, an, ae, abody, ap, aeb, aann, asl) =>
+                            if at == "arm"
+                                let ea = nf_copy(env)
+                                nf_bind_pat(ea, ae, mo, mk)
+                                if len(aann) > 0
+                                    nf_guard(ctx, ea, aann[0])
+                                if not nf_stmts(ctx, ea, abody)
+                                    push(outs, ea)
+                if len(outs) == 0
+                    return len(body) > 0
+                let mj = outs[0]
+                let mi = 1
+                while mi < len(outs)
+                    mj = nf_join(mj, outs[mi])
+                    mi = mi + 1
+                nf_replace(env, mj)
+                return false
+    false
+
+// A loop: walk the body once quietly from the entry state, join its end state into the entry (a null
+// assigned late in the body reaches its top), then walk it again to report. A `while` body sees its
+// condition true and the code after it sees the condition false; a `for` body has its loop variable
+// set, and when the loop runs over a dict's keys, `d[loop variable]` is present.
+fn nf_loop(ctx: NfCtx, env: dict, cond: Expr, is_while: bool, var: string, dict_name: string, body: list)
+    if not ctx.quiet
+        ctx.quiet = true
+        let pre = nf_loop_body_env(ctx, env, cond, is_while, var, dict_name)
+        nf_stmts(ctx, pre, body)
+        ctx.quiet = false
+        nf_replace(env, nf_join(env, pre))
+    let lb = nf_loop_body_env(ctx, env, cond, is_while, var, dict_name)
+    nf_stmts(ctx, lb, body)
+    let after = nf_join(env, lb)
+    if is_while
+        nf_narrow(ctx, after, cond, false)
+    nf_replace(env, after)
+
+fn nf_loop_body_env(ctx: NfCtx, env: dict, cond: Expr, is_while: bool, var: string, dict_name: string) -> dict
+    let lb = nf_copy(env)
+    if is_while
+        nf_narrow(ctx, lb, cond, true)
+    else
+        nf_assign(lb, var, "")
+        if dict_name != ""
+            lb[dict_name + "[" + var + "]"] = ""
+    lb
+
+// The dict local a `for` loop runs over the keys of (`for k in d`, `for k in keys(d)`), or "".
+fn nf_iter_dict(ctx: NfCtx, it: Expr) -> string
+    match it
+        Expr(t, v, n, c, f, l) =>
+            if t == "ident" and nf_is_dict(ctx, v)
+                return v
+            if t == "call" and (v == "keys" or v == "$keys") and len(c) == 1
+                return nf_iter_dict(ctx, c[0])
+    ""
+
+// After an expression statement: an exit call leaves (true); `assert(c)` narrows by c.
+fn nf_after_call(ctx: NfCtx, env: dict, e: Expr) -> bool
+    match e
+        Expr(t, v, n, c, f, l) =>
+            if t == "call"
+                let cn = nf_callee(v)
+                if cn == "panic" or cn == "exit" or cn == "fail" or cn == "unreachable" or cn == "abort"
+                    return true
+                if (cn == "assert" or cn == "assert_true") and len(c) > 0
+                    nf_narrow(ctx, env, c[0], true)
+    false
+
+fn nf_callee(v: string) -> string
+    let b = _bi_of(v)
+    if b != ""
+        return b
+    v
+
+// A match arm's guard: walked, and the arm body sees it true.
+fn nf_guard(ctx: NfCtx, env: dict, g: Expr)
+    match g
+        Expr(t, v, n, c, f, l) =>
+            if t != "null"
+                nf_expr(ctx, env, g)
+                nf_narrow(ctx, env, g, true)
+
+// Binds a match arm's pattern: `Some(v)` makes the subject present and v not null; a catch-all name
+// takes the subject's state; every other binder is a part of a value, not null.
+fn nf_bind_pat(env: dict, pat: Expr, so: string, sk: string)
+    match pat
+        Expr(t, v, n, c, f, l) =>
+            if t == "pat_var"
+                nf_assign(env, v, so)
+                return
+            if t == "pat_ctor" and v == "Some" and sk != ""
+                env[sk] = ""
+            for pc in c
+                nf_bind_pat(env, pc, "", "")
+
+// A lambda parameter (a name, or a tuple of names) is a fresh local, not null.
+fn nf_bind_names(env: dict, p: Expr)
+    match p
+        Expr(t, v, n, c, f, l) =>
+            if t == "ident"
+                nf_assign(env, v, "")
+            for pc in c
+                nf_bind_names(env, pc)
+
+// The left side of a plain assignment: `d[k] = v` and `p.f = v` read d and p, so they are checked.
+fn nf_target(ctx: NfCtx, env: dict, target: Expr)
+    match target
+        Expr(t, v, n, c, f, l) =>
+            if (t == "index" or t == "member") and len(c) > 0
+                let to = nf_expr(ctx, env, c[0])
+                let what = "a field write (." + v + ")"
+                if t == "index"
+                    what = "an index write"
+                    if len(c) > 1
+                        nf_expr(ctx, env, c[1])
+                nf_sink(ctx, env, c[0], to, what, l)
+
+// The null state of an expression, reporting every use that needs a value on the way.
+fn nf_expr(ctx: NfCtx, env: dict, e: Expr) -> string
+    match e
+        Expr(t, v, n, c, f, l) =>
+            if t == "null"
+                if l > 0
+                    return "Nthe null literal on line " + str(l)
+                return ""
+            if t == "ident"
+                if v == "none"
+                    return "Nnone on line " + str(l)
+                if contains(env, v)
+                    return env[v]
+                return ""
+            if t == "call"
+                return nf_call(ctx, env, e)
+            if t == "method_call"
+                return nf_method(ctx, env, e)
+            if t == "member" and len(c) > 0
+                let mo = nf_expr(ctx, env, c[0])
+                nf_sink(ctx, env, c[0], mo, "a field read (." + v + ")", l)
+                return nf_path(env, nf_key(e), "")
+            if t == "index" and len(c) > 0
+                let io = nf_expr(ctx, env, c[0])
+                nf_sink(ctx, env, c[0], io, "an index", l)
+                let ii = 1
+                while ii < len(c)
+                    nf_expr(ctx, env, c[ii])
+                    ii = ii + 1
+                let dflt = ""
+                match c[0]
+                    Expr(ct, cv, cn, cc, cf, cl) =>
+                        if ct == "ident" and len(c) == 2 and nf_is_dict(ctx, cv)
+                            dflt = "Ka read of '" + cv + "[...]' on line " + str(l) + " (a missing key reads as null)"
+                return nf_path(env, nf_key(e), dflt)
+            if t == "binop" and len(c) == 2
+                if v == "and" or v == "or"
+                    nf_expr(ctx, env, c[0])
+                    let be = nf_copy(env)
+                    nf_narrow(ctx, be, c[0], v == "and")
+                    nf_expr(ctx, be, c[1])
+                    return ""
+                let lo = nf_expr(ctx, env, c[0])
+                let ro = nf_expr(ctx, env, c[1])
+                if nf_is_arith(v)
+                    nf_sink(ctx, env, c[0], lo, "arithmetic (" + v + ")", l)
+                    nf_sink(ctx, env, c[1], ro, "arithmetic (" + v + ")", l)
+                return ""
+            if t == "unary" and len(c) > 0
+                let uo = nf_expr(ctx, env, c[0])
+                if v == "-" or v == "~"
+                    nf_sink(ctx, env, c[0], uo, "arithmetic (" + v + ")", l)
+                return ""
+            if t == "if" and len(c) > 1
+                nf_expr(ctx, env, c[0])
+                let it = nf_copy(env)
+                nf_narrow(ctx, it, c[0], true)
+                let r1 = nf_expr(ctx, it, c[1])
+                let r2 = ""
+                if len(c) > 2
+                    let ie = nf_copy(env)
+                    nf_narrow(ctx, ie, c[0], false)
+                    r2 = nf_expr(ctx, ie, c[2])
+                return nf_or(r1, r2)
+            if t == "match" and len(c) > 0
+                let so = nf_expr(ctx, env, c[0])
+                let sk = nf_key(c[0])
+                let mr = ""
+                let mi = 1
+                while mi < len(c)
+                    match c[mi]
+                        Expr(at, av, an, ac, af, al) =>
+                            if at == "arm" and len(ac) > 1
+                                let ea = nf_copy(env)
+                                nf_bind_pat(ea, ac[0], so, sk)
+                                if len(ac) > 2
+                                    nf_guard(ctx, ea, ac[2])
+                                mr = nf_or(mr, nf_expr(ctx, ea, ac[1]))
+                    mi = mi + 1
+                return mr
+            if t == "lambda" and len(c) > 0
+                let le = nf_copy(env)
+                for lp in f
+                    nf_bind_names(le, lp)
+                nf_expr(ctx, le, c[0])
+                return ""
+            if (t == "unsafe" or t == "try") and len(c) == 1
+                return nf_expr(ctx, env, c[0])
+            if t == "for" and len(c) > 1
+                nf_expr(ctx, env, c[0])
+                let fe = nf_copy(env)
+                nf_assign(fe, v, "")
+                nf_expr(ctx, fe, c[1])
+                return ""
+            for ch in c
+                nf_expr(ctx, env, ch)
+    ""
+
+fn nf_is_arith(op: string) -> bool
+    op == "+" or op == "-" or op == "*" or op == "/" or op == "%" or op == "**" or op == "<<" or op == ">>" or op == "&" or op == "|" or op == "^"
+
+// A call: its arguments are walked; a parameter declared non-null and a raw pointer access are
+// uses; the result is a source when the callee returns an optional or a C pointer.
+fn nf_call(ctx: NfCtx, env: dict, e: Expr) -> string
+    match e
+        Expr(t, v, n, c, f, l) =>
+            let cn = nf_callee(v)
+            let os = []
+            let named = false
+            for a in c
+                push(os, nf_expr(ctx, env, a))
+                match a
+                    Expr(at, av, an, ac, af, al) =>
+                        if at == "named_arg"
+                            named = true
+            if cn == "none"
+                if _bi_of(v) != ""
+                    return "Nan optional chain `?.` on line " + str(l) + " (null when its left side is null)"
+                return "Nnone on line " + str(l)
+            if cn == "null_ptr"
+                return "Pnull_ptr() on line " + str(l)
+            if (starts_with(cn, "ptr_read") or starts_with(cn, "ptr_write") or cn == "cstr_to_string") and len(c) > 0
+                nf_sink(ctx, env, c[0], os[0], "a raw pointer access (" + cn + ")", l)
+            else if contains(ctx.params, cn) and not named
+                let flags = ctx.params[cn]
+                let pi = 0
+                while pi < len(flags) and pi < len(c)
+                    if flags[pi] == 1
+                        nf_sink(ctx, env, c[pi], os[pi], "argument " + str(pi + 1) + " of '" + cn + "' (declared non-null)", l)
+                    pi = pi + 1
+            if contains(ctx.ffi_fns, cn)
+                return "Pthe C pointer returned by '" + cn + "' on line " + str(l)
+            if cn != "some" and nf_returns_opt(ctx, cn)
+                return "O'" + cn + "' on line " + str(l) + ", which returns an optional"
+    ""
+
+// A method call on a value that can be null is a use, except the methods made for optionals.
+fn nf_method(ctx: NfCtx, env: dict, e: Expr) -> string
+    match e
+        Expr(t, v, n, c, f, l) =>
+            if len(c) == 0
+                return ""
+            let ro = nf_expr(ctx, env, c[0])
+            let ai = 1
+            while ai < len(c)
+                nf_expr(ctx, env, c[ai])
+                ai = ai + 1
+            if v == "map" or v == "and_then" or v == "or_else" or v == "filter"
+                return ro
+            if v == "unwrap" or v == "unwrap_or" or v == "unwrap_or_else" or v == "expect" or v == "is_some" or v == "is_none" or v == "is_null" or v == "ok_or" or v == "to_string" or v == "str"
+                return ""
+            nf_sink(ctx, env, c[0], ro, "a method call (." + v + "())", l)
+    ""
+
+// Does `name`'s type, as inferred, return an optional? Read from the global scope without
+// instantiating (cached per name).
+fn nf_returns_opt(ctx: NfCtx, name: string) -> bool
+    if contains(ctx.opt_cache, name)
+        return ctx.opt_cache[name] == 1
+    let r = 0
+    let frames = ctx.st.ti_scope
+    let fi = len(frames) - 1
+    let found = false
+    while fi >= 0 and not found
+        let frame = frames[fi]
+        if contains(frame, name)
+            found = true
+            match frame[name]
+                NTypeScheme(q, b) =>
+                    let ft = ti_walk(ctx.st, b)
+                    match ft
+                        NType(fk, fnm, fps, fid) =>
+                            if fk == "fn" and len(fps) > 0
+                                let rt = ti_walk(ctx.st, fps[len(fps) - 1])
+                                match rt
+                                    NType(rk, rn, rps, rid) =>
+                                        if rk == "sum" and len(rps) == 2 and nt_get_kind(ti_walk(ctx.st, rps[1])) == "unit"
+                                            r = 1
+        fi = fi - 1
+    ctx.opt_cache[name] = r
+    r == 1
+
+// Is `name` a dict local of the current function (from the checker's recorded local types)?
+fn nf_is_dict(ctx: NfCtx, name: string) -> bool
+    if ctx.fname == ""
+        return false
+    let k = ctx.fname + "|" + name
+    if not contains(ctx.st.ti_local_nt, k)
+        return false
+    let ts = ctx.st.ti_local_nt[k]
+    len(ts) > 0 and nt_get_kind(ti_walk(ctx.st, ts[0])) == "dict"
+
+// The key a value is tracked under: a local's name, or a path through fields and index keys that are
+// constants or paths themselves (`p.next`, `d[k]`, `d["x"]`, `d[a[0]]`); "" when it is not a path.
+fn nf_key(e: Expr) -> string
+    match e
+        Expr(t, v, n, c, f, l) =>
+            if t == "ident"
+                return v
+            if t == "member" and len(c) == 1
+                let mb = nf_key(c[0])
+                if mb != ""
+                    return mb + "." + v
+            if t == "index" and len(c) == 2
+                let ib = nf_key(c[0])
+                let ik = nf_key(c[1])
+                match c[1]
+                    Expr(kt, kv, kn, kc, kf, kl) =>
+                        if kt == "int"
+                            ik = str(kn)
+                        else if kt == "str"
+                            ik = "\"" + kv + "\""
+                if ib != "" and ik != ""
+                    return ib + "[" + ik + "]"
+    ""
+
+fn nf_is_path(k: string) -> bool
+    find(k, ".") >= 0 or find(k, "[") >= 0
+
+fn nf_path(env: dict, k: string, dflt: string) -> string
+    if k != "" and contains(env, k)
+        return env[k]
+    dflt
+
+fn nf_or(a: string, b: string) -> string
+    if a != ""
+        return a
+    b
+
+// Sets a key's state (a path is always stored: absent means its default, which for a dict read is
+// "can miss"). A local's new value also forgets every path through it (`p.next`, `d[p]`, `d[p.k]`).
+fn nf_assign(env: dict, k: string, o: string)
+    let is_path = nf_is_path(k)
+    if is_path or o != "" or contains(env, k)
+        env[k] = o
+    if not is_path and len(env) > 0
+        let dead = []
+        for ek in keys(env)
+            if nf_is_path(ek) and (nf_roots_at(ek, k, 0) or nf_roots_at(ek, "[" + k, 1))
+                push(dead, ek)
+        for dk in dead
+            del(env, dk)
+
+// Does path `p` contain `pre` (at its start when `anywhere` is 0) followed by `.`, `[` or `]`, so
+// that the local named in `pre` is one of its parts?
+fn nf_roots_at(p: string, pre: string, anywhere: int) -> bool
+    let at = find(p, pre)
+    while at >= 0
+        if anywhere == 0 and at > 0
+            return false
+        let nx = at + len(pre)
+        if nx < len(p) and (p[nx] == "." or p[nx] == "[" or p[nx] == "]")
+            return true
+        if anywhere == 0
+            return false
+        let rest = find(slice(p, nx, len(p)), pre)
+        if rest < 0
+            return false
+        at = nx + rest
+    false
+
+// Reports a use of a value that can be null: once per name and origin in a function (one fix at the
+// source or one check covers every use after it), or once per line for a value with no name.
+// Afterwards the name counts as checked on this path.
+fn nf_sink(ctx: NfCtx, env: dict, ex: Expr, o: string, what: string, line: int)
+    if o == ""
+        return
+    let k = nf_key(ex)
+    if k != ""
+        env[k] = ""
+    if ctx.quiet
+        return
+    let dk = ctx.fname + "|" + k + "|" + o
+    if k == ""
+        dk = str(line) + "|" + what + "|" + o
+    if contains(ctx.seen, dk)
+        return
+    ctx.seen[dk] = 1
+    let who = "this value"
+    if k != ""
+        who = "'" + k + "'"
+    ti_warn_full(ctx.st, "W1005", who + " may be null at " + what + "; it comes from " + slice(o, 1, len(o)), line, "check it first (`if " + nf_or(k, "x") + " != null`), give a fallback (`?? value`) or match on it; this is a warning only and the program runs as before")
+
+// Narrows `env` by `cond` being `truth`.
+fn nf_narrow(ctx: NfCtx, env: dict, cond: Expr, truth: bool)
+    match cond
+        Expr(t, v, n, c, f, l) =>
+            if t == "unary" and v == "not" and len(c) == 1
+                nf_narrow(ctx, env, c[0], not truth)
+            else if t == "binop" and len(c) == 2
+                if v == "and" and truth
+                    nf_narrow(ctx, env, c[0], true)
+                    nf_narrow(ctx, env, c[1], true)
+                else if v == "or" and not truth
+                    nf_narrow(ctx, env, c[0], false)
+                    nf_narrow(ctx, env, c[1], false)
+                else if (v == "!=" or v == "==") and (v == "!=") == truth
+                    nf_present(env, nf_compared(env, c[0], c[1]))
+                    nf_present(env, nf_compared(env, c[1], c[0]))
+                else if v == "in" and truth
+                    nf_present(env, nf_dict_key(ctx, c[1], c[0]))
+            else if t == "ident" and truth
+                nf_present(env, v)
+            else if t == "call" and len(c) > 0
+                let cn = nf_callee(v)
+                if (cn == "is_some" and truth) or ((cn == "is_none" or cn == "is_null") and not truth)
+                    nf_present(env, nf_key(c[0]))
+                else if (cn == "contains" or cn == "has_key") and truth and len(c) == 2
+                    nf_present(env, nf_dict_key(ctx, c[0], c[1]))
+            else if t == "method_call" and len(c) > 0
+                if (v == "is_some" and truth) or ((v == "is_none" or v == "is_null") and not truth)
+                    nf_present(env, nf_key(c[0]))
+
+fn nf_present(env: dict, k: string)
+    if k != ""
+        env[k] = ""
+
+// `a` compared with `b`: a's key when b is null (`null`, `none`), or 0 and a is a C pointer.
+fn nf_compared(env: dict, a: Expr, b: Expr) -> string
+    let ak = nf_key(a)
+    if ak == ""
+        return ""
+    match b
+        Expr(t, v, n, c, f, l) =>
+            if t == "null" or (t == "ident" and v == "none") or (t == "call" and nf_callee(v) == "none")
+                return ak
+            if t == "int" and n == 0 and contains(env, ak) and starts_with(env[ak], "P")
+                return ak
+    ""
+
+// The path `d[k]` for a dict local d and a trackable key k, or "".
+fn nf_dict_key(ctx: NfCtx, d: Expr, k: Expr) -> string
+    match d
+        Expr(t, v, n, c, f, l) =>
+            if t == "ident" and nf_is_dict(ctx, v)
+                return nf_key(Expr("index", "", 0, [d, k], [], l))
+    ""
+
+fn nf_copy(env: dict) -> dict
+    let r = {}
+    for k in keys(env)
+        r[k] = env[k]
+    r
+
+// Join of two branch states: null on either side is null; a path known on one side only falls back
+// to its default.
+fn nf_join(a: dict, b: dict) -> dict
+    let r = {}
+    for k in keys(a)
+        if contains(b, k)
+            r[k] = nf_or(a[k], b[k])
+        else if not nf_is_path(k)
+            r[k] = a[k]
+    for k in keys(b)
+        if not contains(a, k) and not nf_is_path(k)
+            r[k] = b[k]
+    r
+
+fn nf_replace(env: dict, src: dict)
+    let dead = []
+    for k in keys(env)
+        if not contains(src, k)
+            push(dead, k)
+    for dk in dead
+        del(env, dk)
+    for k in keys(src)
+        env[k] = src[k]
 
 // C-01 §8.82 (roadmap 2.1): the one place the final substitution reaches the locals. Runs after the
 // program's last ti_solve. A local whose bindings (ti_note_local) resolve to one type gets that type

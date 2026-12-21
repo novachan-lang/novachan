@@ -299,6 +299,8 @@ run_one() {
   # versus finding the hang -- so the slowest-test list is the measurement that actually decides.
   local t0=$SECONDS
   if ! TMO 150 "$NOVA" compile -o "$ll" "$t.nova" >"$log" 2>&1; then echo "COMPILE" >"$OUT/$t.res"; echo "$((SECONDS-t0)) $t COMPILE" >>"$OUT/_times.txt"; return; fi
+  # Null safety stage 1 (C-01 §8.88): W1005 warnings this program's compile printed (tallied below).
+  grep -c '^warning\[W1005\]' "$log" >"$OUT/$t.nullw" 2>/dev/null || true
 
   # HONOUR THE FFI LINK DIRECTIVES the compiler emits into the .ll. The regression links
   # manually rather than shelling to nova_link, so it must obey the same markers -- exactly as
@@ -507,6 +509,15 @@ if [ -s "$OUT/_times.txt" ]; then
   TOTSEC=$(awk '{s+=$1} END {print s+0}' "$OUT/_times.txt")
   echo "::notice title=posix slowest tests::cumulative ${TOTSEC}s across $(wc -l < "$OUT/_times.txt" | tr -d ' ') tests | slowest: $SLOW"
 fi
+# Null safety stage 1 (C-01 §8.88): one row per program (name, W1005 count, or - when it did not
+# compile) in $OUT/_null_warnings.tsv, and the total as an annotation. Warnings never fail the suite.
+NW_TOTAL=0; NW_PROGS=0
+while read -r t; do
+  n="$(cat "$OUT/$t.nullw" 2>/dev/null || echo -)"
+  printf '%s\t%s\n' "$t" "$n"
+  case "$n" in ''|-|0) ;; *) NW_TOTAL=$((NW_TOTAL+n)); NW_PROGS=$((NW_PROGS+1)) ;; esac
+done < "$OUT/_tests.txt" > "$OUT/_null_warnings.tsv"
+echo "::notice title=null warnings (stage 1)::$NW_TOTAL W1005 warnings in $NW_PROGS of $TOTAL programs ($OUT/_null_warnings.tsv)"
 echo "=== POSIX FULL SUITE: $PASS PASS, $FAIL FAIL (of $TOTAL) ==="
 echo "::notice title=posix full suite::$PASS PASS, $FAIL FAIL of $TOTAL on $(uname -s)"
 if [ "$FAIL" -gt 0 ]; then
