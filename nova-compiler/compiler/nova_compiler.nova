@@ -26964,12 +26964,15 @@ fn native_target_triple() -> string
     let os = os_name()
     let arch = arch_name()
     if os == "windows"
-        // MSVC ABI — matches the system-installed clang default. The GNU/mingw switch
-        // (NOVA_DESIGN/decisions/windows_toolchain_abi.md) takes effect once the bundled
-        // llvm-mingw toolchain is actually shipped; until then, MSVC is required.
+        // GNU/mingw ABI (NOVA_DESIGN/decisions/windows_toolchain_abi.md, roadmap 7): the release
+        // bundle ships llvm-mingw, whose clang links this with no Visual Studio or Windows SDK.
+        // The emitted IR keys every Windows ABI choice on "windows", never on "msvc", so a plain
+        // `nova build` (no --target, so nova_link passes none) still links with a system clang
+        // whose default is MSVC: that clang replaces the module triple with its own. Only an
+        // explicit --target windows-msvc asks for MSVC by name.
         if arch == "arm64"
-            return "aarch64-pc-windows-msvc"
-        return "x86_64-pc-windows-msvc"
+            return "aarch64-pc-windows-gnu"
+        return "x86_64-pc-windows-gnu"
     if os == "macos"
         if arch == "arm64"
             return "aarch64-apple-darwin"
@@ -26981,8 +26984,10 @@ fn native_target_triple() -> string
 fn resolve_target(target: string) -> string
     if target == "" or target == "native"
         return native_target_triple()
-    if target == "windows" or target == "win"
-        return "x86_64-pc-windows-msvc"
+    if target == "windows" or target == "win" or target == "windows-gnu" or target == "windows-x64"
+        return "x86_64-pc-windows-gnu"
+    if target == "windows-arm64"
+        return "aarch64-pc-windows-gnu"
     if target == "windows-msvc" or target == "win-msvc"
         return "x86_64-pc-windows-msvc"
     if target == "linux" or target == "linux-x64"
@@ -34680,7 +34685,16 @@ fn nova_link(ll_path: string, exe_path: string, opt_level: string, target: strin
     // Comparing resolved-vs-native is host-agnostic and gives the same answer on Windows, so
     // nothing changes for the platform this is developed on.
     let _native_triple = native_target_triple()
-    let is_cross = resolved != _native_triple
+    let is_cross = 0
+    if resolved != _native_triple
+        is_cross = 1
+    // Roadmap 7: on a Windows host, windows-gnu (the native default) and windows-msvc share the
+    // machine and its C headers; only the ABI the linker uses differs. That is not a cross build:
+    // pass the triple to clang so an explicit --target windows-msvc still gets MSVC.
+    let abi_only = 0
+    if is_cross == 1 and target_is_windows(resolved) == 1 and target_is_windows(_native_triple) == 1 and split(resolved, "-")[0] == split(_native_triple, "-")[0]
+        is_cross = 0
+        abi_only = 1
     // A cross LINK needs target libc headers to compile nova_runtime.c, and NOVA bundles no
     // sysroots. Zig ships ~45 MB of libc headers precisely to make this work; Go sidesteps it by
     // having no libc dependency at all. We do neither, so clang fails deep inside the runtime with
@@ -34691,7 +34705,7 @@ fn nova_link(ll_path: string, exe_path: string, opt_level: string, target: strin
     // cross-compiles CLEANLY to a target object today -- verified for x86_64-unknown-linux-gnu and
     // aarch64-apple-darwin. Only the C runtime needs the sysroot. So refuse early, name the real
     // reason, and offer the two routes that actually work.
-    if is_cross
+    if is_cross == 1
         let _sysroot = env("NOVA_SYSROOT")
         if _sysroot == ""
             print("error: cannot link for " + resolved + " -- no sysroot for that target")
@@ -34702,7 +34716,7 @@ fn nova_link(ll_path: string, exe_path: string, opt_level: string, target: strin
             print("    NOVA_SYSROOT=<path> nova build --target " + target + "   # attempt a full cross-link")
             return 1
     let use_ssl_define = needs_ssl == 1 and target_is_windows(resolved) == 0
-    if not is_cross and use_ssl_define == 0
+    if is_cross == 0 and abi_only == 0 and use_ssl_define == 0
         let rt_o = replace(rt, ".c", ".o")
         let c_mt = build_file_mtime(rt)
         let o_mt = build_file_mtime(rt_o)
@@ -34729,7 +34743,7 @@ fn nova_link(ll_path: string, exe_path: string, opt_level: string, target: strin
     let cmd = "\"" + clang + "\" " + opt_level + " -w"
     if opt_level == "-O0"
         cmd = cmd + " -g"
-    if is_cross
+    if is_cross == 1 or abi_only == 1
         cmd = cmd + " --target=" + resolved
         // Only reachable with NOVA_SYSROOT set (the guard above returns otherwise).
         let _sr = env("NOVA_SYSROOT")

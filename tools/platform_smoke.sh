@@ -10,6 +10,7 @@
 #   watch        reruns the program after an edit (it used `cmd /c`)
 #   lockfile     build and run refuse a package that does not match nova.lock (7.4)
 #   arm layout   aarch64 targets get the AArch64 data layout, not x86-64's (7.4)
+#   windows      --target windows is GNU/mingw (windows_toolchain_abi.md), windows-msvc is MSVC
 # Exits non-zero, naming every check that failed. No `timeout` needed (macOS has none).
 set -uo pipefail
 NOVA="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
@@ -89,6 +90,13 @@ for t in "linux-arm64 e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128" "maco
     tgt="${t%% *}"; dl="${t#* }"
     "$NOVA" compile --target "$tgt" -o "a_$tgt.ll" a.nova > /dev/null 2>&1
     if grep -q "^target datalayout = \"$dl\"" "a_$tgt.ll"; then ok "layout $tgt"; else bad "layout $tgt" "$(grep -m1 datalayout "a_$tgt.ll")"; fi
+done
+
+# Windows targets: the default is the GNU/mingw ABI the release bundle ships; MSVC only by name
+for t in "windows x86_64-pc-windows-gnu" "windows-msvc x86_64-pc-windows-msvc"; do
+    tgt="${t%% *}"; tr="${t#* }"
+    "$NOVA" compile --target "$tgt" -o "w_$tgt.ll" a.nova > /dev/null 2>&1
+    if grep -q "^target triple = \"$tr\"" "w_$tgt.ll"; then ok "triple $tgt"; else bad "triple $tgt" "$(grep -m1 'target triple' "w_$tgt.ll")"; fi
 done
 
 if [ -n "$fails" ]; then echo "platform smoke FAILED:$fails"; exit 1; fi
