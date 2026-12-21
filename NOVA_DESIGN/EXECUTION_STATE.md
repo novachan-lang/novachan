@@ -683,7 +683,12 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     IR equals the old compiler's IR with unused runtime declarations removed, byte for byte
     (`declare` lines 2,131,742 to 58,345); the sweep with the library install runs the programs
     whose IR changed, in both memory modes (see the commit). 6.4 matters most for 6.6, where
-    every module would otherwise carry the whole table.
+    every module would otherwise carry the whole table. Two checks had passed only because every
+    module declared every runtime function, and failed on the first CI run: `nova self-test`
+    looked for the text `nova_rt_print_any`, which a typed `print` no longer calls (now it checks
+    the `call` to `nova_rt_print_int` / `nova_rt_print_str`), and `_unbox_readonly_gate.ps1` read the
+    `readonly` attribute from a program that no longer calls either unbox (now it reads the
+    emitter's declare line). Fixpoint after that fix 0aa51ab0e62c6447.
   - 6.1 measured, not done (worker 4, same day): on the self-compile `resolve_runtime_fn` costs 70 M
     instructions and `ti_build_stdlib` 25 M, together 0.05% of 119 G. A hash table would save
     about 6 ms on a 2,666-line rewrite that every open branch touches; left as is unless a later

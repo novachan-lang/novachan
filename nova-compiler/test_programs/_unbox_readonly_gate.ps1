@@ -25,9 +25,14 @@ $bad = 0
 $c = Invoke-Timed -FilePath (Resolve-Path $compiler).Path -Arguments "$t.nova $t.ll" -TimeoutMs 120000
 if ($c.TimedOut -or $c.ExitCode -ne 0) { Write-Host "  FAIL: compile"; Write-Host $c.StdOut; exit 1 }
 
+# Roadmap 6.4: a module now carries only the runtime declarations it uses, and this program no
+# longer calls either unbox (the typed float path removed them), so the attribute is checked where
+# it is written: the live emitter's declare line in the compiler source (tools/check_ir_attrs.py
+# separately proves it true against clang's inference).
+$emitter = "..\compiler\nova_compiler.nova"
 foreach ($fn in @('nova_rt_unbox','nova_rt_unbox_elem')) {
-    $d = Select-String -Path "$t.ll" -Pattern "declare i64 @$fn\(i64\)"
-    if (-not $d) { Write-Host "  FAIL: no declare emitted for $fn"; $bad = 1; continue }
+    $d = Select-String -Path $emitter -Pattern "ire_line\(e, `"declare i64 @$fn\(i64\)" | Select-Object -First 1
+    if (-not $d) { Write-Host "  FAIL: the emitter has no declare for $fn"; $bad = 1; continue }
     if ($d.Line -notmatch 'readonly') {
         Write-Host "  FAIL: $fn declare lost 'readonly' -> LLVM can no longer eliminate redundant unboxes"
         Write-Host "        got: $($d.Line.Trim())"
