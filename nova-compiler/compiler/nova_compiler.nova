@@ -13100,8 +13100,16 @@ type IrBuilder
     // the two in step; nothing removes from ir_fnames.
     ir_fname_set: dict
 
+    // C-01 §8.82 (roadmap 2.1): what the type checker fixed for the main file's functions, keyed by
+    // the IR's names. ir_hm_locals: "<fn>|<local>" -> "str"/"list"/"dict" (ir_type_ptr_kind of
+    // TiState.ti_local_ir); ir_hm_params: "<emit fn>#<index>" -> the same kinds for unannotated
+    // parameters. ir_hm_file is the file they describe: an imported module's functions get none.
+    ir_hm_locals: dict
+    ir_hm_params: dict
+    ir_hm_file: string
+
 fn new_ir_builder() -> IrBuilder
-    IrBuilder([], 0, [], "entry", {}, [], {}, 0, [], {}, {}, {}, {}, "", "", [], 0, {}, {}, [], {}, {}, {}, {}, [], {}, {}, 0, {}, {}, {}, {}, {}, {}, [], {}, {}, "", "", {}, {}, {}, [], {}, {}, {}, {}, {}, {}, {}, {}, {}, 0, {}, {}, [], 0, {}, "", {}, [], {}, {}, {}, {})
+    IrBuilder([], 0, [], "entry", {}, [], {}, 0, [], {}, {}, {}, {}, "", "", [], 0, {}, {}, [], {}, {}, {}, {}, [], {}, {}, 0, {}, {}, {}, {}, {}, {}, [], {}, {}, "", "", {}, {}, {}, [], {}, {}, {}, {}, {}, {}, {}, {}, {}, 0, {}, {}, [], 0, {}, "", {}, [], {}, {}, {}, {}, {}, {}, "")
 
 // Roadmap 6.3: register a function name (ir_fnames keeps the order; ir_fname_set answers membership).
 fn ir_add_fname(b: IrBuilder, name: string)
@@ -14818,7 +14826,7 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                                         if m_arm_idx > 0
                                             ir_start_block(b, m_check_labels[m_arm_idx - 1])
                                         if m_pt == "pat_var" and m_pv != "_"
-                                            ir_emit_inst(b, "slot_store", "", ir_type_void(), [m_subject], m_pv, 0)
+                                            ir_emit_inst(b, "slot_store", "", ir_hm_bind_store_type(b, m_pv), [m_subject], m_pv, 0)
                                             b.ir_locals[m_pv] = 1
                             if len(m_ac2) > 2
                                 match m_ac2[2]
@@ -15256,7 +15264,7 @@ fn ir_destructure_ctor(b: IrBuilder, subj: string, pv: string, pfields: list, ne
                     else
                         _dc_ty = ir_bind_variant_payload_type(b, pv, _dc_fi - 1, _dc_fv)
                     let _dc_bd = ir_emit_field_read(b, _dc_ty, subj, _dc_fv, _dc_fi)
-                    ir_emit_inst(b, "slot_store", "", ir_type_void(), [_dc_bd], _dc_fv, 0)
+                    ir_emit_inst(b, "slot_store", "", ir_hm_bind_store_type(b, _dc_fv), [_dc_bd], _dc_fv, 0)
         _dc_fi = _dc_fi + 1
 
 fn _is_builtin_type_name(n)
@@ -15556,6 +15564,9 @@ fn ir_ann_store_type(k: string) -> IrType
         return ir_type_float()
     if k == "any"
         return ir_type_any()
+    // C-01 §8.82: a string, list or dict kind the checker fixed (ir_hm_local_kind).
+    if k == "str" or k == "list" or k == "dict"
+        return IrType(k, "", [], 0)
     ir_type_void()
 
 // The annotation kind of the local `name`'s latest `let` in this scope ("" if none or unannotated).
@@ -15618,8 +15629,10 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                 ir_mvar_store(b, name, ir_lower_expr(b, expr))
             else if tag == "let"
                 let val = ir_lower_expr(b, expr)
-                b.ir_locals["@ann@" + name] = ""
-                ir_emit_inst(b, "slot_store", "", ir_type_void(), [val], name, 0)
+                // C-01 §8.82: the kind the checker fixed for the local types its stores (ir_infer_one).
+                let _let_hk = ir_hm_local_kind(b, name)
+                b.ir_locals["@ann@" + name] = _let_hk
+                ir_emit_inst(b, "slot_store", "", ir_ann_store_type(_let_hk), [val], name, 0)
                 let let_stype = ir_expr_struct_type(b, expr)
                 if let_stype != ""
                     b.ir_locals[name] = let_stype
@@ -15781,6 +15794,9 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                     // same-named module var). Top-level baked lets never reach here (removed from
                     // top_stmts). §8.54: the store carries the annotation's kind, and the name keeps
                     // it for later `x = e` stores, until a new `let x` replaces it.
+                    // C-01 §8.82: an unannotated binding takes the kind the checker fixed for it.
+                    if _annk == "" and _annw == "" and not _annbool
+                        _annk = ir_hm_local_kind(b, name)
                     b.ir_locals["@ann@" + name] = _annk
                     ir_emit_inst(b, "slot_store", "", ir_ann_store_type(_annk), [val], name, 0)
                     if fj_result_inner != ""
@@ -16154,7 +16170,7 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                     if len(rng) == 0
                         let elem_r = ir_fresh_reg(b)
                         ir_emit_inst(b, "index_get", elem_r, ir_type_any(), [iter_reg, idx_r], "", 0)
-                        ir_emit_inst(b, "slot_store", "", ir_type_void(), [elem_r], name, 0)
+                        ir_emit_inst(b, "slot_store", "", ir_hm_bind_store_type(b, name), [elem_r], name, 0)
                     else
                         ir_emit_inst(b, "slot_store", "", ir_type_void(), [idx_r], name, 0)
                     for s in body
@@ -16308,7 +16324,7 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                                         if arm_idx > 0
                                             ir_start_block(b, check_labels[arm_idx - 1])
                                         if pt == "pat_var" and pv != "_"
-                                            ir_emit_inst(b, "slot_store", "", ir_type_void(), [subject], pv, 0)
+                                            ir_emit_inst(b, "slot_store", "", ir_hm_bind_store_type(b, pv), [subject], pv, 0)
                                             b.ir_locals[pv] = 1
                             if len(aa) > 0
                                 match aa[0]
@@ -16539,7 +16555,7 @@ fn ir_lower_last_stmt(b: IrBuilder, stmt: Stmt)
                                         if arm_idx > 0
                                             ir_start_block(b, rcheck_labels[arm_idx - 1])
                                         if pt == "pat_var" and pv != "_"
-                                            ir_emit_inst(b, "slot_store", "", ir_type_void(), [subject], pv, 0)
+                                            ir_emit_inst(b, "slot_store", "", ir_hm_bind_store_type(b, pv), [subject], pv, 0)
                                             b.ir_locals[pv] = 1
                             if len(aa) > 0
                                 match aa[0]
@@ -17252,6 +17268,53 @@ fn s4_versioning(body: list, pnames: list) -> list
         k = k + 1
     return out
 
+// C-01 §8.82 (roadmap 2.1): hands the checker's final types for the main file's functions to the
+// builder (see IrBuilder.ir_hm_locals). A parameter is taken only when the source left it
+// unannotated: a written type is the declaration, and a written `any` is a promise of polymorphism
+// the checker's variable for it does not see.
+fn ir_hm_seed(b: IrBuilder, st: TiState, stmts: list, filename: string)
+    b.ir_hm_file = filename
+    for k in keys(st.ti_local_ir)
+        let lk = ir_type_ptr_kind(st.ti_local_ir[k])
+        if lk != ""
+            b.ir_hm_locals[k] = lk
+    for s in stmts
+        match s
+            Stmt(tag, name, expr, body, params, else_body, annotations, sline) =>
+                let en = name
+                if en == "main"
+                    en = "nova_user_main"
+                if tag == "fn" and contains(st.ti_fn_sig_ir, en)
+                    match st.ti_fn_sig_ir[en]
+                        IrType(sk, sn, sps, sid) =>
+                            if sk == "fn" and len(sps) == len(params) + 1
+                                let pi = 0
+                                for p in params
+                                    match p
+                                        Param(pname, ptype, pdefault) =>
+                                            let pk = ir_type_ptr_kind(sps[pi])
+                                            if ptype == "" and pk != ""
+                                                b.ir_hm_params[en + "#" + str(pi)] = pk
+                                    pi = pi + 1
+
+// C-01 §8.82: the kind the checker fixed for local `name` of the function being lowered, or "".
+fn ir_hm_local_kind(b: IrBuilder, name: string) -> string
+    if b.ir_top == 1 or b.ir_filename != b.ir_hm_file
+        return ""
+    let k = b.ir_fn_name + "|" + name
+    if contains(b.ir_hm_locals, k)
+        return b.ir_hm_locals[k]
+    ""
+
+// C-01 §8.82: the store type of a binding written without an annotation (a match or loop
+// variable): the kind the checker fixed for it (ir_ann_store_type), which later `name = e` stores
+// keep (ir_local_ann).
+fn ir_hm_bind_store_type(b: IrBuilder, name: string) -> IrType
+    let k = ir_hm_local_kind(b, name)
+    if k != ""
+        b.ir_locals["@ann@" + name] = k
+    ir_ann_store_type(k)
+
 // A function or lambda body is not top-level code (b.ir_top, §8.45). A lambda is lowered
 // while its enclosing code is, so the flag is restored afterwards. b.ir_mvar_init (§8.50) names the
 // variable whose initializer this function is, and is "" in any other function, a lambda inside an
@@ -17305,6 +17368,9 @@ fn _ir_lower_function_body(b: IrBuilder, stmt: Stmt) -> IrFunction
                         // `x = 5` stored the int into the float slot.
                         if ir_ann_bind_kind(ptype) == "float"
                             b.ir_locals["@ann@" + pname] = "float"
+                        else if ptype == "" and b.ir_filename == b.ir_hm_file and contains(b.ir_hm_params, _fnkey + "#" + str(_pidx))
+                            // C-01 §8.82: a parameter the checker typed keeps that kind for `p = e`.
+                            b.ir_locals["@ann@" + pname] = b.ir_hm_params[_fnkey + "#" + str(_pidx)]
                         if ptype != "" and (contains(b.ir_sdefs, ptype) or _is_builtin_type_name(ptype))
                             b.ir_locals[pname] = ptype
                         else if _pidx < len(_inf_pst) and contains(b.ir_sdefs, _inf_pst[_pidx])
@@ -17491,6 +17557,14 @@ type TiState
                                     // operand was still an unresolved variable (typed `any`,
                                     // constraining nothing); a lambda whose body has one is not
                                     // generalized (see the let-lambda rule)
+    // C-01 §8.82 (roadmap 2.1): the checker's types as the IR receives them. ti_local_nt collects
+    // every binding of a local (key "<fn>|<name>") as it is made; ti_export_ir_types applies the final
+    // substitution once, after the last ti_solve, and fills ti_fn_sig_ir (emit name -> the function's
+    // IrType "fn": params then return) and ti_local_ir (key -> the local's IrType, only when every
+    // binding of it agrees).
+    ti_local_nt: dict
+    ti_fn_sig_ir: dict
+    ti_local_ir: dict
 
 // ── NType constructors ───────────────────────────────────────────────────────
 
@@ -17681,7 +17755,7 @@ fn ti_new_named(source_lines: list, filename: string) -> TiState
     let _ti_check_imports = len(_ti_check_imports_env) > 0 and _ti_check_imports_env[0] == "1"
     // C-22: trailing [{}], [] are ti_def_scope (starts with one empty frame, matching ti_scope's
     // initial [{}]) and ti_hover_log (starts empty, grows only via ti_define_at / the ident-use log).
-    TiState(1, {}, [], [], [], [{}], {}, {}, nt_unit(), "", stdlib, 0, false, _ti_strict, source_lines, {}, {}, {}, filename, {}, {}, {}, {}, {}, {}, [], {}, 0, 0, {}, {}, {}, {}, [], {}, {}, {}, {}, false, [], {}, {}, {}, {}, {}, {}, {}, _ti_explain_any, [{}], [], _ti_check_imports, {}, {}, {}, 0)
+    TiState(1, {}, [], [], [], [{}], {}, {}, nt_unit(), "", stdlib, 0, false, _ti_strict, source_lines, {}, {}, {}, filename, {}, {}, {}, {}, {}, {}, [], {}, 0, 0, {}, {}, {}, {}, [], {}, {}, {}, {}, false, [], {}, {}, {}, {}, {}, {}, {}, _ti_explain_any, [{}], [], _ti_check_imports, {}, {}, {}, 0, {}, {}, {})
 
 fn ti_fresh(st: TiState) -> NType
     let vid = st.ti_next_id
@@ -17712,6 +17786,9 @@ fn ti_pop_scope(st: TiState)
 fn ti_define(st: TiState, vname: string, scheme: NTypeScheme)
     let top = st.ti_scope[len(st.ti_scope) - 1]
     top[vname] = scheme
+    match scheme
+        NTypeScheme(_dq, _db) =>
+            ti_note_local(st, vname, _db)
 
 // C-22: like ti_define, but also records the SOURCE LINE this binding was introduced at, in the
 // matching ti_def_scope frame. Used only at the handful of binding sites the LSP go-to-definition
@@ -17722,6 +17799,18 @@ fn ti_define_at(st: TiState, vname: string, scheme: NTypeScheme, line: int)
     if len(st.ti_def_scope) > 0
         let dtop = st.ti_def_scope[len(st.ti_def_scope) - 1]
         dtop[vname] = line
+
+// C-01 §8.82: records a binding of `vname` made inside the function being inferred (a local, a
+// parameter, a loop or match variable, a lambda parameter; top-level code has none), for
+// ti_export_ir_types. Every binding site goes through ti_define, so two bindings of one name in one
+// function are both seen, and ti_export_ir_types drops a name whose bindings disagree.
+fn ti_note_local(st: TiState, vname: string, t: NType)
+    if st.ti_in_fn == ""
+        return
+    let k = st.ti_in_fn + "|" + vname
+    if not contains(st.ti_local_nt, k)
+        st.ti_local_nt[k] = []
+    push(st.ti_local_nt[k], t)
 
 // C-22: mirrors ti_lookup's innermost-out scope walk, but over ti_def_scope -- returns the source
 // line of the innermost binding named `vname` currently in scope, or -1 if it has no recorded def
@@ -22443,6 +22532,37 @@ fn ti_to_ir_kind(t: NType) -> string
                 return "struct"
     "any"
 
+// C-01 §8.82 (roadmap 2.1): the IR type of a checker type, structure kept. IrType and NType have
+// the same fields (kind, name, params, id), so this is a renaming of kinds, not a lossy collapse:
+// "string" becomes the IR's "str", every other kind keeps its name, element and argument types
+// convert recursively, and a type variable stays IrType("var", "", [], id) -- the variable of a
+// generic function the IR does not specialise yet (roadmap 2.3 clones per instantiation).
+// Callers pass a type the final substitution was applied to (ti_zonk).
+fn ti_to_ir_type(t: NType) -> IrType
+    match t
+        NType(kind, name, params, id) =>
+            let ps = []
+            for p in params
+                push(ps, ti_to_ir_type(p))
+            let k = kind
+            if k == "string"
+                k = "str"
+            return IrType(k, name, ps, id)
+    ir_type_any()
+
+// C-01 §8.82: the IR kind a checker type fixes for a value without a conversion: "str", "list" or
+// "dict", and "" for anything else. A string, list or dict is the same pointer in a typed slot and
+// in a uniform one, so typing it changes which operation the IR picks (str_len, list_get, dict_get)
+// and never the bits. The numeric kinds are not taken: the checker unifies int, float and bool with
+// each other (ti_unify_d), so an "int" variable can still hold a float, and a raw int read as raw
+// double bits is the wrong-answer trap that reverted the first attempt at this.
+fn ir_type_ptr_kind(t: IrType) -> string
+    match t
+        IrType(k, n, ps, i) =>
+            if k == "str" or k == "list" or k == "dict"
+                return k
+    ""
+
 // Like ti_to_ir_kind but preserves the struct NAME (e.g. "Point") for a struct —
 // codegen needs the name to look up field types and type field access natively.
 fn ti_to_ir_stype(t: NType) -> string
@@ -23165,6 +23285,8 @@ fn ti_infer_program_named(stmts: list, source_lines: list, filename: string, mod
                         push(_dpst, ti_to_ir_stype(_dps[_dpi]))
                         _dpi = _dpi + 1
         st.ti_fn_param_types[d_fn_name] = _dpst
+        st.ti_fn_sig_ir[d_fn_name] = ti_to_ir_type(d_resolved)
+    ti_export_ir_types(st)
     ti_check_bounds(st)
     // C-06c: opt-in post-pass -- infer every cleanly-parsed imported module's function bodies and
     // report their errors, naming the module. `_ic_pending` is empty (and this is a no-op) unless
@@ -23172,6 +23294,23 @@ fn ti_infer_program_named(stmts: list, source_lines: list, filename: string, mod
     if st.ti_check_imports
         ti_check_imported_bodies(st, _ic_pending)
     st
+
+// C-01 §8.82 (roadmap 2.1): the one place the final substitution reaches the locals. Runs after the
+// program's last ti_solve. A local whose bindings (ti_note_local) resolve to one type gets that type
+// as an IrType in ti_local_ir; one whose bindings differ (a name rebound with another type in
+// another scope, or an `any` binding replaced by a typed one) gets none, so the IR keeps inferring
+// it as before.
+fn ti_export_ir_types(st: TiState)
+    for k in keys(st.ti_local_nt)
+        let ts = st.ti_local_nt[k]
+        let first = ti_zonk(st, ts[0])
+        let same = true
+        let i = 1
+        while i < len(ts) and same
+            same = ti_type_str(ti_zonk(st, ts[i])) == ti_type_str(first)
+            i = i + 1
+        if same
+            st.ti_local_ir[k] = ti_to_ir_type(first)
 
 // C-06c: NOVA_CHECK_IMPORTS=1 opt-in diagnostic -- infer each imported module's function BODIES
 // (not just their signatures) and report any type errors found, naming the module. Historically,
@@ -24942,6 +25081,11 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                     // a call's parameter kinds (fpt) skip an untyped argument, so `show(a)` beside
                     // `show(true)` typed show's parameter bool and printed 9 as true.
                     val_type = "val"
+                else if (typ.kind == "str" or typ.kind == "list" or typ.kind == "dict") and (val_type == "any" or val_type == "val")
+                    // C-01 §8.82: the checker fixed this local's kind (ir_hm_local_kind). A uniform
+                    // string, list or dict is the pointer itself, so the store needs no conversion and
+                    // the slot is typed: `len(x)` is str_len/list_len, not len_any.
+                    val_type = typ.kind
                 rt["@slot@" + args[0]] = value
                 if contains(st, value)
                     if st[value] != val_type
@@ -27393,16 +27537,19 @@ fn ir_st_same(st: dict, old_keys: list, old_vals: list) -> bool
 fn ir_slot_rounds_cap(st: dict) -> int
     3 * (len(keys(st)) + 1)
 
-// Runs ir_infer_block over `blocks` for at most `max_rounds` rounds and returns the register
-// types of the last round run. It stops after the first round that leaves `st` unchanged.
-// That is exact, not a heuristic: a round's effects depend only on `st`, `frt` and the blocks
-// (register types start empty every round and no parameter map is passed), so once a round
-// changes nothing every later round would repeat it bit for bit. Measured (callgrind, compiling
-// _kat_prism_ui_profile.nova): these repeated rounds were 38% of all compile time.
-fn ir_infer_rounds(st: dict, frt: dict, blocks: list, max_rounds: int) -> dict
+// Runs ir_infer_block over `blocks` until a round leaves `st` unchanged and returns the register
+// types of the last round run. That is exact, not a heuristic: a round's effects depend only on
+// `st`, `frt` and the blocks (register types start empty every round and no parameter map is
+// passed), so once a round changes nothing every later round would repeat it bit for bit.
+// Measured (callgrind, compiling _kat_prism_ui_profile.nova): these repeated rounds were 38% of
+// all compile time. C-01 §8.82 (roadmap 2.2): the bound is ir_slot_rounds_cap plus one round, for
+// every caller (the return analyses stopped at a fixed 3 rounds and the parameter harvest at 4,
+// with a function's slots still widening); a function that reaches it is named on stderr.
+fn ir_infer_rounds(st: dict, frt: dict, blocks: list, who: string) -> dict
     let rt = {}
     let n = 0
-    while n < max_rounds
+    let cap = ir_slot_rounds_cap(st) + 1
+    while n < cap
         n = n + 1
         let old_keys = keys(st)
         let old_vals = []
@@ -27413,6 +27560,7 @@ fn ir_infer_rounds(st: dict, frt: dict, blocks: list, max_rounds: int) -> dict
             ir_infer_block(rt, st, frt, {}, block)
         if ir_st_same(st, old_keys, old_vals)
             return rt
+    write_raw("warning: types in function '" + who + "' still changed after " + str(cap) + " inference rounds; the last round's types are used (C-01 §8.82)\n")
     return rt
 
 fn ir_infer_types(func: IrFunction, frt: dict, fpt: dict) -> IrFunction
@@ -27426,20 +27574,9 @@ fn ir_infer_types(func: IrFunction, frt: dict, fpt: dict) -> IrFunction
             for p in params
                 match p
                     IrParam(pname, ptype) =>
-                        let ek = "any"
-                        match ptype
-                            IrType(tk, tn, tp, tid) =>
-                                if ir_param_declared_bool(frt, name, pi)
-                                    // C-01 §8.53: its slot holds the raw 0/1 (the IR type stays int,
-                                    // the C ABI), so str(b) prints true/false, not 1/0.
-                                    ek = "bool"
-                                else if tk == "int" or tk == "str" or tk == "list" or tk == "dict"
-                                    ek = tk
-                                else if contains(fpt, name)
-                                    let pm = fpt[name]
-                                    let pk = str(pi)
-                                    if contains(pm, pk)
-                                        ek = pm[pk]
+                        // C-01 §8.53: a declared bool's slot holds the raw 0/1 (the IR type stays
+                        // int, the C ABI), so str(b) prints true/false, not 1/0.
+                        let ek = ir_param_seed_kind(frt, fpt, name, pi, ptype.kind, true)
                         st[pname] = ek
                         if ek != "any" and ek != "bool"
                             push(new_params, IrParam(pname, IrType(ek, "", [], 0)))
@@ -27513,6 +27650,40 @@ fn ir_infer_types(func: IrFunction, frt: dict, fpt: dict) -> IrFunction
 fn ir_param_declared_bool(frt: dict, fname: string, idx: int) -> bool
     contains(frt, "@pbool@" + fname + "#" + str(idx))
 
+// C-01 §8.82 (roadmap 2.2): the bound on the driver's return/parameter type fixpoint. Each pass
+// after the first re-infers only the functions whose inputs moved (ir_fn_sig), so a pass that
+// settles is cheap; the bound only stops a fixpoint that oscillates, with a warning.
+fn ir_fix_pass_cap() -> int
+    32
+
+// The kind parameter `idx` of `fname` has inside the body, for the passes that type a body
+// (ir_analyze_return_type, ir_returns_raw_double, ir_infer_types). In order: a declared bool is the
+// raw 0/1 (§8.53); a declared int, str, list or dict is that kind; else the kind every direct call
+// site agrees on (fpt) when `use_fpt` (not for an ADDRESS-TAKEN function in the return analyses:
+// a __fnref_ trampoline can call it with anything, so the visible calls do not bound it -- 3.1
+// POLYFIELD: `poly` specialized to CPt on its one direct call read QPt's int field through a float
+// label); and where that leaves the parameter uniform, the string, list or dict kind the type
+// checker fixed for it (C-01 §8.82, "@hmp@", which covers every caller, closures included).
+fn ir_param_seed_kind(frt: dict, fpt: dict, fname: string, idx: int, tk: string, use_fpt: bool) -> string
+    if ir_param_declared_bool(frt, fname, idx)
+        return "bool"
+    if tk == "int" or tk == "str" or tk == "list" or tk == "dict"
+        return tk
+    let k = "any"
+    if use_fpt and contains(fpt, fname) and contains(fpt[fname], str(idx))
+        k = fpt[fname][str(idx)]
+    if k == "any" or k == "val"
+        return ir_hm_param_kind(frt, fname, idx, k)
+    k
+
+// C-01 §8.82: the kind the checker fixed for unannotated parameter `idx` of `fname` ("@hmp@",
+// seeded from IrBuilder.ir_hm_params), else `dflt`.
+fn ir_hm_param_kind(frt: dict, fname: string, idx: int, dflt: string) -> string
+    let hk = "@hmp@" + fname + "#" + str(idx)
+    if contains(frt, hk)
+        return frt[hk]
+    dflt
+
 fn ir_analyze_return_type(func: IrFunction, frt: dict, fpt: dict, addr_taken: dict, icache: dict) -> string
     match func
         IrFunction(name, params, ret_type, blocks, type_params, is_extern) =>
@@ -27521,79 +27692,44 @@ fn ir_analyze_return_type(func: IrFunction, frt: dict, fpt: dict, addr_taken: di
             for p in params
                 match p
                     IrParam(pname, ptype) =>
-                        match ptype
-                            IrType(tk, tn, tp, tid) =>
-                                if ir_param_declared_bool(frt, name, pidx)
-                                    st[pname] = "bool"
-                                else if tk == "int" or tk == "str" or tk == "list" or tk == "dict"
-                                    st[pname] = tk
-                                // 3.1 POLYFIELD: fpt is derived from the VISIBLE call sites. For an
-                                // ADDRESS-TAKEN function they are not all visible -- a __fnref_ trampoline
-                                // can invoke it with anything -- so seeding a param from fpt publishes a
-                                // return type that only holds for the calls we happened to see. That is the
-                                // bug: `poly` was specialized to CPt on its one direct call, frt["poly"]
-                                // became "float", and the closure call then read QPt's INT field back
-                                // through that float label (printing 7 as 3.45845952088873e-323, the
-                                // integer's bit pattern as a double). "any" is the honest answer; the field
-                                // read then goes by name through nova_field_get_or, which boxes correctly.
-                                else if contains(fpt, name) and contains(fpt[name], str(pidx)) and not contains(addr_taken, name)
-                                    st[pname] = fpt[name][str(pidx)]
-                                else
-                                    st[pname] = "any"
+                        st[pname] = ir_param_seed_kind(frt, fpt, name, pidx, ptype.kind, not contains(addr_taken, name))
                 pidx = pidx + 1
             // Same inputs as the last time this function was analysed (ir_fn_sig): same answer.
             let _rs_sig = ir_fn_sig(params, st, ir_fn_frt_deps(icache, name, blocks), frt)
             if ir_cache_hit(icache["rsig"], name, _rs_sig)
                 return icache["rres"][name]
-            let res = ir_return_type_of(blocks, st, frt)
+            let res = ir_return_type_of(blocks, st, frt, name)
             icache["rsig"][name] = _rs_sig
             icache["rres"][name] = res
             res
 
 // ir_analyze_return_type's verdict once the parameter seeds (st) are known.
-fn ir_return_type_of(blocks: list, st: dict, frt: dict) -> string
-    let rt = ir_infer_rounds(st, frt, blocks, 3)
-    // TIER 1: JOIN all return types (mirror of the ti_-level tolerant return join) —
-    // genuinely heterogeneous CONCRETE returns (e.g. int in one branch, string in another)
-    // widen to "any" so callers dispatch print_any / box correctly, instead of narrowing to
-    // the FIRST return's type (which mis-typed a later string return as int -> garbage).
-    // CRITICAL: an "any"/"val" return is a DYNAMIC path (a container element, a generic call
-    // result) — it does NOT force widening; a concrete type wins over it. Otherwise a
-    // float-returning fn with one boxed/dynamic path would over-widen float->any and the raw
-    // double would be read as a boxed pointer (the math3d/physics2d e-156 regression).
-    // Consistent concrete returns keep their type (no perf loss); an "any" result leaves frt
-    // at its default any (the caller only pins non-any).
-    // NOTE: this returns the FIRST return's register type (single/consistent-return fns).
-    // A tolerant JOIN here (to type heterogeneous-return call results as `any` for correct
-    // print/box dispatch) was tried and REVERTED — it perturbs the S4 floatlist/param-type
-    // fixpoint (this fn runs interleaved with ir_collect_param_types), de-typing float list
-    // params -> boxed reads -> math3d/physics2d e-156. The TYPE-CHECKING correctness (the 7
-    // false-rejections that block the budget fix) is handled at the ti_ level, which does NOT
-    // touch this analysis. Heterogeneous-return print DISPATCH remains a separate follow-up
-    // that must be made S4-aware. See CORE_GAPS 1.0 / TIER1_BUDGET_ANALYSIS.md.
-    // C-01 §8.21: with tags on, a FIRST `return null` (typed int) no longer decides alone.
-    // When a later return is a pointer kind (a string, list, dict or struct) or a dynamic
-    // value, the function is uniform ("any"): typed int, the node a tree delete returned, or
-    // a list element, was tagged as an int when stored (a corrupted pointer, a doubly tagged
-    // int); typed as the pointer kind, a caller dereferenced the null (`str(f())` crashed).
-    // Uniform, the null leaves tagged at the return edge, the int 0 it is gate off. A later
-    // int, float or bool keeps the old answer, int, so gate on prints what gate off prints.
-    // C-01 §8.33: the same holds for a FIRST plain `return 0` (typed int) with tags on. When any
-    // later return is a pointer kind, the function is uniform: typed int, a caller tagged the
-    // string, list or dict the other paths return (std defaultdict's `_dd_default` gave a
-    // corrupted "" to `dd_get`). A later float return keeps the old int answer, so the S4 float
-    // fixpoint the note above warns about is untouched; a later dynamic return widens (§8.41b).
-    // A FIRST dynamic return (a uniform parameter or element) left frt unset, and with it the
-    // return edge, so a later typed-int return left raw while every caller read the call as a
-    // uniform value (std siphash's `_sip_rotl64`: `return x` then `return (x << r) | ...`). A later
-    // int return makes it "@uniform@", which sets frt to "any" and tags that int on the way out.
-    // A FIRST typed list (`return [0, 0]`, an int list) beside a later uniform list (`return
-    // [nd["eq"], nd["end"]]`) is a plain list: typed intlist, a caller read the dict in slot 0
-    // with the raw int reader and tagged it (std ternarytree's `_tst_prefix_node`).
-    let null_first = false
-    let int_first = false
-    let dyn_first = false
-    let tlist_first = ""
+// C-01 §8.82 (roadmap 2.2): the JOIN of every return, independent of their order. It replaced a
+// first-return rule with order-dependent exceptions (§8.21, §8.33, §8.41b): `return 0` first and
+// `return 1.5` later typed the function int, and every caller printed 1.5's bit pattern
+// (4609434218613702656) in both modes; `return null` first and `return "s"` later typed it int with
+// tags off, and the caller printed the string's address. The rules, per kind of return value
+// (ir_ret_join):
+//   - a `return null` is the null of whatever the other returns are: int alone, the pointer kind's
+//     own null (a raw 0 in both modes) beside a string, list, dict or struct, 0.0 beside a float;
+//   - an int with a float is float (the checker's ti_ret_join_bind agrees, and the return edge
+//     converts an int return of a float function, ir_float_dest_conv); a bool with an int or a float
+//     is uniform, so the bool leaves as its bool box and still prints true (§8.58), and the number
+//     as itself;
+//   - an int list beside a float list or a plain list is a plain list;
+//   - a dynamic value ("any"/"val": a uniform parameter, a container element) beside a float or a
+//     pointer kind keeps that kind (callers read a non-@raw@ float defensively, and a uniform
+//     pointer is the pointer); beside an int or bool the function is uniform, since the int must be
+//     tagged at the return edge while the dynamic value already is;
+//   - any other mix (an int with a string, two different structs) is uniform, "@uniform@".
+// A dynamic value with no concrete return is "any", which the driver reads as "no information" and
+// leaves frt alone; "@uniform@" forces frt to "any". The register types come from inference run to
+// its own fixpoint (ir_infer_rounds), not a fixed 3 rounds.
+fn ir_return_type_of(blocks: list, st: dict, frt: dict, name: string) -> string
+    let rt = ir_infer_rounds(st, frt, blocks, name)
+    let k = ""
+    let has_null = false
+    let has_dyn = false
     for block in blocks
         match block
             IrBlock(label, insts, terminator) =>
@@ -27602,46 +27738,40 @@ fn ir_return_type_of(blocks: list, st: dict, frt: dict) -> string
                         if top == "return" and len(targs) > 0
                             let rv = targs[0]
                             if rv != "0" and contains(rt, rv)
-                                if not null_first and not int_first and not dyn_first and tlist_first == ""
-                                    if contains(rt, "@null@" + rv) and nova_emit_tags_active()
-                                        null_first = true
-                                    else if rt[rv] == "int" and nova_emit_tags_active()
-                                        int_first = true
-                                    else if (rt[rv] == "any" or rt[rv] == "val") and nova_emit_tags_active()
-                                        dyn_first = true
-                                    else if (rt[rv] == "intlist" or rt[rv] == "floatlist") and nova_emit_tags_active()
-                                        tlist_first = rt[rv]
-                                    else
-                                        return rt[rv]
-                                else if tlist_first != ""
-                                    if rt[rv] != tlist_first and not contains(rt, "@null@" + rv)
-                                        return "list"
-                                else if int_first
-                                    // C-01 §8.41b: a later DYNAMIC return (a uniform parameter, a
-                                    // dict value or list element) is uniform too, as it is after a
-                                    // first null. Typed int, its return edge decoded the dict a trie
-                                    // walk returned (`return 0` ... `node`) and every caller re-tagged
-                                    // that pointer into a uniform slot, so a prefix search lost its
-                                    // words (triex). A later float keeps the old int answer.
-                                    if ir_ret_kind_pointer(rt[rv], frt) or ((rt[rv] == "any" or rt[rv] == "val") and not contains(rt, "@null@" + rv))
-                                        return "@uniform@"
-                                else if dyn_first
-                                    if rt[rv] == "int" and not contains(rt, "@null@" + rv)
-                                        return "@uniform@"
-                                else if not contains(rt, "@null@" + rv)
-                                    let rk = rt[rv]
-                                    if ir_ret_kind_pointer(rk, frt) or rk == "any" or rk == "val"
-                                        return "@uniform@"
-                                    return "int"
-    if null_first or int_first
-        return "int"
-    if tlist_first != ""
-        return tlist_first
-    "any"
+                                if contains(rt, "@null@" + rv)
+                                    has_null = true
+                                else if rt[rv] == "any" or rt[rv] == "val"
+                                    has_dyn = true
+                                else
+                                    k = ir_ret_join(k, rt[rv])
+    if k == ""
+        if has_dyn and has_null
+            return "@uniform@"
+        if has_dyn
+            return "any"
+        if has_null
+            return "int"
+        return "any"
+    if has_dyn
+        if k == "int" or k == "bool"
+            return "@uniform@"
+        if k == "intlist" or k == "floatlist"
+            return "list"
+    k
 
-// A return kind that is a heap pointer: tagging it as an int corrupts it.
-fn ir_ret_kind_pointer(rk: string, frt: dict) -> bool
-    rk == "str" or rk == "list" or rk == "dict" or rk == "intlist" or rk == "floatlist" or contains(frt, "@sfkinds@" + rk)
+// The join of two concrete return kinds (ir_return_type_of). "" is the empty join.
+fn ir_ret_join(a: string, b: string) -> string
+    if a == "" or a == b
+        return b
+    if a == "@uniform@"
+        return a
+    if (a == "int" and b == "float") or (a == "float" and b == "int")
+        return "float"
+    let a_list = a == "list" or a == "intlist" or a == "floatlist"
+    let b_list = b == "list" or b == "intlist" or b == "floatlist"
+    if a_list and b_list
+        return "list"
+    "@uniform@"
 
 // The runtime builtins whose result is always raw double bits (each ends in memcpy/f2i of a C
 // double), so a call's result register is typed float and needs no unbox. One list for the typing
@@ -27750,27 +27880,9 @@ fn ir_returns_raw_double(func: IrFunction, frt: dict, fpt: dict, addr_taken: dic
             for p in params
                 match p
                     IrParam(pname, ptype) =>
-                        match ptype
-                            IrType(tk, tn, tp, tid) =>
-                                if ir_param_declared_bool(frt, name, pidx)
-                                    st[pname] = "bool"
-                                else if tk == "int" or tk == "str" or tk == "list" or tk == "dict"
-                                    st[pname] = tk
-                                // 3.1 POLYFIELD: fpt is derived from the VISIBLE call sites. For an
-                                // ADDRESS-TAKEN function they are not all visible -- a __fnref_ trampoline
-                                // can invoke it with anything -- so seeding a param from fpt publishes a
-                                // return type that only holds for the calls we happened to see. That is the
-                                // bug: `poly` was specialized to CPt on its one direct call, frt["poly"]
-                                // became "float", and the closure call then read QPt's INT field back
-                                // through that float label (printing 7 as 3.45845952088873e-323, the
-                                // integer's bit pattern as a double). "any" is the honest answer; the field
-                                // read then goes by name through nova_field_get_or, which boxes correctly.
-                                else if contains(fpt, name) and contains(fpt[name], str(pidx)) and not contains(addr_taken, name)
-                                    st[pname] = fpt[name][str(pidx)]
-                                else
-                                    st[pname] = "any"
+                        st[pname] = ir_param_seed_kind(frt, fpt, name, pidx, ptype.kind, not contains(addr_taken, name))
                 pidx = pidx + 1
-            rt = ir_infer_rounds(st, frt, blocks, 3)
+            rt = ir_infer_rounds(st, frt, blocks, name)
             // Defining op + value for every dest (the op never changes during inference;
             // the inferred TYPE is read from rt, populated as a side-effect of the passes).
             let defop = {}
@@ -27905,12 +28017,49 @@ fn ir_pt_fn_values(blocks: list) -> dict
                                     fnv[idest] = 1
     fnv
 
+// C-01 §8.82: the registers whose kind holds only inside an S4 escape-versioned loop's fast copy
+// (s4_make_versioned): a read of the `xs__s4fN` float view, and every `w__s4fN` local of that copy.
+// The copy runs only when the list is all doubles (list_is_kind2), so its reads are typed float;
+// the original loop beside it reads the same elements untyped. Harvested, the copy's float was a
+// call site's only observation, and the callee's parameter became float for every caller:
+// std/music/chord's identify_chord loops over its list of quality NAMES, `_chord_match_at(...,
+// quality)` unboxed each name as a double, and identify_chord was typed float (type_of said
+// "float", print showed 3.47e-310) in both modes.
+fn ir_s4_guarded_regs(rt: dict, blocks: list) -> dict
+    let out = {}
+    if not ir_blocks_call(blocks, "nova_rt_floatlist_view")
+        return out
+    for block in blocks
+        match block
+            IrBlock(label, insts, terminator) =>
+                for inst in insts
+                    match inst
+                        IrInst(iop, idest, ityp, iargs, ival, inum, ieff, iline) =>
+                            if idest != ""
+                                let src = idest
+                                if iop == "index_get" and len(iargs) > 0
+                                    src = iargs[0]
+                                if contains(rt, "@slot@" + src) and find(rt["@slot@" + src], "__s4f") >= 0
+                                    out[idest] = 1
+    out
+
+// Does any instruction of `blocks` call `callee`?
+fn ir_blocks_call(blocks: list, callee: string) -> bool
+    for block in blocks
+        match block
+            IrBlock(label, insts, terminator) =>
+                for inst in insts
+                    if inst.op == "call" and inst.value == callee
+                        return true
+    false
+
 fn ir_pt_harvest(rt: dict, blocks: list, frt: dict, tramp_map: dict) -> list
     let ev = []
     // #14 (S5 HOF mono): closure_reg -> trampoline name, so a map/filter call site can route the
     // list's element type to the lambda body. Empty tramp_map (NOVA_S5_HOF off) => no HOF harvest.
     let mc_def = {}
     let fnv = ir_pt_fn_values(blocks)
+    let s4g = ir_s4_guarded_regs(rt, blocks)
     for block in blocks
         match block
             IrBlock(label, insts, terminator) =>
@@ -27961,7 +28110,7 @@ fn ir_pt_harvest(rt: dict, blocks: list, frt: dict, tramp_map: dict) -> list
                                     // reached both boxed and raw from different callers,
                                     // which is worse than either alone.
                                     let _p_is_any = contains(frt, "@anyp@" + callee + "#" + akey)
-                                    if atype != "any" and not _p_is_any
+                                    if atype != "any" and not _p_is_any and not contains(s4g, iargs[ai])
                                         push(ev, ["arg", callee, akey, atype, str(iline)])
                                     ai = ai + 1
                                 // #14 (S5 HOF mono, gated): an INLINE lambda passed to
@@ -28198,6 +28347,10 @@ fn ir_collect_param_types(all_fns: list, frt: dict, tramp_map: dict, prev_fpt: d
                                                 st[pname] = _absent_seed
                                         else
                                             st[pname] = _absent_seed
+                                        // C-01 §8.82: a parameter its callers leave uniform takes the
+                                        // kind the checker fixed for it, as ir_param_seed_kind does.
+                                        if st[pname] == "any" or st[pname] == "val"
+                                            st[pname] = ir_hm_param_kind(frt, fname, _spi, st[pname])
                         _spi = _spi + 1
                     // Warm-up inference, run to a FIXPOINT rather than once. A local reassigned
                     // with a different type must widen BEFORE any call site is harvested below,
@@ -28218,11 +28371,13 @@ fn ir_collect_param_types(all_fns: list, frt: dict, tramp_map: dict, prev_fpt: d
                     // `cur[step]` specialized to nova_rt_dict_get -- which returns 0 for the LIST
                     // hop in get_in(d, ["a","b",1]). Silent 0 instead of 20.
                     //
-                    // Three rounds matches ir_infer_types, and rt is reset each round for the same
-                    // reason it is there: register types are per-round, only `st` carries over.
+                    // The rounds bound is ir_infer_types' (ir_slot_rounds_cap), and rt is reset each
+                    // round for the same reason it is there: register types are per-round, only `st`
+                    // carries over.
                     //
-                    // Three warm-up rounds plus the harvest round = at most 4 (ir_infer_rounds
-                    // stops as soon as a round leaves `st` unchanged; the result is identical).
+                    // Warm-up rounds until `st` settles, plus the harvest round (ir_infer_rounds stops
+                    // as soon as a round leaves `st` unchanged). C-01 §8.82 (roadmap 2.2): this was a
+                    // fixed 3 + 1, which harvested a local's type before a later round widened it.
                     // Each function's observations are cached with the inputs that produced them and
                     // replayed while those inputs are unchanged (ir_fn_sig). After the first pass only
                     // the few functions next to a type that moved are inferred again; the merge below
@@ -28233,7 +28388,7 @@ fn ir_collect_param_types(all_fns: list, frt: dict, tramp_map: dict, prev_fpt: d
                     if ir_cache_hit(icache["psig"], fname, _ps_sig)
                         ev = icache["pev"][fname]
                     else
-                        rt = ir_infer_rounds(st, frt, fblocks, 4)
+                        rt = ir_infer_rounds(st, frt, fblocks, fname)
                         ev = ir_pt_harvest(rt, fblocks, frt, tramp_map)
                         icache["psig"][fname] = _ps_sig
                         icache["pev"][fname] = ev
@@ -31924,6 +32079,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     b.ir_filename = filename
     b.ir_builtin_names = ti_state.ti_stdlib
     b.ir_fn_param_stypes = ti_state.ti_fn_param_types
+    ir_hm_seed(b, ti_state, stmts, filename)
     // PRISM M3.4 §18: fold every @face function's read-set into a runtime-registrable
     // multi-word bitmask now (build_face_readsets is a self-contained pass over `stmts`, same
     // shape as check_face_annotations's own build_readset_tables call during parse_program) --
@@ -34366,6 +34522,10 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     //   @pbool@<fn>#<i>  param i was declared `bool` (ir_param_declared_bool). Both modes.
     for _pb_key in keys(b.ir_bool_params)
         frt["@pbool@" + _pb_key] = 1
+    //   @hmp@<fn>#<i>  the string, list or dict kind the type checker fixed for unannotated param i
+    //                  (C-01 §8.82, ir_hm_param_kind).
+    for _hp_key in keys(b.ir_hm_params)
+        frt["@hmp@" + _hp_key] = b.ir_hm_params[_hp_key]
     // C-01 §8.58: @tramptgt@ and @pdecl@ are seeded in both modes: with tags off a captured bool is
     // boxed (make_closure) and a uniform argument for a declared int param strips a bool box.
     for _g2_ts in b.ir_tramps
@@ -34420,7 +34580,10 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     // Each pass re-runs inference only for the functions whose inputs moved (ir_fn_sig); the rest
     // replay their cached result. Measured on the compiler itself: each pass cost 1.35 s, all six run.
     let _icache = ir_infer_cache_new(all_fns)
-    while changed and pass_count < 6
+    // C-01 §8.82 (roadmap 2.2): the loop runs until nothing moves. It was capped at 6 passes, which
+    // stopped a program whose types were still propagating with whatever the sixth pass held. The
+    // bound below only stops one that does not settle, and says so.
+    while changed and pass_count < ir_fix_pass_cap()
         changed = false
         pass_count = pass_count + 1
         _pfpt_in = fpt
@@ -34461,6 +34624,8 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                     if new_type != old_type and new_type != "any" and not contains(ti_state.ti_fn_hetero, fname) and not contains(_decl_bool, fname)
                         frt[fname] = new_type
                         changed = true
+    if changed
+        write_raw("warning: " + filename + ": return and parameter types still changed after " + str(pass_count) + " passes; the last pass's types are used (C-01 §8.82)\n")
     // The closing collection pass sees the final return types. It is skipped only when it would
     // repeat the last pass exactly: the loop stopped because nothing moved (so frt is as that pass
     // saw it) and that pass's parameter map came back identical to the one it was given (so its
