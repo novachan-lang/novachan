@@ -12,9 +12,11 @@
 #   arm layout   aarch64 targets get the AArch64 data layout, not x86-64's (7.4)
 #   windows      --target windows is GNU/mingw (windows_toolchain_abi.md), windows-msvc is MSVC
 #   import c     C header import (B.1): math.h, and zlib.h where it is installed
+#   debugging    -O0 builds carry variable info; gdb's NOVA printer shows lists, dicts, strings (D.3)
 # Exits non-zero, naming every check that failed. No `timeout` needed (macOS has none).
 set -uo pipefail
 NOVA="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+here="$(cd "$(dirname "$0")" && pwd)"   # tools/
 [ -x "$NOVA" ] || { echo "usage: $0 path/to/nova"; exit 2; }
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -111,6 +113,31 @@ if echo '#include <zlib.h>' | cc -E -x c - > /dev/null 2>&1 || echo '#include <z
     if [ "$(echo "$out" | tail -2 | head -1)" = "2735737573" ] && [ "$(echo "$out" | tail -1)" = "9" ]; then ok "import c zlib.h"; else bad "import c zlib.h" "$(echo "$out" | tail -3)"; fi
 else
     echo "skip  import c zlib.h (no zlib.h on this machine)"
+fi
+
+# Debugging (workstream D.3): an -O0 build carries variable info, and the gdb printer renders
+# NOVA values. Run where gdb is installed (Linux CI); elsewhere only the build is checked.
+fresh debuginfo
+printf 'fn main()\n    let xs = [1, 2, 3]\n    let d = {"k": 1}\n    let s = "hi"\n    print(len(xs) + len(d) + len(s))\n' > g.nova
+"$NOVA" build -O0 -o "g$ext" g.nova > /dev/null 2>&1
+if [ ! -f "g$ext" ]; then bad "debug build" "no binary"
+elif command -v gdb > /dev/null 2>&1 && [ $win = 0 ] && [ "$(uname -s)" = Linux ]; then
+    out="$(gdb -q -batch -ex "source $here/debug/nova_gdb.py" -ex "break g.nova:5" -ex run -ex "info locals" "./g$ext" 2>&1)"
+    if echo "$out" | grep -q 'xs = \[1, 2, 3\]' && echo "$out" | grep -q 'd = {"k": 1}' && echo "$out" | grep -q 's = "hi"'; then
+        ok "gdb shows NOVA locals"
+    else
+        bad "gdb shows NOVA locals" "$(echo "$out" | tail -6)"
+    fi
+else
+    echo "skip  gdb printer (no gdb here); -O0 build ok"
+fi
+# the VS Code extension ships a copy of the lldb printer
+if [ -d "$here/../nova-vscode/debug" ]; then
+    if cmp -s "$here/debug/nova_lldb.py" "$here/../nova-vscode/debug/nova_lldb.py" && cmp -s "$here/debug/nova_values.py" "$here/../nova-vscode/debug/nova_values.py"; then
+        ok "printer copies in nova-vscode match tools/debug"
+    else
+        bad "printer copies" "nova-vscode/debug differs from tools/debug: copy them over"
+    fi
 fi
 
 if [ -n "$fails" ]; then echo "platform smoke FAILED:$fails"; exit 1; fi

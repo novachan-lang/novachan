@@ -58,6 +58,15 @@ Verification legend:
 | `nova bench <file.nova>` | Build, then time N runs (min/mean/max) |
 | `nova cov <file.nova>` | Build with coverage, run, print per-line report |
 
+**Debugging in gdb or lldb.** An `-O0` build (`nova run`, `nova build -O0`) carries line and
+variable info. Load NOVA's value printer and locals show as `[1, 2, 3]`, `{"k": 1}` and `"text"`:
+`gdb -ex "source tools/debug/nova_gdb.py" ./app` or, in lldb,
+`command script import tools/debug/nova_lldb.py` (an installed bundle has them in `debug/`).
+`novap <expr>` prints any expression as a NOVA value. The VS Code extension loads the printer itself.
+
+**C libraries.** `import c "zlib.h" link "z"` declares the header's functions and integer
+constants that the file uses, read through clang; `link "x.c"` compiles and links a C source.
+
 ### Single-file commands
 
 | Command | What it does |

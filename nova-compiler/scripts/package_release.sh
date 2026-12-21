@@ -119,6 +119,9 @@ copy_nova_tree() {
 # lib/: nova-compiler/lib, then forge/*.nova and prism/**/*.nova FLATTENED on top -- the same
 # install .github/scripts/posix_full_suite.sh and tools/nova_sweep.py build for CI.
 copy_nova_tree "$NC/lib" "$STAGE/lib"
+# gdb and lldb printers for NOVA values (workstream D.3): <install>/debug/nova_gdb.py, nova_lldb.py.
+mkdir -p "$STAGE/debug"
+cp -f "$REPO/tools/debug/"*.py "$STAGE/debug/"
 # `nova repl` looks for <install>/lib/repl.nova (compiler_main, cmd == "repl").
 cp -f "$NC/test_programs/repl.nova" "$STAGE/lib/repl.nova"
 if [ -d "$REPO/forge" ]; then

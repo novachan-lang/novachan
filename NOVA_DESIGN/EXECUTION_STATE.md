@@ -723,6 +723,13 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     %slot.__bad_out (now passed as the pointer value, so `0` is NULL); nova_sweep.py now links
     LINK_SOURCE/LINK_LIB/LINK_OBJECT like `nova build`. Checked: zlib adler32 = Python's,
     sqlite3 open/exec/close on :memory:, math.h cbrt/hypot, cimport_test in both memory modes.
+  - [~] Workstream D.3 debugging (2026-12-21, worker 3): `nova run`, `nova build -O0` and
+    `nova compile -O0` emit variable info by default (NOVA_DWARF_VARS=0 opts out);
+    tools/debug/nova_values.py decodes lists (raw int/double and boxed), dicts, strings, boxes and
+    literals from memory, with gdb (nova_gdb.py) and lldb (nova_lldb.py) front ends and `novap`;
+    nova-vscode passes the lldb printer to lldb-dap (initCommands); package_release.sh ships
+    debug/. Checked by platform_smoke.sh (gdb on Linux CI) and a full-tier sweep comparing every
+    program built with and without variable info. Open: `nova debug`'s runtime hooks as a DAP.
   - [x] 7.3 release pipeline (2026-12-21, worker 3): `nova-compiler/scripts/package_release.sh`,
     `site/install.sh`, `site/install.ps1`; release.yml dry run 50753088317 green on Linux, macOS and
     Windows (each bundle runs hello with no NOVA_* set). Master 52777d06 CI green: cross-platform
