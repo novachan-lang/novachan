@@ -165,6 +165,25 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ---
 
+## Where NOVA loses today: cross-language benchmark (roadmap 0.2, updated by worker 3)
+
+From CI job `cross-language-bench`, run 50789947258 on master bd93e9c1 (2026-12-21), same
+machine for every language, best of several runs. Ordered by gap; aim at the top rows first.
+
+| Program | NOVA | Fastest of C, Rust, Go | NOVA / fastest | Owner area |
+| --- | --- | --- | --- | --- |
+| string append, 50k | 746 ms (1,771 MB) | 1 ms | 1,243x | Phase 4 (append in place, 4.1) |
+| float sum, untyped list | 13,099 ms (11,456 MB) | 45 ms | 293x | Phases 1-2 (exact tags, monomorphization) |
+| structs, 20M add(P, P) | 665 ms (919 MB) | 17 ms | 39x | Phase 2 (structs by value) |
+| spawn 100k tasks | 1,731 ms | 207 ms (Go) | 8.4x | Phase 5 |
+| channel, 1M messages | 155 ms | 28 ms (Rust) | 5.5x | Phase 5 |
+| fib(35), typed ints | 32 ms | 21 ms (Rust) | 1.50x | Phase 2 / backend |
+| float sum, `list<float>` | 63 ms | 45 ms | 1.41x | Phase 2 |
+| dict, 500k string inserts + lookups | 196 ms (54 MB) | 153 ms (C) | 1.28x (beats Rust 278, Go 217) | done-ish |
+| generic `add()` ints and floats | wrong answer | 1 ms | n/a | Phase 2 (2.3) |
+
+Every run of `windows-source.yml` refreshes this table in its `cross-language-bench` job summary.
+
 ## Claims
 
 | Task | Account | Branch | Status | Updated (IST) |

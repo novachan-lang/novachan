@@ -2,8 +2,8 @@
 #
 # Never blocks a commit: it is its own workflow and no branch rule requires it. What it finds is
 # reduced to a small program and added to test_programs/correctness/, and that suite does block.
-# A scheduled run only fires from the default branch, so on a feature branch the push trigger below
-# runs a short smoke pass whenever the fuzz tools or this file change.
+# A scheduled run only fires from the default branch: six shards at night; every merge to master
+# runs two 30-minute shards; a pull request that changes the fuzz tools runs a short smoke pass.
 name: NOVA fuzz nightly
 
 on:
@@ -15,6 +15,11 @@ on:
         description: "generated-program minutes per shard"
         default: "150"
   push:
+    # every merge to master gets a short fuzz pass too (2026-12-21: reach the 1M-programs gate by
+    # volume, not by calendar days); a branch push only when the fuzz tools change
+    branches: [master]
+    paths-ignore: ['**/*.md', 'NOVA_DESIGN/**', 'docs/**', 'site/**']
+  pull_request:
     paths:
       - "tools/fuzz/**"
       - ".github/workflows/fuzz-nightly.yml"
@@ -23,8 +28,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: fuzz-${{ github.ref }}
-  cancel-in-progress: true
+  group: fuzz-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 jobs:
   fuzz:
@@ -33,7 +38,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1]
+        # six shards at night (runners are idle then), two on a master merge
+        shard: ${{ fromJSON(github.event_name == 'push' && '[0, 1]' || '[0, 1, 2, 3, 4, 5]') }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -64,10 +70,17 @@ jobs:
           B="$RUNNER_TEMP/fz"
           MIN="${{ github.event.inputs.minutes }}"
           if [ -z "$MIN" ]; then
-            if [ "${{ github.event_name }}" = "push" ]; then MIN=8; else MIN=150; fi
+            case "${{ github.event_name }}" in
+              push) MIN=30 ;;            # a master merge
+              pull_request) MIN=8 ;;     # a change to the fuzz tools
+              *) MIN=150 ;;
+            esac
           fi
           DAY=$(( $(date -u +%s) / 86400 ))
-          BASE=$(( DAY * 1000000 + ${{ matrix.shard }} * 500000 ))
+          # each day and shard gets its own 500k seeds; a master merge's runs take seeds after the
+          # night's six shards, offset by the minute so two merges in a day do not repeat each other
+          OFF=0; [ "${{ github.event_name }}" = "push" ] && OFF=$(( 6 + $(date -u +%H%M) % 4 * 2 ))
+          BASE=$(( DAY * 10000000 + (${{ matrix.shard }} + OFF) * 500000 ))
           echo "seeds from $BASE (day $DAY, shard ${{ matrix.shard }}), $MIN minutes"
           python3 tools/fuzz/nova_fuzz.py gen --new "$B/new" --prev "$B/prev/nova" \
             --rt-off "$B/rt_off.o" --rt-on "$B/rt_on.o" --seeds "$BASE-$((BASE + 499999))" \
@@ -78,7 +91,7 @@ jobs:
         run: |
           set +e -uo pipefail
           B="$RUNNER_TEMP/fz"
-          if [ "${{ github.event_name }}" = "push" ]; then MIN=4; else MIN=30; fi
+          case "${{ github.event_name }}" in push) MIN=8 ;; pull_request) MIN=4 ;; *) MIN=30 ;; esac
           python3 tools/fuzz/nova_fuzz.py mutate --new "$B/new" --rt-san "$B/rt_san.o" \
             --tests nova-compiler/test_programs --count 100000 \
             --seed $(( $(date -u +%s) / 86400 * 10 + ${{ matrix.shard }} )) \
