@@ -28610,12 +28610,12 @@ int64_t nova_rt_overflow_panic(void) {
 /* Roadmap 3.4: the rare side of a compiled overflow check on a plain `int` +, - or *. Names the
    function, the source line, the operation and both operands, so the message says what overflowed, then stops like any panic. */
 int64_t nova_rt_overflow_fail(int64_t op, int64_t a, int64_t b, int64_t line, int64_t fn_name) {
-    const char* sym = op == 0 ? "+" : op == 1 ? "-" : "*";
+    const char* sym = op == 0 ? "+" : op == 1 ? "-" : op == 2 ? "*" : "**";
     const char* fn = fn_name ? (const char*)(uintptr_t)fn_name : "?";
     char msg[320];
     snprintf(msg, sizeof msg, "integer overflow in %s, line %lld: %lld %s %lld does not fit in an int"
              " (use wrapping_%s if it is meant to wrap)",
-             fn, (long long)line, (long long)a, sym, (long long)b, op == 0 ? "add" : op == 1 ? "sub" : "mul");
+             fn, (long long)line, (long long)a, sym, (long long)b, op == 0 ? "add" : op == 1 ? "sub" : op == 2 ? "mul" : "pow");
     fprintf(stderr, "NOVA panic: %s\n", msg);
     fflush(stderr);
     nova_panic(msg);
@@ -28627,6 +28627,26 @@ int64_t nova_rt_overflow_fail(int64_t op, int64_t a, int64_t b, int64_t line, in
 int64_t nova_rt_wrapping_add(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
 int64_t nova_rt_wrapping_sub(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }
 int64_t nova_rt_wrapping_mul(int64_t a, int64_t b) { return (int64_t)((uint64_t)a * (uint64_t)b); }
+int64_t nova_rt_int_pow(int64_t base, int64_t exp);
+int64_t nova_rt_wrapping_pow(int64_t base, int64_t exp) { return nova_rt_int_pow(base, exp); }
+
+/* Roadmap 3.4: int ** int with overflow checks on. Same result as nova_rt_int_pow (a negative
+   exponent gives 0) when it fits; stops with the overflow message when it does not. Squaring is
+   only checked when another multiply still needs it, so 2 ** 62 does not fail on an unused square. */
+int64_t nova_rt_int_pow_checked(int64_t base, int64_t exp, int64_t line, int64_t fn_name) {
+    if (exp < 0) return 0;
+    int64_t result = 1, b = base;
+    int64_t e = exp;
+    while (e > 0) {
+        if (e & 1) {
+            if (__builtin_mul_overflow(result, b, &result)) break;
+        }
+        e >>= 1;
+        if (e > 0 && __builtin_mul_overflow(b, b, &b)) break;
+    }
+    if (e > 0) nova_rt_overflow_fail(3, base, exp, line, fn_name);
+    return result;
+}
 
 int64_t nova_rt_checked_add(int64_t a, int64_t b) {
     int64_t result;

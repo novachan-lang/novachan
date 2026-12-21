@@ -9365,6 +9365,8 @@ fn resolve_runtime_fn(name: string) -> string
         "nova_rt_wrapping_sub"
     else if name == "wrapping_mul"
         "nova_rt_wrapping_mul"
+    else if name == "wrapping_pow"
+        "nova_rt_wrapping_pow"
     else if name == "checked_sub"
         "nova_rt_checked_sub"
     else if name == "checked_mul"
@@ -18555,6 +18557,7 @@ fn ti_build_stdlib_ext(reg: dict)
     reg["wrapping_add"] = NTypeScheme([], nt_fn([nt_int(), nt_int()], nt_int()))
     reg["wrapping_sub"] = NTypeScheme([], nt_fn([nt_int(), nt_int()], nt_int()))
     reg["wrapping_mul"] = NTypeScheme([], nt_fn([nt_int(), nt_int()], nt_int()))
+    reg["wrapping_pow"] = NTypeScheme([], nt_fn([nt_int(), nt_int()], nt_int()))
     reg["checked_sub"] = NTypeScheme([], nt_fn([nt_int(), nt_int()], nt_int()))
     reg["checked_mul"] = NTypeScheme([], nt_fn([nt_int(), nt_int()], nt_int()))
     reg["overflow_panic"] = NTypeScheme([], nt_fn([], nt_unit()))
@@ -27798,15 +27801,27 @@ fn ire_emit_checked_int(e: IrEmitter, dest: string, op: string, a: string, b: st
         opc = "1"
     else if op == "mul"
         opc = "2"
+    ire_overflow_fn_str(e, n)
+    ire_indent(e, "call i64 @nova_rt_overflow_fail(i64 " + opc + ", i64 " + a + ", i64 " + b + ", i64 " + str(line) + ", i64 %ovs" + n + ")")
+    ire_indent(e, "unreachable")
+    ire_line(e, "ovok" + n + ":")
+
+// Roadmap 3.4: %ovs<n> = the current function's name as an i64 C-string pointer, for the message.
+fn ire_overflow_fn_str(e: IrEmitter, n: string)
     let shown = e.ire_cur_fn_name
     if shown == "nova_user_main"
         shown = "main"
     let fnm = ire_intern_string(e, shown)
     ire_indent(e, "%ovsp" + n + " = " + strlit_gep_name(fnm, len(shown) + 1))
     ire_indent(e, "%ovs" + n + " = ptrtoint ptr %ovsp" + n + " to i64")
-    ire_indent(e, "call i64 @nova_rt_overflow_fail(i64 " + opc + ", i64 " + a + ", i64 " + b + ", i64 " + str(line) + ", i64 %ovs" + n + ")")
-    ire_indent(e, "unreachable")
-    ire_line(e, "ovok" + n + ":")
+
+// Roadmap 3.4: int ** int with overflow checks; the runtime computes it and stops with the same
+// kind of message as +, - and * when the result does not fit.
+fn ire_emit_checked_pow(e: IrEmitter, dest: string, a: string, b: string, line: int)
+    let n = str(e.ire_tc)
+    e.ire_tc = e.ire_tc + 1
+    ire_overflow_fn_str(e, n)
+    ire_indent(e, dest + " = call i64 @nova_rt_int_pow_checked(i64 " + a + ", i64 " + b + ", i64 " + str(line) + ", i64 %ovs" + n + ")")
 
 fn ire_emit_width_wrap(e: IrEmitter, dest: string, raw: string, w: string)
     let bits = _width_bits(w)
@@ -28606,6 +28621,9 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                 // every list that arrives through a slot_load, which is nearly all of them.
                 if value == "nova_rt_list_get_f" and len(args) == 2 and dest != ""
                     ire_emit_farray_read(e, dest, args[0], args[1])
+                    call_inlined = true
+                if value == "nova_rt_int_pow" and len(args) == 2 and dest != "" and ire_overflow_checked(e)
+                    ire_emit_checked_pow(e, dest, args[0], args[1], line)
                     call_inlined = true
                 // P4 distributed: a program that calls call_by_name / remote_spawn needs
                 // its functions registered by name at @main init — flag it so the prologue
@@ -32311,6 +32329,8 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     ire_line(e, "declare i64 @nova_rt_checked_mul(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_overflow_panic() nounwind")
     ire_line(e, "declare i64 @nova_rt_overflow_fail(i64, i64, i64, i64, i64) nounwind")
+    ire_line(e, "declare i64 @nova_rt_int_pow_checked(i64, i64, i64, i64) nounwind")
+    ire_line(e, "declare i64 @nova_rt_wrapping_pow(i64, i64) nounwind readnone")
     ire_line(e, "declare i64 @nova_rt_weak_create(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_weak_upgrade(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_weak_alive(i64) nounwind")

@@ -616,8 +616,12 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
       (1127619917796295 * 1127619917796295), and `forge_egyptian_test` printed "all passed" on wrapped
       denominators that its own check summed with the same wrap. `eg_decompose` now returns [] when a
       denominator would not fit, and the test expects that for 5/31. `probe_overflow` now passes.
-    - Not yet: wider range analysis (LLVM already removes the `n - 1`, `n - 2` checks in fib), and `**`
-      and shifts. Found on the way: a builtin passed as a function value (`apply(max, 1, 2)`)
+    - `int ** int` is checked too (`nova_rt_int_pow_checked`, same results when they fit; `wrapping_pow`
+      wraps). Programs using `**` (119) compared before and after: one changed, `c01_num_types_golden`,
+      whose check that `math_pow_int(3, 40) == 3 ** 40` relied on 3 ** 40 wrapping; it now compares
+      with `wrapping_pow(3, 40)`.
+    - Not yet: wider range analysis (LLVM already removes the `n - 1`, `n - 2` checks in fib), and
+      shifts. Found on the way: a builtin passed as a function value (`apply(max, 1, 2)`)
       segfaults; not filed to a phase yet.
 - **Phase 4, correct and lean memory**: refcount fixes, `field_set` release, string append reuse,
   escape analysis, cycle collection, arena fixes. Gate: 0 LSan/ASan reports; peak memory within 1.5x of Rust.
