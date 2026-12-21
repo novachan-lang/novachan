@@ -1,0 +1,111 @@
+// 5.4: select parks and is woken by the channel. Each case checks a different wake.
+fn send_later(ch, v, ms)
+    sleep(ms)
+    send(ch, v)
+
+fn close_later(ch, ms)
+    sleep(ms)
+    close(ch)
+
+fn producer(chans, id, n, done)
+    let i = 0
+    while i < n
+        send(chans[(id + i) % 4], id * 1000 + i)
+        i = i + 1
+    send(done, 1)
+
+fn selector_loop(x, y, flip, n, out)
+    let got = 0
+    let sum = 0
+    while got < n
+        let r = []
+        if flip == 1
+            r = select(y, x)
+        else
+            r = select(x, y)
+        sum = sum + r[1]
+        got = got + 1
+    send(out, sum)
+
+fn feeder(ch, n)
+    let i = 1
+    while i <= n
+        send(ch, i)
+        i = i + 1
+
+fn main()
+    // 1. the last channel of the select gets the only value, from another task, later
+    let a = channel()
+    let b = channel()
+    let c = channel()
+    let d = channel()
+    spawn send_later(d, 77, 100)
+    let r = select(a, b, c, d)
+    print("last channel: index " + str(r[0]) + " value " + str(r[1]))
+
+    // 2. a close while parked wakes the select; it keeps waiting on the open channel
+    let e = channel()
+    let f = channel()
+    spawn close_later(f, 50)
+    spawn send_later(e, 5, 150)
+    let r2 = select(e, f)
+    print("after close: index " + str(r2[0]) + " value " + str(r2[1]))
+    close(e)
+    let r3 = select(e, f)
+    print("all closed: index " + str(r3[0]))
+
+    // 3. a parked select_timeout returns [-1, 0] when nothing comes
+    let g = channel()
+    let h = channel()
+    let r4 = select_timeout(g, h, 200)
+    print("timeout: index " + str(r4[0]) + " value " + str(r4[1]))
+    spawn send_later(h, 9, 50)
+    let r5 = select_timeout(g, h, 5000)
+    print("before timeout: index " + str(r5[0]) + " value " + str(r5[1]))
+
+    // 4. fan-in: 8 producers x 250 values over 4 channels, every value seen once
+    let chans = [channel(), channel(), channel(), channel()]
+    let done = channel()
+    let p = 0
+    while p < 8
+        spawn producer(chans, p, 250, done)
+        p = p + 1
+    let total = 0
+    let k = 0
+    while k < 2000
+        let rr = select(chans[0], chans[1], chans[2], chans[3])
+        total = total + rr[1]
+        k = k + 1
+    let dn = 0
+    while dn < 8
+        dn = dn + receive(done)
+    print("fan-in total " + str(total))
+
+    // 5. two selects listing the same channels in opposite orders, fed concurrently
+    let x = channel()
+    let y = channel()
+    let out = channel()
+    spawn selector_loop(x, y, 0, 300, out)
+    spawn selector_loop(x, y, 1, 300, out)
+    spawn feeder(x, 300)
+    spawn feeder(y, 300)
+    let s1 = receive(out)
+    let s2 = receive(out)
+    print("opposite orders total " + str(s1 + s2))
+
+    // 6. a select on a full bounded channel releases the blocked sender
+    let bc = channel_bounded(1)
+    spawn feeder(bc, 100)
+    let bsum = 0
+    let bi = 0
+    while bi < 100
+        let br = select(g, bc)
+        bsum = bsum + br[1]
+        bi = bi + 1
+    print("bounded total " + str(bsum))
+
+    // 7. recv_timeout parks too: a timeout, then a value
+    let q = channel()
+    print("recv_timeout empty: " + str(recv_timeout(q, 100)))
+    spawn send_later(q, 31, 50)
+    print("recv_timeout value: " + str(recv_timeout(q, 5000)))
