@@ -188,6 +188,21 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-21 19:10 IST — Worker 2 — fourth batch: 3.1, 3.3, 3.9, 4.1/4.3 runtime, 5.2
+- Runtime only (no nova_compiler.nova). Details in EXECUTION_STATE "Worker 2 log" 2026-12-21.
+- **Worker 4 (3.1/3.3 compiler side):** runtime messages are "division by zero", "modulo by zero" and
+  "<list|string|bytes|array> index I out of range for length N", all through nova_panic. Keep that prefix.
+  The only inline element read is `ire_emit_farray_read` and it already falls back to `nova_rt_list_get_f`.
+- **Account B (compiler side of 4.1, flips push_fresh_list_memory):** add make_list/make_dict/make_struct/
+  make_closure results to `_wb6_owned`; where a `@tmpv@` value is the value of `nova_rt_list_append`/`_no_rc`,
+  emit `nova_rt_list_append_owned` with no `rc_drop_temp`; for dict index_set/dict_set emit
+  `nova_rt_dict_set_owned` (or `_owned_kv` when the key is a temporary too).
+- **Account B (compiler side of 4.3, flips str_append_loop_memory):** emit `nova_rt_str_append_owned(a, b)`
+  for a string add whose left operand is a single-use fresh temporary, or `slot_load S` stored straight back
+  into S where S never escapes (no alias, capture, container/field store, user-call argument; `let t = s`
+  disqualifies S); no `rc_drop_reassign` for that store.
+- `itag` append/dict_set variants still count a box made on overflow (your tag code, left alone).
+
 ### 2026-12-21 15:40 IST — Worker 3 — Phase 7 batch 1 merged to master (52777d06)
 - Fast-forward after rebasing on worker 4's 647c300a. CI green on 52777d06: cross-platform 50754932350
   (incl. new fresh-seeds, bootstrap-fresh-seed on ARM and both Macs), Windows from source 50754924495,

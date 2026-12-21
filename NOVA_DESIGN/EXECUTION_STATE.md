@@ -3268,6 +3268,16 @@ alone was sufficient.
 
 ## Worker 2 log (second worker, branch `claude/w2-runtime-tooling`; Claims row in COORDINATION.md)
 
+### 2026-12-21 — fourth batch (runtime side of Phases 3, 4, 5)
+- 3.1 `[]` out of range stops; 3.3 integer `/` `%` by zero stops (runtime halves; worker 4 does the compiler's inline paths, same message prefix).
+- 3.9 ticked: 78 closure builtins audited, all call closures properly; `format` and the TOML reader no longer cut long output.
+- 4.1/4.3 runtime halves: fresh parts get one count (split/zip/enumerate churn 1016 MB -> 11 MB); owned append/dict_set and in-place string append entry points ready for the compiler.
+- 5.2 work stealing (Linux), scheduler TSan races fixed (park_committed, deque count, waiter heads, offload start); row sched_mt_tsan.
+- Stable `sort()` (merge sort; MSVCRT qsort is unstable) and `dict_sorted_by_value`; Windows weak-lock init via InitOnce; a fiber overflow in a module-variable initializer fails its cells instead of hanging readers.
+- Decisions made: destructure/for-in on a shrunk list stop with the index error (same entry points as `[]`); `dict_sorted_by_value` orders strings/floats by content; stealing off on macOS/Windows until their TLS sequence is checked.
+- Open: an overflow inside libc (malloc) in an initializer can still hang; `dict_values_sorted`/`list_sort_desc` compare raw words; a missing `format` argument still prints 0 (Phase 3 policy); `_scale35k` hangs tags-on on master too.
+- Gates on the combined tree: FIXPOINT OK 62f8e4b988c954dd; correctness 130 (120 pass, 10 xfail) in three modes; Prism 134/134 both modes; each piece's quick sweep passed.
+
 - 2026-12-15: roadmap 0.3 rows fixed (runtime only, compiler untouched):
   - **Regex** (`regex_group_star`, `regex_group_plus`, `regex_backtrack` -> pass; 5 new rows): the engine
     in nova_runtime.c is now a parser plus Pike VM. Quantifiers (`* + ? {n,m}`, lazy forms) apply to

@@ -272,9 +272,9 @@ Phase 3 turns every silent 0 into a compile error or a clear runtime error, so N
 
 | Item | Where | Waits on |
 | --- | --- | --- |
-| [ ] 3.1 Out-of-bounds read or write stops with an error and the index | `nova_rt_list_get` (3,896), `nova_rt_list_set` (3,917), typed list paths | Phase 1 |
+| [~] 3.1 Out-of-bounds read or write stops with an error and the index (2026-12-21, Worker 2: runtime half done: every `[]` miss on list, string, bytes and typed array stops with "<kind> index I out of range for length N"; getters keep 0/""; rows probe_oob and oob_*; destructure and for-in over a shrunk list stop too. Compiler half (typed inline paths) is worker 4's) | `nova_rt_list_get` (3,896), `nova_rt_list_set` (3,917), typed list paths | Phase 1 |
 | [ ] 3.2 Unmatched match is fatal by default; exhaustiveness covers ints, strings and nested enums; a bare `const` pattern compares instead of binding | `nova_rt_match_fail` (407), `ti_check_exhaustive` (20,160), `parse_pattern` (2,107) | Nothing |
-| [ ] 3.3 Division and modulo by zero stop with an error | `nova_rt_div` (9,021), `nova_rt_div_i64` and `mod_i64` | Nothing |
+| [~] 3.3 Division and modulo by zero stop with an error (2026-12-21, Worker 2: runtime half done: nova_rt_div/mod, _i64, udiv/urem stop on a zero int divisor; floats keep IEEE; rows probe_div_zero, div_*. Compiler half (inline `ire_emit_int_divmod`, constant folding) is worker 4's) | `nova_rt_div` (9,021), `nova_rt_div_i64` and `mod_i64` | Nothing |
 | [ ] 3.4 Integer overflow checked by default with explicit `wrapping_*` operations as the opt-out; range analysis removes checks it can prove safe | `nova_rt_checked_*` (26,839), `ire_emit_inst`, a new range pass in `ir_optimize` (22,432) | Phase 1 (63-bit tagged ints) |
 | [x] 3.5 `@comptime` unknown name is an error, not 0 and a deleted function (2026-12-14: `@comptime` runs on the fail-closed `const` engine; an unevaluable call is E1323 with the reason; tail expressions and if/else values fold) | `_ct_eval_expr` (5,332), line 5,339 | Nothing |
 | [x] 3.6 Unknown struct field is an error, not slot 0 (2026-12-14: through an untyped receiver, a field name no type declares is E1007; a name only other types declare is a run-time type check that panics; typed receivers already were) | line 13,538 | Nothing |
@@ -325,9 +325,9 @@ Phase 4 makes reference counts exact, collects cycles automatically and stops th
 
 | Item | Where | Waits on |
 | --- | --- | --- |
-| [ ] 4.1 Append and `dict_set` stop adding a count to fresh objects that already have one | `nova_rt_list_append` (3,688), `nova_rt_dict_set` (6,443) | Phase 1 |
+| [~] 4.1 Append and `dict_set` stop adding a count to fresh objects that already have one (2026-12-21, Worker 2: runtime half done: 164 fresh-value stores in 98 builtins hand over their count; new `nova_rt_list_append_owned`, `nova_rt_dict_set_owned(_kv)`; row fresh_parts_memory. Waits on the compiler emitting the owned entry points: row push_fresh_list_memory xfail; spec in COORDINATION 2026-12-21 Worker 2 entry) | `nova_rt_list_append` (3,688), `nova_rt_dict_set` (6,443) | Phase 1 |
 | [ ] 4.2 `field_set` releases the old value | `field_set` emission in `ire_emit_inst` | Phase 1 |
-| [ ] 4.3 String append reuses the buffer when the count is 1 (amortised growth, as Python, Rust and Go do); intermediates are freed | `nova_rt_str_concat` (4,188), `nova_fat_str_concat` (3,248) | 4.1 |
+| [~] 4.3 String append reuses the buffer when the count is 1 (amortised growth, as Python, Rust and Go do); intermediates are freed (2026-12-21, Worker 2: runtime half done: `nova_rt_str_append_owned` grows in place at count 1, geometric otherwise (1M appends 44 ms, 11 MB). Waits on the compiler emitting it for `s = s + e`: row str_append_loop_memory xfail) | `nova_rt_str_concat` (4,188), `nova_fat_str_concat` (3,248) | 4.1 |
 | [ ] 4.4 Sound escape analysis (today only send and spawn count as escapes), then stack allocation and scalar replacement for structs that do not escape | `ir_escape_analysis` (21,564), `ir_stackable_structs` (21,820) | Phase 2 types |
 | [ ] 4.5 Automatic, incremental cycle collection only for types that can form cycles, safe with more than one carrier; optional \`weak\` references for experts | `nova_cyc_analyze` (17,362), `nova_rt_cycle_collect` (17,628) | 4.1, 4.2 |
 | [x] 4.6 Destructor pin value no longer equals the arena bit; `pmap` stops calling `realloc` on arena memory; arenas get bounds checks (done 2026-12-15, Worker 2: rows drop_resurrect, drop_resurrect_once, pmap_arena, arena_alloc_bounds) | runtime destructors, `pmap` (15,173), `nova_arena_bump` (26,740) | Nothing |
@@ -376,7 +376,7 @@ Phase 5 removes the global scheduler lock, adds work stealing, makes `select` pa
 | Item | Where | Waits on |
 | --- | --- | --- |
 | [x] 5.1 `async`, `pmap`, `pfilter` and `pfor` set `nova_is_multithreaded` (done 2026-12-15, Worker 2: rows pmap_race, par_builtins_race; the scheduler's own start-up flags still race in every program, see EXECUTION_STATE) | `nova_rt_async` (23,810), `pmap/pfilter/pfor` (15,173 to 15,338) | Nothing, do first |
-| [ ] 5.2 Work stealing between carriers; tasks may migrate only through the `park_committed` handshake (pinning was the fix for an earlier N>1 deadlock) | green scheduler (11,475 to 13,410), run queues 11,763 to 11,990 | 5.1 |
+| [~] 5.2 Work stealing between carriers; tasks may migrate only through the `park_committed` handshake (pinning was the fix for an earlier N>1 deadlock) (2026-12-21, Worker 2: done on Linux x86-64 and AArch64: idle carriers steal from a backlog; only channel/select/mailbox/yield parks with park_committed migrate; thread-locals read through `NOVA_TLS` so a moved task never writes the old carrier's (the cause of the old N>1 deadlock); 64 tasks on one carrier 6.8 s -> 2.2-3.1 s at N=4; 4000 stress runs, TSan clean. macOS and Windows still pinned) | green scheduler (11,475 to 13,410), run queues 11,763 to 11,990 | 5.1 |
 | [ ] 5.3 Replace the global `g_sched_lock` with per-carrier locks | scheduler, carrier loop 13,409 | 5.2 |
 | [ ] 5.4 `select` parks the task and is woken by the channel | `nova_rt_channel_select` (10,033) | 5.3 |
 | [ ] 5.5 Channel send moves ownership when the move checker proves the sender gives the value up; deep copy only otherwise | `nova_rt_channel_send_move` (9,707), `nova_deep_copy_rec` (6,797), `move_check_program` (20,514) | Phase 4 |
