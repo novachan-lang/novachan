@@ -667,6 +667,25 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     length-headered (FAT) string. Not a one-line change: several runtime paths test only for the
     plain tag (`list` sum via atof at nova_runtime.c ~5375, json and term encoders ~8396, ~8556,
     ~8718), and FAT strings from `str(x)` may already take the wrong branch there; audit those first.
+  - [~] 6.3, first batch (worker 4, 2026-12-21, branch `claude/w4-compile-speed`). Measured first:
+    callgrind on the self-compile (master 9218081, 161 G instructions, 22.1 s, 5.39 GB): 17% was
+    `strlen` inside `nova_rt_slice`, because the lexer slices short pieces out of the 1.7 MB source
+    and every call scanned the whole source (103,307 calls); 5.8% was `getenv` behind `env()`, read
+    2.8 million times by per-instruction helpers over a 30 KB environment. Runtime fixes: `slice`
+    takes a FAT string's stored length (as `nova_str_char_at_known` does); `env()` looks each name up
+    once, and `set_env` clears that cache under the same lock as its write. Self-compile 22.1 s to
+    13.8 s wall (-38%), memory unchanged (5.39 GB), compiler output byte-identical. Proof: correctness
+    suite 105 rows in both memory modes (new row `env_cache_set_env`); quick tier plus every program
+    using `env`, `set_env` or slicing (466) identical in both memory modes, gate on no change; ASan
+    and UBSan clean on a slice and an env probe. Still costly: `nova_mem_find_tag` 37% (goes with
+    1.9), and a linear `list_contains` over the function-name list (10%), next.
+  - [~] 6.3, second batch (worker 4, same day): "is this name a function" was a scan of the whole
+    function list (`list_contains(b.ir_fnames, ...)`, 24 sites plus `filter_captures`), about 7% of the
+    self-compile. `IrBuilder` now keeps `ir_fname_set` beside the list (`ir_add_fname` writes both,
+    `ir_has_fname` asks). Self-compile 13.8 s to 13.2 s (two runs each, noisy machine). Proof:
+    fixpoint 5c2abe9e4f059d31; old and new compiler give byte-identical IR on 575 programs (quick
+    tier plus every program with closures, `spawn` or `extern`) in both memory modes; gate on same
+    output (one program flagged noise, its gate-on IR checked byte-identical by hand).
 - **Phase 7, every platform and honest numbers**: portable launch, bootstraps, release pipeline,
   ARM layout, docs audit. Gate: CI green on Linux, macOS and Windows; no uncited performance claim.
 - Workstreams beside the phases: A memory safety without lifetimes, B ecosystem (C headers,
@@ -3246,4 +3265,40 @@ alone was sufficient.
 - 1.7 (wasm runtime symbols) was also done by Account B (C-01 §8.46, `tools/check_wasm_symbols.py`),
   so Worker 2's duplicate was dropped. Worker 2's real libm port (musl 1.2.4, <=1 ulp for the 27
   functions that trap on wasm today) is offered to Account B, see COORDINATION.md.
+- 2026-12-15, roadmap 4.6 (runtime only): a destructor now runs under the pin `NOVA_RC_DROP_PIN`
+  (0x10000000), which cannot be read as the arena bit, so `push(keep, self)` inside `drop` counts. A
+  destructor that stores `self` resurrects the object; it runs at most once (Python's PEP 442 rule),
+  so a resurrected object is freed later without a second call. The destructor now runs before weak
+  references are cleared (Python's order: a weak ref still reads live inside `drop`). `pmap` grows its
+  result through `nova_back_grow` (arena-safe; was `realloc` on arena memory, which aborted inside
+  `arena_enter`). `nova_arena_bump` rejects sizes above SIZE_MAX/4 (negative int64 sizes) and checks room
+  as `sz > cap - used` (the sum could wrap); `arena_alloc` calls it instead of a second copy whose mask
+  cut sizes to 32 bits. Rows: drop_resurrect -> pass, new drop_resurrect_once, pmap_arena,
+  arena_alloc_bounds. Under NOVA_NO_FULLRC=1 no destructor ever runs (also true of `_kat_drop` on master),
+  so the two drop rows only prove something in the default and tags-on modes. Open: a resurrecting
+  destructor run by the cycle collector is untested; the at-most-once record is a linear list.
+- 2026-12-15, roadmap 5.1 (runtime only): `nova_mt_engage()` sets `nova_is_multithreaded` (sticky, like
+  spawn) before pmap/pfilter/pfor start threads and in `nova_pool_init` (async). The live/total/heap-profile
+  counters are atomic when there is more than one carrier OR the flag is set (they tested the carrier
+  count only). Count reads that race with atomic inc/dec (rc_inc/rc_dec arena test, find_tag's rc >= 1
+  test) are relaxed atomic loads (same instruction on x86-64/AArch64/wasm32). Rows: pmap_race -> pass, new
+  par_builtins_race (20 ThreadSanitizer reports in the pfilter/pfor/pool workers on master, 0 now).
+  `run_correctness.py` runs TSan with exitcode=0 so a report the row's regex filters out cannot fail the
+  row through exit status 66.
+- 2026-12-15, scheduler start-up/shutdown races (runtime only): every program, even `print(1)`, had 3 to
+  5 TSan reports: `nova_sched_running` written by each carrier, the root task's status read by idle
+  carriers while its carrier writes it, `g_poller_stop` / `g_sched_shutdown` written by main_dispatch.
+  These flags now go through `nova_flag_get/set` (acquire/release; one plain load/store on x86-64), and
+  idle carriers test a new `g_sched_root_done` flag set when the root task finishes instead of the
+  root's status field. Row `sched_startup_tsan` (print(1) under TSan, any report fails). **Still open
+  (5.2/5.3 area):** under TSan, mt_fanout_test, mt_list_test, mt_pipeline_test and select_multi_test show
+  `park_committed` read in nova_f1_wait_committed against a plain write in sched_run, and
+  nova_carrier_enqueue against nova_deque_pop_local on `g_carriers`; and `nova_int_str_cache_inited` is
+  read plainly in find_tag and the two string paths (Account B's C-01 cache) while another thread's
+  first str() initialises it.
+- 2026-12-15, fuzz triage (nightly run on master, seeds 208020/208021): 7 mutate findings, 0 from
+  generated programs. Runtime fix: `nova_rt_print_str(NULL)` (an unmatched string `match` returns 0)
+  printed through `puts(NULL)`; now prints an empty line like concat/len treat it (row `print_str_null`).
+  Five compiler findings (4 root causes) handed to Account B in COORDINATION.md with xfail rows and
+  `tools/fuzz/known.txt` lines; `free_raw` twice in `unsafe` is expected (known.txt).
 

@@ -1300,6 +1300,15 @@ static const unsigned char nova_strlit_magic[8] = { 0xAB,'N','O','V','S','T','R'
 
 /* Forward-declared so lock helpers further down can read it. */
 static volatile int nova_is_multithreaded;
+/* Roadmap 5.1: every path that starts an OS thread which will run NOVA code (user closures, so it
+   allocates and changes reference counts) calls this BEFORE creating the thread. It switches reference
+   counting, the allocation counters and the lock helpers to their thread-safe forms for the rest of
+   the run. It is sticky, like spawn's own write: a later return to plain counting would need every
+   thread that might still touch a shared object to be gone, and a pool/async worker outlives the call
+   that started it. pthread_create/CreateThread order this write before anything the new thread does. */
+static void nova_mt_engage(void) {
+    if (!nova_is_multithreaded) nova_is_multithreaded = 1;
+}
 
 /* ── Memory Registry (thread-safe hash map, O(1) lookup) ─────────────────── */
 
@@ -1346,10 +1355,19 @@ static int64_t      nova_mem_live    = 0;
    race at N>1. Gate to an atomic add when g_carrier_count>1 (N=1 stays a plain ++ -> byte-identical).
    Only RC-heap allocs touch it (arena objects bypass RC) -> a few per request, low contention. The
    READ (live_count) is an aligned int64 load -> atomic enough for a RELAXED counter. */
+/* Roadmap 5.1: "more than one OS thread may run NOVA code" is EITHER more than one carrier OR the
+   multithreaded flag, which spawn/async (via the pool), pmap, pfilter and pfor set before their
+   first thread starts. The counters below used to test g_carrier_count alone, so a pmap worker on a
+   single-carrier program did plain ++/-- on them from several threads at once (ThreadSanitizer,
+   correctness row pmap_race). Both reads are plain loads of ints that only ever go 0->1 / 1->N
+   before the threads they guard exist (thread creation orders the write before the thread). */
+#define NOVA_MT_ACTIVE() (g_carrier_count > 1 || nova_is_multithreaded)
 #ifdef _WIN32
-#define NOVA_MEM_LIVE_ADD(d) do { if (g_carrier_count > 1) InterlockedExchangeAdd64((volatile LONG64*)&nova_mem_live, (LONG64)(d)); else nova_mem_live += (d); } while (0)
+#define NOVA_MEM_LIVE_ADD(d) do { if (NOVA_MT_ACTIVE()) InterlockedExchangeAdd64((volatile LONG64*)&nova_mem_live, (LONG64)(d)); else nova_mem_live += (d); } while (0)
+#define NOVA_CTR_ADD(v, d)   do { if (NOVA_MT_ACTIVE()) InterlockedExchangeAdd64((volatile LONG64*)&(v), (LONG64)(d)); else (v) += (d); } while (0)
 #else
-#define NOVA_MEM_LIVE_ADD(d) do { if (g_carrier_count > 1) __atomic_add_fetch(&nova_mem_live, (int64_t)(d), __ATOMIC_RELAXED); else nova_mem_live += (d); } while (0)
+#define NOVA_MEM_LIVE_ADD(d) do { if (NOVA_MT_ACTIVE()) __atomic_add_fetch(&nova_mem_live, (int64_t)(d), __ATOMIC_RELAXED); else nova_mem_live += (d); } while (0)
+#define NOVA_CTR_ADD(v, d)   do { if (NOVA_MT_ACTIVE()) __atomic_add_fetch(&(v), (int64_t)(d), __ATOMIC_RELAXED); else (v) += (d); } while (0)
 #endif
 static int64_t      nova_mem_total   = 0;
 /* #31 heap profiler: per-tag allocation accounting (count + bytes), tallied at every
@@ -1452,6 +1470,16 @@ static pthread_mutex_t g_future_slot_lock = PTHREAD_MUTEX_INITIALIZER;
    definition with the reflection registry). Forward-declared here. */
 static uint64_t nova_struct_bitmap_for_hash(int64_t hash);
 #define NOVA_RC_COUNT(ptr)  (((int32_t*)(ptr))[-2])
+/* Roadmap 5.1: a READ of the count that may race with another thread's atomic inc/dec (pmap/pfilter/
+   pfor workers, pool tasks, carriers). A relaxed atomic load is the same single aligned 32-bit load
+   on x86-64, AArch64 and wasm32 as the plain read it replaces, but it is a defined (non-racy) read
+   for the C memory model and ThreadSanitizer. MSVC has no __atomic builtins; there a volatile
+   aligned 32-bit read is already atomic. */
+#if defined(__GNUC__) || defined(__clang__)
+#define NOVA_RC_LOAD(ptr)   __atomic_load_n(&((int32_t*)(ptr))[-2], __ATOMIC_RELAXED)
+#else
+#define NOVA_RC_LOAD(ptr)   (((volatile int32_t*)(ptr))[-2])
+#endif
 /* Arena-owned marker stored in the rc field: rc_inc/dec treat the object as
    immortal (no-op) so it is never individually freed; the arena frees it wholesale.
    A high bit keeps the value >= 1 so nova_mem_find_tag's rc-sanity check still
@@ -1524,8 +1552,8 @@ static void* nova_heap_alloc(size_t size, NovaMemTag tag) {
        dict/bytes) are the raw enum value. */
     {
         int _hp_idx = ((tag & 7) == 5) ? 5 : ((int)tag & 15);
-        nova_heap_prof_count[_hp_idx]++;
-        nova_heap_prof_bytes[_hp_idx] += (int64_t)total;
+        NOVA_CTR_ADD(nova_heap_prof_count[_hp_idx], 1);   /* 5.1: atomic once threads exist */
+        NOVA_CTR_ADD(nova_heap_prof_bytes[_hp_idx], (int64_t)total);
     }
 #ifdef NOVA_FREESTANDING
     {
@@ -1539,7 +1567,7 @@ static void* nova_heap_alloc(size_t size, NovaMemTag tag) {
         nova_fs_heap_hi = (uintptr_t)&nova_fs_heap[0] + sizeof(nova_fs_heap);
         ((int32_t*)base)[0] = NOVA_RC_ARENA_BIT;   /* no individual free (bump) */
         ((int32_t*)base)[1] = NOVA_RC_ENCODE(tag);
-        nova_mem_total++;
+        NOVA_CTR_ADD(nova_mem_total, 1);
         return base + NOVA_RC_HDR_SIZE;
     }
 #endif
@@ -1553,7 +1581,7 @@ static void* nova_heap_alloc(size_t size, NovaMemTag tag) {
         if (!base) return NULL;
         ((int32_t*)base)[0] = NOVA_RC_ARENA_BIT;
         ((int32_t*)base)[1] = NOVA_RC_ENCODE(tag);
-        nova_mem_total++;
+        NOVA_CTR_ADD(nova_mem_total, 1);
         return base + NOVA_RC_HDR_SIZE;
     }
     /* Object space: registers the arena, tracks bounds and returns ZEROED memory,
@@ -1562,7 +1590,7 @@ static void* nova_heap_alloc(size_t size, NovaMemTag tag) {
     if (!base) return NULL;
     ((int32_t*)base)[0] = 1;
     ((int32_t*)base)[1] = NOVA_RC_ENCODE(tag);
-    nova_mem_total++;
+    NOVA_CTR_ADD(nova_mem_total, 1);
     NOVA_MEM_LIVE_ADD(1);
     /* Track exactly the set nova_mem_live counts -- arena-owned and freestanding objects
        return above and are deliberately excluded from both (freed wholesale, never a leak). */
@@ -1607,7 +1635,7 @@ void* nova_rt_aligned_struct_alloc(int64_t size, int64_t alignment) {
     if (!base) return NULL;
     ((int32_t*)base)[0] = 1;
     ((int32_t*)base)[1] = NOVA_RC_ENCODE(((int32_t)nslots << 3) | NOVA_MEM_STRUCT);
-    nova_mem_total++;
+    NOVA_CTR_ADD(nova_mem_total, 1);
     NOVA_MEM_LIVE_ADD(1);
     if (base) nova_track_heap_bounds((uintptr_t)base, (uintptr_t)base + aligned_total);
     NOVA_CYC_HOOK(nova_cyc_track(base + NOVA_RC_HDR_SIZE));
@@ -1792,7 +1820,7 @@ static NovaMemTag nova_mem_find_tag(void* ptr) {
        count (every allocator path initializes rc=1). A stray integer that happens
        to fake the 16-bit magic almost never also presents rc>=1 — a second sound
        reject (rc is the int32 at ptr-8). */
-    if (((const int32_t*)ptr)[-2] < 1) return (NovaMemTag)-1;
+    if (NOVA_RC_LOAD(ptr) < 1) return (NovaMemTag)-1;   /* 5.1: racy-safe read */
     {
         /* LOAD-BEARING: bytes carry the full 16-bit tag 8 (NOVA_MEM_BYTES). 8&0x7==0==RAW,
            so it MUST be intercepted BEFORE the &0x7 mask below, or a NovaBytes{data,size,cap}
@@ -2738,7 +2766,7 @@ static inline int64_t nova_null0(int64_t v) {
 
 void nova_rt_track_raw(void* ptr) {
     (void)ptr;
-    nova_mem_total++;
+    NOVA_CTR_ADD(nova_mem_total, 1);
     NOVA_MEM_LIVE_ADD(1);
 }
 
@@ -3376,7 +3404,7 @@ static char* nova_fat_str_create(const char* src, size_t len) {
     ((int64_t*)base)[1] = (int64_t)len;
     ((int32_t*)(base + NOVA_FAT_HDR_SIZE))[0] = fs_arena ? NOVA_RC_ARENA_BIT : 1;
     ((int32_t*)(base + NOVA_FAT_HDR_SIZE))[1] = NOVA_RC_ENCODE(NOVA_MEM_FAT_STR);
-    nova_mem_total++;
+    NOVA_CTR_ADD(nova_mem_total, 1);
     if (!fs_arena) {
         nova_track_heap_bounds((uintptr_t)base, (uintptr_t)base + fs_total);
         NOVA_MEM_LIVE_ADD(1);
@@ -3407,7 +3435,7 @@ static char* nova_fat_str_concat(const char* sa, size_t la,
     ((int32_t*)(base + NOVA_FAT_HDR_SIZE))[0] = 1;
     ((int32_t*)(base + NOVA_FAT_HDR_SIZE))[1] = NOVA_RC_ENCODE(NOVA_MEM_FAT_STR);
     nova_track_heap_bounds((uintptr_t)base, (uintptr_t)base + NOVA_FAT_HDR_SIZE + NOVA_RC_HDR_SIZE + total + 1);
-    nova_mem_total++;
+    NOVA_CTR_ADD(nova_mem_total, 1);
     NOVA_MEM_LIVE_ADD(1);
     return str;
 }
@@ -4585,7 +4613,13 @@ static void nova_rt_str_guard_bytes(int64_t s) {
 }
 int64_t nova_rt_slice(int64_t s, int64_t start, int64_t end) {
     const char* str = nova_str_safe(s);
-    int64_t len = (int64_t)strlen(str);
+    /* Roadmap 6.3 (measured 2026-12-21, callgrind on the self-compile): the lexer slices short
+       pieces out of the whole source file, and a strlen of the 1.7 MB source on every call made
+       slice 17% of all compile instructions (103,307 calls). A headered FAT string already
+       carries its length, as nova_str_char_at_known uses, so one tag lookup replaces the scan.
+       Same result for every input: a FAT string's stored length is its strlen. */
+    int64_t len = (nova_mem_find_tag((void*)str) == NOVA_MEM_FAT_STR)
+                      ? NOVA_FAT_LEN(str) : (int64_t)strlen(str);
     /* Negative indices count from the end (Python-style), matching list slicing,
        so s[-2:] / s[:-1] work instead of returning the whole string / "". */
     if (start < 0) start += len;
@@ -10121,8 +10155,13 @@ int64_t nova_rt_print_int(int64_t val) {
     return 0;
 }
 
+/* A string register can hold 0: a string-valued `match` that no arm matched returns the old 0
+   default (nova_rt_match_fail warns and returns, see there). The other string paths read 0 as ""
+   (concat gives "[]" for "[" + s + "]", len gives 0), so print does too; puts(NULL) segfaulted
+   (fuzz triage 2026-12-15, correctness row print_str_null). */
 int64_t nova_rt_print_str(int64_t val) {
-    puts((const char*)(uintptr_t)val);
+    const char* s = (const char*)(uintptr_t)val;
+    puts(s ? s : "");
     return 0;
 }
 
@@ -12239,7 +12278,23 @@ static __declspec(thread) int nova_carrier_id = 0;
 static __thread NovaSchedTask* nova_sched_current = NULL;
 static __thread int nova_carrier_id = 0;
 #endif
-static int     nova_sched_running = 0;
+/* Scheduler-wide flags that several carriers, the poller and main_dispatch read and write. Plain
+   int accesses were data races (ThreadSanitizer reported 3 to 5 in EVERY program, even print(1), at
+   carrier start-up and shutdown). nova_flag_get/set are acquire/release atomics: one plain load or
+   store on x86-64, a load-acquire/store-release on AArch64, so single-carrier code is unchanged in
+   effect. */
+#ifdef _WIN32
+static inline int  nova_flag_get(volatile int* p)        { return (int)InterlockedCompareExchange((volatile LONG*)p, 0, 0); }
+static inline void nova_flag_set(volatile int* p, int v) { InterlockedExchange((volatile LONG*)p, (LONG)v); }
+#else
+static inline int  nova_flag_get(volatile int* p)        { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
+static inline void nova_flag_set(volatile int* p, int v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
+#endif
+static volatile int nova_sched_running = 0;
+/* Set (release) when the root task reaches status 3, cleared when a root task is installed. Idle
+   carriers test this instead of reading nova_sched_root_task->status, which the carrier running the
+   root writes with plain stores. */
+static volatile int g_sched_root_done = 0;
 static volatile int64_t nova_sched_live = 0;
 static NovaIOWaiter* nova_io_waiters = NULL;
 static NovaSleepWaiter* nova_sleep_waiters = NULL;
@@ -12621,11 +12676,11 @@ static void nova_carrier_idle_wait(int cid, int ms) {
     NovaCarrierDeque* d = &g_carriers[cid & 63];
 #ifdef _WIN32
     EnterCriticalSection(&d->lock);
-    if (d->count == 0 && !g_sched_shutdown) SleepConditionVariableCS(&d->cv, &d->lock, (DWORD)ms);
+    if (d->count == 0 && !nova_flag_get(&g_sched_shutdown)) SleepConditionVariableCS(&d->cv, &d->lock, (DWORD)ms);
     LeaveCriticalSection(&d->lock);
 #else
     pthread_mutex_lock(&d->lock);
-    if (d->count == 0 && !g_sched_shutdown) {
+    if (d->count == 0 && !nova_flag_get(&g_sched_shutdown)) {
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
         ts.tv_sec  += ms / 1000;
@@ -12645,7 +12700,7 @@ static void nova_sched_enqueue_task(NovaSchedTask* t) {
     else nova_rq_push(t);
 }
 
-static int nova_sched_in_task(void) { return nova_sched_running && nova_sched_current != NULL; }
+static int nova_sched_in_task(void) { return nova_flag_get(&nova_sched_running) && nova_sched_current != NULL; }
 
 static void nova_sched_park_on(NovaChannel* ch) {
     NovaSchedTask* t = nova_sched_current;
@@ -14073,7 +14128,7 @@ int64_t nova_rt_sched_run(void) {
         while (nova_live_get() > 1) nova_sched_yield_runnable();
         return 0;
     }
-    nova_sched_running = 1;
+    nova_flag_set(&nova_sched_running, 1);
     int _wcid = nova_carrier_id & 63;
     while (nova_live_get() > 0) {
         if (g_watchdog_on) { g_carrier_loops[_wcid]++; g_carrier_pc[_wcid] = 1; }
@@ -14116,7 +14171,7 @@ int64_t nova_rt_sched_run(void) {
                    carrier is unaffected (its carrier is busy, not in this idle branch); only an idle
                    carrier with a finished root breaks, then main_dispatch joins all carriers and exits.
                    This is exactly NOVA's existing N=1 semantics, now matched at N>1. */
-                if (nova_sched_root_task && nova_sched_root_task->status == 3) break;
+                if (nova_sched_root_task && nova_flag_get(&g_sched_root_done)) break;
                 if (g_watchdog_on) g_carrier_pc[_wcid] = 4;
                 if (g_single_poller_mode) {
                     nova_carrier_idle_wait(nova_carrier_id, 10);   /* S-a: park on the per-carrier cv (the poller drives io/sleep/offload) */
@@ -14146,7 +14201,7 @@ int64_t nova_rt_sched_run(void) {
                dead-peer recv now blocks (matching real blocking-recv semantics) rather than
                silently quitting; kill-on-timeout bounds a hung test. */
             if ((nova_sleep_waiters || nova_offload_waiters || nova_io_waiters || nova_sched_has_timed_io() || nova_sched_has_listener() || nova_ws_outstanding() > 0) &&
-                nova_sched_root_task && nova_sched_root_task->status != 3) continue;
+                nova_sched_root_task && !nova_flag_get(&g_sched_root_done)) continue;
             break;   /* nothing runnable; no live-root timer/offload/io/timed-io/listener pending => done */
         }
         if (t->status == 3) continue;
@@ -14201,6 +14256,7 @@ int64_t nova_rt_sched_run(void) {
             nova_mailbox_drain_close(t->mailbox);   /* Erlang frontier Stage-0: free unread msgs + close (post-finish sends no-op) */
             if (t->save_queue) { nova_rc_dec(t->save_queue); t->save_queue = 0; }   /* Stage-1: free deferred msgs */
             t->status = 3;
+            if (t == nova_sched_root_task) nova_flag_set(&g_sched_root_done, 1);
             nova_live_dec();
             /* Stage 4: reclaim the finished fiber at ALL carrier counts -> bounded memory under
                spawn/finish churn (closes the N>1 fiber LEAK: a task-per-connection server at N>1 grew
@@ -14247,7 +14303,7 @@ int64_t nova_rt_sched_run(void) {
             t->park_committed = 1;
         }
     }
-    if (g_carrier_count <= 1) nova_sched_running = 0;  /* M:N: main_dispatch clears it after join */
+    if (g_carrier_count <= 1) nova_flag_set(&nova_sched_running, 0);  /* M:N: main_dispatch clears it after join */
     return 0;
 }
 
@@ -14304,7 +14360,7 @@ static DWORD WINAPI nova_poller_thread(LPVOID arg) {
 static void* nova_poller_thread(void* arg) {
 #endif
     (void)arg;
-    while (!g_poller_stop) {
+    while (!nova_flag_get(&g_poller_stop)) {
         if (nova_io_waiters) nova_sched_poll_io(1);   /* select the io fds, block up to 1ms (folds nearer deadlines) */
         else {
 #ifdef _WIN32
@@ -14455,7 +14511,7 @@ void nova_rt_main_dispatch(int64_t main_fn) {
                 if (getenv("NOVA_SCHED_RECLAIM_TASK") == NULL) g_reclaim_task = 1;
                 nova_deque_init_all(ncar);   /* M:N Stage A: per-carrier deque locks + cvs (before carriers spawn) */
                 g_single_poller_mode = 1;     /* S-a: one poller thread owns select(); idle carriers park on their cv */
-                nova_sched_running = 1;       /* set ONCE; carriers don't reset it (main_dispatch does, post-join) */
+                nova_flag_set(&nova_sched_running, 1);       /* set ONCE; carriers don't reset it (main_dispatch does, post-join) */
                 if (getenv("NOVA_SCHED_WATCHDOG")) {
                     g_watchdog_on = 1; g_watchdog_ncar = ncar;
 #ifdef _WIN32
@@ -14466,6 +14522,7 @@ void nova_rt_main_dispatch(int64_t main_fn) {
                 }
             }
             int64_t root_h = nova_rt_sched_spawn((int64_t)(uintptr_t)rec);
+            nova_flag_set(&g_sched_root_done, 0);
             nova_sched_root_task = nova_task_deref(root_h);   /* decode the encoded handle (startup, single-threaded) */
             /* #5: mark the root task so a fatal panic in main prints a stack trace (it crashes via the
                contained-longjmp path because main runs as a green task, but it TERMINATES the program). */
@@ -14483,9 +14540,9 @@ void nova_rt_main_dispatch(int64_t main_fn) {
                 nova_rt_sched_run();          /* main runs as carrier 0 (breaks on root-exit) */
                 /* S-a shutdown: stop + JOIN the poller FIRST (it stops enqueuing/signalling), then set the
                    shutdown flag + wake every idle carrier so it sees the finished root and breaks, then join. */
-                g_poller_stop = 1;
+                nova_flag_set(&g_poller_stop, 1);
                 if (poller) { WaitForSingleObject(poller, INFINITE); CloseHandle(poller); }
-                g_sched_shutdown = 1;
+                nova_flag_set(&g_sched_shutdown, 1);
                 for (int i = 0; i < ncar; i++) nova_carrier_signal(i);
                 for (int i = 0; i < ncar - 1; i++) {
                     if (th[i]) { WaitForSingleObject(th[i], INFINITE); CloseHandle(th[i]); }
@@ -14522,14 +14579,14 @@ void nova_rt_main_dispatch(int64_t main_fn) {
                 }
                 pthread_t poller; int poller_ok = (pthread_create(&poller, NULL, nova_poller_thread, NULL) == 0);   /* S-a */
                 nova_rt_sched_run();
-                g_poller_stop = 1;
+                nova_flag_set(&g_poller_stop, 1);
                 if (poller_ok) pthread_join(poller, NULL);
-                g_sched_shutdown = 1;
+                nova_flag_set(&g_sched_shutdown, 1);
                 for (int i = 0; i < ncar; i++) nova_carrier_signal(i);
                 for (int i = 0; i < ncar - 1; i++) if (th_ok[i]) pthread_join(th[i], NULL);
                 free(th); free(th_ok);
 #endif
-                nova_sched_running = 0;       /* all carriers joined => scheduler done */
+                nova_flag_set(&nova_sched_running, 0);       /* all carriers joined => scheduler done */
                 if (getenv("NOVA_CARRIER_STATS")) {
                     int active = 0;
                     for (int i = 0; i < ncar; i++) if (g_carrier_tasks_run[i]) active++;
@@ -15055,6 +15112,7 @@ static int nova_detect_cpu_count(void) {
 static void nova_pool_init(void) {
     NovaThreadPool* pool = (NovaThreadPool*)calloc(1, sizeof(NovaThreadPool));
     if (!pool) return;
+    nova_mt_engage();   /* 5.1: pool workers run async closures (spawn also set it before calling us) */
 
 #ifdef _WIN32
     InitializeCriticalSection(&pool->lock);
@@ -15325,15 +15383,79 @@ int64_t nova_rt_args(void) {
 }
 
 /* ── env(name) — get environment variable value (empty string if not set) ─ */
-int64_t nova_rt_env(int64_t name_ptr) {
-    const char* name = (const char*)(uintptr_t)name_ptr;
-    const char* val = getenv(name);
+/* Roadmap 6.3 (measured 2026-12-21, callgrind on the self-compile): the compiler reads its
+   NOVA_* switches with env() inside per-instruction helpers, 2.8 million getenv calls, and getenv
+   scans the whole environment each time (4% of compile instructions with a 30 KB environment).
+   So each name's value is looked up once and kept. set_env below clears the cache under the same
+   lock as its write, so env() after set_env sees the new value. A C library call that changes the
+   environment behind the runtime's back (setenv through FFI) is not seen; set_env is the NOVA way.
+   The table holds 256 names; past that, a name is looked up uncached, so the answer never changes. */
+#define NOVA_ENV_CACHE_SLOTS 256
+typedef struct { char* name; char* val; uint64_t hash; } NovaEnvCacheEntry;   /* val NULL: unset */
+static NovaEnvCacheEntry nova_env_cache[NOVA_ENV_CACHE_SLOTS];
+static int nova_env_cache_lock = 0;
+static void nova_env_cache_acquire(void) {
+    while (__atomic_exchange_n(&nova_env_cache_lock, 1, __ATOMIC_ACQUIRE)) { /* brief spin */ }
+}
+static void nova_env_cache_release(void) {
+    __atomic_store_n(&nova_env_cache_lock, 0, __ATOMIC_RELEASE);
+}
+static char* nova_env_strdup(const char* s) {
+    size_t n = strlen(s) + 1;
+    char* c = (char*)malloc(n);
+    if (c) memcpy(c, s, n);
+    return c;
+}
+/* Caller holds the lock. */
+static void nova_env_cache_clear_locked(void) {
+    for (int i = 0; i < NOVA_ENV_CACHE_SLOTS; i++) {
+        free(nova_env_cache[i].name);
+        free(nova_env_cache[i].val);
+        nova_env_cache[i].name = NULL;
+        nova_env_cache[i].val = NULL;
+        nova_env_cache[i].hash = 0;
+    }
+}
+/* The value of `name` as a fresh NOVA string ("" when unset), as before; only the lookup is cached. */
+static int64_t nova_env_value_copy(const char* val) {
     if (!val) return NOVA_LIT("");
     size_t len = strlen(val);
     char* copy = (char*)nova_heap_alloc(len + 1, NOVA_MEM_RAW);
     if (!copy) return NOVA_LIT("");
     memcpy(copy, val, len + 1);
     return (int64_t)(uintptr_t)copy;
+}
+
+int64_t nova_rt_env(int64_t name_ptr) {
+    const char* name = (const char*)(uintptr_t)name_ptr;
+    if (!name) return NOVA_LIT("");
+    uint64_t h = 14695981039346656037ULL;
+    for (const char* p = name; *p; p++) { h ^= (uint64_t)(unsigned char)*p; h *= 1099511628211ULL; }
+    nova_env_cache_acquire();
+    uint32_t slot = (uint32_t)(h & (NOVA_ENV_CACHE_SLOTS - 1));
+    for (int probe = 0; probe < NOVA_ENV_CACHE_SLOTS; probe++) {
+        NovaEnvCacheEntry* ent = &nova_env_cache[(slot + (uint32_t)probe) & (NOVA_ENV_CACHE_SLOTS - 1)];
+        if (!ent->name) {
+            /* Miss: look it up once and keep it (a failed copy just leaves the slot empty). */
+            const char* got = getenv(name);
+            char* nm = nova_env_strdup(name);
+            char* vv = got ? nova_env_strdup(got) : NULL;
+            if (nm && (!got || vv)) { ent->name = nm; ent->val = vv; ent->hash = h; }
+            else { free(nm); free(vv); }
+            int64_t r = nova_env_value_copy(got);
+            nova_env_cache_release();
+            return r;
+        }
+        if (ent->hash == h && strcmp(ent->name, name) == 0) {
+            int64_t r = nova_env_value_copy(ent->val);
+            nova_env_cache_release();
+            return r;
+        }
+    }
+    /* Table full: uncached lookup. */
+    int64_t r = nova_env_value_copy(getenv(name));
+    nova_env_cache_release();
+    return r;
 }
 
 /* ── Track 8 measurement: RC operation counters ────────────────────────────
@@ -15370,10 +15492,19 @@ int64_t nova_rt_cstr_to_string(int64_t ptr) {
 /* ── set_env(name, value) — write to env. Empty value clears the var.
    Returns 1 on success, 0 on failure (NOVA truthiness: 0 is falsy, so a
    0=success convention would make `if set_env(...)` read backwards). ─ */
+static int64_t nova_set_env_locked(const char* name, const char* val);
 int64_t nova_rt_set_env(int64_t name_ptr, int64_t val_ptr) {
     const char* name = (const char*)(uintptr_t)name_ptr;
     const char* val  = (const char*)(uintptr_t)val_ptr;
     if (!name || !*name) { nova_set_error("set_env: empty name"); return 0; }
+    /* Write and clear nova_rt_env's cache under its lock, so no reader keeps the old value. */
+    nova_env_cache_acquire();
+    int64_t r = nova_set_env_locked(name, val);
+    nova_env_cache_clear_locked();
+    nova_env_cache_release();
+    return r;
+}
+static int64_t nova_set_env_locked(const char* name, const char* val) {
 #ifdef _WIN32
     /* _putenv wants "NAME=VALUE"; clear via "NAME=" */
     size_t nl = strlen(name), vl = val ? strlen(val) : 0;
@@ -15511,7 +15642,7 @@ int64_t nova_rt_spawn(int64_t fn_ptr, int64_t ctx_ptr) {
     _sp_t->active_arena = NULL;
     int64_t _sp_ctx = nova_rt_deep_copy(ctx_ptr);
     _sp_t->active_arena = _sp_saved;
-    if (nova_green_enabled() && nova_sched_running) {
+    if (nova_green_enabled() && nova_flag_get(&nova_sched_running)) {
         return nova_rt_sched_spawn(_sp_ctx);
     }
     nova_is_multithreaded = 1;
@@ -15879,6 +16010,7 @@ int64_t nova_rt_pmap(int64_t handle, int64_t closure) {
        over garbage. FIX: on failure, run the chunk INLINE on the calling thread right there --
        exactly the fallback nova_matmul_thread already uses (see ~line 19178) -- and only wait on
        the slots that actually started. */
+    nova_mt_engage();   /* 5.1: the workers below run the closure on other OS threads */
 #ifdef _WIN32
     HANDLE* threads = (HANDLE*)malloc((size_t)nt * sizeof(HANDLE));
     if (!threads) {
@@ -15910,8 +16042,19 @@ int64_t nova_rt_pmap(int64_t handle, int64_t closure) {
     int64_t result = nova_rt_list_create();
     NovaList* res = (NovaList*)(uintptr_t)result;
     if (n > res->cap) {
+        /* Roadmap 4.6: grow through nova_back_grow like every list, never a bare realloc. Under an
+           active arena (arena_enter, Forge's per-request arena) list_create bumped res->data into
+           the arena, and realloc on arena memory is undefined (glibc aborted with "realloc():
+           invalid pointer"). Cap is committed only once the grow succeeded (R-04). */
+        int64_t* nd = (int64_t*)nova_back_grow((void*)res,
+            (size_t)res->cap * sizeof(int64_t), (size_t)n * sizeof(int64_t), res->data);
+        if (!nd) {
+            nova_set_error("pmap: out of memory");
+            free(output); free(tasks);
+            return result;
+        }
         res->cap = n;
-        res->data = (int64_t*)realloc(res->data, (size_t)n * sizeof(int64_t));
+        res->data = nd;
     }
     memcpy(res->data, output, (size_t)n * sizeof(int64_t));
     res->size = n;
@@ -15950,6 +16093,7 @@ int64_t nova_rt_pfilter(int64_t handle, int64_t closure) {
 
     /* R-05: same thread-creation-failure fallback as nova_rt_pmap above -- run the chunk inline
        instead of joining an uninitialized/NULL thread handle. */
+    nova_mt_engage();   /* 5.1: the workers below run the closure on other OS threads */
 #ifdef _WIN32
     HANDLE* threads = (HANDLE*)malloc((size_t)nt * sizeof(HANDLE));
     if (!threads) {
@@ -16033,6 +16177,7 @@ int64_t nova_rt_pfor(int64_t start, int64_t end, int64_t closure) {
 
     /* R-05: same thread-creation-failure fallback as nova_rt_pmap above -- run the chunk inline
        instead of joining an uninitialized/NULL thread handle. */
+    nova_mt_engage();   /* 5.1: the workers below run the closure on other OS threads */
 #ifdef _WIN32
     HANDLE* threads = (HANDLE*)malloc((size_t)nt * sizeof(HANDLE));
     if (!threads) {
@@ -17332,8 +17477,105 @@ static int nova_debug_was_freed(void* p) {
    failed with an undefined reference, and a wasm link under --allow-undefined made it a host import. */
 int64_t nova_rt_weak_invalidate(int64_t obj_handle);  /* forward */
 static void nova_coll_release(void* p);               /* forward: C-01 §8.64, collections section */
+
+/* ── L10 Drop: running a user destructor (`fn T.drop(self)`), roadmap 4.6 ─────────────────
+   The refcount is PINNED while the destructor runs: it is ordinary NOVA code that may take and
+   release references to self, and without the pin the matching rc_dec would drive the count back
+   to 0 and re-enter rc_free on an object already being destroyed.
+   The pin used to be 0x40000000, which IS NOVA_RC_ARENA_BIT: rc_inc/rc_dec took the object for
+   arena-owned (immortal) for the whole destructor, so `push(keep, self)` did not count and the
+   object was freed while `keep` still held it. NOVA_RC_DROP_PIN is an ordinary count instead:
+   below the arena bit (and below the 0x3FFFFFFF immortal-literal count), >= 1 so find_tag still
+   accepts self, with room for 2^28 references taken inside one destructor.
+   RESURRECTION: if the count is above the pin when the destructor returns, it stored self
+   somewhere, and the object stays alive with exactly those references as its count.
+   AT MOST ONCE (Python's rule for __del__, PEP 442, taken as the conservative choice): a
+   resurrected object is recorded in g_drop_done, and when it dies again its destructor is not
+   run a second time; it is just released. Resurrection is rare, so the record is a small list
+   scanned only while it is non-empty (the same linear style as the weak-ref list). */
+#define NOVA_RC_DROP_PIN 0x10000000
+static void**  g_drop_done      = NULL;
+static volatile int64_t g_drop_done_n = 0;   /* read unlocked only as an is-empty hint */
+static int64_t g_drop_done_cap  = 0;
+static volatile long g_drop_done_spin = 0;
+static void nova_drop_done_lock(void) {
+#ifdef _WIN32
+    while (InterlockedCompareExchange(&g_drop_done_spin, 1, 0) != 0) { Sleep(0); }
+#else
+    while (__atomic_exchange_n(&g_drop_done_spin, 1L, __ATOMIC_ACQUIRE)) { sched_yield(); }
+#endif
+}
+static void nova_drop_done_unlock(void) {
+#ifdef _WIN32
+    InterlockedExchange(&g_drop_done_spin, 0);
+#else
+    __atomic_store_n(&g_drop_done_spin, 0L, __ATOMIC_RELEASE);
+#endif
+}
+/* Record `ptr` as finalised. 0 when the record cannot grow (out of memory). */
+static int nova_drop_done_add(void* ptr) {
+    int ok = 1;
+    nova_drop_done_lock();
+    if (g_drop_done_n == g_drop_done_cap) {
+        int64_t ncap = g_drop_done_cap ? g_drop_done_cap * 2 : 16;
+        void** nt = (void**)realloc(g_drop_done, (size_t)ncap * sizeof(void*));
+        if (nt) { g_drop_done = nt; g_drop_done_cap = ncap; } else ok = 0;
+    }
+    if (ok) g_drop_done[g_drop_done_n++] = ptr;
+    nova_drop_done_unlock();
+    return ok;
+}
+/* 1 (and forget it) when `ptr` was recorded: its destructor already ran. */
+static int nova_drop_done_take(void* ptr) {
+    if (g_drop_done_n == 0) return 0;   /* the common case: nothing was ever resurrected */
+    int found = 0;
+    nova_drop_done_lock();
+    for (int64_t i = 0; i < g_drop_done_n; i++)
+        if (g_drop_done[i] == ptr) { g_drop_done[i] = g_drop_done[--g_drop_done_n]; found = 1; break; }
+    nova_drop_done_unlock();
+    return found;
+}
+/* Run the destructor of a hashed struct whose count reached 0 (or that the cycle collector is
+   releasing). Returns 1 when the destructor resurrected it: the caller must then leave it alone. */
+static int nova_rc_run_drop(void* ptr) {
+    int64_t _dropfn = nova_struct_meta_drop(((int64_t*)ptr)[0]);
+    if (!_dropfn) return 0;
+    if (nova_drop_done_take(ptr)) return 0;   /* finalised once already: release, no second run */
+    int32_t _saved_rc = NOVA_RC_COUNT(ptr);
+    NOVA_RC_COUNT(ptr) = NOVA_RC_DROP_PIN;
+    ((void (*)(int64_t))(uintptr_t)_dropfn)((int64_t)(uintptr_t)ptr);
+    if (NOVA_RC_COUNT(ptr) <= NOVA_RC_DROP_PIN) {   /* not stored anywhere: free it as before */
+        NOVA_RC_COUNT(ptr) = _saved_rc;
+        return 0;
+    }
+    /* Resurrected. Record it BEFORE dropping the pin, so a holder on another thread that
+       releases it the moment the pin is gone already finds it finalised. If the record cannot
+       grow, keep the pin: the object then lives for good (a leak), which is still at most once. */
+    if (!nova_drop_done_add(ptr)) return 1;
+    int32_t left;
+    if (nova_is_multithreaded) {
+#ifdef _WIN32
+        left = (int32_t)InterlockedExchangeAdd((volatile LONG*)&NOVA_RC_COUNT(ptr), -(LONG)NOVA_RC_DROP_PIN) - NOVA_RC_DROP_PIN;
+#else
+        left = __sync_sub_and_fetch(&NOVA_RC_COUNT(ptr), NOVA_RC_DROP_PIN);
+#endif
+    } else {
+        left = (NOVA_RC_COUNT(ptr) -= NOVA_RC_DROP_PIN);
+    }
+    if (left > 0) return 1;
+    /* Every reference stored by the destructor was already released on another thread:
+       nothing holds it any more, so it is freed now (and forgotten as finalised). */
+    nova_drop_done_take(ptr);
+    NOVA_RC_COUNT(ptr) = _saved_rc;
+    return 0;
+}
+
 static void nova_rc_free(void* ptr) {
     NovaMemTag tag = NOVA_RC_TAG(ptr);
+    /* L10 Drop runs FIRST, before any teardown (weak refs, cycle registry, live count), so a
+       destructor that resurrects the object leaves it exactly as it was, as Python does: the
+       finaliser runs before weak references are cleared. */
+    if ((tag & 0x7) == NOVA_MEM_STRUCT && NOVA_STRUCT_HASHED(ptr) && nova_rc_run_drop(ptr)) return;
     NOVA_MEM_LIVE_ADD(-1);
     NOVA_CYC_HOOK(nova_cyc_untrack(ptr));
     /* Auto-invalidate any weak refs pointing to this object (soundness:
@@ -17361,21 +17603,9 @@ static void nova_rc_free(void* ptr) {
         if (NOVA_STRUCT_HASHED(ptr)) {
             int64_t nslots = NOVA_STRUCT_NSLOTS(ptr);
             int64_t* slots = (int64_t*)ptr;
-            /* L10 Drop: run the user destructor BEFORE releasing the fields, so it can
-               still read them. The refcount is PINNED across the call: the destructor is
-               ordinary NOVA code that may take and release transient references to self,
-               and without the pin the matching rc_dec would drive the count back to 0 and
-               re-enter rc_free on an object already being destroyed. Restored to 0
-               afterwards so the field release and the free below proceed normally. */
-            {
-                int64_t _dropfn = nova_struct_meta_drop(slots[0]);
-                if (_dropfn) {
-                    int32_t _saved_rc = NOVA_RC_COUNT(ptr);
-                    NOVA_RC_COUNT(ptr) = 0x40000000;
-                    ((void (*)(int64_t))(uintptr_t)_dropfn)((int64_t)(uintptr_t)ptr);
-                    NOVA_RC_COUNT(ptr) = _saved_rc;
-                }
-            }
+            /* The user destructor (L10 Drop) already ran at the top of nova_rc_free
+               (nova_rc_run_drop), before the fields are released here, so it could still
+               read them. */
             uint64_t mask = nova_struct_bitmap_for_hash(slots[0]);
             if (mask) {
                 int64_t lim = nslots < 64 ? nslots : 64;   /* bitmap caps at 64 slots */
@@ -17576,7 +17806,7 @@ static inline int nova_rc_counted(int64_t val) {
         (val == g_null_box || val == g_true_box || val == g_false_box)) return 0;
     void* ptr = (void*)(uintptr_t)val;
     if (!nova_rc_is_managed(ptr)) return 0;
-    return (NOVA_RC_COUNT(ptr) & NOVA_RC_ARENA_BIT) ? 0 : 1;   /* arena-owned: immortal, freed wholesale */
+    return (NOVA_RC_LOAD(ptr) & NOVA_RC_ARENA_BIT) ? 0 : 1;   /* arena-owned: immortal, freed wholesale (5.1: racy-safe read) */
 }
 
 void nova_rc_inc(int64_t val) {
@@ -28445,11 +28675,21 @@ static NovaArenaChunk* nova_arena_new_chunk(size_t cap) {
 
 /* Bump-pointer allocation into the transparent arena (used by nova_heap_alloc when
    a scope is active). Returns a zero-initialized block (matches the calloc/struct
-   path of the normal heap allocator). No realloc/free: arenas are freed wholesale. */
+   path of the normal heap allocator). No realloc/free: arenas are freed wholesale.
+   Roadmap 4.6 bounds checks: a size no allocator could serve -- above NOVA_ARENA_MAX_BLOCK,
+   which is where a negative int64 cast to size_t or an overflowed `count * 8` lands -- fails
+   with NULL exactly as nova_oa_alloc does for the heap path, and every caller already reports
+   that as out of memory. The cap also keeps `size + 7`, the chunk header + cap in
+   nova_arena_new_chunk and the object space's own rounding from wrapping (a wrapped `size + 7`
+   used to hand out a 0-byte block for a request near SIZE_MAX). The room test is written as
+   `sz > cap - used` (used <= cap always), because `used + sz > cap` wraps for a huge sz and then
+   handed out memory past the chunk's end. */
+#define NOVA_ARENA_MAX_BLOCK (((size_t)-1) >> 2)
 static void* nova_arena_bump(NovaArena* a, size_t size) {
     if (!a) return NULL;
+    if (size > NOVA_ARENA_MAX_BLOCK) return NULL;
     size_t sz = (size + 7) & ~(size_t)7;   /* 8-byte align */
-    if (!a->current || a->current->used + sz > a->current->cap) {
+    if (!a->current || sz > a->current->cap - a->current->used) {
         size_t new_cap = sz > 65536 ? sz : 65536;
         NovaArenaChunk* c = nova_arena_new_chunk(new_cap);
         if (!c) return NULL;
@@ -28474,18 +28714,11 @@ int64_t nova_rt_arena_create(void) {
 int64_t nova_rt_arena_alloc(int64_t handle, int64_t size) {
     NovaArena* a = (NovaArena*)(uintptr_t)handle;
     if (!a || size <= 0) return 0;
-    size_t sz = ((size_t)size + 7) & ~7u; /* 8-byte align */
-    if (!a->current || a->current->used + sz > a->current->cap) {
-        size_t new_cap = sz > 65536 ? sz : 65536;
-        NovaArenaChunk* c = nova_arena_new_chunk(new_cap);
-        if (!c) return 0;
-        c->next = a->all; a->all = c; a->current = c;
-    }
-    void* ptr = a->current->data + a->current->used;
-    a->current->used += sz;
-    a->total         += sz;
-    memset(ptr, 0, sz);
-    return (int64_t)(uintptr_t)ptr;
+    /* Roadmap 4.6: this was a second copy of nova_arena_bump whose mask `~7u` is a 32-bit
+       unsigned int, so it zero-extended and cut the size to its low 32 bits: arena_alloc(a, 2^32)
+       returned a non-null block of 0 bytes, and the caller then wrote past the chunk's end. The
+       one bounds-checked bump serves both; 0 is still this builtin's failure value. */
+    return (int64_t)(uintptr_t)nova_arena_bump(a, (size_t)size);
 }
 
 int64_t nova_rt_arena_reset(int64_t handle) {

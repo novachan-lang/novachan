@@ -81,14 +81,19 @@ comptime_tail           out  pass   @comptime folds a body ending in an expressi
 comptime_novalue        err  pass   @comptime body with no value on some path is E1323, not a stale value (3.5)
 comptime_strings        out  pass   @comptime string builtins fold to the runtime result (3.5)
 try_from_variable       out  pass   `r?` on a Result held in a variable unwraps it and propagates an Err (was: passed the Result through)
-pmap_race               out  xfail  pmap threads change counts without atomics; ThreadSanitizer reports races in nova_pmap_worker (roadmap 5.1)
+pmap_race               out  pass   pmap threads changed counts without atomics; ThreadSanitizer reported races in nova_pmap_worker (fixed: roadmap 5.1)
+par_builtins_race       out  pass   pfilter, pfor and async workers change counts atomically; ThreadSanitizer reports nothing in their workers (roadmap 5.1)
+sched_startup_tsan      out  pass   print(1) under ThreadSanitizer: the scheduler start-up/shutdown flags were plain ints (3 to 5 reports in every program); any report fails
 secure_random_fallback  err  pass   with the OS random source failing, random_bytes and uuid4 filled bytes from rand(); now a panic
 tls_verify              out  pass   fixed: OpenSSL tls_connect refused nothing; now verifies chain + name like http_get (stdlib gate: TLS verifies by default)
 tls_insecure_optout     out  pass   tls_connect_insecure is the explicit opt-out: the same self-signed server connects
 tls_verify_hostname     out  pass   local CA trusted via SSL_CERT_FILE: right name/IP connects, a mismatch is refused with the error named (also alpn)
 escape_alias_swap       out  pass   string kept as dict key and list element, swapped, captured: clean under ASan (guards roadmap 4.4)
 dir_walk_tree           out  pass   dir_walk overflowed the task stack on every call, capped pending dirs at 256, followed links in loops; now a heap stack, links listed not entered
-drop_resurrect          out  xfail  a destructor that stores self: the pin equals the arena bit, so the object is freed while kept (roadmap 4.6)
+drop_resurrect          out  pass   a destructor that stores self: the pin equalled the arena bit, so the object was freed while kept; fixed (4.6; NO_FULLRC runs no destructor)
+drop_resurrect_once     out  pass   a resurrected object is released later without its destructor running again (at most once, as Python; 4.6)
+pmap_arena              out  pass   pmap inside arena_enter grew its result with realloc on arena memory (glibc abort); now nova_back_grow (4.6)
+arena_alloc_bounds      out  pass   arena_alloc cut sizes to 32 bits (2^50 gave a 0-byte block); impossible sizes now fail with 0 (4.6)
 # The study's five tool-only bugs (roadmap 0.3, 2026-12-14) use sidecars, see run_correctness.py:
 # pmap_race (.sanitize thread), secure_random_fallback (.preload.c), tls_verify (.runtime OpenSSL,
 # .setup makes a throwaway certificate), escape_alias_swap (.sanitize address), drop_resurrect (plain output).
@@ -142,3 +147,12 @@ builtinval_unsafe_value err  pass   a raw-memory builtin as a value could be cal
 builtinval_wrong_arg    err  pass   a builtin value has its registered type: `let f = upper; f(5)` is E1001 expected string, found int
 builtinval_hof_mismatch err  pass   `use_fn(upper, 5)` where use_fn calls f with an int is E1001
 ctor_local_name         err  pass   `let Empty = 5` with a variant Empty reported an unrelated E1001; now E1020 says why
+# Nightly fuzzer, mutate mode, triage 2026-12-15 (tools/fuzz/known.txt lists the unfixed ones):
+print_str_null          out  pass   print() of a string match no arm matched (the old 0 default) passed NULL to puts and segfaulted; now prints "" as concat/len read it
+fromjson_unknown_type   err  xfail  from_json into an undeclared type calls a never-assigned `from_json` variable and segfaults; must be a compile error
+match_let_no_arms       err  xfail  `let a = match t` with no arms is accepted and the IR is invalid (rest of the fn missing); must say "match has no arms"
+match_return_no_arms    err  xfail  `return match t` with no arms stores to a slot never allocated (invalid IR); must say "match has no arms"
+field_on_untyped_int    err  pass   q.x where q is an untyped fn's int result compiled and the field guard read address 7 (segfault); E1010 since master batch 12
+struct_lit_unknown_ident err pass   P { x: dx } with dx undefined compiled to 0; E1002 since master batch 12 (C01 §8.59 struct literal checks)
+# Phase 6 (worker 4): runtime lookups made cheaper must still give the same answers.
+env_cache_set_env       out  pass   env() caches each name; set_env clears the cache, so the next read sees the new value

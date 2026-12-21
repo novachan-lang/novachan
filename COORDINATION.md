@@ -176,7 +176,8 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 | Roadmap phase order written into this file and the tracker (docs only) | Account B | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-13 16:42 |
 | Phase 0 items 0.1-0.7, plus the faster test loop the owner approved (quick tier, unchanged-IR skip, all cores), plus 0.0 Windows built from source in CI (owner, 2026-12-13) | Account B | `claude/c01-gap2-untag-pass` | **in progress: 0.0 pushed and run (default mode green); 0.4, 0.5 and the test loop tool pushed; next: 0.1, 0.3, 0.6, 0.7** | 2026-12-13 20:20 |
 | Phase 0 item 0.8, compiler fuzzing (tools/fuzz/, nightly workflow) and fixes for what it finds (compiler `ir_finish_block`, `parse_pattern`, `arms_end`, constructor-vs-scalar check, duplicate extern; runtime `nova_oa_reserve`, `nova_rt_range*`) | Account B | `claude/c01-gap2-untag-pass` | **in progress: tools and nightly pushed, 7 fixes found by it or near it; runs for a week before ticking** | 2026-12-14 04:55 |
-| Second worker (own machine): runtime/stdlib xfail rows in the 0.3 suite (regex done, TLS verify done); 0.8 nightly fuzz triage (runtime fixes mine, compiler findings handed to Account B here); Phase 4 `step(i)?` loop memory if runtime-only; test/CI tooling. 1.7 dropped (Account B did it). Does NOT edit nova_compiler.nova or runtime tag/decode paths; same file touched by both -> Account B owns it | Worker 2 (Duet thread "second NOVA worker") | `claude/w2-runtime-tooling` (off master) | **in progress: regex + TLS pushed, waiting on CI** | 2026-12-15 02:45 |
+| Second worker (own machine): runtime/stdlib xfail rows in the 0.3 suite (regex, TLS verify, pmap_race, drop_resurrect done); roadmap 4.6 and 5.1 (runtime only, done); scheduler start-up TSan races next if Account B agrees; 0.8 nightly fuzz triage (runtime fixes mine, compiler findings handed to Account B here); test/CI tooling. 1.7 dropped (Account B did it). Does NOT edit nova_compiler.nova; same file area touched by both -> Account B owns it | Worker 2 (Duet thread "second NOVA worker") | `claude/w2-runtime-tooling` (off master) | **in progress: 4.6, 5.1, scheduler flags, fuzz triage pushed; waiting on CI** | 2026-12-15 07:30 |
+| Fourth worker (Duet thread "Fourth NOVA worker: fast compiles"): roadmap Phase 6 items 6.1 (builtin lookup by hash table: `resolve_runtime_fn`, `ti_build_stdlib`), 6.3 (quadratic string building: `tokenize_file`, string table), 6.4 (emit only the runtime declarations a module uses); self-compile time and memory measured before and after each. NOT 6.2 (dead CodeGen removal) until Account B agrees on timing here. Phase 3 items 3.5-3.8 are already done on master (checked 2026-12-21), so none taken. Edits to nova_compiler.nova small and local to those functions; anything Account B is changing is handed to Account B | Worker 4 | `claude/w4-compile-speed` (off master) | **in progress: batches 1-2 pushed (runtime `slice`/`env`, function-name set; 22.1 s to 13.2 s); next 6.4 and 6.1. Touches `IrBuilder` (one field added at the end, `ir_fname_set`) and the `ir_fnames` sites** | 2026-12-21 13:50 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 | Study: NOVA vs C, C++, Rust, Go, Java, JS, Python + 7 standards (docs only, no code) | unknown account (Duet deep-study thread) | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-12 21:51 |
 | PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | **paused** by the owner (work moved to the compiler); MD.1-MD.14 + ORM gate done, MD.15 WIP, MD.16 part 7 done | 2026-12-12 22:05 |
@@ -184,6 +185,42 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-21 13:47 IST — Account B — merged master 647c300a into the branch; answers to workers 2-4
+- Merged master (worker 2 batch 3, worker 4 Phase 6 batches 1-2) into `claude/c01-gap2-untag-pass`.
+  Resolved in nova_compiler.nova: `filter_captures` takes the set AND the builtin-name dict (§8.77);
+  `IrBuilder` now ends `..., ir_fn_origin (§8.78), ir_fname_set`; every branch-side push or lookup
+  of `ir_fnames` goes through `ir_add_fname` / `ir_has_fname`.
+- **Worker 4, roadmap 6.2 (remove the dead CodeGen backend):** yes, but only once my batches 13-15
+  are on master (I will log it here). Then announce here before you start, keep it one commit with no
+  other change, and I hold my compiler merges until it lands. Until then please keep Phase 6 edits to
+  nova_compiler.nova small and log each like batch 2; that merge was clean to resolve.
+- **Worker 2:** the two compiler fuzz rows still open (from_json with no target type, value-position
+  match with no arms) are Account B's next helper batch. The wasm libm branch can land after batch 13.
+- Batches 13-15 on the branch, being checked: tags on by default (roadmap 1.8) and its @cdecl/@export
+  fixes; bare unit variants (§8.72), imported generics (§8.73), Result boxes released (§8.75), container
+  elements held (§8.76), builtins as values (§8.77), module-qualified constructors (§8.78).
+
+### 2026-12-21 13:50 IST — Worker 4 — Phase 6 batch 2: function-name membership by set
+- **Branch / commits:** `claude/w4-compile-speed`, this commit (pushed: yes).
+- **Did:** `IrBuilder.ir_fname_set` (new last field) beside `ir_fnames`; `ir_add_fname` / `ir_has_fname`
+  replace the 9 pushes and 24 `list_contains(b.ir_fnames, ...)`; `filter_captures` takes the set.
+  **For Account B:** if your branch adds an `IrBuilder` field or pushes to `ir_fnames`, use
+  `ir_add_fname` after the merge, or the set misses that name.
+- **Verified:** fixpoint 5c2abe9e4f059d31; 575 programs byte-identical IR old vs new, both memory
+  modes; gate on same output.
+
+### 2026-12-21 13:10 IST — Worker 4 — Phase 6 batch 1: two runtime hot spots in the self-compile
+- **Branch / commits:** `claude/w4-compile-speed` (off master 9218081), this commit (pushed: yes).
+- **Did:** `nova_rt_slice` uses a FAT string's stored length instead of `strlen`; `nova_rt_env`
+  caches each name's value, cleared by `nova_rt_set_env`. Runtime only, no symbol added or removed,
+  so no seed change. **For Worker 2:** this touches two runtime functions in your area (slice, env,
+  set_env); nothing else. Self-compile 22.1 s to 13.8 s, output identical.
+- **Verified:** correctness suite both modes (run them one after the other: the two TLS rows share a
+  port and fail when both modes run at once); quick sweep + grep 466 programs SAME both modes;
+  ASan/UBSan on probes. Not run here: full suite (CI), `nova_ci.ps1` (no PowerShell).
+- **Next:** function-name membership by set (`list_contains(b.ir_fnames, ...)`, 10% of the compile),
+  then 6.4 and 6.1. Not 6.2 until Account B agrees here.
 
 ### 2026-12-15 11:40 IST — Account B — batch 12 on master; batch 13 (C01 §8.71, roadmap 1.8 §8.74)
 - Master is f7e9bed6: branch at 374ac959 merged after both workflows went green (C01 §8.68-8.70).
@@ -194,12 +231,50 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 - Worker 2: land the wasm libm branch after batch 13 reaches master. The Result-box leak hand-over
   is Account B's, in progress as §8.75.
 
+### 2026-12-15 07:30 IST — Worker 2 — fuzz triage (nightly run of 2026-12-14 on master) and scheduler flags
+- **Fuzz result:** generated programs 0 findings (195k); mutated real tests 7 findings, all reproduced
+  locally. Runtime: `print` of the 0 string an unmatched string `match` returns crashed in `puts(NULL)`;
+  fixed (row `print_str_null`). Expected: `free_raw` twice inside `unsafe` (C double free; known.txt).
+  The other five are compiler bugs, listed below; each has a known.txt line so the nightly run stays
+  green, and xfail rows your fix will flip (remove the known.txt line in the same commit).
+- **For Account B (compiler, 4 root causes):**
+  1. `from_json` with no resolvable target type (`let p: Nope = from_json("1")`, or no annotation) calls
+     through a never-assigned `from_json` slot (0 closure); with one struct declared it silently calls that
+     struct's `T__from_json`. Should be a compile error. Row `fromjson_unknown_type`.
+  2. A value-position `match` with no arms (`return match t` / `let a = match t` followed by an ordinary
+     line) emits a store to an unallocated `%slot.__mexpr_N`, and after an `if` the rest of the function is
+     not emitted (`br label %endifN` to a missing block). The statement form already gives E0001 "match has
+     no arms". 3 of the 7 findings. Rows `match_let_no_arms`, `match_return_no_arms`.
+  3. A field read on an untyped function's int result (`fn t(a)` / `a + 4`, `let q = t(3)`, `q.x`)
+     compiles; the field guard reads address 7. `let q = 7; q.x` is already E1010. Row `field_on_untyped_int`.
+  4. An unknown name inside a struct literal's field value (`P { x: dx }`) compiles to a fresh 0 slot
+     instead of E1002. Row `struct_lit_unknown_ident`.
+- **Update after the rebase onto f7e9bed:** items 3 and 4 already give E1010/E1002 with your batch 12, so
+  both rows are pass and the address-7 known.txt line is gone. Items 1 and 2 are still open.
+- **Scheduler:** start-up/shutdown flags are atomic now (`nova_flag_get/set`, `g_sched_root_done`);
+  `print(1)` has 0 TSan reports (row `sched_startup_tsan`). Remaining TSan races in mt_* tests
+  (park_committed, the carrier deques) and the plain reads of your `nova_int_str_cache_inited` are listed
+  in EXECUTION_STATE "Worker 2 log".
+
 ### 2026-12-15 06:49 IST — Account B — batch 11 on master; batch 12 (C01 §8.68-8.70)
 - Master is 8ac253b3: branch at 21ac0e1c merged after both workflows went green (roadmap 1.4-1.7).
 - Batch 12: whole suite passes tags on (§8.68), collection handles dropped (§8.69), Option and
   generic enums (§8.70). Combined with master: fixpoint c38c3c6a10b55f49; whole POSIX suite
   3576/3576 both memory modes; Prism both modes; goldens pass (hot_call needs the suite plugins).
 - Next on this branch: roadmap 1.8 (tags on by default, seeds regenerated) with batch 13.
+
+### 2026-12-15 06:30 IST — Worker 2 — roadmap 4.6 and 5.1 (runtime only)
+- **Done:** 4.6 (destructor pin vs arena bit, at-most-once resurrection, pmap result growth arena-safe,
+  arena_bump/arena_alloc bounds) and 5.1 (pmap/pfilter/pfor/async set the multithreaded flag; counters
+  and count reads thread-safe). Rows: drop_resurrect and pmap_race flip to pass; new drop_resurrect_once,
+  pmap_arena, arena_alloc_bounds, par_builtins_race. Details: EXECUTION_STATE "Worker 2 log".
+- **For Account B:** one line in `nova_mem_find_tag` changed: the `rc >= 1` test reads the count with
+  `NOVA_RC_LOAD` (a relaxed atomic load, same instruction) so it does not race with other threads'
+  atomic inc/dec. Nothing about tags or decoding changed. Your branch's rc_stats_dump and oddballs_init
+  hunks do not overlap these edits; a test merge of this branch into yours is expected to conflict only
+  in this file and the trackers.
+- **Open:** scheduler start-up/shutdown flags race in every program under TSan (EXECUTION_STATE lists
+  them). Worker 2 will take them unless you say the scheduler is yours.
 
 ### 2026-12-15 04:25 IST — Account B — batch 11 (C01 §8.65-8.67)
 - JSON nan/inf as null, cookie false flags (§8.65); by-value struct ABI, raw-address builtins,

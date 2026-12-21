@@ -11575,7 +11575,7 @@ fn collect_free_vars_stmt(stmt: Stmt, bound: list, free: list)
             for a in annotations
                 collect_free_vars_inner(a, bound, free)
 
-fn filter_captures(free: list, fnames: list, sdefs: dict, baked: dict, lvars: dict, mvars: dict, builtins: dict) -> list
+fn filter_captures(free: list, fnames: dict, sdefs: dict, baked: dict, lvars: dict, mvars: dict, builtins: dict) -> list
     let result = []
     for v in free
         // A LOCAL SHADOWS A GLOBAL. This case must be tested FIRST.
@@ -11608,7 +11608,7 @@ fn filter_captures(free: list, fnames: list, sdefs: dict, baked: dict, lvars: di
         // looked like a call of a program binding instead of the builtin's.
         if contains(lvars, v)
             push(result, v)
-        else if not list_contains(fnames, v) and resolve_runtime_fn(v) == v and not contains(sdefs, v) and not contains(baked, v) and not contains(mvars, v) and not contains(builtins, v)
+        else if not contains(fnames, v) and resolve_runtime_fn(v) == v and not contains(sdefs, v) and not contains(baked, v) and not contains(mvars, v) and not contains(builtins, v)
             push(result, v)
     result
 
@@ -12710,13 +12710,13 @@ fn ir_lift_lambda(b: IrBuilder, lam_params: list, body: Expr, captures: list) ->
     let fn_stmt = Stmt("fn", lname, null_expr(), [body_stmt], all_params, [], [], body.eline)
     let ir_fn = ir_lower_function(b, fn_stmt)
     push(b.ir_lambdas, ir_fn)
-    push(b.ir_fnames, lname)
+    ir_add_fname(b, lname)
     b.ir_fn_arity[lname] = len(all_params)
 
     // Record trampoline spec: [tramp_name, target_name, num_captures, num_lambda_params]
     let spec = [tname, lname, len(captures), len(lam_pnames)]
     push(b.ir_tramps, spec)
-    push(b.ir_fnames, tname)
+    ir_add_fname(b, tname)
     b.ir_fn_arity[tname] = 1 + len(lam_pnames)
 
     // Restore builder state
@@ -12749,11 +12749,11 @@ fn ir_lift_nested_fn(b: IrBuilder, orig_name: string, fn_params: list, fn_body: 
     let fn_stmt = Stmt("fn", lname, null_expr(), fn_body, all_params, [], [], 0)
     let ir_fn = ir_lower_function(b, fn_stmt)
     push(b.ir_lambdas, ir_fn)
-    push(b.ir_fnames, lname)
+    ir_add_fname(b, lname)
     b.ir_fn_arity[lname] = len(all_params)
     let spec = [tname, lname, len(captures), user_count]
     push(b.ir_tramps, spec)
-    push(b.ir_fnames, tname)
+    ir_add_fname(b, tname)
     b.ir_fn_arity[tname] = 1 + user_count
     b.ir_insts = save_insts
     b.ir_blocks = save_blocks
@@ -13089,8 +13089,21 @@ type IrBuilder
     // second definition in another file stops the compile instead of failing at link.
     ir_fn_origin: dict
 
+    // Roadmap 6.3: the names in ir_fnames as a set, so "is this a function" is one lookup instead of a
+    // scan of every function in the program (the scan was 10% of the self-compile). ir_add_fname keeps
+    // the two in step; nothing removes from ir_fnames.
+    ir_fname_set: dict
+
 fn new_ir_builder() -> IrBuilder
-    IrBuilder([], 0, [], "entry", {}, [], {}, 0, [], {}, {}, {}, {}, "", "", [], 0, {}, {}, [], {}, {}, {}, {}, [], {}, {}, 0, {}, {}, {}, {}, {}, {}, [], {}, {}, "", "", {}, {}, {}, [], {}, {}, {}, {}, {}, {}, {}, {}, {}, 0, {}, {}, [], 0, {}, "", {}, [], {}, {}, {})
+    IrBuilder([], 0, [], "entry", {}, [], {}, 0, [], {}, {}, {}, {}, "", "", [], 0, {}, {}, [], {}, {}, {}, {}, [], {}, {}, 0, {}, {}, {}, {}, {}, {}, [], {}, {}, "", "", {}, {}, {}, [], {}, {}, {}, {}, {}, {}, {}, {}, {}, 0, {}, {}, [], 0, {}, "", {}, [], {}, {}, {}, {})
+
+// Roadmap 6.3: register a function name (ir_fnames keeps the order; ir_fname_set answers membership).
+fn ir_add_fname(b: IrBuilder, name: string)
+    push(b.ir_fnames, name)
+    b.ir_fname_set[name] = 1
+
+fn ir_has_fname(b: IrBuilder, name: string) -> bool
+    contains(b.ir_fname_set, name)
 
 // §8.45: is `name`, read or written here, the module variable's cell? Yes when it is
 // one and nothing in the current function has bound it yet: a parameter, a `let`, a `for` or match
@@ -13313,7 +13326,7 @@ fn ir_resolve_op_overload(b: IrBuilder, op: string, left_expr: Expr) -> string
     if recv == ""
         return ""
     let candidate = recv + "__" + method
-    if list_contains(b.ir_fnames, candidate)
+    if ir_has_fname(b, candidate)
         return candidate
     ""
 
@@ -13329,7 +13342,7 @@ fn ir_resolve_unary_overload(b: IrBuilder, op: string, operand_expr: Expr) -> st
     if method == ""
         return ""
     let candidate = recv + "__" + method
-    if list_contains(b.ir_fnames, candidate)
+    if ir_has_fname(b, candidate)
         return candidate
     ""
 
@@ -13346,7 +13359,7 @@ fn ir_resolve_method_overload(b: IrBuilder, recv_expr: Expr, method: string) -> 
     if not contains(b.ir_sdefs, recv)
         return ""
     let candidate = recv + "__" + method
-    if not list_contains(b.ir_fnames, candidate)
+    if not ir_has_fname(b, candidate)
         return ""
     // Arity must match the dispatch site (self is param 0): index(self,i)=2, index_set(self,i,v)=3,
     // iter(self)=1. A method of the wrong arity must NOT be dispatched -- emitting a call with the
@@ -13463,16 +13476,16 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                     let dest = ir_fresh_reg(b)
                     ir_emit_inst(b, "const_str", dest, ir_type_str(), [], b.ir_fn_name, 0)
                     return dest
-                if not contains(b.ir_locals, value) and list_contains(b.ir_fnames, value)
+                if not contains(b.ir_locals, value) and ir_has_fname(b, value)
                     // Function reference: wrap in a closure record (no captures)
                     let arity = 0
                     if contains(b.ir_fn_arity, value)
                         arity = b.ir_fn_arity[value]
                     let tname = "__fnref_" + value
-                    if not list_contains(b.ir_fnames, tname)
+                    if not ir_has_fname(b, tname)
                         let spec = [tname, value, 0, arity]
                         push(b.ir_tramps, spec)
-                        push(b.ir_fnames, tname)
+                        ir_add_fname(b, tname)
                         b.ir_fn_arity[tname] = 1 + arity
                     let dest = ir_fresh_reg(b)
                     ir_emit_inst(b, "make_closure", dest, ir_type_any(), [], tname, 0)
@@ -13805,7 +13818,7 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                 // type without one (e.g. an enum value-type) falls through to the generic path.
                 if (_bspec == "str" or _bspec == "print") and len(children) == 1
                     let show_sty = ir_expr_struct_type(b, children[0])
-                    if show_sty != "" and list_contains(b.ir_fnames, show_sty + "__show")
+                    if show_sty != "" and ir_has_fname(b, show_sty + "__show")
                         if fn_name == "str"
                             ir_emit_side(b, "call", dest, ir_type_any(), arg_regs, show_sty + "__show", 0)
                             return dest
@@ -13820,7 +13833,7 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                 // types fall through to the generic serializer.
                 if _bspec == "json_stringify" and len(children) == 1
                     let json_sty = ir_expr_struct_type(b, children[0])
-                    if json_sty != "" and list_contains(b.ir_fnames, json_sty + "__to_json")
+                    if json_sty != "" and ir_has_fname(b, json_sty + "__to_json")
                         ir_emit_side(b, "call", dest, ir_type_any(), arg_regs, json_sty + "__to_json", 0)
                         return dest
                     // Stage-1 list-of-structs (DB/HTTP serialize keystone): when the arg is a list
@@ -13828,7 +13841,7 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                     // field-level pattern -- "[" + join(map(lst, fn(e) <Elem>__to_json(e)), ",") + "]".
                     // Reconverge-safe: the compiler has no call-form json_stringify on a list-of-structs.
                     let _jls_elem = ir_list_elem_struct(b, children[0])
-                    if _jls_elem != "" and list_contains(b.ir_fnames, _jls_elem + "__to_json")
+                    if _jls_elem != "" and ir_has_fname(b, _jls_elem + "__to_json")
                         let _jls_ln = b.ir_cur_line
                         let _jls_body = Expr("call", _jls_elem + "__to_json", 0, [Expr("ident", "_jlse", 0, [], [], _jls_ln)], [], _jls_ln)
                         let _jls_lam = Expr("lambda", "", 0, [_jls_body], [Expr("ident", "_jlse", 0, [], [], _jls_ln)], _jls_ln)
@@ -13838,17 +13851,17 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                         return ir_lower_expr(b, _jls_full)
                 if _bspec == "fields" and len(children) == 1
                     let fl_sty = ir_expr_struct_type(b, children[0])
-                    if fl_sty != "" and list_contains(b.ir_fnames, fl_sty + "__fields")
+                    if fl_sty != "" and ir_has_fname(b, fl_sty + "__fields")
                         ir_emit_side(b, "call", dest, ir_type_any(), arg_regs, fl_sty + "__fields", 0)
                         return dest
                 if _bspec == "type_name" and len(children) == 1
                     let tn_sty = ir_expr_struct_type(b, children[0])
-                    if tn_sty != "" and list_contains(b.ir_fnames, tn_sty + "__type_name")
+                    if tn_sty != "" and ir_has_fname(b, tn_sty + "__type_name")
                         ir_emit_side(b, "call", dest, ir_type_any(), arg_regs, tn_sty + "__type_name", 0)
                         return dest
                 if _bspec == "field_types" and len(children) == 1
                     let ft_sty = ir_expr_struct_type(b, children[0])
-                    if ft_sty != "" and list_contains(b.ir_fnames, ft_sty + "__field_types")
+                    if ft_sty != "" and ir_has_fname(b, ft_sty + "__field_types")
                         ir_emit_side(b, "call", dest, ir_type_any(), arg_regs, ft_sty + "__field_types", 0)
                         return dest
                     // any/cross-module path: the static struct type is unknown (a forge fn introspecting an
@@ -13857,7 +13870,7 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                     return dest
                 if _bspec == "field_names" and len(children) == 1
                     let fnm_sty = ir_expr_struct_type(b, children[0])
-                    if fnm_sty != "" and list_contains(b.ir_fnames, fnm_sty + "__field_names")
+                    if fnm_sty != "" and ir_has_fname(b, fnm_sty + "__field_names")
                         ir_emit_side(b, "call", dest, ir_type_any(), arg_regs, fnm_sty + "__field_names", 0)
                         return dest
                     ir_emit_side(b, "call", dest, ir_type_any(), arg_regs, "nova_rt_field_names", 0)
@@ -13899,12 +13912,12 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                     return dest
                 if _bspec == "field_get" and len(children) == 2
                     let fg_sty = ir_expr_struct_type(b, children[0])
-                    if fg_sty != "" and list_contains(b.ir_fnames, fg_sty + "__field_get")
+                    if fg_sty != "" and ir_has_fname(b, fg_sty + "__field_get")
                         ir_emit_side(b, "call", dest, ir_type_any(), arg_regs, fg_sty + "__field_get", 0)
                         return dest
                     ir_emit_side(b, "call", dest, ir_type_any(), arg_regs, ir_absent_sym("nova_rt_field_get"), 0)
                     return dest
-                if contains(b.ir_methods, fn_name) and not contains(b.ir_method_dispatch, fn_name) and not list_contains(b.ir_fnames, _ukey) and not contains(b.ir_sdefs, _ukey) and resolve_runtime_fn(fn_name) == fn_name
+                if contains(b.ir_methods, fn_name) and not contains(b.ir_method_dispatch, fn_name) and not ir_has_fname(b, _ukey) and not contains(b.ir_sdefs, _ukey) and resolve_runtime_fn(fn_name) == fn_name
                     // ⛔ `b.ir_methods[fn_name]` is the SOLE method of that name in the unit, and
                     // it used to be emitted with NO REGARD FOR THE ARGUMENT'S TYPE. So a bare
                     // `to_json(v)` in a file declaring exactly ONE struct called that struct's
@@ -13926,16 +13939,16 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                         let _sm_rt = ir_expr_struct_type(b, children[0])
                         if _sm_rt != ""
                             let _sm_tm = _sm_rt + "__" + fn_name
-                            if list_contains(b.ir_fnames, _sm_tm)
+                            if ir_has_fname(b, _sm_tm)
                                 ir_emit_side(b, "call", dest, ir_type_any(), arg_regs, _sm_tm, 0)
                                 return dest
                     ir_emit_side(b, "call", dest, ir_type_any(), arg_regs, b.ir_methods[fn_name], 0)
                     return dest
-                if contains(b.ir_method_dispatch, fn_name) and not list_contains(b.ir_fnames, _ukey) and not contains(b.ir_sdefs, _ukey) and len(arg_regs) > 0
+                if contains(b.ir_method_dispatch, fn_name) and not ir_has_fname(b, _ukey) and not contains(b.ir_sdefs, _ukey) and len(arg_regs) > 0
                     let _md_rt = ir_expr_struct_type(b, children[0])
                     if _md_rt != ""
                         let _md_tm = _md_rt + "__" + fn_name
-                        if list_contains(b.ir_fnames, _md_tm)
+                        if ir_has_fname(b, _md_tm)
                             ir_emit_side(b, "call", dest, ir_type_any(), arg_regs, _md_tm, 0)
                             return dest
                 if _bspec == "error"
@@ -13965,9 +13978,9 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                     return dest
                 else if contains(b.ir_sdefs, _ukey)
                     ir_emit_inst(b, "make_struct", dest, ir_type_any(), arg_regs, fn_name, len(arg_regs))
-                else if not contains(b.ir_locals, _ukey) and (list_contains(b.ir_fnames, _ukey) or resolve_runtime_fn(fn_name) != fn_name)
+                else if not contains(b.ir_locals, _ukey) and (ir_has_fname(b, _ukey) or resolve_runtime_fn(fn_name) != fn_name)
                     let rt_name = fn_name
-                    if not list_contains(b.ir_fnames, _ukey)
+                    if not ir_has_fname(b, _ukey)
                         rt_name = resolve_runtime_fn(fn_name)
                     if fn_name == "send" and contains(b.ir_locals, "__ms_" + str(eline))
                         rt_name = "nova_rt_channel_send_move"
@@ -14033,7 +14046,7 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                             push(bound, pv)
                 let free = []
                 collect_free_vars_inner(body_expr, bound, free)
-                let captures = filter_captures(free, b.ir_fnames, b.ir_sdefs, b.ir_const_baked, b.ir_locals, b.ir_mvars, b.ir_builtin_names)
+                let captures = filter_captures(free, b.ir_fname_set, b.ir_sdefs, b.ir_const_baked, b.ir_locals, b.ir_mvars, b.ir_builtin_names)
                 let tramp_name = ir_lift_lambda(b, lam_params, body_expr, captures)
                 let capture_regs = []
                 for cap in captures
@@ -14220,7 +14233,7 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                     let recv_type = ir_expr_struct_type(b, children[0])
                     if recv_type != ""
                         let typed_m = recv_type + "__" + value
-                        if list_contains(b.ir_fnames, typed_m)
+                        if ir_has_fname(b, typed_m)
                             resolved_method = typed_m
                         if resolved_method == "" and contains(b.ir_field_types, recv_type + "." + value)
                             mc_field_stype = recv_type
@@ -14280,7 +14293,7 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                         let disp_fb_result = ir_fresh_reg(b)
                         ir_emit_side(b, "call", disp_fb_result, ir_type_any(), arg_regs, disp_fb_rt, 0)
                         ir_emit_inst(b, "slot_store", "", ir_type_void(), [disp_fb_result], disp_slot, 0)
-                    else if list_contains(b.ir_fnames, value)
+                    else if ir_has_fname(b, value)
                         let disp_fb_result = ir_fresh_reg(b)
                         ir_emit_side(b, "call", disp_fb_result, ir_type_any(), arg_regs, value, 0)
                         ir_emit_inst(b, "slot_store", "", ir_type_void(), [disp_fb_result], disp_slot, 0)
@@ -14318,7 +14331,7 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                         push(mc_args, arg_regs[mc_i])
                         mc_i = mc_i + 1
                     ir_emit_side(b, "dyn_call", dest, ir_type_any(), mc_args, "", len(arg_regs) - 1)
-                else if list_contains(b.ir_fnames, value)
+                else if ir_has_fname(b, value)
                     ir_emit_side(b, "call", dest, ir_type_any(), arg_regs, value, 0)
                 else if len(arg_regs) > 0 and contains(b.ir_fmap, value)
                     // ── `obj.f(args)` where f is a CLOSURE-VALUED FIELD and the receiver's struct
@@ -14649,7 +14662,7 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                     let sp_free = []
                     for sp_s in sp_call_body
                         collect_free_vars_stmt(sp_s, sp_bound, sp_free)
-                    let sp_caps = filter_captures(sp_free, b.ir_fnames, b.ir_sdefs, b.ir_const_baked, b.ir_locals, b.ir_mvars, b.ir_builtin_names)
+                    let sp_caps = filter_captures(sp_free, b.ir_fname_set, b.ir_sdefs, b.ir_const_baked, b.ir_locals, b.ir_mvars, b.ir_builtin_names)
                     let sp_tramp = ir_lift_nested_fn(b, "__spawn_call", [], sp_call_body, sp_caps)
                     let sp_cap_regs = []
                     for sp_cap in sp_caps
@@ -15011,7 +15024,7 @@ fn ir_resolve_pattern(b: IrBuilder, pat: Expr) -> Expr
 // the expression is the constructor as a function; 0 neither. Both used to fall through to a
 // `slot_load` of a slot nothing wrote: the value 0, and a call through it crashed.
 fn ir_ctor_ref_kind(b: IrBuilder, name: string) -> int
-    if contains(b.ir_locals, name) or list_contains(b.ir_fnames, name) or ir_is_mvar(b, name) or contains(b.ir_consts, name)
+    if contains(b.ir_locals, name) or ir_has_fname(b, name) or ir_is_mvar(b, name) or contains(b.ir_consts, name)
         return 0
     if contains(b.ir_enum_variants, name)
         if len(b.ir_sdefs[name]) == 0
@@ -15046,7 +15059,7 @@ fn ir_eta_lambda(callee: string, n: int, ln: int) -> Expr
 // C-01 §8.77: whether the program itself binds `name` here -- its function, struct, local or module
 // variable -- so a call of it is the program's, never a builtin's special form.
 fn ir_name_is_user_bound(b: IrBuilder, name: string) -> bool
-    list_contains(b.ir_fnames, name) or contains(b.ir_sdefs, name) or contains(b.ir_locals, name) or ir_is_mvar(b, name)
+    ir_has_fname(b, name) or contains(b.ir_sdefs, name) or contains(b.ir_locals, name) or ir_is_mvar(b, name)
 
 // C-01 §8.77: the parameter count of the builtin a bare name `name` reads as here -- registered
 // with a function type (ir_builtin_names is the checker's table) and bound by no local -- else -1.
@@ -16248,7 +16261,7 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                 let sp_free = []
                 for sp_s in body
                     collect_free_vars_stmt(sp_s, sp_bound, sp_free)
-                let sp_caps = filter_captures(sp_free, b.ir_fnames, b.ir_sdefs, b.ir_const_baked, b.ir_locals, b.ir_mvars, b.ir_builtin_names)
+                let sp_caps = filter_captures(sp_free, b.ir_fname_set, b.ir_sdefs, b.ir_const_baked, b.ir_locals, b.ir_mvars, b.ir_builtin_names)
                 let sp_tramp = ir_lift_nested_fn(b, "__spawn", params, body, sp_caps)
                 let sp_cap_regs = []
                 for sp_cap in sp_caps
@@ -16286,7 +16299,7 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                 let free = []
                 for s in body
                     collect_free_vars_stmt(s, fn_bound, free)
-                let captures = filter_captures(free, b.ir_fnames, b.ir_sdefs, b.ir_const_baked, b.ir_locals, b.ir_mvars, b.ir_builtin_names)
+                let captures = filter_captures(free, b.ir_fname_set, b.ir_sdefs, b.ir_const_baked, b.ir_locals, b.ir_mvars, b.ir_builtin_names)
                 let tramp_name = ir_lift_nested_fn(b, name, params, body, captures)
                 let capture_regs = []
                 for cap in captures
@@ -31617,7 +31630,7 @@ fn ir_register_extern(b: IrBuilder, s: Stmt, name: string, params: list, expr: E
         return
     b.ir_extern_sigs[name] = [sig, where]
     push(b.ir_externs, s)
-    push(b.ir_fnames, name)
+    ir_add_fname(b, name)
     b.ir_fn_arity[name] = len(params)
     match expr
         Expr(_ert, _erv, _ern, _erc, _erf, _erl) =>
@@ -31788,7 +31801,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                     let fn_name = name
                     if fn_name == "main"
                         fn_name = "nova_user_main"
-                    push(b.ir_fnames, fn_name)
+                    ir_add_fname(b, fn_name)
                     b.ir_fn_arity[fn_name] = len(params)
                     b.ir_fn_defaults[fn_name] = params
                     match expr
@@ -31965,7 +31978,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                                     push(synth_params, sp)
                                 let synth_fn = Stmt("fn", synth_name, dfe, dfb, synth_params, [], [], dfl)
                                 push(functions, synth_fn)
-                                push(b.ir_fnames, synth_name)
+                                ir_add_fname(b, synth_name)
                                 b.ir_fn_arity[synth_name] = len(synth_params)
                                 b.ir_fn_defaults[synth_name] = synth_params
                                 match dfe
@@ -33956,7 +33969,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     for s in top_stmts
         ir_lower_stmt(b, s)
     b.ir_top = 0
-    if list_contains(b.ir_fnames, "nova_user_main")
+    if ir_has_fname(b, "nova_user_main")
         let umr = ir_fresh_reg(b)
         if user_main_rc
             // Typed int, so the raw return value reaches the runtime even with tags on.
@@ -35051,7 +35064,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                 // L10 Drop: if the type declares a `drop` method, register its address so
                 // rc_free can run it before releasing the fields. Registered by ADDRESS (not
                 // name) so destruction needs no lookup on the hot path.
-                if list_contains(b.ir_fnames, st_name + "__drop")
+                if ir_has_fname(b, st_name + "__drop")
                     ire_indent(e, "call void @nova_rt_register_struct_drop(i64 " + st_hash + ", i64 ptrtoint (ptr @" + st_name + "__drop to i64))")
                 let _fi = 0
                 for _fp in _flds
@@ -35636,7 +35649,7 @@ fn compile_module_ir(b: IrBuilder, mod_source: string, mod_name: string, visited
                     // importer's main). Lets every module be BOTH importable AND `nova run`-nable.
                     push(mod_fns, s)
                     ir_register_fn_origin(b, name, mod_path, sline)
-                    push(b.ir_fnames, name)
+                    ir_add_fname(b, name)
                     b.ir_fn_arity[name] = len(params)
                     b.ir_fn_defaults[name] = params
                     // ── Register an imported module's METHODS, exactly as the main module does (~24714).

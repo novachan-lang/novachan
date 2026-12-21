@@ -330,7 +330,7 @@ Phase 4 makes reference counts exact, collects cycles automatically and stops th
 | [ ] 4.3 String append reuses the buffer when the count is 1 (amortised growth, as Python, Rust and Go do); intermediates are freed | `nova_rt_str_concat` (4,188), `nova_fat_str_concat` (3,248) | 4.1 |
 | [ ] 4.4 Sound escape analysis (today only send and spawn count as escapes), then stack allocation and scalar replacement for structs that do not escape | `ir_escape_analysis` (21,564), `ir_stackable_structs` (21,820) | Phase 2 types |
 | [ ] 4.5 Automatic, incremental cycle collection only for types that can form cycles, safe with more than one carrier; optional \`weak\` references for experts | `nova_cyc_analyze` (17,362), `nova_rt_cycle_collect` (17,628) | 4.1, 4.2 |
-| [ ] 4.6 Destructor pin value no longer equals the arena bit; `pmap` stops calling `realloc` on arena memory; arenas get bounds checks | runtime destructors, `pmap` (15,173), `nova_arena_bump` (26,740) | Nothing |
+| [x] 4.6 Destructor pin value no longer equals the arena bit; `pmap` stops calling `realloc` on arena memory; arenas get bounds checks (done 2026-12-15, Worker 2: rows drop_resurrect, drop_resurrect_once, pmap_arena, arena_alloc_bounds) | runtime destructors, `pmap` (15,173), `nova_arena_bump` (26,740) | Nothing |
 
 **Gate:** 0 leaks under LeakSanitizer and 0 errors under AddressSanitizer on the full suite; peak memory within 1.5 times of Rust on every benchmark; string append 50k within 2 times of C and the 200k run completes; structs within 2 times of C.
 
@@ -375,7 +375,7 @@ Phase 5 removes the global scheduler lock, adds work stealing, makes `select` pa
 
 | Item | Where | Waits on |
 | --- | --- | --- |
-| [ ] 5.1 `async`, `pmap`, `pfilter` and `pfor` set `nova_is_multithreaded` | `nova_rt_async` (23,810), `pmap/pfilter/pfor` (15,173 to 15,338) | Nothing, do first |
+| [x] 5.1 `async`, `pmap`, `pfilter` and `pfor` set `nova_is_multithreaded` (done 2026-12-15, Worker 2: rows pmap_race, par_builtins_race; the scheduler's own start-up flags still race in every program, see EXECUTION_STATE) | `nova_rt_async` (23,810), `pmap/pfilter/pfor` (15,173 to 15,338) | Nothing, do first |
 | [ ] 5.2 Work stealing between carriers; tasks may migrate only through the `park_committed` handshake (pinning was the fix for an earlier N>1 deadlock) | green scheduler (11,475 to 13,410), run queues 11,763 to 11,990 | 5.1 |
 | [ ] 5.3 Replace the global `g_sched_lock` with per-carrier locks | scheduler, carrier loop 13,409 | 5.2 |
 | [ ] 5.4 `select` parks the task and is woken by the channel | `nova_rt_channel_select` (10,033) | 5.3 |
@@ -395,7 +395,7 @@ Phase 6 cuts self-compile from 45.4 s and 9.6 GB to under 10 s and 1 GB, which a
 | [x] 6.0 Inference rounds stop once types settle, and each type pass re-infers only functions whose inputs changed (pulled forward 2026-12-13: self-compile 26.9 s to 21.0 s to 15.9 s, 9.78 GB to 7.09 GB to 4.88 GB, output byte-identical) | `ir_infer_rounds` | Nothing |
 | [ ] 6.1 Builtin lookup by hash table instead of 1,313 string compares (measured 2026-12-13: under 1% of compile time, so low value) | `resolve_runtime_fn` (6,789 to 9,446), `ti_build_stdlib` (16,563) | Nothing |
 | [ ] 6.2 Remove the dead CodeGen backend (about 5,000 lines), keeping the two live tables | lines 6,141 to 11,129 | Nothing |
-| [ ] 6.3 Fix quadratic string building in the lexer and string table | `tokenize_file` (294) | Nothing |
+| [~] 6.3 Fix quadratic string building in the lexer and string table (2026-12-21, worker 4: `slice` no longer scans the whole source and `env()` caches each name; self-compile 22.1 s to 13.8 s, output identical; function-name membership by set, 13.2 s) | `tokenize_file` (294) | Nothing |
 | [ ] 6.4 Emit only the runtime declarations a module uses, not all 1,435 | declare table 28,221 to 29,863 | Nothing |
 | [ ] 6.5 LTO between NOVA code and the runtime, so clang can inline runtime calls | `nova_link` (31,862) | Phase 1 (attribute contracts) |
 | [ ] 6.6 Per-module compilation (C-21) and an incremental LSP | `compile_module_ir` (31,192), `lsp_server_main` (35,301) | Phase 2 |
