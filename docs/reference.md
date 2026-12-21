@@ -2,7 +2,7 @@
 
 ## Overview
 
-NOVA is a universal computing language built on three primitives: **Values**, **Processes**, and **Channels**. It compiles to native code via LLVM, achieving C-level performance while being simpler to write than Python.
+NOVA is a universal computing language built on three primitives: **Values**, **Processes**, and **Channels**. It compiles to native code via LLVM and aims at C-level performance while being simpler to write than Python (measured today: [CI run 49476000924](https://github.com/novachan-lang/novachan/actions/runs/49476000924)).
 
 ## Basics
 

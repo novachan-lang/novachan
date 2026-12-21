@@ -114,7 +114,7 @@ Here is what happens behind the scenes:
 6. **Compilation** — LLVM compiles the IR to native machine code (`.exe` on Windows, ELF (Executable and Linkable Format) on Linux)
 7. **Execution** — the compiled binary runs directly on your CPU (Central Processing Unit) with no interpreter, no JIT (Just-In-Time) warmup, no VM
 
-This is why NOVA achieves C-level performance: it produces the same kind of machine code that `clang -O2` produces for C programs.
+This is why typed NOVA code runs close to C: it produces the same kind of machine code that `clang -O2` produces for C programs. In CI ([CI run 49476000924](https://github.com/novachan-lang/novachan/actions/runs/49476000924), 2026-12-15) typed `fib(35)` takes 1.50x and a `list<float>` sum 1.16x the time of the fastest of C, Rust and Go; section 36 has the full table, including the patterns that are still slow.
 
 ### Setting NOVA_HOME
 
@@ -1233,12 +1233,12 @@ Each field has a name and a type annotation. The type annotation on struct field
 This is the single rule that has the biggest impact on your program's performance.
 
 ```nova
-// FAST: lowercase type names → native CPU math → C-level performance
+// FAST: lowercase type names → native CPU math
 type FastPoint
     x: float        // lowercase float
     y: float
 
-// SLOW: capital type names → dynamic dispatch → 150x slower
+// SLOW: capital type names → dynamic dispatch → much slower
 type SlowPoint
     x: Float        // capital Float — DO NOT DO THIS
     y: Float
@@ -1843,7 +1843,7 @@ print(unwrap_err(r2))  // port must be 1-65535, got 99999
 
 **Why not exceptions?** Exceptions have two problems:
 1. **Invisible control flow** — you cannot see which functions throw just by reading the code. In Java, a method that calls 5 other methods could throw from any of them, and the only way to know is to read the documentation (which is often wrong or missing).
-2. **Performance** — exception handling requires stack unwinding, which is slow. A `try/catch` in a hot loop can be 100x slower than a return-value check.
+2. **Performance** — exception handling requires stack unwinding, which is slow. A `try/catch` in a hot loop can be much slower than a return-value check.
 
 NOVA's `Result` makes errors visible at every call site. You see exactly where errors can occur and you handle them explicitly. There are no hidden surprises.
 
@@ -2153,7 +2153,7 @@ result = buf_to_str(buf)
 // Total bytes copied: 1000 bytes (just the appends)
 ```
 
-For 1000 iterations, the buffer is ~500x faster. For 10,000 iterations, it is ~5,000x faster. Always use a buffer when building strings in loops.
+For 1000 iterations, the buffer copies about 500 times fewer bytes. For 10,000 iterations, about 5,000 times fewer. Always use a buffer when building strings in loops.
 
 > **DO:** Use `buffer_create()` + `buf_append()` + `buf_to_str()` when building strings in loops or from many pieces.
 > **DON'T:** Use `result = result + piece` in a loop — it is O(n²) and becomes a visible performance problem above ~100 iterations.
@@ -4042,7 +4042,7 @@ log_info("request handled")
 
 ## 25. Forge: building a REST (Representational State Transfer) API
 
-Forge is NOVA's built-in web framework. It is not an external library — it ships with NOVA's standard library. It compiles to native code and runs at C-level performance, handling HTTP requests with a per-request arena allocator that eliminates GC (Garbage Collection) pauses.
+Forge is NOVA's built-in web framework. It is not an external library — it ships with NOVA's standard library. It compiles to native code, handling HTTP requests with a per-request arena allocator that eliminates GC (Garbage Collection) pauses.
 
 ### What makes Forge different from other web frameworks
 
@@ -4837,7 +4837,7 @@ fn main()
             div([
                 h("h2", "Features"),
                 ul([
-                    li("Fast — C-level performance"),
+                    li("Fast — native code"),
                     li("Safe — no data races"),
                     li("Simple — simpler than Python")
                 ])
@@ -5624,9 +5624,9 @@ This is the same deep-copy semantics as local channels — the receiver always g
 
 ### Why does performance matter?
 
-NOVA's promise is C-level performance — within 1-5% of hand-written C code compiled with `clang -O2` (Clang Compiler with optimization level 2). This means NOVA runs 50-100x faster than Python, while being simpler to write.
+NOVA's goal is C-level performance — within a few percent of hand-written C code compiled with `clang -O2` (Clang Compiler with optimization level 2) — while being simpler to write than Python. <!-- perf-target --> Typed code is close to that goal today and some patterns are still far from it; the numbers CI measures are below.
 
-But getting C-level performance requires understanding a few key rules. If you follow these rules, your code will be fast by default. If you break them, you might accidentally write code that is 150x slower than it should be.
+But getting the most speed out of NOVA requires understanding a few key rules. If you follow these rules, your code will be fast by default. If you break them, you might accidentally write code that is many times slower than it should be.
 
 ### How NOVA compiles your code
 
@@ -5639,12 +5639,15 @@ NOVA uses a compilation pipeline:
 
 Any code pattern that compiles to the same LLVM IR as equivalent C code will achieve the same performance. The NOVA compiler's job is to generate IR that matches what a C compiler would produce.
 
-**Measured performance against `clang -O2` (lower is better, 1.0x = identical to C):**
-
-- Integer arithmetic: **~1.0x C** (identical)
-- Struct field math (lowercase types): **~1.0-1.04x C** (within 4%)
-- Float array operations: **~1.05x C** (within 5%)
-- String operations: **~1.1-1.2x C** (within 10-20%)
+**Measured performance in CI** (job `cross-language-bench`, [CI run 49476000924](https://github.com/novachan-lang/novachan/actions/runs/49476000924), 2026-12-15, best of 3 runs; NOVA's time divided by the fastest of C `clang -O2`, Rust `rustc -O` and Go; lower is better, 1.0x = as fast as the fastest):
+- `fib(35)` with typed ints: **1.50x**
+- sum of 1M floats 50 times, `list<float>` parameter: **1.16x**
+- the same sum with an untyped `list` parameter: **293x**, and 11.5 GB of memory
+- dict, 500k string-key inserts and lookups: **1.17x**
+- string append in a loop, 50k times: **1288x**, and 1.77 GB
+- 20M calls of `add(P, P)` on a 2-field struct: **35.5x**, and 919 MB
+- channel, 1M messages: **4.66x**; spawn 100k tasks: **8.21x**
+- an untyped generic `add()` called with ints and floats prints a wrong answer today (roadmap item C-23)
 
 ### What makes code fast
 
@@ -5685,14 +5688,14 @@ fn dot(a: Vec3, b: Vec3) -> float
 **Why this is fast:** Lowercase `float` tells the compiler that `x`, `y`, and `z` are always 64-bit floating point numbers. The compiler generates three `fmul` (floating-point multiply) instructions and two `fadd` (floating-point add) instructions — exactly what C produces.
 
 ```nova
-// SLOW: capital → dynamic dispatch (150x slower!)
+// SLOW: capital → dynamic dispatch (much slower!)
 type Vec3Slow
     x: Float
     y: Float
     z: Float
 ```
 
-**Why this is slow:** Capital `Float` makes the field a dynamic "any" type. Every operation must first check "is this a float? is this an int? is this a string?" at runtime. This lookup-and-branch happens on EVERY arithmetic operation, turning three fast `fmul` instructions into hundreds of instructions. The result: **150x slower than lowercase**.
+**Why this is slow:** Capital `Float` makes the field a dynamic "any" type. Every operation must first check "is this a float? is this an int? is this a string?" at runtime. This lookup-and-branch happens on EVERY arithmetic operation, turning three fast `fmul` instructions into hundreds of instructions. The result: **many times slower than lowercase**.
 
 > **This is the #1 performance rule in NOVA: ALWAYS use lowercase type names in struct fields.** `x: float` not `x: Float`. `n: int` not `n: Int`.
 
@@ -5805,18 +5808,21 @@ print("{N} iterations in {elapsed}ms = {elapsed * 1000 / N}us each")
 
 ### Performance comparison matrix
 
-This table shows NOVA's measured performance relative to C and Python. "1x" means identical speed. "50x slower" means Python takes 50 times as long.
+The CI job `cross-language-bench` runs the same nine programs in NOVA, C (`clang -O2`), Rust (`rustc -O`) and Go, checks that they print the same answer, and records the best of 3 wall times and the peak memory. This is its newest green run on master, [CI run 49476000924](https://github.com/novachan-lang/novachan/actions/runs/49476000924) (2026-12-15). "NOVA / fastest" is NOVA's time divided by the fastest of C, Rust and Go; memory is shown where it is large.
 
-| Operation | NOVA | C (`clang -O2`) | Python 3 | Notes |
-|---|---|---|---|---|
-| Integer loop | ~1x | 1x (baseline) | ~50x slower | NOVA matches C |
-| Struct field math (lowercase) | ~1x | 1x | ~150x slower | NOVA matches C |
-| Struct field math (Capital) | ~150x | 1x | ~150x slower | Both equally slow — avoid Capital! |
-| Float array | ~1.05x | 1x | ~100x slower | NOVA nearly matches C |
-| String concat (`+`) | 1.2-2x | 1x | varies | Use `join()` for loops |
-| Dict lookup | 1.5-3x | N/A | ~5-10x slower | Open-addressing hash table |
-| Spawn (green task) | ~1µs | N/A | ~10µs (OS thread) | NOVA 10x cheaper |
-| HTTP round-trip (Forge) | <100µs | N/A | ~1ms (Flask) | NOVA ~10x faster |
+| Program | NOVA | C | Rust | Go | NOVA / fastest (CI run 49476000924) |
+|---|---|---|---|---|---|
+| fib(35), typed ints | 32 ms | 25 ms | 21 ms | 47 ms | 1.50x |
+| float sum 1M x 50, `list<float>` | 53 ms | 45 ms | 45 ms | 47 ms | 1.16x |
+| float sum 1M x 50, untyped `list` | 13229 ms (11456 MB) | 45 ms | 45 ms | 47 ms | 293.33x |
+| dict, 500k string inserts + lookups | 215 ms (54 MB) | 183 ms | 360 ms (66 MB) | 304 ms (52 MB) | 1.17x |
+| string append, 50k | 772 ms (1771 MB) | 1 ms | 1 ms | 2 ms | 1287.50x |
+| structs, 20M `add(P, P)` | 614 ms (919 MB) | 17 ms | 18 ms | 18 ms | 35.52x |
+| generic `add()` with ints and floats | wrong answer | 1 ms | 1 ms | 7 ms | |
+| channel, 1M messages | 155 ms | | 33 ms | 34 ms | 4.66x |
+| spawn 100k tasks | 1716 ms | | | 209 ms (262 MB) | 8.21x |
+
+Python is not part of the CI comparison, so this guide gives no Python numbers. The slow rows are the roadmap's next work: typed generics and no silent `any` (Phase 1), and correct, lean memory (Phase 4).
 
 ### The compiler is the genius — you write simple code
 
@@ -6216,7 +6222,7 @@ data = fetch_all([
 - `send(ch, {"url": url, "data": result})` — Each task sends its result (as a dict with the URL and data) to the shared channel.
 - `for i in 0..len(urls) - 1` → `results.push(receive(ch))` — Collects one result per URL. Results arrive in whatever order the requests complete (not necessarily the order they were started).
 
-**Performance:** If each request takes 200ms, fetching 3 URLs sequentially takes 600ms. Fetching them concurrently takes ~200ms (the time of the slowest request). This is 3x faster.
+**Performance:** If each request takes 200ms, fetching 3 URLs sequentially takes 600ms. Fetching them concurrently takes ~200ms (the time of the slowest request).
 
 ### State machine — modeling complex workflows
 
@@ -6355,8 +6361,8 @@ forge.get(app, "/data", fn(req)
 **How to fix:** Search all your `type` blocks and change every `Float`, `Int`, `String`, `Bool` to lowercase `float`, `int`, `string`, `bool`.
 
 ```nova
-// SLOW (150x slower than C):  type Point { x: Float, y: Float }
-// FAST (1x C speed):          type Point { x: float, y: float }
+// SLOW (dynamic dispatch):  type Point { x: Float, y: Float }
+// FAST (native math):       type Point { x: float, y: float }
 ```
 
 ### "index N out of bounds"

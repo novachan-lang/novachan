@@ -10,10 +10,12 @@ docs without a CI source. Exit 0 when every claim is cited, 1 (listing file:line
 
 Scope (paths from the repo root)
 --------------------------------
-README.md, CLAUDE.md, NOVA_COMMANDS.md, docs/ (all .md and .html), site/*.html,
+README.md, NOVA_COMMANDS.md, docs/ (all .md and .html), site/*.html,
 nova-compiler/README*, nova-compiler/docs/ (all .md and .html), std/README*, forge/README*,
 prism/README*, and NOVA_DESIGN/*.md (top level only; research/ and the benchmark folders are
-working material, not docs).
+working material, not docs). CLAUDE.md is not in scope: it is the agents' instruction file, not a
+user-facing doc, and its "Fast ... 50-100x faster than Python" is the owner's stated requirement
+(a target), left as the owner wrote it.
 
 NOVA_DESIGN holds the current plan and state next to many older design notes and study reports:
 
@@ -42,10 +44,15 @@ JS, Node, Zig, Swift, Erlang, Elixir, Haskell, Julia, Mojo, clang, gcc, cuBLAS, 
   4. a comparative against a language: "faster than C", "slower than Go", "safer than Rust",
                                         "leaner than Java"
   5. an equality with a language:      "as fast as C", "as safe as Rust", "matches C", "beats Go",
-                                        "outperforms Rust", "on par with C" (the goal forms
+                                        "outperforms Rust", "on par with C", "close to C" (goal forms
                                         "beat C", "beating C" are not matched: a plan's
                                         heading "Beat Go on spawn" states a goal)
-  6. language-level speed or safety:   "C-level", "C speed", "near-C", "C-parity",
+  6. a comparison frame:              "| NOVA vs. C |", "Python 3 vs. C", "overhead vs C -O2",
+                                        only in a table line or next to a speed word
+                                        (performance, speed, benchmark, faster, slower,
+                                        overhead, throughput, latency); a table header like
+                                        this makes the whole table a claim
+  7. language-level speed or safety:   "C-level", "C speed", "near-C", "C-parity",
                                         "Rust-level safety", "same safety as Rust"
 
 Plain descriptions are not claims: "compiles through LLVM", "native code", "vs C comparison"
@@ -104,12 +111,18 @@ CLAIM_PATTERNS = [
         r"\b(?:faster|slower|quicker|safer|leaner|lighter)\s+than\s+" + L, re.I)),
     ("equality with language", re.compile(
         r"\b(?:as\s+(?:fast|safe|quick|lean)\s+as|beats|outperforms|"
-        r"on\s+par\s+with)\s+" + L + r"(?!['’]s)", re.I)),
+        r"on\s+par\s+with|close\s+to)\s+" + L + r"(?!['’]s)", re.I)),
     # "matches C" only about speed: "matches C", "matches C/Rust benchmarks", "matching C loop
     # performance"; not "matches Python/Rust/Go on byte equality" or "matching Rust's naming".
     ("equality with language", re.compile(
         r"\bmatch(?:es|ing)\s+" + L + r"(?:\s*/\s*" + L + r")*(?!['’]s)"
         r"(?=\s*(?:loop\s+)?(?:speed|performance|perf|benchmarks?|throughput|$|[.,;|]))", re.I)),
+    # A table or sentence framed as a comparison: "| NOVA vs. C |", "Python 3 vs. C",
+    # "Max overhead vs C -O2", "NOVA's speed relative to Go".
+    ("comparison against language", re.compile(
+        r"\b(?:NOVA|Forge|Prism)\b[^|\n]{0,20}?\s(?:vs\.?|versus|compared\s+(?:to|with)|"
+        r"relative\s+to)\s+" + L + r"|\b(?:overhead|slowdown|speedup)\s+(?:vs\.?|versus|over|"
+        r"relative\s+to)\s+" + L + r"|" + L + r"(?:\s+\d+)?\s+(?:vs\.?|versus)\s+" + L, re.I)),
     ("language-level speed or safety", re.compile(
         r"(?<![\w.+#-])(?:C|Rust)[- ](?:level|speed|parity)\b|\bnear[- ]C\b|"
         r"\bsame\s+(?:memory\s+)?safety(?:\s+guarantees?)?\s+(?:as|of)\s+" + L + r"|\bspeed\s+of\s+C\b(?![\w+#])", re.I)),
@@ -142,7 +155,7 @@ def scope_files():
         if os.path.isfile(os.path.join(ROOT, rel)):
             out.append(rel)
 
-    for name in ("README.md", "CLAUDE.md", "NOVA_COMMANDS.md"):
+    for name in ("README.md", "NOVA_COMMANDS.md"):
         add(name)
     for top in ("docs", os.path.join("nova-compiler", "docs")):
         base = os.path.join(ROOT, top)
@@ -207,7 +220,14 @@ def paragraphs(lines, html):
     return span
 
 
-def find_claim(text, mode):
+# Pattern 6 counts only in a table header or row, or next to a word about speed, so a script's
+# description ("NOVA vs C comparison") or a feature comparison ("NOVA vs Python iterators") is not
+# a claim.
+FRAME_CONTEXT = re.compile(r"^\s*\||<t[hd][ >]|\b(?:performance|speed|benchmarks?|faster|slower|"
+                           r"overhead|throughput|latency)\b", re.I)
+
+
+def find_claim(text, mode, raw=""):
     m = NAMED.search(text)
     if m:
         return ("roadmap 7.5 named claim", m.group(0))
@@ -215,7 +235,7 @@ def find_claim(text, mode):
         return None
     for label, pat in CLAIM_PATTERNS:
         m = pat.search(text)
-        if m:
+        if m and (label != "comparison against language" or FRAME_CONTEXT.search(raw or text)):
             return (label, m.group(0))
     return None
 
@@ -234,7 +254,7 @@ def check_file(rel):
         if OPT_OUT.search(raw):
             continue
         a, b = span[i]
-        hit = find_claim(plain(raw), mode)
+        hit = find_claim(plain(raw), mode, raw)
         if not hit:
             continue
         if any(SOURCE.search(lines[k]) for k in range(a, b)):
