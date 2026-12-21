@@ -28,10 +28,13 @@ if ($b.ExitCode -ne 0) { Write-Host "  FAIL positive build"; $fail++ }
 else {
     $r = Invoke-Timed -FilePath (Resolve-Path ".\_move_ok.exe").Path -Arguments "" -TimeoutMs 60000
     $o = $r.StdOut.Trim() -replace "`r",""
+    $showOut = $false
     foreach ($want in @("sum=6","boxed=2","c=7","s2=hello","s1b=again")) {
         if ($o -match [regex]::Escape($want)) { Write-Host "  ok   $want" }
-        else { Write-Host "  FAIL missing '$want' in output"; $fail++ }
+        else { Write-Host "  FAIL missing '$want' in output"; $fail++; $showOut = $true }
     }
+    # Print what the program actually wrote, so a failure says what it saw (exit code and output).
+    if ($showOut) { Write-Host "  exit=$($r.ExitCode) output:"; Write-Host $o; if ($r.StdErr) { Write-Host "  stderr:"; Write-Host $r.StdErr } }
 }
 
 # --- 2. ZERO COST -------------------------------------------------------------------------
