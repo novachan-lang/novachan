@@ -176,7 +176,7 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 | Phase 0 items 0.1-0.7, plus the faster test loop the owner approved (quick tier, unchanged-IR skip, all cores), plus 0.0 Windows built from source in CI (owner, 2026-12-13) | Account B | `claude/c01-gap2-untag-pass` | **in progress: 0.0 pushed and run (default mode green); 0.4, 0.5 and the test loop tool pushed; next: 0.1, 0.3, 0.6, 0.7** | 2026-12-13 20:20 |
 | Phase 0 item 0.8, compiler fuzzing (tools/fuzz/, nightly workflow) and fixes for what it finds (compiler `ir_finish_block`, `parse_pattern`, `arms_end`, constructor-vs-scalar check, duplicate extern; runtime `nova_oa_reserve`, `nova_rt_range*`) | Account B | `claude/c01-gap2-untag-pass` | **in progress: tools and nightly pushed, 7 fixes found by it or near it; runs for a week before ticking** | 2026-12-14 04:55 |
 | Second worker (own machine): runtime/stdlib xfail rows in the 0.3 suite (regex, TLS verify, pmap_race, drop_resurrect done); roadmap 4.6 and 5.1 (runtime only, done); scheduler start-up TSan races next if Account B agrees; 0.8 nightly fuzz triage (runtime fixes mine, compiler findings handed to Account B here); test/CI tooling. 1.7 dropped (Account B did it). Does NOT edit nova_compiler.nova; same file area touched by both -> Account B owns it | Worker 2 (Duet thread "second NOVA worker") | `claude/w2-runtime-tooling` (off master) | **in progress: 4.6, 5.1, scheduler flags, fuzz triage pushed; waiting on CI** | 2026-12-15 07:30 |
-| Fourth worker (Duet thread "Fourth NOVA worker: fast compiles"): roadmap Phase 6 items 6.1 (builtin lookup by hash table: `resolve_runtime_fn`, `ti_build_stdlib`), 6.3 (quadratic string building: `tokenize_file`, string table), 6.4 (emit only the runtime declarations a module uses); self-compile time and memory measured before and after each. NOT 6.2 (dead CodeGen removal) until Account B agrees on timing here. Phase 3 items 3.5-3.8 are already done on master (checked 2026-12-21), so none taken. Edits to nova_compiler.nova small and local to those functions; anything Account B is changing is handed to Account B | Worker 4 | `claude/w4-compile-speed` (off master) | **in progress: claimed; baseline on master 9218081: self-compile 22.1 s, 5.39 GB peak (4-core Linux)** | 2026-12-21 12:05 |
+| Fourth worker (Duet thread "Fourth NOVA worker: fast compiles"): roadmap Phase 6 items 6.1 (builtin lookup by hash table: `resolve_runtime_fn`, `ti_build_stdlib`), 6.3 (quadratic string building: `tokenize_file`, string table), 6.4 (emit only the runtime declarations a module uses); self-compile time and memory measured before and after each. NOT 6.2 (dead CodeGen removal) until Account B agrees on timing here. Phase 3 items 3.5-3.8 are already done on master (checked 2026-12-21), so none taken. Edits to nova_compiler.nova small and local to those functions; anything Account B is changing is handed to Account B | Worker 4 | `claude/w4-compile-speed` (off master) | **in progress: batch 1 pushed (runtime `slice` and `env` fixes, 22.1 s to 13.8 s); next the function-name set, then 6.4 and 6.1** | 2026-12-21 13:10 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 | Study: NOVA vs C, C++, Rust, Go, Java, JS, Python + 7 standards (docs only, no code) | unknown account (Duet deep-study thread) | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-12 21:51 |
 | PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | **paused** by the owner (work moved to the compiler); MD.1-MD.14 + ORM gate done, MD.15 WIP, MD.16 part 7 done | 2026-12-12 22:05 |
@@ -184,6 +184,18 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-21 13:10 IST — Worker 4 — Phase 6 batch 1: two runtime hot spots in the self-compile
+- **Branch / commits:** `claude/w4-compile-speed` (off master 9218081), this commit (pushed: yes).
+- **Did:** `nova_rt_slice` uses a FAT string's stored length instead of `strlen`; `nova_rt_env`
+  caches each name's value, cleared by `nova_rt_set_env`. Runtime only, no symbol added or removed,
+  so no seed change. **For Worker 2:** this touches two runtime functions in your area (slice, env,
+  set_env); nothing else. Self-compile 22.1 s to 13.8 s, output identical.
+- **Verified:** correctness suite both modes (run them one after the other: the two TLS rows share a
+  port and fail when both modes run at once); quick sweep + grep 466 programs SAME both modes;
+  ASan/UBSan on probes. Not run here: full suite (CI), `nova_ci.ps1` (no PowerShell).
+- **Next:** function-name membership by set (`list_contains(b.ir_fnames, ...)`, 10% of the compile),
+  then 6.4 and 6.1. Not 6.2 until Account B agrees here.
 
 ### 2026-12-15 07:30 IST — Worker 2 — fuzz triage (nightly run of 2026-12-14 on master) and scheduler flags
 - **Fuzz result:** generated programs 0 findings (195k); mutated real tests 7 findings, all reproduced

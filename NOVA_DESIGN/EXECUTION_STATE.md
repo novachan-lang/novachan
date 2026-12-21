@@ -651,6 +651,18 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     length-headered (FAT) string. Not a one-line change: several runtime paths test only for the
     plain tag (`list` sum via atof at nova_runtime.c ~5375, json and term encoders ~8396, ~8556,
     ~8718), and FAT strings from `str(x)` may already take the wrong branch there; audit those first.
+  - [~] 6.3, first batch (worker 4, 2026-12-21, branch `claude/w4-compile-speed`). Measured first:
+    callgrind on the self-compile (master 9218081, 161 G instructions, 22.1 s, 5.39 GB): 17% was
+    `strlen` inside `nova_rt_slice`, because the lexer slices short pieces out of the 1.7 MB source
+    and every call scanned the whole source (103,307 calls); 5.8% was `getenv` behind `env()`, read
+    2.8 million times by per-instruction helpers over a 30 KB environment. Runtime fixes: `slice`
+    takes a FAT string's stored length (as `nova_str_char_at_known` does); `env()` looks each name up
+    once, and `set_env` clears that cache under the same lock as its write. Self-compile 22.1 s to
+    13.8 s wall (-38%), memory unchanged (5.39 GB), compiler output byte-identical. Proof: correctness
+    suite 105 rows in both memory modes (new row `env_cache_set_env`); quick tier plus every program
+    using `env`, `set_env` or slicing (466) identical in both memory modes, gate on no change; ASan
+    and UBSan clean on a slice and an env probe. Still costly: `nova_mem_find_tag` 37% (goes with
+    1.9), and a linear `list_contains` over the function-name list (10%), next.
 - **Phase 7, every platform and honest numbers**: portable launch, bootstraps, release pipeline,
   ARM layout, docs audit. Gate: CI green on Linux, macOS and Windows; no uncited performance claim.
 - Workstreams beside the phases: A memory safety without lifetimes, B ecosystem (C headers,

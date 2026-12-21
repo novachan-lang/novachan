@@ -4612,7 +4612,13 @@ static void nova_rt_str_guard_bytes(int64_t s) {
 }
 int64_t nova_rt_slice(int64_t s, int64_t start, int64_t end) {
     const char* str = nova_str_safe(s);
-    int64_t len = (int64_t)strlen(str);
+    /* Roadmap 6.3 (measured 2026-12-21, callgrind on the self-compile): the lexer slices short
+       pieces out of the whole source file, and a strlen of the 1.7 MB source on every call made
+       slice 17% of all compile instructions (103,307 calls). A headered FAT string already
+       carries its length, as nova_str_char_at_known uses, so one tag lookup replaces the scan.
+       Same result for every input: a FAT string's stored length is its strlen. */
+    int64_t len = (nova_mem_find_tag((void*)str) == NOVA_MEM_FAT_STR)
+                      ? NOVA_FAT_LEN(str) : (int64_t)strlen(str);
     /* Negative indices count from the end (Python-style), matching list slicing,
        so s[-2:] / s[:-1] work instead of returning the whole string / "". */
     if (start < 0) start += len;
@@ -15324,15 +15330,79 @@ int64_t nova_rt_args(void) {
 }
 
 /* ── env(name) — get environment variable value (empty string if not set) ─ */
-int64_t nova_rt_env(int64_t name_ptr) {
-    const char* name = (const char*)(uintptr_t)name_ptr;
-    const char* val = getenv(name);
+/* Roadmap 6.3 (measured 2026-12-21, callgrind on the self-compile): the compiler reads its
+   NOVA_* switches with env() inside per-instruction helpers, 2.8 million getenv calls, and getenv
+   scans the whole environment each time (4% of compile instructions with a 30 KB environment).
+   So each name's value is looked up once and kept. set_env below clears the cache under the same
+   lock as its write, so env() after set_env sees the new value. A C library call that changes the
+   environment behind the runtime's back (setenv through FFI) is not seen; set_env is the NOVA way.
+   The table holds 256 names; past that, a name is looked up uncached, so the answer never changes. */
+#define NOVA_ENV_CACHE_SLOTS 256
+typedef struct { char* name; char* val; uint64_t hash; } NovaEnvCacheEntry;   /* val NULL: unset */
+static NovaEnvCacheEntry nova_env_cache[NOVA_ENV_CACHE_SLOTS];
+static int nova_env_cache_lock = 0;
+static void nova_env_cache_acquire(void) {
+    while (__atomic_exchange_n(&nova_env_cache_lock, 1, __ATOMIC_ACQUIRE)) { /* brief spin */ }
+}
+static void nova_env_cache_release(void) {
+    __atomic_store_n(&nova_env_cache_lock, 0, __ATOMIC_RELEASE);
+}
+static char* nova_env_strdup(const char* s) {
+    size_t n = strlen(s) + 1;
+    char* c = (char*)malloc(n);
+    if (c) memcpy(c, s, n);
+    return c;
+}
+/* Caller holds the lock. */
+static void nova_env_cache_clear_locked(void) {
+    for (int i = 0; i < NOVA_ENV_CACHE_SLOTS; i++) {
+        free(nova_env_cache[i].name);
+        free(nova_env_cache[i].val);
+        nova_env_cache[i].name = NULL;
+        nova_env_cache[i].val = NULL;
+        nova_env_cache[i].hash = 0;
+    }
+}
+/* The value of `name` as a fresh NOVA string ("" when unset), as before; only the lookup is cached. */
+static int64_t nova_env_value_copy(const char* val) {
     if (!val) return NOVA_LIT("");
     size_t len = strlen(val);
     char* copy = (char*)nova_heap_alloc(len + 1, NOVA_MEM_RAW);
     if (!copy) return NOVA_LIT("");
     memcpy(copy, val, len + 1);
     return (int64_t)(uintptr_t)copy;
+}
+
+int64_t nova_rt_env(int64_t name_ptr) {
+    const char* name = (const char*)(uintptr_t)name_ptr;
+    if (!name) return NOVA_LIT("");
+    uint64_t h = 14695981039346656037ULL;
+    for (const char* p = name; *p; p++) { h ^= (uint64_t)(unsigned char)*p; h *= 1099511628211ULL; }
+    nova_env_cache_acquire();
+    uint32_t slot = (uint32_t)(h & (NOVA_ENV_CACHE_SLOTS - 1));
+    for (int probe = 0; probe < NOVA_ENV_CACHE_SLOTS; probe++) {
+        NovaEnvCacheEntry* ent = &nova_env_cache[(slot + (uint32_t)probe) & (NOVA_ENV_CACHE_SLOTS - 1)];
+        if (!ent->name) {
+            /* Miss: look it up once and keep it (a failed copy just leaves the slot empty). */
+            const char* got = getenv(name);
+            char* nm = nova_env_strdup(name);
+            char* vv = got ? nova_env_strdup(got) : NULL;
+            if (nm && (!got || vv)) { ent->name = nm; ent->val = vv; ent->hash = h; }
+            else { free(nm); free(vv); }
+            int64_t r = nova_env_value_copy(got);
+            nova_env_cache_release();
+            return r;
+        }
+        if (ent->hash == h && strcmp(ent->name, name) == 0) {
+            int64_t r = nova_env_value_copy(ent->val);
+            nova_env_cache_release();
+            return r;
+        }
+    }
+    /* Table full: uncached lookup. */
+    int64_t r = nova_env_value_copy(getenv(name));
+    nova_env_cache_release();
+    return r;
 }
 
 /* ── Track 8 measurement: RC operation counters ────────────────────────────
@@ -15369,10 +15439,19 @@ int64_t nova_rt_cstr_to_string(int64_t ptr) {
 /* ── set_env(name, value) — write to env. Empty value clears the var.
    Returns 1 on success, 0 on failure (NOVA truthiness: 0 is falsy, so a
    0=success convention would make `if set_env(...)` read backwards). ─ */
+static int64_t nova_set_env_locked(const char* name, const char* val);
 int64_t nova_rt_set_env(int64_t name_ptr, int64_t val_ptr) {
     const char* name = (const char*)(uintptr_t)name_ptr;
     const char* val  = (const char*)(uintptr_t)val_ptr;
     if (!name || !*name) { nova_set_error("set_env: empty name"); return 0; }
+    /* Write and clear nova_rt_env's cache under its lock, so no reader keeps the old value. */
+    nova_env_cache_acquire();
+    int64_t r = nova_set_env_locked(name, val);
+    nova_env_cache_clear_locked();
+    nova_env_cache_release();
+    return r;
+}
+static int64_t nova_set_env_locked(const char* name, const char* val) {
 #ifdef _WIN32
     /* _putenv wants "NAME=VALUE"; clear via "NAME=" */
     size_t nl = strlen(name), vl = val ? strlen(val) : 0;
