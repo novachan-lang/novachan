@@ -672,6 +672,17 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     output (one program flagged noise, its gate-on IR checked byte-identical by hand).
 - **Phase 7, every platform and honest numbers**: portable launch, bootstraps, release pipeline,
   ARM layout, docs audit. Gate: CI green on Linux, macOS and Windows; no uncited performance claim.
+  - [x] 7.1, 7.2, 7.4 (2026-12-21, worker 3, branch `claude/w3-platforms`): `watch`/`cov`/`debug`
+    re-run the compiler portably (`nova_self_cmd`, `nova_self_run_with_env`; they used `cmd /c`,
+    so all three failed on Linux and macOS with "cmd: not found"). `nova-compiler/bootstrap.sh`
+    for Linux and macOS (the old `bootstrap_linux.sh` calls it; it had been failing because a stale
+    `nova-compiler/nova/ir/LlvmCodegen.class` made `nova` a folder), `tools/regen_seeds.sh`, CI jobs
+    `fresh-seeds` + `bootstrap-fresh-seed`. `target_datalayout` gives aarch64 its own layout (the
+    linux-arm64 and macos-arm64 seeds carried x86-64's; both regenerated). `nova_lock_check_build`:
+    `nova build`/`run` stop when an installed package is missing or does not match nova.lock.
+    `tools/platform_smoke.sh` checks all of it; the master compiler fails 7 of its 11 checks.
+    Local: fixpoint ad67dd1f7a82cde9, bootstrap.sh --check reconverged, quick sweep PASS vs master,
+    correctness 94 pass / 10 xfail in both memory modes.
   - [x] 7.5 docs audit (2026-12-21, branch `w3-docs-audit`): `tools/check_perf_claims.py` flags any
     speed or safety comparison ("1.04x C", "150x slower", "faster than Go", "C-level", "same
     safety as Rust", "| NOVA vs. C |") in README, NOVA_COMMANDS, `docs/`, `site/`, nova-compiler/docs

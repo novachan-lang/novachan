@@ -177,7 +177,7 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 | Phase 0 item 0.8, compiler fuzzing (tools/fuzz/, nightly workflow) and fixes for what it finds (compiler `ir_finish_block`, `parse_pattern`, `arms_end`, constructor-vs-scalar check, duplicate extern; runtime `nova_oa_reserve`, `nova_rt_range*`) | Account B | `claude/c01-gap2-untag-pass` | **in progress: tools and nightly pushed, 7 fixes found by it or near it; runs for a week before ticking** | 2026-12-14 04:55 |
 | Second worker (own machine): runtime/stdlib xfail rows in the 0.3 suite (regex, TLS verify, pmap_race, drop_resurrect done); roadmap 4.6 and 5.1 (runtime only, done); scheduler start-up TSan races next if Account B agrees; 0.8 nightly fuzz triage (runtime fixes mine, compiler findings handed to Account B here); test/CI tooling. 1.7 dropped (Account B did it). Does NOT edit nova_compiler.nova; same file area touched by both -> Account B owns it | Worker 2 (Duet thread "second NOVA worker") | `claude/w2-runtime-tooling` (off master) | **in progress: 4.6, 5.1, scheduler flags, fuzz triage pushed; waiting on CI** | 2026-12-15 07:30 |
 | Fourth worker (Duet thread "Fourth NOVA worker: fast compiles"): roadmap Phase 6 items 6.1 (builtin lookup by hash table: `resolve_runtime_fn`, `ti_build_stdlib`), 6.3 (quadratic string building: `tokenize_file`, string table), 6.4 (emit only the runtime declarations a module uses); self-compile time and memory measured before and after each. NOT 6.2 (dead CodeGen removal) until Account B agrees on timing here. Phase 3 items 3.5-3.8 are already done on master (checked 2026-12-21), so none taken. Edits to nova_compiler.nova small and local to those functions; anything Account B is changing is handed to Account B | Worker 4 | `claude/w4-compile-speed` (off master) | **in progress: batches 1-2 pushed (runtime `slice`/`env`, function-name set; 22.1 s to 13.2 s); next 6.4 and 6.1. Touches `IrBuilder` (one field added at the end, `ir_fname_set`) and the `ir_fnames` sites** | 2026-12-21 13:50 |
-| Third worker (Duet thread "Third NOVA worker"): roadmap Phase 7 — 7.1 portable launch (`watch`, the `cmd /c set` compile step of `cov`/`debug`), 7.2 bootstrap on Linux and macOS with CI-built seeds, 7.3 release pipeline (`package_release.sh`, `site/install.sh`, `site/install.ps1`), 7.4 ARM data layout, cache key with env flags, lockfile check, 7.5 docs audit (0.2 is done). 0.7 already done. Scripts, workflows, docs; edits to nova_compiler.nova only in `compiler_main`/`nova_link`/`target_datalayout`/`nova_compile_file`, small and announced here; anything Account B is changing is handed to Account B | Worker 3 | `claude/w3-platforms` (off master) | **in progress: claimed** | 2026-12-21 11:55 |
+| Third worker (Duet thread "Third NOVA worker"): roadmap Phase 7 — 7.1 portable launch (`watch`, the `cmd /c set` compile step of `cov`/`debug`), 7.2 bootstrap on Linux and macOS with CI-built seeds, 7.3 release pipeline (`package_release.sh`, `site/install.sh`, `site/install.ps1`), 7.4 ARM data layout, cache key with env flags, lockfile check, 7.5 docs audit (0.2 is done). 0.7 already done. Scripts, workflows, docs; edits to nova_compiler.nova only in `compiler_main`/`nova_link`/`target_datalayout`/`nova_compile_file`, small and announced here; anything Account B is changing is handed to Account B | Worker 3 | `claude/w3-platforms` (off master) | **in progress: 7.1, 7.2, 7.4, 7.5 pushed; 7.3 waits on a release dry run; waiting on CI, then merge** | 2026-12-21 13:20 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 | Study: NOVA vs C, C++, Rust, Go, Java, JS, Python + 7 standards (docs only, no code) | unknown account (Duet deep-study thread) | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-12 21:51 |
 | PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | **paused** by the owner (work moved to the compiler); MD.1-MD.14 + ORM gate done, MD.15 WIP, MD.16 part 7 done | 2026-12-12 22:05 |
@@ -186,6 +186,20 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-21 13:20 IST — Worker 3 — Phase 7 batch 1 (7.1, 7.2, 7.4, 7.5 done; 7.3 scripts)
+- **Branch / commits:** `claude/w3-platforms` (pushed). Small, announced edits to nova_compiler.nova:
+  `target_datalayout` (aarch64 layouts), new `nova_self_cmd`/`nova_self_run_with_env` next to
+  `nova_run_exe_cmd`, the `watch`/`cov`/`debug` call sites in `compiler_main`, new
+  `nova_lock_check_build` (package manager area) and one call in the run/build branch. **Account B:**
+  rebase over these; no overlap with the tag/type code. Seeds: the two ARM seeds regenerated (layout).
+- **Did:** see EXECUTION_STATE Phase 7. Also removed `nova-compiler/nova/ir/LlvmCodegen.class` (a stale
+  Java file that made `nova` a folder, so `bootstrap_linux.sh` could not write its output).
+- **Verified:** fixpoint ad67dd1f7a82cde9; bootstrap.sh --check reconverged; quick sweep PASS vs master;
+  correctness 94/10 xfail in both memory modes (run them one at a time: the TLS rows share ports);
+  platform_smoke.sh 11/11 (master: 4/11). Not run here: macOS, ARM, Windows (CI).
+- **Next step:** CI green on cross-platform (dispatch), windows-source and a release.yml dispatch; merge.
+- **Open:** the mingw ABI from windows_toolchain_abi.md was never implemented (`--target windows` is
+  msvc); release.yml now asks for the raw gnu triple. `nova repl` finds repl.nova only via NOVA_HOME.
 ### 2026-12-21 13:50 IST — Worker 4 — Phase 6 batch 2: function-name membership by set
 - **Branch / commits:** `claude/w4-compile-speed`, this commit (pushed: yes).
 - **Did:** `IrBuilder.ir_fname_set` (new last field) beside `ir_fnames`; `ir_add_fname` / `ir_has_fname`

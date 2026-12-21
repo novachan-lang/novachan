@@ -26997,7 +26997,17 @@ fn resolve_target(target: string) -> string
         return "wasm32-unknown-unknown"
     target
 
+// Roadmap 7.4: AArch64 has its own layout (i8/i16 aligned up to 32 bits in memory, no f80, native
+// 32/64-bit ints). Before, an aarch64 triple fell through to the x86-64 strings below, so the
+// linux-arm64 and macos-arm64 seeds said "x86-64 data, ARM code". The strings are what clang 18
+// emits for each triple; newer LLVM upgrades them on load.
 fn target_datalayout(triple: string) -> string
+    if contains(triple, "aarch64") or contains(triple, "arm64")
+        if contains(triple, "apple")
+            return "e-m:o-i64:64-i128:128-n32:64-S128"
+        if contains(triple, "windows")
+            return "e-m:w-p:64:64-i32:32-i64:64-i128:128-n32:64-S128"
+        return "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128"
     if contains(triple, "windows")
         return "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
     if contains(triple, "apple")
@@ -34578,6 +34588,39 @@ fn nova_run_exe_cmd(exe: string) -> string
         pprefix = ""
     return "'" + replace(pprefix + exe, "'", "'\\''") + "'"
 
+// Roadmap 7.1: the shell command that runs this compiler again with `args`, on every system.
+// `watch`, `cov` and `debug` used to build `cmd /c "..."` strings, which only cmd.exe runs.
+// The program is the running executable's own path (argv[0] when that is unknown: a bare
+// `nova` found on PATH is not a path to ./nova). Every word is quoted for the shell that
+// system() starts: cmd needs the whole line in one more pair of quotes (see _win_wrap_cmd),
+// sh gets single quotes so spaces and `$` stay literal. Environment variables are passed by
+// set_env in this process before the call, never by `set X=1 &&` or `X=1 cmd` text.
+fn nova_self_cmd(argv0: string, args: list) -> string
+    let exe = self_exe_path()
+    if exe == ""
+        exe = argv0
+    let words = [exe]
+    for a in args
+        push(words, a)
+    let out = ""
+    for w in words
+        if out != ""
+            out = out + " "
+        if os_name() == "windows"
+            out = out + chr(34) + w + chr(34)
+        else
+            out = out + "'" + replace(w, "'", "'\\''") + "'"
+    return _win_wrap_cmd(out)
+
+// Runs this compiler again with `args` while env var `name` is `value`, then puts the variable
+// back, so the parent's own later steps (link, run) see what they saw before. Returns the exit code.
+fn nova_self_run_with_env(argv0: string, args: list, name: string, value: string) -> int
+    let before = env(name)
+    set_env(name, value)
+    let rc = system(nova_self_cmd(argv0, args))
+    set_env(name, before)
+    return rc
+
 fn nova_warmup_runtime() -> int
     let rt = nova_find_runtime()
     let rt_o = replace(rt, ".c", ".o")
@@ -36237,6 +36280,35 @@ fn nova_pkg_lock_hash(pkg_name: string) -> string
     if contains(sec, "hash")
         return sec["hash"]
     ""
+
+// Roadmap 7.4: `nova build` and `nova run` check the installed packages against nova.lock before
+// compiling. Before, the hash in nova.lock was checked only by `nova install`, so a package
+// edited or swapped on disk after install was compiled into the program without a word.
+// Checks every package nova.lock lists: it must be installed, and when nova.lock records a hash,
+// the installed source must have that hash. No nova.lock (no packages, or a project that never
+// ran `nova install`) means nothing to check. Prints each problem; returns how many there were.
+fn nova_lock_check_build() -> int
+    if path_exists("nova.lock") == 0
+        return 0
+    let locked = nova_lock_read_versions("nova.lock")
+    let bad = 0
+    for pkg_name in keys(locked)
+        let marker = path_join(path_join("nova_packages", pkg_name), pkg_name + ".nova")
+        if path_exists(marker) == 0
+            print("error: " + pkg_name + " is in nova.lock but not installed")
+            print("  Fix: run `nova install`.")
+            bad = bad + 1
+        else
+            let recorded = nova_pkg_lock_hash(pkg_name)
+            if len(recorded) > 0
+                let actual = "sha256:" + sha256(read_file(marker))
+                if actual != recorded
+                    print("error: " + pkg_name + " on disk does not match nova.lock")
+                    print("    recorded: " + recorded)
+                    print("    actual:   " + actual)
+                    print("  Fix: delete nova_packages/" + pkg_name + " and run `nova install`, or update nova.lock if this change is expected.")
+                    bad = bad + 1
+    bad
 
 // PkgFetchResult: nova_pkg_download used to return a bare int (ok/fail), which lost two things
 // nova_pkg_install needs for C-19: the REF actually fetched (may differ from the request -- see
@@ -39323,11 +39395,9 @@ fn compiler_main()
                 // quoting silently failed to pass the variable, which is what exposed
                 // the stale-import-cache bug in the first place. Dropping the wrapper
                 // removes the fragile quoting AND keeps warm rebuilds fast.
-                // `cmd /c ""prog" "args""` — the doubled outer quotes are REQUIRED on
-                // Windows: cmd strips them when a command both begins and ends with a
-                // quote, so the bare `"exe" run "file"` form fails instantly (exit 1 in
-                // ~45ms, before any compile). Same shape the `cov` command already uses.
-                let w_rc = system("cmd /c \"\"" + w_self + "\" run \"" + w_in + "\"\"")
+                // nova_self_cmd quotes the line for cmd (outer quotes) or sh (roadmap 7.1);
+                // it used to be a `cmd /c ""prog" "args""` string that only Windows ran.
+                let w_rc = system(nova_self_cmd(w_self, ["run", w_in]))
                 let w_ms = time_ms() - w_t0
                 if w_rc == 0
                     print("nova watch: ok in " + str(w_ms) + " ms")
@@ -39336,10 +39406,10 @@ fn compiler_main()
             sleep(w_poll)
         exit(0)
     if cmd == "cov" or cmd == "coverage"
-        // Build with coverage and run. We re-invoke ourselves through cmd.exe
-        // with NOVA_COV=1 set in the env so compile_ir_core_named will
-        // toggle ire_cov_enabled. This works even before set_env existed in
-        // the stdlib (avoids bootstrap chicken-and-egg).
+        // Build with coverage and run. We re-invoke ourselves with NOVA_COV=1 in the
+        // environment so compile_ir_core_named toggles ire_cov_enabled. Roadmap 7.1: the
+        // variable is set with set_env around the call (nova_self_run_with_env), not with a
+        // `cmd /c "set NOVA_COV=1 && ..."` line that only Windows ran.
         if len(arguments) < 3
             print("Usage: nova cov <file.nova>")
             exit(1)
@@ -39347,8 +39417,7 @@ fn compiler_main()
         let cov_ll = nova_replace_ext(cov_in, ".nova", ".ll")
         let cov_exe = nova_replace_ext(cov_in, ".nova", ".exe")
         let self_exe = arguments[0]
-        let cov_compile = "cmd /c \"set NOVA_COV=1 && \"" + self_exe + "\" compile -o \"" + cov_ll + "\" \"" + cov_in + "\"\""
-        let crc = system(cov_compile)
+        let crc = nova_self_run_with_env(self_exe, ["compile", "-o", cov_ll, cov_in], "NOVA_COV", "1")
         if crc != 0
             print("error: coverage compile failed (exit " + str(crc) + ")")
             exit(1)
@@ -39422,8 +39491,7 @@ fn compiler_main()
         let dbg_ll = nova_replace_ext(dbg_in, ".nova", ".ll")
         let dbg_exe = nova_replace_ext(dbg_in, ".nova", ".exe")
         let self_exe = arguments[0]
-        let dbg_compile = "cmd /c \"set NOVA_DBG=1 && \"" + self_exe + "\" compile -o \"" + dbg_ll + "\" \"" + dbg_in + "\"\""
-        let drc = system(dbg_compile)
+        let drc = nova_self_run_with_env(self_exe, ["compile", "-o", dbg_ll, dbg_in], "NOVA_DBG", "1")
         if drc != 0
             print("error: debug compile failed (exit " + str(drc) + ")")
             exit(1)
@@ -39639,6 +39707,9 @@ fn compiler_main()
             input_file = nova_pkg_entry()
         if input_file == ""
             print("error: no input file and no src/main.nova found in project")
+            exit(1)
+        if cmd != "compile" and nova_lock_check_build() > 0
+            print("error: installed packages do not match nova.lock; nothing was built")
             exit(1)
         if cmd == "compile"
             let ll = if output_file != ""
