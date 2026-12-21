@@ -393,10 +393,10 @@ Phase 6 cuts self-compile from 45.4 s and 9.6 GB to under 10 s and 1 GB, which a
 | Item | Where | Waits on |
 | --- | --- | --- |
 | [x] 6.0 Inference rounds stop once types settle, and each type pass re-infers only functions whose inputs changed (pulled forward 2026-12-13: self-compile 26.9 s to 21.0 s to 15.9 s, 9.78 GB to 7.09 GB to 4.88 GB, output byte-identical) | `ir_infer_rounds` | Nothing |
-| [ ] 6.1 Builtin lookup by hash table instead of 1,313 string compares (measured 2026-12-13: under 1% of compile time, so low value) | `resolve_runtime_fn` (6,789 to 9,446), `ti_build_stdlib` (16,563) | Nothing |
+| [ ] 6.1 Builtin lookup by hash table instead of 1,313 string compares (measured 2026-12-13: under 1% of compile time, so low value; measured again 2026-12-21 on the self-compile: 0.05%, about 6 ms, so not done unless a later profile shows it) | `resolve_runtime_fn` (6,789 to 9,446), `ti_build_stdlib` (16,563) | Nothing |
 | [ ] 6.2 Remove the dead CodeGen backend (about 5,000 lines), keeping the two live tables | lines 6,141 to 11,129 | Nothing |
-| [~] 6.3 Fix quadratic string building in the lexer and string table (2026-12-21, worker 4: `slice` no longer scans the whole source and `env()` caches each name; self-compile 22.1 s to 13.8 s, output identical; function-name membership by set, 13.2 s) | `tokenize_file` (294) | Nothing |
-| [ ] 6.4 Emit only the runtime declarations a module uses, not all 1,435 | declare table 28,221 to 29,863 | Nothing |
+| [x] 6.3 Fix quadratic string building in the lexer and string table (2026-12-21, worker 4: `slice` no longer scans the whole source and `env()` caches each name; self-compile 22.1 s to 13.8 s, output identical; function-name membership by set, 13.2 s; the string relocation table is joined once, 12.4 s and 4.82 GB) | `tokenize_file` (294) | Nothing |
+| [x] 6.4 Emit only the runtime declarations a module uses, not all 1,435 (2026-12-21, worker 4: unused `@nova_rt_*` declarations are dropped; on 1,476 test programs the IR is the old IR minus those lines, 97% fewer declarations) | declare table 28,221 to 29,863 | Nothing |
 | [ ] 6.5 LTO between NOVA code and the runtime, so clang can inline runtime calls | `nova_link` (31,862) | Phase 1 (attribute contracts) |
 | [ ] 6.6 Per-module compilation (C-21) and an incremental LSP | `compile_module_ir` (31,192), `lsp_server_main` (35,301) | Phase 2 |
 

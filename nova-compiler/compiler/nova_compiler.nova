@@ -33749,11 +33749,14 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     // emitted, NULL-terminated: the prologue that calls nova_rt_lit_reloc_all is written before
     // the literals are interned, so the count is unknown there. Slot names come from e.ire_sc,
     // which is exactly how many @.str.N were minted, so the table and the decls cannot disagree.
-    let _ntbl = ""
+    // Roadmap 6.3: pieces joined once. Appending to one growing string copied the whole table for
+    // every literal (8,023 in the self-compile: about half a gigabyte copied for a 135 KB line).
+    let _ntbl_parts = []
     let _nti = 0
     while _nti < e.ire_sc
-        _ntbl = _ntbl + "ptr " + strlit_slot("@.str." + str(_nti)) + ", "
+        push(_ntbl_parts, "ptr " + strlit_slot("@.str." + str(_nti)) + ", ")
         _nti = _nti + 1
+    let _ntbl = join(_ntbl_parts, "")
     ire_line(e, "@.nova_strtab = internal constant [" + str(e.ire_sc + 1) + " x ptr] [" + _ntbl + "ptr null], align 8")
     ire_line(e, "")
 
@@ -33826,7 +33829,53 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     // produce identical is_prime assembly and correct loop optimization.
     ire_line(e, "")
 
-    join(e.ire_out, "\n")
+    join(ir_drop_unused_rt_declares(e.ire_out), "\n")
+
+// Roadmap 6.4: the emitter writes the declaration of every runtime function (about 1,450), and a
+// program calls a few dozen of them; LLVM drops the rest, but only after parsing them, and each
+// module compiled on its own would carry the whole table. This keeps a one-line `declare` of a
+// `@nova_rt_*` function only when some other line of the module names that function. Every other
+// line is kept as it is, in order, including every declaration that is not of a runtime function
+// (externs, libc, intrinsics), so the module is the old one minus declarations nothing uses.
+// A name in a string constant counts as a use: that keeps a declaration, never drops one.
+fn ir_drop_unused_rt_declares(lines: list) -> list
+    let body = []
+    for l in lines
+        if not ir_is_one_rt_declare(l)
+            push(body, l)
+    let used = {}
+    let pieces = split(join(body, "\n"), "@nova_rt_")
+    let i = 1
+    while i < len(pieces)
+        used[ir_llvm_ident_prefix(pieces[i])] = 1
+        i = i + 1
+    let out = []
+    for l in lines
+        if ir_is_one_rt_declare(l)
+            let at = find(l, "@nova_rt_")
+            if contains(used, ir_llvm_ident_prefix(slice(l, at + 9, len(l))))
+                push(out, l)
+        else
+            push(out, l)
+    out
+
+fn ir_is_one_rt_declare(l: string) -> bool
+    starts_with(l, "declare ") and find(l, "@nova_rt_") >= 0 and find(l, "\n") < 0
+
+// The LLVM identifier at the start of `p` ([A-Za-z0-9_.$]*). Runtime names are short, so only the
+// first 96 characters are looked at; a longer name is cut there on both sides, which can only keep
+// a declaration that is not needed, never drop one that is.
+fn ir_llvm_ident_prefix(p: string) -> string
+    let q = slice(p, 0, 96)
+    let n = 0
+    let lim = len(q)
+    while n < lim
+        let ch = q[n]
+        if is_alnum(ch) or ch == "." or ch == "$"
+            n = n + 1
+        else
+            lim = n
+    slice(q, 0, n)
 
 fn compile_ir(source: string) -> string
     compile_ir_core(source, "")
