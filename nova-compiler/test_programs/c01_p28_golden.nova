@@ -1,0 +1,209 @@
+// Golden for counted range loops and inline integer division (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md
+// §8.81, roadmap 2.8 and 2.5). `for v in range(n)`, `a..b` and `range_step(a, b, s)` run as a
+// counted loop with no list, so a range far larger than memory runs (it used to stop with
+// "range: out of memory"); every other answer must be the one the list gave: empty and negative
+// ranges, a step of 0, the loop variable after the loop, break / continue / else, a bound read
+// once, the int edges, and a bound that is a shared (uniform) value. A typed int `/` and `%` are
+// inline: x/0 == 0, x%0 == 0, INT64_MIN / -1 wraps, x % -1 == 0, C's truncating signs.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 44
+let g_calls = [0]
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+fn join_ints(xs: list) -> string
+    let s = ""
+    for x in xs
+        if s != ""
+            s = s + ","
+        s = s + str(x)
+    s
+
+fn seq_range(n: int) -> string
+    let out = []
+    for i in range(n)
+        push(out, i)
+    join_ints(out)
+
+fn seq_dots(a: int, b: int) -> string
+    let out = []
+    for i in a..b
+        push(out, i)
+    join_ints(out)
+
+fn seq_step(a: int, b: int, s: int) -> string
+    let out = []
+    for i in range_step(a, b, s)
+        push(out, i)
+    join_ints(out)
+
+// Untyped on purpose: its parameter holds a shared value, which the loop must decode.
+fn seq_untyped(n) -> string
+    let out = []
+    for i in range(n)
+        push(out, i)
+    join_ints(out)
+
+fn bound_once(n: int) -> int
+    g_calls[0] = g_calls[0] + 1
+    n
+
+fn div(a: int, b: int) -> int
+    a / b
+
+fn rem(a: int, b: int) -> int
+    a % b
+
+fn main()
+    let imax = 9223372036854775807
+    let imin = 0 - imax - 1
+    // range(n)
+    check("range 5", seq_range(5), "0,1,2,3,4")
+    check("range 0", seq_range(0), "")
+    check("range negative", seq_range(0 - 3), "")
+    let total = 0
+    for i in range(1000)
+        total = total + i
+    check("range sum", str(total), "499500")
+    // a..b
+    check("dots 3..7", seq_dots(3, 7), "3,4,5,6")
+    check("dots empty", seq_dots(5, 5), "")
+    check("dots reversed", seq_dots(7, 3), "")
+    check("dots negative", seq_dots(0 - 2, 2), "-2,-1,0,1")
+    // range_step
+    check("step down", seq_step(10, 0, 0 - 3), "10,7,4,1")
+    check("step up", seq_step(0, 10, 3), "0,3,6,9")
+    check("step zero", seq_step(0, 10, 0), "")
+    check("step wrong way", seq_step(0, 10, 0 - 1), "")
+    check("step empty", seq_step(5, 5, 1), "")
+    // the int edges: the value after the last one would overflow, and must not run
+    check("dots at max", seq_dots(imax - 2, imax), str(imax - 2) + "," + str(imax - 1))
+    check("step past max", seq_step(imax - 5, imax, 4), str(imax - 5) + "," + str(imax - 1))
+    check("step past min", seq_step(imin + 5, imin, 0 - 4), str(imin + 5) + "," + str(imin + 1))
+    check("step quarter", seq_step(imin, imax, 1 << 62), str(imin) + "," + str(imin + (1 << 62)) + ",0," + str(1 << 62))
+    check("step int min", seq_step(imax, imin, imin), str(imax) + ",-1")
+    // break, continue, else
+    let bc = []
+    for i in range(10)
+        if i == 7
+            break
+        if i % 2 == 0
+            continue
+        push(bc, i)
+    check("break continue", join_ints(bc), "1,3,5")
+    let e1 = "no"
+    for i in range(3)
+        e1 = "no"
+    else
+        e1 = "else"
+    check("else runs", e1, "else")
+    let e2 = "no"
+    for i in range(3)
+        if i == 1
+            break
+    else
+        e2 = "else"
+    check("else skipped", e2, "no")
+    let sc = []
+    for i in range_step(0, 20, 5)
+        if i == 5
+            continue
+        if i == 15
+            break
+        push(sc, i)
+    check("step continue", join_ints(sc), "0,10")
+    // the loop variable: assigning it does not move the loop; after the loop it holds the last value
+    let moved = []
+    for i in range(4)
+        i = i + 10
+        push(moved, i)
+    check("assign loop var", join_ints(moved), "10,11,12,13")
+    let last = 99
+    for last in range(3)
+        total = total + 0
+    check("var after loop", str(last), "2")
+    let kept = 99
+    for kept in range(0)
+        total = total + 0
+    check("var after empty", str(kept), "99")
+    // a bound is read once
+    let n = 3
+    let runs = 0
+    for i in range(n)
+        n = n + 1
+        runs = runs + 1
+    check("bound read once", str(runs), "3")
+    let r2 = 0
+    for i in 0..bound_once(4)
+        r2 = r2 + 1
+    check("bound call once", str(g_calls[0]) + ":" + str(r2), "1:4")
+    // ranges far larger than memory: the list would have needed petabytes
+    let big = 0
+    for i in range(1000000000000000)
+        if i == 4
+            break
+        big = big + i
+    check("huge range", str(big), "6")
+    let big2 = 0
+    for i in imin..imax
+        big2 = big2 + 1
+        if big2 == 3
+            break
+    check("huge dots", str(big2), "3")
+    let big3 = []
+    for i in range_step(imin, imax, 1)
+        push(big3, i - imin)
+        if len(big3) == 2
+            break
+    check("huge step", join_ints(big3), "0,1")
+    // shared (uniform) bounds
+    let d = {"lo": 3, "hi": 6, "n": 4}
+    let dl = []
+    for i in range(d["n"])
+        push(dl, i)
+    check("dict bound", join_ints(dl), "0,1,2,3")
+    let dd = []
+    for i in d["lo"]..d["hi"]
+        push(dd, i)
+    check("dict dots", join_ints(dd), "3,4,5")
+    check("untyped bound", seq_untyped(5), "0,1,2,3,4")
+    // a sized bound gives plain ints, as the list's elements were
+    let ua: u8 = 250
+    let ub: u8 = 253
+    let sz = []
+    for i in ua..ub
+        push(sz, i + 10)
+    for j in range_step(ua, ub, 2)
+        push(sz, j * 2)
+    check("sized bounds", join_ints(sz), "260,261,262,500,504")
+    // a range used as a value is still a list
+    let r = range(4)
+    check("range value", str(len(r)) + ":" + str(r[2]), "4:2")
+    // integer / and %
+    check("div signs", str(div(17, 5)) + " " + str(div(0 - 17, 5)) + " " + str(div(17, 0 - 5)) + " " + str(div(0 - 17, 0 - 5)), "3 -3 -3 3")
+    check("mod signs", str(rem(17, 5)) + " " + str(rem(0 - 17, 5)) + " " + str(rem(17, 0 - 5)) + " " + str(rem(0 - 17, 0 - 5)), "2 -2 2 -2")
+    check("div zero", str(div(42, 0)) + " " + str(div(0 - 42, 0)) + " " + str(div(0, 0)), "0 0 0")
+    check("mod zero", str(rem(42, 0)) + " " + str(rem(0 - 42, 0)), "0 0")
+    check("div minus one", str(div(7, 0 - 1)) + " " + str(div(imin, 0 - 1)) + " " + str(div(imax, 0 - 1)), "-7 " + str(imin) + " " + str(0 - imax))
+    check("mod minus one", str(rem(7, 0 - 1)) + " " + str(rem(imin, 0 - 1)), "0 0")
+    check("div edges", str(div(imin, 2)) + " " + str(div(imax, imin)) + " " + str(div(imin, imin)), "-4611686018427387904 0 1")
+    check("mod edges", str(rem(imin, 3)) + " " + str(rem(imax, 10)) + " " + str(rem(imin, imax)), "-2 7 -1")
+    let acc = 0
+    for i in range(100)
+        acc = acc + i % 7 + i / 9
+    check("div mod loop", str(acc), "801")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

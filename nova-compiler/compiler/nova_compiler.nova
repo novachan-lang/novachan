@@ -12373,7 +12373,7 @@ fn _eh_rt_release_free(e: IrEmitter, fname: string) -> bool
     contains(e.ire_s5_byval, "@rtrf@" + fname)
 
 fn _eh_rt_release_free_names() -> string
-    let names = "|exit|for_iter_init|for_destr_init|for_kv_init|add|aligned_struct_alloc|any_to_str|arch_name|args|assert|bool_raw|bool_to_str|bool_to_uniform|box_bool|box_float|build_file_mtime|char_at|chr|clear_is_result|clock_ns|const_get|contains|copy_file|cov_hit|cov_register|dict_create|dict_get|dict_keys|dir_walk|div|div_i64|ends_with|env|eq|eq_int|err|field_get|field_get_abs|field_set|field_set_by_name|file_exists|find|float_bits|floatlist_view|ge|gt|hashed_struct_alloc|index_get|index_get_r|index_key_u|int_pow|int_to_str|is_ok|join|json_stringify|le|len_any|list_append|list_append_bbox|list_append_fbox|list_append_itag|list_append_no_rc|list_concat|list_create|list_dir|list_get|list_get_f|list_get_i|list_is_kind2|list_len|list_mark_int|list_sort|lit_reloc_all|live_count|lower|lt|main_exit_code|match_fail|mkdir_p|mod|mod_i64|mul|neg|neq|neq_int|ok|ord|os_name|parse_float|parse_int|parse_int_safe|path_exists|path_join|path_name|path_parent|print_any|print_int|print_str|raise_error|range_from_to|rc_stats_dump|read_file|register_face_readset_meta|register_face_readset_word|register_fn|register_struct_bitmap|register_struct_drop|register_struct_field|register_struct_meta|register_struct_name|register_struct_redact|register_struct_variant|replace|self_exe_path|set_env|set_error_flag|sha256|slice|slice_any|split|starts_with|stdout_write|str_capitalize|str_concat|str_last_index_of|strlit_strict|struct_alloc|sub|tag_int|take_error_flag|take_error_msg|time_ms|to_bool|to_int|trim|truthy|try_unwrap_value|type_name|type_of|unbox_float|untag_int|unwrap|unwrap_err|upper|which|wrap_error_context|write_file|write_raw|"
+    let names = "|exit|for_iter_init|for_destr_init|for_kv_init|add|aligned_struct_alloc|any_to_str|arch_name|args|assert|bool_raw|bool_to_str|bool_to_uniform|box_bool|box_float|build_file_mtime|char_at|chr|clear_is_result|clock_ns|const_get|contains|copy_file|cov_hit|cov_register|dict_create|dict_get|dict_keys|dir_walk|div|ends_with|env|eq|eq_int|err|field_get|field_get_abs|field_set|field_set_by_name|file_exists|find|float_bits|floatlist_view|ge|gt|hashed_struct_alloc|index_get|index_get_r|index_key_u|int_pow|int_to_str|is_ok|join|json_stringify|le|len_any|list_append|list_append_bbox|list_append_fbox|list_append_itag|list_append_no_rc|list_concat|list_create|list_dir|list_get|list_get_f|list_get_i|list_is_kind2|list_len|list_mark_int|list_sort|lit_reloc_all|live_count|lower|lt|main_exit_code|match_fail|mkdir_p|mod|mul|neg|neq|neq_int|ok|ord|os_name|parse_float|parse_int|parse_int_safe|path_exists|path_join|path_name|path_parent|print_any|print_int|print_str|raise_error|range_from_to|rc_stats_dump|read_file|register_face_readset_meta|register_face_readset_word|register_fn|register_struct_bitmap|register_struct_drop|register_struct_field|register_struct_meta|register_struct_name|register_struct_redact|register_struct_variant|replace|self_exe_path|set_env|set_error_flag|sha256|slice|slice_any|split|starts_with|stdout_write|str_capitalize|str_concat|str_last_index_of|strlit_strict|struct_alloc|sub|tag_int|take_error_flag|take_error_msg|time_ms|to_bool|to_int|trim|truthy|try_unwrap_value|type_name|type_of|unbox_float|untag_int|unwrap|unwrap_err|upper|which|wrap_error_context|write_file|write_raw|"
     names
 
 fn _eh_is_scalar_kind(typ: IrType) -> bool
@@ -15565,6 +15565,33 @@ fn ir_local_ann(b: IrBuilder, name: string) -> string
         return b.ir_locals[k]
     ""
 
+// C-01 §8.81 (roadmap 2.8): the bounds of a `for` over range(n), a..b or range_step(a, b, s), as
+// [start, stop] (a step of 1) or [start, stop, step]; [] when the loop iterates anything else. By
+// §8.77's rule the callee is the builtin only when the program binds no `range` of its own.
+fn ir_for_range_bounds(b: IrBuilder, expr: Expr) -> list
+    match expr
+        Expr(t, v, n, ch, f, ln) =>
+            if t == "binop" and v == ".." and len(ch) == 2 and ir_resolve_op_overload(b, v, ch[0]) == ""
+                return [ch[0], ch[1]]
+            if t == "call"
+                let bname = _bi_of(v)
+                if bname == "" and not ir_name_is_user_bound(b, v)
+                    bname = v
+                if bname == "range" and len(ch) == 1
+                    return [Expr("int", "0", 0, [], [], ln), ch[0]]
+                if bname == "range_step" and len(ch) == 3
+                    return ch
+    []
+
+// C-01 §8.81: a range bound as the raw int the builtin's call edge (§8.15) would have handed the
+// runtime: lowered, then a `copy` marked "@rngint@" that ir_infer_one turns into that edge's decode
+// when the value is uniform (any/val) and leaves a plain copy otherwise.
+fn ir_lower_range_bound(b: IrBuilder, e: Expr) -> string
+    let v = ir_lower_expr(b, e)
+    let d = ir_fresh_reg(b)
+    ir_emit_inst(b, "copy", d, ir_type_int(), [v], "@rngint@", 0)
+    d
+
 fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
     match stmt
         Stmt(tag, name, expr, body, params, else_body, annotations, sline) =>
@@ -16041,20 +16068,46 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                     b.ir_loop_hdr = save_hdr
                     b.ir_loop_exit = save_exit
                 else
-                    let raw_iter = ir_lower_expr(b, expr)
-                    let iter_reg = ir_fresh_reg(b)
-                    let _fii_fn = "nova_rt_for_iter_init"
-                    if starts_with(name, "__for_tup_")
-                        _fii_fn = "nova_rt_for_destr_init"
-                    if starts_with(name, "__for_kv_")
-                        _fii_fn = "nova_rt_for_kv_init"
-                    ir_emit_side(b, "call", iter_reg, ir_type_any(), [raw_iter], _fii_fn, 0)
-                    let len_reg = ir_fresh_reg(b)
-                    ir_emit_side(b, "call", len_reg, ir_type_int(), [iter_reg], "nova_rt_len_any", 0)
+                    // C-01 §8.81 (roadmap 2.8): `for v in range(n)`, `a..b` or `range_step(a, b, s)`
+                    // counts instead of building the list first (8 bytes an element: a loop of 1e9
+                    // needed 8 GB). The bounds are read once, in source order, as the call would have
+                    // read them. idx_slot then holds the next VALUE, not a position. A step of 1 runs
+                    // while value < stop (value + 1 cannot overflow then); range_step runs its exact
+                    // trip count (nova_rt_range_count, the length the list would have had, 0 for a
+                    // step of 0) down in rem_slot, so a step past INT64_MAX ends the loop, never
+                    // wraps into it. A destructuring loop keeps the list path (an int has no parts).
+                    let rng = []
+                    if not starts_with(name, "__for_tup_") and not starts_with(name, "__for_kv_")
+                        rng = ir_for_range_bounds(b, expr)
+                    let iter_reg = ""
+                    let len_reg = ""
+                    let rng_step = ""
+                    let rem_slot = ""
                     let idx_slot = "__for_idx_" + str(b.ir_lc)
-                    let zero_r = ir_fresh_reg(b)
-                    ir_emit_inst(b, "const_int", zero_r, ir_type_int(), [], "0", 0)
-                    ir_emit_inst(b, "slot_store", "", ir_type_void(), [zero_r], idx_slot, 0)
+                    if len(rng) == 0
+                        let raw_iter = ir_lower_expr(b, expr)
+                        iter_reg = ir_fresh_reg(b)
+                        let _fii_fn = "nova_rt_for_iter_init"
+                        if starts_with(name, "__for_tup_")
+                            _fii_fn = "nova_rt_for_destr_init"
+                        if starts_with(name, "__for_kv_")
+                            _fii_fn = "nova_rt_for_kv_init"
+                        ir_emit_side(b, "call", iter_reg, ir_type_any(), [raw_iter], _fii_fn, 0)
+                        len_reg = ir_fresh_reg(b)
+                        ir_emit_side(b, "call", len_reg, ir_type_int(), [iter_reg], "nova_rt_len_any", 0)
+                        let zero_r = ir_fresh_reg(b)
+                        ir_emit_inst(b, "const_int", zero_r, ir_type_int(), [], "0", 0)
+                        ir_emit_inst(b, "slot_store", "", ir_type_void(), [zero_r], idx_slot, 0)
+                    else
+                        let rng_start = ir_lower_range_bound(b, rng[0])
+                        len_reg = ir_lower_range_bound(b, rng[1])
+                        ir_emit_inst(b, "slot_store", "", ir_type_void(), [rng_start], idx_slot, 0)
+                        if len(rng) == 3
+                            rng_step = ir_lower_range_bound(b, rng[2])
+                            rem_slot = "__for_rem_" + str(b.ir_lc)
+                            let cnt_r = ir_fresh_reg(b)
+                            ir_emit_inst(b, "call", cnt_r, ir_type_int(), [rng_start, len_reg, rng_step], "nova_rt_range_count", 0)
+                            ir_emit_inst(b, "slot_store", "", ir_type_void(), [cnt_r], rem_slot, 0)
                     let hdr_label = ir_fresh_label(b, "for_hdr")
                     let body_label = ir_fresh_label(b, "for_body")
                     let inc_label = ir_fresh_label(b, "for_inc")
@@ -16085,15 +16138,25 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                     let idx_r = ir_fresh_reg(b)
                     ir_emit_inst(b, "slot_load", idx_r, ir_type_int(), [], idx_slot, 0)
                     let cmp_r = ir_fresh_reg(b)
-                    ir_emit_inst(b, "lt", cmp_r, ir_type_int(), [idx_r, len_reg], "<", 0)
+                    if rem_slot == ""
+                        ir_emit_inst(b, "lt", cmp_r, ir_type_int(), [idx_r, len_reg], "<", 0)
+                    else
+                        let rem_r = ir_fresh_reg(b)
+                        ir_emit_inst(b, "slot_load", rem_r, ir_type_int(), [], rem_slot, 0)
+                        let rz_r = ir_fresh_reg(b)
+                        ir_emit_inst(b, "const_int", rz_r, ir_type_int(), [], "0", 0)
+                        ir_emit_inst(b, "neq", cmp_r, ir_type_int(), [rem_r, rz_r], "!=", 0)
                     if _fe_has_else
                         ir_finish_block(b, IrInst("branch", "", ir_type_void(), [cmp_r, _fe_else_lbl], body_label, 0, "pure", b.ir_cur_line))
                     else
                         ir_finish_block(b, IrInst("branch", "", ir_type_void(), [cmp_r, exit_label], body_label, 0, "pure", b.ir_cur_line))
                     ir_start_block(b, body_label)
-                    let elem_r = ir_fresh_reg(b)
-                    ir_emit_inst(b, "index_get", elem_r, ir_type_any(), [iter_reg, idx_r], "", 0)
-                    ir_emit_inst(b, "slot_store", "", ir_type_void(), [elem_r], name, 0)
+                    if len(rng) == 0
+                        let elem_r = ir_fresh_reg(b)
+                        ir_emit_inst(b, "index_get", elem_r, ir_type_any(), [iter_reg, idx_r], "", 0)
+                        ir_emit_inst(b, "slot_store", "", ir_type_void(), [elem_r], name, 0)
+                    else
+                        ir_emit_inst(b, "slot_store", "", ir_type_void(), [idx_r], name, 0)
                     for s in body
                         ir_lower_stmt(b, s)
                     if b.ir_clabel != ""
@@ -16101,11 +16164,21 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                     ir_start_block(b, inc_label)
                     let next_idx = ir_fresh_reg(b)
                     ir_emit_inst(b, "slot_load", next_idx, ir_type_int(), [], idx_slot, 0)
-                    let inc_r = ir_fresh_reg(b)
-                    ir_emit_inst(b, "const_int", inc_r, ir_type_int(), [], "1", 1)
+                    let inc_r = rng_step
+                    if inc_r == ""
+                        inc_r = ir_fresh_reg(b)
+                        ir_emit_inst(b, "const_int", inc_r, ir_type_int(), [], "1", 1)
                     let new_idx = ir_fresh_reg(b)
                     ir_emit_inst(b, "add", new_idx, ir_type_int(), [next_idx, inc_r], "+", 0)
                     ir_emit_inst(b, "slot_store", "", ir_type_void(), [new_idx], idx_slot, 0)
+                    if rem_slot != ""
+                        let rem_old = ir_fresh_reg(b)
+                        ir_emit_inst(b, "slot_load", rem_old, ir_type_int(), [], rem_slot, 0)
+                        let rem_one = ir_fresh_reg(b)
+                        ir_emit_inst(b, "const_int", rem_one, ir_type_int(), [], "1", 1)
+                        let rem_new = ir_fresh_reg(b)
+                        ir_emit_inst(b, "sub", rem_new, ir_type_int(), [rem_old, rem_one], "-", 0)
+                        ir_emit_inst(b, "slot_store", "", ir_type_void(), [rem_new], rem_slot, 0)
                     ir_finish_block(b, IrInst("goto", "", ir_type_void(), [], hdr_label, 0, "pure", b.ir_cur_line))
                     if _fe_has_else
                         ir_start_block(b, exit_label)
@@ -25594,6 +25667,16 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                     rt[dest] = "any"
                 return inst
             else if op == "copy" and len(args) == 1
+                // C-01 §8.81: a counted loop's range bound (ir_lower_range_bound), the plain int the
+                // builtin read: a uniform value is decoded exactly as the call edge decodes one for an
+                // int parameter, any other passes as is. Never a sized int: the list's elements had
+                // no width, so `for i in a..b` with `a: u8` must not wrap `i + 10` at 256.
+                if value == "@rngint@"
+                    if dest != ""
+                        rt[dest] = "int"
+                    if contains(rt, args[0]) and (rt[args[0]] == "any" or rt[args[0]] == "val")
+                        return IrInst("call", dest, ir_type_int(), args, ir_untag_int_fn(), 0, "pure", line)
+                    return IrInst(op, dest, ir_type_int(), args, "", num, effect, line)
                 let src_type = ir_reg_type(rt, args[0])
                 let slot_key = "@slot@" + args[0]
                 if contains(rt, slot_key)
@@ -25988,12 +26071,16 @@ fn ir_untag_int_reg(rt: dict, new_insts: list, a: string, line: int) -> string
         utc = rt["@wbox@"]
     let utr = "%wuntag" + str(utc)
     rt["@wbox@"] = utc + 1
-    let utfn = "nova_rt_bool_raw"
-    if nova_emit_tags_active()
-        utfn = "nova_rt_untag_int"
-    push(new_insts, IrInst("call", utr, ir_type_int(), [a], utfn, 0, "pure", line))
+    push(new_insts, IrInst("call", utr, ir_type_int(), [a], ir_untag_int_fn(), 0, "pure", line))
     rt[utr] = "int"
     utr
+
+// The decode of a uniform value an int-typed place reads raw: the tag (tags on), or a bool box's
+// 0/1 (tags off, where a uniform int is already raw).
+fn ir_untag_int_fn() -> string
+    if nova_emit_tags_active()
+        return "nova_rt_untag_int"
+    "nova_rt_bool_raw"
 
 // ── C-01 §8.22, §8.58: a `bool` register as a uniform value ───────────────────────────────────
 // `call @nova_rt_bool_to_uniform(a)` turns a raw 0/1 into its shared bool box (decision T: a bool in
@@ -27579,7 +27666,8 @@ fn ir_builtin_kind_exception(name: string) -> string
     // Lowering targets no surface name maps to: len of a non-list, of a string, of a dict, the
     // raw-int abs (§8.30), and the dyn-dispatch key (§8.34; the raw djb2 hash, compared with a raw
     // `eq`, and with `lt` in the >= 8-impl tree).
-    if name == "nova_rt_len" or name == "nova_rt_str_len" or name == "nova_rt_dict_len" or name == "nova_rt_abs_i" or name == "nova_rt_type_hash"
+    // C-01 §8.81: nova_rt_range_count, a counted range loop's trip count.
+    if name == "nova_rt_len" or name == "nova_rt_str_len" or name == "nova_rt_dict_len" or name == "nova_rt_abs_i" or name == "nova_rt_type_hash" or name == "nova_rt_range_count"
         return "int"
     // Registered `T -> T` / `List<T> -> T`: ir_infer_one sends every operand that is not an int
     // (or an intlist) to a float or a dynamic variant before this point, so here the result is int.
@@ -28869,6 +28957,30 @@ fn ire_emit_width_wrap(e: IrEmitter, dest: string, raw: string, w: string)
         ire_indent(e, sx + " = shl i64 " + raw + ", " + fmt_i64_decimal(shift))
         ire_indent(e, dest + " = ashr i64 " + sx + ", " + fmt_i64_decimal(shift))
 
+// C-01 §8.81 (roadmap 2.5): a statically-int `/` (is_div) or `%`, inline. It was a runtime call
+// (nova_rt_div_i64 / nova_rt_mod_i64 with tags on, the any-ABI nova_rt_div / nova_rt_mod with tags
+// off), which LLVM can neither fold, strength-reduce nor vectorise. Same answers, both modes:
+// x/0 == 0, x%0 == 0, x/-1 == -x (INT64_MIN/-1 wraps to INT64_MIN), x%-1 == 0, otherwise C's
+// truncating division (the remainder takes the dividend's sign). The divisor is replaced by 1 when
+// it is 0 or -1 (b + 1 <=u 1), so the sdiv/srem can never trap; x % 1 is already the 0 both edges
+// answer, and for the quotient those two edges are exactly the wrapping x * b (0 and -x).
+// Branch-free, and with a constant divisor LLVM folds the selects away.
+fn ire_emit_int_divmod(e: IrEmitter, dest: string, a: string, b: string, is_div: bool)
+    let bp1 = dest + ".dbp"
+    let ok = dest + ".dok"
+    let bs = dest + ".dbs"
+    ire_indent(e, bp1 + " = add i64 " + b + ", 1")
+    ire_indent(e, ok + " = icmp ugt i64 " + bp1 + ", 1")
+    ire_indent(e, bs + " = select i1 " + ok + ", i64 " + b + ", i64 1")
+    if not is_div
+        ire_indent(e, dest + " = srem i64 " + a + ", " + bs)
+        return
+    let q = dest + ".dq"
+    let m = dest + ".dm"
+    ire_indent(e, q + " = sdiv i64 " + a + ", " + bs)
+    ire_indent(e, m + " = mul i64 " + a + ", " + b)
+    ire_indent(e, dest + " = select i1 " + ok + ", i64 " + q + ", i64 " + m)
+
 fn ire_line(e: IrEmitter, line: string)
     push(e.ire_out, line)
 
@@ -29126,14 +29238,8 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                             ire_indent(e, dest + " = bitcast double " + rf + " to i64")
                             ire_mark_float(e, dest)   // Repr Inference: SSA temp, provably raw double bits
                         else if tk == "int"
-                            // CORE_GAP 0.2: guard int div-by-zero (x/0) + INT_MIN/-1 — the old inline sdiv was UB
-                            // C-01 GAP 2: under NOVA_EMIT_TAGS the operands here are RAW ints, but
-                            // nova_rt_div is the any-ABI entry point and decodes an odd operand as a
-                            // tag once the runtime gate is on. Use the raw-ABI twin instead.
-                            if nova_emit_tags_active()
-                                ire_indent(e, dest + " = call i64 @nova_rt_div_i64(i64 " + args[0] + ", i64 " + args[1] + ")")
-                            else
-                                ire_indent(e, dest + " = call i64 @nova_rt_div(i64 " + args[0] + ", i64 " + args[1] + ")")
+                            // C-01 §8.81 (roadmap 2.5): inline, both modes (see ire_emit_int_divmod).
+                            ire_emit_int_divmod(e, dest, args[0], args[1], true)
                         else
                             ire_indent(e, dest + " = call i64 @nova_rt_div(i64 " + args[0] + ", i64 " + args[1] + ")")
             else if op == "mod"
@@ -29158,10 +29264,9 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                             rf = ire_emit_f32_round(e, dest, rf, tn)
                             ire_indent(e, dest + " = bitcast double " + rf + " to i64")
                             ire_mark_float(e, dest)   // Repr Inference: SSA temp, provably raw double bits
-                        else if tk == "int" and nova_emit_tags_active()
-                            // C-01 GAP 2: raw-ABI twin for a statically-int `%` (see the div case).
-                            // `print(17 % 5)` printed 1 with both gates on: 17 and 5 are odd raw ints.
-                            ire_indent(e, dest + " = call i64 @nova_rt_mod_i64(i64 " + args[0] + ", i64 " + args[1] + ")")
+                        else if tk == "int"
+                            // C-01 §8.81 (roadmap 2.5): inline, both modes (see ire_emit_int_divmod).
+                            ire_emit_int_divmod(e, dest, args[0], args[1], false)
                         else
                             // CORE_GAP 0.2/0.3: guard int %0 + box-aware for `any` (never srem on box pointer bits)
                             ire_indent(e, dest + " = call i64 @nova_rt_mod(i64 " + args[0] + ", i64 " + args[1] + ")")
@@ -32144,8 +32249,8 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     // nova_rt_list_append_itag's declare (unconditional would change every program's .ll).
     if nova_emit_tags_active()
         ire_line(e, "declare i64 @nova_rt_dict_set_itag(i64, i64, i64) nounwind")
-    // C-01 GAP 2 (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md): the consumer, the overflow-safe producer
-    // used by the return edge, and the raw-ABI int div/mod. GATED for the same reason as the
+    // C-01 GAP 2 (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md): the consumer and the overflow-safe producer
+    // used by the return edge (a typed int `/` and `%` are inline since §8.81). GATED for the same reason as the
     // _itag declares: unconditional would change every program's .ll with the gate off.
     // nova_rt_tag_int is `nounwind` only -- it can allocate a NOVA_BOX_INT (see its runtime doc).
     if nova_emit_tags_active()
@@ -32163,8 +32268,6 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
         ire_line(e, "declare i64 @nova_rt_assert_ne_k(i64, i64, i64) nounwind")
         ire_line(e, "declare i64 @nova_rt_tag_int(i64) nounwind")
         ire_emit_tag_int_inl_def(e)
-        ire_line(e, "declare i64 @nova_rt_div_i64(i64, i64) nounwind readnone")
-        ire_line(e, "declare i64 @nova_rt_mod_i64(i64, i64) nounwind readnone")
         // C-01 gap 2 M2 §7.3: kind-1 marking and the kind-aware typed int read. `nounwind` only:
         // the read can fall back to the generic path, which writes the error flag.
         ire_line(e, "declare i64 @nova_rt_list_mark_int(i64) nounwind")
@@ -32487,6 +32590,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     ire_line(e, "declare i64 @nova_rt_dict_zip(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_str_escape(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_range_step(i64, i64, i64) nounwind")
+    ire_line(e, "declare i64 @nova_rt_range_count(i64, i64, i64) nounwind readnone")
     ire_line(e, "declare i64 @nova_rt_list_insert_at(i64, i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_dict_to_list(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_list_count_val(i64, i64) nounwind")

@@ -2460,16 +2460,10 @@ static inline int64_t nova_clo2(int64_t clo, int64_t a, int64_t b) {
    own encoding. Every helper here is the identity with the gate off, so that build is unchanged. */
 
 /* ── C-01 GAP 2: raw-int-ABI division and modulo ─────────────────────────────────────────────
-   nova_rt_div / nova_rt_mod serve TWO callers: dynamic (`any`) arithmetic, and statically-typed
-   `int` `/` and `%`, which call them only for their div-by-zero and INT64_MIN/-1 guards. Once
-   NOVA_TAGS_ACTIVE is on, both functions decode an odd operand as a tagged int -- correct for the
-   first caller, silently wrong for the second, whose operands are RAW (`17 % 5` printed 1, and a
-   `while` loop over `%` never ended). These two take and return raw int64 only, with the exact
-   integer semantics of the int path of nova_rt_div / nova_rt_mod: x/0 == 0, x%0 == 0,
-   INT64_MIN/-1 wraps, x%-1 == 0. No null, box, float or tag handling, because a statically-typed
-   int has none of those.
-
-   The compiler emits them only behind NOVA_EMIT_TAGS, so the gate-off build is unchanged. */
+   x/0 == 0, x%0 == 0, INT64_MIN/-1 wraps, x%-1 == 0, on raw int64 only. Since C-01 §8.81 the
+   compiler emits a typed int `/` and `%` inline with these exact answers (ire_emit_int_divmod),
+   so no new program calls them; they stay because a compiler built before §8.81 calls them, and
+   such a compiler is the bootstrap seed that builds the next one against this runtime. */
 int64_t nova_rt_div_i64(int64_t a, int64_t b) {
     if (b == 0) return 0;
     if (b == -1) return (int64_t)(0ULL - (uint64_t)a);
@@ -6503,6 +6497,18 @@ int64_t nova_rt_range(int64_t n) {
 
 int64_t nova_rt_range_from_to(int64_t from, int64_t to) {
     return nova_range_list(from, nova_range_count(from, to, 1), 1);
+}
+
+/* C-01 §8.81 (roadmap 2.8): the trip count of `for v in range_step(start, stop, step)`, which the
+   compiler lowers to a counted loop instead of building the list: the length nova_rt_range_step's
+   list would have (0 for a step of 0). Returned as the count's two's-complement bits: the loop
+   counts it down to 0, so a count above INT64_MAX (range_step(INT64_MIN, INT64_MAX, 1)) is exact. */
+int64_t nova_rt_range_count(int64_t start, int64_t stop, int64_t step) {
+    if (step == 0) return 0;
+    uint64_t n = nova_range_count(start, stop, step);
+    int64_t bits;
+    memcpy(&bits, &n, sizeof bits);
+    return bits;
 }
 
 int64_t nova_rt_list_reverse(int64_t handle) {
