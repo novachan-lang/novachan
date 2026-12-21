@@ -10514,6 +10514,40 @@ int64_t nova_rt_print_str(int64_t val) {
 
 /* ── Channel (thread-safe blocking queue with close support) ─────────────── */
 
+/* 5.4 (2026-12-21): a blocked select PARKS. It registers one NovaSelNode on every channel it waits on
+   (the channel's sel_waiters list, under ch->lock) and sleeps: a green task yields to its carrier, an
+   OS thread waits on the waiter's own condvar. The first event claims the waiter with one CAS on
+   `fired` (0 -> 1): a send hands its item over (index, value), a close sets index -2 (rescan), a
+   deadline sets index -1. Every later event finds fired == 1, skips the node and goes on to the next
+   party on that channel, so no wake is lost and none is delivered twice. The selector removes its
+   remaining nodes when it wakes. Replaces the old loop that re-scanned every channel and yielded
+   (green) or slept 0.5 ms (OS thread) until something arrived. */
+typedef struct NovaSelWaiter {
+    struct NovaSchedTask* task;    /* green selector; NULL for an OS-thread selector (uses m/cv) */
+    volatile int fired;            /* 0 armed, 1 claimed (by an event or by the selector itself) */
+    int64_t index;                 /* set by the claimer: >= 0 channel index (value handed over),
+                                      -1 deadline passed, -2 a channel closed (rescan) */
+    int64_t value;
+    int os_done;                   /* OS selector: set under m once the waker is finished with it */
+    int sleep_cid;                 /* carrier timer list holding sleep_entry */
+    struct NovaSleepWaiter* sleep_entry;   /* deadline registration (green), under that list's lock */
+#ifdef _WIN32
+    CRITICAL_SECTION m;
+    CONDITION_VARIABLE cv;
+#else
+    pthread_mutex_t m;
+    pthread_cond_t cv;
+#endif
+} NovaSelWaiter;
+typedef struct NovaSelNode {
+    NovaSelWaiter* w;
+    struct NovaSelNode* prev;
+    struct NovaSelNode* next;
+    int64_t index;                 /* this channel's position in the select */
+    int linked;                    /* 1 while on the channel's sel_waiters (guarded by ch->lock) */
+    int owned;                     /* the selector registered this node (read/written by it alone) */
+} NovaSelNode;
+
 typedef struct {
     int64_t* buf;
     int64_t  cap;
@@ -10523,6 +10557,8 @@ typedef struct {
     int64_t  bound;   /* 0 = unbounded; >0 = max queued items before send back-pressures */
     void*    green_waiters;       /* Stage 2a: green tasks parked on recv (empty channel) */
     void*    green_send_waiters;  /* Stage 2a (F3): green tasks parked on send (full bounded channel) */
+    NovaSelNode* sel_waiters;     /* 5.4: selects parked on this channel (FIFO, doubly linked) */
+    NovaSelNode* sel_tail;
     /* R-14: count of plain OS threads (non-green) currently blocked inside a
        pthread_cond_wait/timedwait or SleepConditionVariableCS on THIS channel's not_empty/
        not_full. Incremented/decremented immediately around each such call, always under
@@ -10556,6 +10592,7 @@ static void nova_sched_yield_runnable(void);       /* re-enqueue current task + 
 static void nova_sched_wake_one(NovaChannel* ch);  /* move one parked RECV waiter back to the run-queue (caller holds the lock) */
 static void nova_sched_wake_send_one(NovaChannel* ch); /* move one parked SEND waiter back to the run-queue */
 static void nova_sched_wake_all(NovaChannel* ch);  /* wake all parked waiters, both kinds (used on close) */
+static int64_t nova_select_park(NovaChannel** chs, int64_t n, int64_t timeout_ms, int64_t* out_value);  /* 5.4 */
 
 int64_t nova_rt_channel_create(void) {
     NovaChannel* ch = (NovaChannel*)nova_heap_alloc(sizeof(NovaChannel), NOVA_MEM_CHANNEL);
@@ -10568,6 +10605,8 @@ int64_t nova_rt_channel_create(void) {
     ch->bound = 0;
     ch->green_waiters = NULL;
     ch->green_send_waiters = NULL;
+    ch->sel_waiters = NULL;
+    ch->sel_tail = NULL;
 #ifdef _WIN32
     InitializeCriticalSection(&ch->lock);
     InitializeConditionVariable(&ch->not_empty);
@@ -11023,6 +11062,11 @@ static int channel_try_recv(NovaChannel* ch, int64_t* out_value) {
 #endif
     if (ch->count > 0) {
         *out_value = channel_dequeue(ch);
+        /* A green sender parked on a full bounded channel is woken here too (5.4 fix): select and
+           try_recv only signalled OS-thread senders, so a green producer stayed parked for ever
+           (N=1: the carrier saw nothing runnable and the program quit early; before 5.4 the polling
+           select spun instead). */
+        nova_sched_wake_send_one(ch);
 #ifdef _WIN32
         WakeConditionVariable(&ch->not_full);
         LeaveCriticalSection(&ch->lock);
@@ -11059,166 +11103,43 @@ static int channel_is_closed(NovaChannel* ch) {
    If all channels are closed and empty, returns (-1, 0). */
 int64_t nova_rt_channel_select(int64_t channels_ptr, int64_t count) {
     int64_t* channels = (int64_t*)(uintptr_t)channels_ptr;
-    int64_t spins = 0;
-    int64_t value;
+    int64_t value = 0;
+    int64_t idx = (count > 0) ? nova_select_park((NovaChannel**)channels, count, -1, &value) : -1;
+    int64_t* tup = (int64_t*)nova_heap_alloc(2 * sizeof(int64_t), NOVA_MEM_RAW);
+    if (tup) { tup[0] = idx; tup[1] = (idx >= 0) ? value : 0; }
+    return (int64_t)(uintptr_t)tup;
+}
 
-    while (1) {
-        int64_t all_closed_empty = 1;
-        for (int64_t i = 0; i < count; i++) {
-            NovaChannel* ch = (NovaChannel*)(uintptr_t)channels[i];
-            if (channel_try_recv(ch, &value)) {
-                int64_t* tup = (int64_t*)nova_heap_alloc(2 * sizeof(int64_t), NOVA_MEM_RAW);
-                if (tup) { tup[0] = i; tup[1] = value; }
-                return (int64_t)(uintptr_t)tup;
-            }
-            if (!channel_is_closed(ch) || ch->count > 0)
-                all_closed_empty = 0;
-        }
-        if (all_closed_empty) {
-            int64_t* tup = (int64_t*)nova_heap_alloc(2 * sizeof(int64_t), NOVA_MEM_RAW);
-            if (tup) { tup[0] = -1; tup[1] = 0; }
-            return (int64_t)(uintptr_t)tup;
-        }
-        if (nova_sched_in_task()) {
-            nova_sched_yield_runnable();   /* green task: re-enqueue self + yield to the carrier so producers run (select isn't parked on one channel, so it must stay runnable; an OS spin here would deadlock the single carrier) */
-        } else if (++spins < 64) {
-#ifdef _WIN32
-            SwitchToThread();
-#else
-            sched_yield();
-#endif
-        } else {
-#ifdef _WIN32
-            Sleep(1);
-#else
-            usleep(500);
-#endif
-        }
-    }
+/* [index, value] list result shared by select / select_timeout. */
+static int64_t nova_select_list_result(int64_t idx, int64_t value) {
+    int64_t result = nova_rt_list_create();
+    nova_rt_list_append(result, idx >= 0 ? nova_int_to_uniform(idx) : -1);
+    nova_rt_list_append(result, idx >= 0 ? value : 0);
+    return result;
 }
 
 /* Select from a NovaList of channels. Returns NovaList [index, value].
-   If all channels are closed and empty, returns [-1, 0]. */
+   If all channels are closed and empty, returns [-1, 0]. Parks until a channel has a value (5.4). */
 int64_t nova_rt_select(int64_t list_handle) {
     nova_list_deopt(list_handle);  /* C-01 gap 2 M2 §8.6: uniform storage on entry (kind 1 and kind 2) */
     NovaList* channels = (NovaList*)(uintptr_t)list_handle;
-    if (!channels || channels->size == 0) {
-        int64_t result = nova_rt_list_create();
-        nova_rt_list_append(result, -1);
-        nova_rt_list_append(result, 0);
-        return result;
-    }
-
-    int64_t spins = 0;
-    int64_t value;
-
-    while (1) {
-        int64_t all_closed_empty = 1;
-        for (int64_t i = 0; i < channels->size; i++) {
-            NovaChannel* ch = (NovaChannel*)(uintptr_t)channels->data[i];
-            if (channel_try_recv(ch, &value)) {
-                int64_t result = nova_rt_list_create();
-                nova_rt_list_append(result, nova_int_to_uniform(i));
-                nova_rt_list_append(result, value);
-                return result;
-            }
-            if (!channel_is_closed(ch) || ch->count > 0)
-                all_closed_empty = 0;
-        }
-        if (all_closed_empty) {
-            int64_t result = nova_rt_list_create();
-            nova_rt_list_append(result, -1);
-            nova_rt_list_append(result, 0);
-            return result;
-        }
-        if (nova_sched_in_task()) {
-            nova_sched_yield_runnable();   /* green task: re-enqueue self + yield to the carrier so producers run (select isn't parked on one channel, so it must stay runnable; an OS spin here would deadlock the single carrier) */
-        } else if (++spins < 64) {
-#ifdef _WIN32
-            SwitchToThread();
-#else
-            sched_yield();
-#endif
-        } else {
-#ifdef _WIN32
-            Sleep(1);
-#else
-            usleep(500);
-#endif
-        }
-    }
+    if (!channels || channels->size == 0) return nova_select_list_result(-1, 0);
+    int64_t value = 0;
+    int64_t idx = nova_select_park((NovaChannel**)channels->data, channels->size, -1, &value);
+    return nova_select_list_result(idx, value);
 }
 
 /* Like nova_rt_select but returns [-1, 0] after timeout_ms if no channel becomes ready
-   (timeout_ms < 0 == wait forever, identical to nova_rt_select). Green-task safe: yields to the
-   carrier between sweeps (never an OS spin that would block the single carrier). Closes the Go
-   `select + time.After` and Erlang `receive...after` gap with one primitive. */
+   (timeout_ms < 0 == wait forever, identical to nova_rt_select). Closes the Go `select +
+   time.After` and Erlang `receive...after` gap with one primitive. 5.4: a green task parks with a
+   deadline on its carrier's timer list instead of polling. */
 int64_t nova_rt_select_timeout(int64_t list_handle, int64_t timeout_ms) {
     nova_list_deopt(list_handle);  /* C-01 gap 2 M2 §8.6: uniform storage on entry (kind 1 and kind 2) */
     NovaList* channels = (NovaList*)(uintptr_t)list_handle;
-    if (!channels || channels->size == 0) {
-        int64_t result = nova_rt_list_create();
-        nova_rt_list_append(result, -1);
-        nova_rt_list_append(result, 0);
-        return result;
-    }
-    int64_t spins = 0;
-    int64_t value;
-#ifdef _WIN32
-    DWORD st_start = GetTickCount();
-#else
-    struct timeval st_tv0; gettimeofday(&st_tv0, NULL);
-    int64_t st_start = (int64_t)st_tv0.tv_sec * 1000LL + st_tv0.tv_usec / 1000LL;
-#endif
-    while (1) {
-        int64_t all_closed_empty = 1;
-        for (int64_t i = 0; i < channels->size; i++) {
-            NovaChannel* ch = (NovaChannel*)(uintptr_t)channels->data[i];
-            if (channel_try_recv(ch, &value)) {
-                int64_t result = nova_rt_list_create();
-                nova_rt_list_append(result, nova_int_to_uniform(i));
-                nova_rt_list_append(result, value);
-                return result;
-            }
-            if (!channel_is_closed(ch) || ch->count > 0)
-                all_closed_empty = 0;
-        }
-        if (all_closed_empty) {
-            int64_t result = nova_rt_list_create();
-            nova_rt_list_append(result, -1);
-            nova_rt_list_append(result, 0);
-            return result;
-        }
-        if (timeout_ms >= 0) {
-#ifdef _WIN32
-            if (GetTickCount() - st_start >= (DWORD)timeout_ms) {
-#else
-            struct timeval st_tv1; gettimeofday(&st_tv1, NULL);
-            int64_t st_now = (int64_t)st_tv1.tv_sec * 1000LL + st_tv1.tv_usec / 1000LL;
-            if (st_now - st_start >= timeout_ms) {
-#endif
-                int64_t result = nova_rt_list_create();
-                nova_rt_list_append(result, -1);
-                nova_rt_list_append(result, 0);
-                return result;
-            }
-        }
-        if (nova_sched_in_task()) {
-            nova_sched_yield_runnable();
-        } else if (++spins < 64) {
-#ifdef _WIN32
-            SwitchToThread();
-#else
-            sched_yield();
-#endif
-        } else {
-#ifdef _WIN32
-            Sleep(1);
-#else
-            usleep(500);
-#endif
-        }
-    }
+    if (!channels || channels->size == 0) return nova_select_list_result(-1, 0);
+    int64_t value = 0;
+    int64_t idx = nova_select_park((NovaChannel**)channels->data, channels->size, timeout_ms, &value);
+    return nova_select_list_result(idx, value);
 }
 
 /* Non-blocking receive: returns [1, value] if a value was dequeued, else [0, 0]. Never blocks. */
@@ -11296,30 +11217,12 @@ int64_t nova_rt_channel_recv_timeout(int64_t handle, int64_t timeout_ms) {
        (matching select_timeout/recv_next_timed's own convention), not the native path's incidental
        unsigned-wrap behavior below. */
     if (nova_sched_in_task()) {
-        /* nova_sched_now_ms() is a static helper defined later in this file (~line 10874) --
-           mirror nova_rt_select_timeout's OWN choice (a few lines above this function) of a
-           direct GetTickCount()/gettimeofday() read instead of forward-declaring it. */
-#ifdef _WIN32
-        DWORD ct_start = GetTickCount();
-#else
-        struct timeval ct_tv0; gettimeofday(&ct_tv0, NULL);
-        int64_t ct_start = (int64_t)ct_tv0.tv_sec * 1000LL + ct_tv0.tv_usec / 1000LL;
-#endif
-        for (;;) {
-            int64_t v;
-            if (channel_try_recv(ch, &v)) return v;
-            if (channel_is_closed(ch)) return -1;             /* closed and empty (try_recv already drained any buffered value) */
-            if (timeout_ms >= 0) {
-#ifdef _WIN32
-                if (GetTickCount() - ct_start >= (DWORD)timeout_ms) return -1;
-#else
-                struct timeval ct_tv1; gettimeofday(&ct_tv1, NULL);
-                int64_t ct_now = (int64_t)ct_tv1.tv_sec * 1000LL + ct_tv1.tv_usec / 1000LL;
-                if (ct_now - ct_start >= timeout_ms) return -1;
-#endif
-            }
-            nova_sched_yield_runnable();   /* re-enqueue self + yield to the carrier so a sender/closer can run */
-        }
+        /* 5.4: a one-channel select that parks with a deadline (woken by a send, the close, or its
+           carrier's timer), instead of the old try_recv + yield_runnable poll loop. -1 on timeout or
+           on a closed, empty channel, as before. */
+        int64_t v = 0;
+        NovaChannel* one[1] = { ch };
+        return (nova_select_park(one, 1, timeout_ms, &v) >= 0) ? v : -1;
     }
 #ifdef _WIN32
     EnterCriticalSection(&ch->lock);
@@ -12662,6 +12565,8 @@ typedef struct NovaSleepWaiter {
     NovaSchedTask*        task;
     int64_t               wake_time_ms;
     struct NovaSleepWaiter* next;
+    NovaSelWaiter*        sel;      /* 5.4: a select deadline (NULL for a plain sleep): the timer must win
+                                       the select's CAS before it may wake the task */
 } NovaSleepWaiter;
 
 static NovaSchedTask* nova_rq_head = NULL;
@@ -13496,9 +13401,11 @@ static inline void nova_f1_wait_committed(NovaSchedTask* t) {
     }
 }
 
+static int nova_sel_handoff(NovaChannel* ch);           /* 5.4, defined with nova_select_park */
+static void nova_sel_wake_all_closed(NovaChannel* ch);
 static void nova_sched_wake_one(NovaChannel* ch) {
     NovaSchedTask* t = (NovaSchedTask*)ch->green_waiters;
-    if (!t) return;
+    if (!t) { if (ch->sel_waiters) nova_sel_handoff(ch); return; }   /* 5.4: else a parked select */
     ch->green_waiters = (void*)t->next;
     t->next = NULL;
     t->status = 0;
@@ -13531,6 +13438,7 @@ static void nova_sched_wake_send_one(NovaChannel* ch) {
 }
 static void nova_sched_wake_all(NovaChannel* ch) {
     while (ch->green_waiters) nova_sched_wake_one(ch);
+    nova_sel_wake_all_closed(ch);   /* 5.4 */
     while (ch->green_send_waiters) nova_sched_wake_send_one(ch);
 }
 
@@ -13620,6 +13528,23 @@ static void nova_sched_park_io_timeout(int64_t fd, int events, int64_t timeout_m
     nova_rt_fiber_yield();
 }
 
+/* 5.4: claim a select waiter (see NovaSelWaiter). 1 = this caller won and must wake it. */
+static inline int nova_sel_fire(NovaSelWaiter* w) {
+#ifdef _WIN32
+    return InterlockedCompareExchange((volatile LONG*)&w->fired, 1, 0) == 0;
+#else
+    int exp = 0;
+    return __atomic_compare_exchange_n(&w->fired, &exp, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+#endif
+}
+static inline int nova_sel_fired(NovaSelWaiter* w) {
+#ifdef _WIN32
+    return (int)InterlockedCompareExchange((volatile LONG*)&w->fired, 0, 0);
+#else
+    return __atomic_load_n(&w->fired, __ATOMIC_ACQUIRE);
+#endif
+}
+
 static inline int nova_sleep_lists(void) { return g_carrier_count > 1 ? (g_carrier_count < 64 ? g_carrier_count : 64) : 1; }
 
 /* 5.3: expired sleepers are unlinked under their list's timer lock and collected (through t->next,
@@ -13638,11 +13563,21 @@ static int nova_sched_wake_sleepers_one(int cid) {
         NovaSleepWaiter* w = *pp;
         if (now >= w->wake_time_ms) {
             NOVA_PTR_PUT(*pp, w->next);   /* may be the list head: peeked without the lock */
-            w->task->status = 0;
-            w->task->next = NULL;
-            *wake_tail = w->task; wake_tail = &w->task->next;
+            int wake = 1;
+            if (w->sel) {
+                /* 5.4 select deadline. The selector removes this entry under this same lock before it
+                   returns, so w->sel is alive here. Losing the CAS means a channel already woke it. */
+                w->sel->sleep_entry = NULL;
+                wake = nova_sel_fire(w->sel);
+                if (wake) w->sel->index = -1;
+            }
+            if (wake) {
+                w->task->status = 0;
+                w->task->next = NULL;
+                *wake_tail = w->task; wake_tail = &w->task->next;
+                woken++;
+            }
             free(w);
-            woken++;
         } else {
             pp = &w->next;
         }
@@ -13699,6 +13634,290 @@ static void nova_sched_park_sleep(int64_t ms) {
     NOVA_PTR_PUT(nova_sleep_waiters_c[cid], w);   /* head is peeked without the lock */
     nova_sunlock(&g_timer_lock_c[cid]);
     nova_rt_fiber_yield();
+}
+
+/* ── 5.4 parking select ───────────────────────────────────────────────────────────────────
+   Wake a select waiter the caller has just claimed (nova_sel_fire won). The caller may hold the
+   channel's lock or a timer lock: the F1 commit spin waits only for the selector's carrier to finish
+   switching away, which takes no lock. Never touches w after the task is enqueued or the OS selector
+   is signalled (w lives on the selector's stack). */
+static void nova_sel_wake(NovaSelWaiter* w) {
+    NovaSchedTask* t = w->task;
+    if (t) {
+        t->status = 0;
+        if (g_carrier_count > 1) nova_f1_wait_committed(t);   /* R-16: bounded spin, then yield */
+        nova_sched_enqueue_task(t);   /* PINNING: the selector's HOME carrier */
+        return;
+    }
+#ifdef _WIN32
+    EnterCriticalSection(&w->m);
+    w->os_done = 1;
+    WakeConditionVariable(&w->cv);
+    LeaveCriticalSection(&w->m);
+#else
+    pthread_mutex_lock(&w->m);
+    w->os_done = 1;
+    pthread_cond_signal(&w->cv);
+    pthread_mutex_unlock(&w->m);
+#endif
+}
+
+static void nova_sel_unlink(NovaChannel* ch, NovaSelNode* nd) {   /* caller holds ch->lock */
+    if (!nd->linked) return;
+    if (nd->prev) nd->prev->next = nd->next; else ch->sel_waiters = nd->next;
+    if (nd->next) nd->next->prev = nd->prev; else ch->sel_tail = nd->prev;
+    nd->prev = nd->next = NULL;
+    nd->linked = 0;
+}
+
+/* Called under ch->lock right after an item was enqueued, when no plain green receiver is parked:
+   hand the item at the head of the queue to the first select on this channel that can still be
+   claimed. Nodes of selects that something else already claimed are dropped on the way (their owner
+   skips nodes that are no longer linked). Returns 1 if a select took the item. */
+static int nova_sel_handoff(NovaChannel* ch) {
+    while (ch->count > 0 && ch->sel_waiters) {
+        NovaSelNode* nd = ch->sel_waiters;
+        NovaSelWaiter* w = nd->w;
+        nova_sel_unlink(ch, nd);
+        if (!nova_sel_fire(w)) continue;
+        w->index = nd->index;
+        w->value = channel_dequeue(ch);
+#ifdef _WIN32
+        WakeConditionVariable(&ch->not_full);
+#else
+        pthread_cond_signal(&ch->not_full);
+#endif
+        nova_sched_wake_send_one(ch);   /* the handed-over item freed a slot of a bounded channel */
+        nova_sel_wake(w);
+        return 1;
+    }
+    return 0;
+}
+
+/* On close (under ch->lock): every select parked here rescans (index -2). */
+static void nova_sel_wake_all_closed(NovaChannel* ch) {
+    while (ch->sel_waiters) {
+        NovaSelNode* nd = ch->sel_waiters;
+        NovaSelWaiter* w = nd->w;
+        nova_sel_unlink(ch, nd);
+        if (nova_sel_fire(w)) { w->index = -2; nova_sel_wake(w); }
+    }
+}
+
+static inline void nova_ch_lock(NovaChannel* ch) {
+#ifdef _WIN32
+    EnterCriticalSection(&ch->lock);
+#else
+    pthread_mutex_lock(&ch->lock);
+#endif
+}
+static inline int nova_ch_trylock(NovaChannel* ch) {
+#ifdef _WIN32
+    return TryEnterCriticalSection(&ch->lock) ? 1 : 0;
+#else
+    return pthread_mutex_trylock(&ch->lock) == 0;
+#endif
+}
+static inline void nova_ch_unlock(NovaChannel* ch) {
+#ifdef _WIN32
+    LeaveCriticalSection(&ch->lock);
+#else
+    pthread_mutex_unlock(&ch->lock);
+#endif
+}
+
+/* The select core behind select(), select_timeout(), the raw channel_select and a green
+   recv_timeout. Returns the index of the channel a value came from (stored in *out_value), or -1
+   when every channel is closed and empty or timeout_ms (>= 0) has passed; timeout_ms < 0 waits for
+   ever. Order of a round: (1) try each channel in order, (2) register a node on each open channel,
+   aborting if one turned out to hold a value, (3) park, (4) unregister. While registering, the
+   selector holds one channel lock at a time and never takes a lock it registered on earlier (a
+   channel listed twice gets one node), because a waker that claimed it may hold that lock while it
+   waits for the selector to finish parking. */
+#define NOVA_SEL_STACK_NODES 8
+static int64_t nova_select_park(NovaChannel** chs, int64_t n, int64_t timeout_ms, int64_t* out_value) {
+    int64_t deadline = (timeout_ms >= 0) ? nova_sched_now_ms() + timeout_ms + (timeout_ms > 0 ? 1 : 0) : -1;
+    NovaSelNode stack_nodes[NOVA_SEL_STACK_NODES];
+    NovaSelNode* nodes = (n <= NOVA_SEL_STACK_NODES) ? stack_nodes : (NovaSelNode*)malloc((size_t)n * sizeof(NovaSelNode));
+    int green = nova_sched_in_task();
+    for (;;) {
+        /* (1) scan */
+        int all_closed_empty = 1;
+        for (int64_t i = 0; i < n; i++) {
+            NovaChannel* ch = chs[i];
+            int64_t v;
+            if (channel_try_recv(ch, &v)) {
+                if (nodes != stack_nodes) free(nodes);
+                *out_value = v;
+                return i;
+            }
+            if (!channel_is_closed(ch)) all_closed_empty = 0;
+        }
+        if (all_closed_empty || (deadline >= 0 && nova_sched_now_ms() >= deadline)) {
+            if (nodes != stack_nodes) free(nodes);
+            return -1;
+        }
+        if (!nodes) {   /* OOM for the node array: the old polling behaviour, one round at a time */
+            if (green) nova_sched_yield_runnable();
+            else {
+#ifdef _WIN32
+                Sleep(1);
+#else
+                usleep(500);
+#endif
+            }
+            continue;
+        }
+        /* (2) register */
+        NovaSelWaiter w;
+        memset(&w, 0, sizeof(w));
+        w.task = green ? NOVA_TLS(nova_sched_current) : NULL;
+        if (!green) {
+#ifdef _WIN32
+            InitializeCriticalSection(&w.m);
+            InitializeConditionVariable(&w.cv);
+#else
+            pthread_mutex_init(&w.m, NULL);
+            pthread_cond_init(&w.cv, NULL);
+#endif
+        }
+        if (green) w.task->status = 2;   /* parked from here on (Stage 3a); a waker sets 0 */
+        int ready = 0;
+        int64_t nreg = 0;
+        for (int64_t i = 0; i < n; i++) nodes[i].owned = 0;   /* the loop below may stop early */
+        for (int64_t i = 0; i < n; i++) {
+            NovaChannel* ch = chs[i];
+            nodes[i].w = &w; nodes[i].index = i; nodes[i].linked = 0; nodes[i].owned = 0; nodes[i].prev = nodes[i].next = NULL;
+            int dup = 0;
+            for (int64_t j = 0; j < i; j++) if (chs[j] == ch) { dup = 1; break; }
+            if (dup) continue;
+            /* A waker that claimed us may hold a channel lock while it waits for us to park, and two
+               selects can list the same channels in opposite orders: never block on a channel lock
+               here. Try it; while it is busy, stop as soon as we are claimed. */
+            int got = 0, claimed = 0;
+            while (!(got = nova_ch_trylock(ch))) {
+                if (nova_sel_fired(&w)) { claimed = 1; break; }
+                NOVA_CPU_PAUSE();
+            }
+            if (claimed) break;   /* already claimed: stop taking channel locks, go park */
+            if (ch->count > 0) { nova_ch_unlock(ch); ready = 1; break; }
+            if (!ch->closed) {
+                nodes[i].prev = ch->sel_tail; nodes[i].next = NULL;
+                if (ch->sel_tail) ch->sel_tail->next = &nodes[i]; else ch->sel_waiters = &nodes[i];
+                ch->sel_tail = &nodes[i];
+                nodes[i].linked = 1;
+                nodes[i].owned = 1;
+                nreg++;
+            }
+            nova_ch_unlock(ch);
+        }
+        if (!ready && nreg == 0) ready = 1;   /* everything closed meanwhile: rescan */
+        int has_timer = 0;
+        if (!ready && green && deadline >= 0) {
+            NovaSleepWaiter* sw = (NovaSleepWaiter*)calloc(1, sizeof(NovaSleepWaiter));
+            if (sw) {
+                int cid = (g_carrier_count > 1) ? (NOVA_TLS(nova_carrier_id) & 63) : 0;
+                sw->task = w.task;
+                sw->wake_time_ms = deadline;
+                sw->sel = &w;
+                nova_slock(&g_timer_lock_c[cid]);
+                w.sleep_cid = cid;
+                w.sleep_entry = sw;
+                sw->next = nova_sleep_waiters_c[cid];
+                NOVA_PTR_PUT(nova_sleep_waiters_c[cid], sw);
+                nova_sunlock(&g_timer_lock_c[cid]);
+                has_timer = 1;
+            } else ready = 1;   /* no timer entry: fall back to one more scan round */
+        }
+        int parked = 1;
+        if (ready && nova_sel_fire(&w)) {
+            parked = 0;   /* claimed it ourselves: nobody will wake us */
+            if (green) w.task->status = 1;
+            w.index = -2;
+        }
+        /* (3) park */
+        if (parked) {
+            if (green) {
+                nova_sched_yield_now();   /* steal_ok: a select park may resume on another carrier */
+            } else {
+#ifdef _WIN32
+                EnterCriticalSection(&w.m);
+                while (!w.os_done) {
+                    DWORD ms = INFINITE;
+                    if (deadline >= 0 && !nova_sel_fired(&w)) {
+                        int64_t rem = deadline - nova_sched_now_ms();
+                        if (rem <= 0) {
+                            if (nova_sel_fire(&w)) { w.index = -1; w.os_done = 1; break; }
+                            rem = 1;
+                        }
+                        ms = (DWORD)rem;
+                    }
+                    SleepConditionVariableCS(&w.cv, &w.m, ms);
+                }
+                LeaveCriticalSection(&w.m);
+#else
+                pthread_mutex_lock(&w.m);
+                while (!w.os_done) {
+                    if (deadline >= 0 && !nova_sel_fired(&w)) {
+                        int64_t rem = deadline - nova_sched_now_ms();
+                        if (rem <= 0) {
+                            if (nova_sel_fire(&w)) { w.index = -1; w.os_done = 1; break; }
+                            rem = 1;
+                        }
+                        struct timespec ts;
+                        clock_gettime(CLOCK_REALTIME, &ts);
+                        ts.tv_sec  += rem / 1000;
+                        ts.tv_nsec += (long)(rem % 1000) * 1000000L;
+                        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+                        pthread_cond_timedwait(&w.cv, &w.m, &ts);
+                    } else {
+                        pthread_cond_wait(&w.cv, &w.m);
+                    }
+                }
+                pthread_mutex_unlock(&w.m);
+#endif
+            }
+        }
+        /* (4) unregister: the claimer already unlinked its own node; drop the rest and the deadline */
+        for (int64_t i = 0; i < n; i++) {
+            if (!nodes[i].owned) continue;   /* `owned` is ours alone; `linked` is read under ch->lock */
+            NovaChannel* ch = chs[i];
+            nova_ch_lock(ch);
+            nova_sel_unlink(ch, &nodes[i]);
+            nova_ch_unlock(ch);
+        }
+        if (has_timer) {
+            int cid = w.sleep_cid;
+            nova_slock(&g_timer_lock_c[cid]);
+            NovaSleepWaiter* sw = w.sleep_entry;
+            if (sw) {
+                NovaSleepWaiter** pp = &nova_sleep_waiters_c[cid];
+                while (*pp && *pp != sw) pp = &(*pp)->next;
+                if (*pp) NOVA_PTR_PUT(*pp, sw->next);
+                free(sw);
+                w.sleep_entry = NULL;
+            }
+            nova_sunlock(&g_timer_lock_c[cid]);
+        }
+        if (!green) {
+#ifdef _WIN32
+            DeleteCriticalSection(&w.m);
+#else
+            pthread_cond_destroy(&w.cv);
+            pthread_mutex_destroy(&w.m);
+#endif
+        }
+        if (w.index >= 0) {
+            if (nodes != stack_nodes) free(nodes);
+            *out_value = w.value;
+            return w.index;
+        }
+        if (w.index == -1) {   /* deadline */
+            if (nodes != stack_nodes) free(nodes);
+            return -1;
+        }
+        /* -2: a channel closed, or we claimed ourselves after seeing a value: rescan */
+    }
 }
 
 #ifndef _WIN32
@@ -14294,7 +14513,7 @@ static void nova_sched_notify_channel(int64_t ch_handle, int64_t value) {
        grow here just drops the monitor notification instead of corrupting anything -- report it,
        don't crash while holding ch->lock. */
     if (!channel_enqueue(ch, value)) nova_set_error("channel_notify: out of memory");
-    if (ch->green_waiters) nova_sched_wake_one(ch);
+    nova_sched_wake_one(ch);   /* a parked receiver, or (5.4) a parked select */
 #ifdef _WIN32
     LeaveCriticalSection(&ch->lock);
 #else
@@ -18345,7 +18564,7 @@ static void nova_rc_free(void* ptr) {
             int ch_has_waiters;
 #ifdef _WIN32
             EnterCriticalSection(&ch->lock);
-            ch_has_waiters = (ch->os_waiters > 0) || ch->green_waiters || ch->green_send_waiters;
+            ch_has_waiters = (ch->os_waiters > 0) || ch->green_waiters || ch->green_send_waiters || ch->sel_waiters;
             if (ch_has_waiters) {
                 ch->closed = 1;
                 WakeAllConditionVariable(&ch->not_empty);
@@ -18355,7 +18574,7 @@ static void nova_rc_free(void* ptr) {
             LeaveCriticalSection(&ch->lock);
 #else
             pthread_mutex_lock(&ch->lock);
-            ch_has_waiters = (ch->os_waiters > 0) || ch->green_waiters || ch->green_send_waiters;
+            ch_has_waiters = (ch->os_waiters > 0) || ch->green_waiters || ch->green_send_waiters || ch->sel_waiters;
             if (ch_has_waiters) {
                 ch->closed = 1;
                 pthread_cond_broadcast(&ch->not_empty);
