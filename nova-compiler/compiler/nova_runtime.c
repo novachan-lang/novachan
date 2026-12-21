@@ -379,6 +379,27 @@ void nova_panic(const char* msg) {
     exit(1);                                  /* main thread: terminate (caller reported) */
 }
 
+/* Roadmap 3.1: an index outside a container's valid range STOPS the program. It used to set the
+   soft error flag and hand back 0 (or "" for a string), so `xs[10]` on a 3-item list printed 0 and
+   the program carried on with a wrong value; `xs[10] = v` silently stored nothing. Now every `[]`
+   read and write on a list, string, bytes or typed array that misses goes through here: the message
+   names the index as written (a negative index is reported as given, not normalised) and the
+   length, then nova_panic -- fatal on the main thread (exit 1, stack trace), contained in a spawned
+   Process like any other fault. `what` names the container ("list", "string", ...).
+   The raw builtins documented to return 0 out of range (bytes_get, tarray_get, str_char_at,
+   char_at, list_nth/list_nth_or, dict_get_or) are getters, not `[]`, and keep that contract.
+   The compiler also reads through the `[]` entry points for a tuple destructure (`let (a, b) = xs`)
+   and for each step of `for x in xs` (length taken once, before the loop), so a destructure of a
+   too-short list, or a list shrunk while a for-in walks it, stops here too rather than yield 0. */
+static void nova_index_oob(const char* what, int64_t index, int64_t len) {
+    char msg[160];
+    snprintf(msg, sizeof msg, "%s index %lld out of range for length %lld",
+             what, (long long)index, (long long)len);
+    fflush(stdout);
+    fprintf(stderr, "nova: panic: %s\n", msg);
+    nova_panic(msg);
+}
+
 /* user-facing: panic(msg) deliberately crashes the current Process — contained if
    spawned, fatal in main. */
 int64_t nova_rt_panic(int64_t msg_ptr) {
@@ -3697,8 +3718,8 @@ int64_t nova_rt_tarray_kind(int64_t h) {
 
 /* Read element `i`. Integer kinds sign- or zero-extend to i64 per their signedness; float kinds
    return the value's raw double BITS, which is NOVA's float representation in an i64 slot.
-   Out of range yields 0, matching what list indexing already does -- a new container that
-   panicked where the existing one returns 0 would make the language less coherent, not safer.
+   Out of range yields 0: this is the raw builtin. `a[i]` on a typed array is bounds-checked in
+   nova_index_get_at / nova_index_set_at and stops, as list indexing does (roadmap 3.1).
    The checked accessor lives in the NOVA-level module and returns a Result. */
 int64_t nova_rt_tarray_get(int64_t h, int64_t i) {
     NovaTypedArray* a = nova_ta_of(h);
@@ -4055,14 +4076,9 @@ int64_t nova_rt_list_append_fraw(int64_t handle, int64_t bits) {
    read and types the result float (downstream uses fadd/fcmp/float_to_str). */
 int64_t nova_rt_list_get_f(int64_t handle, int64_t index) {
     NovaList* list = (NovaList*)(uintptr_t)handle;
-    if (index < 0) index += list->size;
-    if (index < 0 || index >= list->size) {
-        char buf[128];
-        snprintf(buf, sizeof(buf), "list index %lld out of range for list of size %lld",
-                 (long long)(index < 0 ? index - list->size : index), (long long)list->size);
-        nova_set_error(buf);
-        return 0;
-    }
+    int64_t i = index < 0 ? index + list->size : index;
+    if (i < 0 || i >= list->size) nova_index_oob("list", index, list->size);   /* 3.1: stops */
+    index = i;
     if (list->elem_kind == 2) return list->data[index];   /* raw double bits, no deref */
     return nova_rt_unbox(list->data[index]);              /* boxed float -> raw double bits */
 }
@@ -4166,19 +4182,15 @@ int64_t nova_rt_list_get(int64_t handle, int64_t index) {
     void* p = (void*)(uintptr_t)handle;
     if (!p || nova_mem_find_tag(p) != NOVA_MEM_LIST) return 0;  /* R-08: don't deref a non-list */
     NovaList* list = (NovaList*)p;
-    if (index < 0) index += list->size;
-    if (index < 0 || index >= list->size) {
+    int64_t i = index < 0 ? index + list->size : index;
+    if (i < 0 || i >= list->size) {
         /* C-01 §8.58: a bool position from a uniform slot is a bool box, an address far past any
            list end, so it is decoded here, off the in-range path, and read as 0/1. */
         int64_t bpos = nova_bool_box_raw(index);
         if (bpos != index) return nova_rt_list_get(handle, bpos);
-        char buf[128];
-        snprintf(buf, sizeof(buf), "list index %lld out of range for list of size %lld",
-                 (long long)(index < 0 ? index - list->size : index),
-                 (long long)list->size);
-        nova_set_error(buf);
-        return 0;
+        nova_index_oob("list", index, list->size);   /* 3.1: stops (was: soft error, returned 0) */
     }
+    index = i;
     /* S4.2 kind=2 box-on-egress: a raw-double list element returned through the generic/Any path
        must become a proper NOVA_BOX_FLOAT so no downstream find_tag ever sees raw double bits.
        The compiler's TYPED float read (xs[j] in float context) uses a separate raw-load path. */
@@ -4200,9 +4212,9 @@ int64_t nova_rt_list_get_i(int64_t handle, int64_t index) {
     if (!p || nova_mem_find_tag(p) != NOVA_MEM_LIST) return 0;
     NovaList* list = (NovaList*)p;
     if (list->elem_kind == 1) {
-        if (index < 0) index += list->size;
-        if (index < 0 || index >= list->size) return nova_rt_list_get(handle, index);  /* error path */
-        return list->data[index];
+        int64_t i = index < 0 ? index + list->size : index;
+        if (i < 0 || i >= list->size) return nova_rt_list_get(handle, index);  /* error path: stops */
+        return list->data[i];
     }
     return nova_rt_untag_int(nova_rt_list_get(handle, index));
 }
@@ -4218,7 +4230,7 @@ int64_t nova_rt_list_set_i(int64_t handle, int64_t index, int64_t n) {
     if (NOVA_TAGS_ACTIVE && p0 && nova_mem_find_tag(p0) == NOVA_MEM_LIST && ((NovaList*)p0)->elem_kind == 1) {
         NovaList* l = (NovaList*)p0;
         int64_t i = index < 0 ? index + l->size : index;
-        if (i < 0 || i >= l->size) return nova_rt_list_set(handle, index, n);  /* error path: sets the error, stores nothing */
+        if (i < 0 || i >= l->size) return nova_rt_list_set(handle, index, n);  /* error path: stops, stores nothing */
         l->data[i] = n;  /* raw int over raw int: no refcounts involved */
         return 0;
     }
@@ -4230,15 +4242,9 @@ int64_t nova_rt_list_set(int64_t handle, int64_t index, int64_t value) {
     if (!p0 || nova_mem_find_tag(p0) != NOVA_MEM_LIST) return 0;  /* R-08: don't deref a non-list */
     nova_list_deopt(handle);  /* S4.2: index-set runs the boxed path (v1; raw in-place is a follow-on) */
     NovaList* list = (NovaList*)(uintptr_t)handle;
-    if (index < 0) index += list->size;
-    if (index < 0 || index >= list->size) {
-        char buf[128];
-        snprintf(buf, sizeof(buf), "list index %lld out of range for list of size %lld",
-                 (long long)(index < 0 ? index - list->size : index),
-                 (long long)list->size);
-        nova_set_error(buf);
-        return 0;
-    }
+    int64_t i = index < 0 ? index + list->size : index;
+    if (i < 0 || i >= list->size) nova_index_oob("list", index, list->size);   /* 3.1: stops, stores nothing */
+    index = i;
     /* CORE_GAP 0.1: inc-before-dec so a self-assign `arr[i]=arr[i]` on a uniquely-held (rc==1) element
        does not free-then-use it. inc(value) first pins the incoming handle (rc 1->2), so dec of the old
        slot (== value on a self-store) drops 2->1 and never frees. Both are no-ops on non-heap values. */
@@ -23660,12 +23666,19 @@ int64_t nova_rt_file_read_bytes(int64_t h, int64_t n) {
    one generic `s[i]` on a string looked its tag up FOUR times -- nova_rt_index_get, then
    nova_is_readable_str, then nova_str_safe inside nova_rt_str_char_at, then nova_str_len_fast --
    and nova_mem_find_tag was 43% of all instructions. Passing the tag already in hand removes the
-   repeats; every caller computes `tag` from this very pointer, so the result is identical. */
-static int64_t nova_str_char_at_known(const char* s, NovaMemTag tag, int64_t index) {
+   repeats; every caller computes `tag` from this very pointer, so the result is identical.
+   `checked` (roadmap 3.1) is set by `s[i]` alone: a position outside the string then stops with
+   the index and the length instead of giving "". The str_char_at / char_at builtins pass 0 and
+   keep their "" -- they are getters, not `[]`. One function for both, so the length (a strlen for
+   a plain string) is still taken once per read. */
+static int64_t nova_str_char_at_known(const char* s, NovaMemTag tag, int64_t index, int checked) {
     int64_t len = (tag == NOVA_MEM_FAT_STR) ? NOVA_FAT_LEN(s) : (int64_t)strlen(s);
     int64_t idx = index;
     if (idx < 0) idx += len;
-    if (idx < 0 || idx >= len) return NOVA_LIT("");
+    if (idx < 0 || idx >= len) {
+        if (checked) nova_index_oob("string", index, len);
+        return NOVA_LIT("");
+    }
     char* result = (char*)nova_heap_alloc(2, NOVA_MEM_RAW);
     if (!result) return NOVA_LIT("");
     result[0] = s[idx];
@@ -23679,10 +23692,10 @@ int64_t nova_rt_str_char_at(int64_t str_val, int64_t index) {
        non-string) takes the original path: nova_str_safe, then the tag of what it returned. */
     NovaMemTag t = nova_mem_find_tag((void*)(uintptr_t)str_val);
     if (t == NOVA_MEM_RAW || t == NOVA_MEM_FAT_STR)
-        return nova_str_char_at_known((const char*)(uintptr_t)str_val, t, index);
+        return nova_str_char_at_known((const char*)(uintptr_t)str_val, t, index, 0);
     const char* s = nova_str_safe(str_val);
     if (!s) return NOVA_LIT("");
-    return nova_str_char_at_known(s, nova_mem_find_tag((void*)s), index);
+    return nova_str_char_at_known(s, nova_mem_find_tag((void*)s), index, 0);
 }
 
 /* The dynamic read, given the container's tag: nova_rt_index_get and its raw-key form below share
@@ -23699,14 +23712,21 @@ static NOVA_ALWAYS_INLINE int64_t nova_index_get_at(int64_t obj, NovaMemTag tag,
     if (tag == NOVA_MEM_BYTES) {
         /* size-bounded; else str_char_at would strlen the struct (wild read). The byte goes out as a
            uniform value (C01 §8.38, the §8.19 producer rule the TARRAY arm below follows): this read
-           serves `b[i]` on an any-typed bytes, whose result every caller holds in a shared slot. */
+           serves `b[i]` on an any-typed bytes, whose result every caller holds in a shared slot.
+           3.1: `b[i]` outside 0..len-1 stops (bytes have no from-the-end indexing; the bytes_get
+           builtin keeps its documented 0). */
+        NovaBytes* bb = (NovaBytes*)ptr;
+        if (index < 0 || index >= bb->size) nova_index_oob("bytes", index, bb->size);
         return nova_int_to_uniform(nova_rt_bytes_get(obj, index));
     }
     if (tag == NOVA_MEM_TARRAY) {
         /* Element-width aware. Without this case a packed array reaching the dynamic index path
            would be read as a NovaList -- 8 bytes per element against a possibly 1-byte-per-element
            buffer, i.e. a heap over-read. The result is a uniform value (C01 §8.19 producer rule):
-           an integer element is encoded under the gate, as every other container's read is. */
+           an integer element is encoded under the gate, as every other container's read is.
+           3.1: outside 0..len-1 stops (tarray_get, the raw builtin, keeps its 0). */
+        NovaTypedArray* ta = (NovaTypedArray*)ptr;
+        if (index < 0 || index >= ta->size) nova_index_oob("array", index, ta->size);
         return nova_ta_uniform_at(obj, index);
     }
     if (tag == NOVA_MEM_STRUCT) {
@@ -23724,10 +23744,13 @@ static NOVA_ALWAYS_INLINE int64_t nova_index_get_at(int64_t obj, NovaMemTag tag,
        (bare ints < 0x10000 and non-string-tagged addresses both fail it). */
     /* `tag` is nova_mem_find_tag(obj), so a headered string needs no second lookup. */
     if (tag == NOVA_MEM_RAW || tag == NOVA_MEM_FAT_STR) {
-        return nova_str_char_at_known((const char*)ptr, tag, index);
+        return nova_str_char_at_known((const char*)ptr, tag, index, 1);   /* 3.1: `s[i]` checked */
     }
     if (nova_is_readable_str(ptr)) {
-        return nova_rt_str_char_at(obj, index);
+        /* a literal or another readable string: what nova_rt_str_char_at reads, checked */
+        const char* s = nova_str_safe(obj);
+        if (!s) return NOVA_LIT("");
+        return nova_str_char_at_known(s, nova_mem_find_tag((void*)s), index, 1);
     }
     return 0;
 }
@@ -23756,11 +23779,11 @@ int64_t nova_rt_index_key_u(int64_t obj, int64_t index) {
    nova_rt_index_get when compiled with NOVA_FIRSTCLASS_NULL=1.
 
    ONLY the dict case changes. Deliberately narrow, and each exclusion is a decision:
-     - a LIST index past the end stays 0 -- a dense list has no absent element, and an
-       out-of-range index is closer to a bug than to absence, so turning it into a null
-       that silently flows on would HIDE the error rather than report it;
+     - a LIST index past the end is not absence -- a dense list has no absent element, and an
+       out-of-range index is a bug, so turning it into a null that silently flows on would
+       HIDE the error; it stops, as every `[]` miss does (roadmap 3.1);
      - a STRUCT still panics (the L8 "type not statically known" diagnostic);
-     - a STRING char_at, BYTES and TARRAY reads are unchanged;
+     - a STRING, BYTES and TARRAY read is the ordinary one (a miss stops, 3.1);
      - a non-indexable value still returns 0.
    Delegating to nova_rt_index_get for all of those means there is one implementation of
    each, not two. */
@@ -23871,11 +23894,16 @@ static NOVA_ALWAYS_INLINE int64_t nova_index_set_at(int64_t obj, NovaMemTag tag,
     }
     if (tag == NOVA_MEM_BYTES) {
         /* else silent no-op = data loss on any-typed bytes. `value` is the uniform form every
-           container write takes, so decode it (C01 §8.38): stored raw, a tagged 88 became 177. */
+           container write takes, so decode it (C01 §8.38): stored raw, a tagged 88 became 177.
+           3.1: a position outside 0..len-1 stops rather than dropping the write. */
+        NovaBytes* bb = (NovaBytes*)(uintptr_t)obj;
+        if (index < 0 || index >= bb->size) nova_index_oob("bytes", index, bb->size);
         nova_rt_bytes_set(obj, index, nova_uniform_to_int(value));
         return 0;
     }
     if (tag == NOVA_MEM_TARRAY) {
+        NovaTypedArray* ta = (NovaTypedArray*)(uintptr_t)obj;
+        if (index < 0 || index >= ta->size) nova_index_oob("array", index, ta->size);   /* 3.1 */
         nova_rt_tarray_set(obj, index, value);
         return 0;
     }
