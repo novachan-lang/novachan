@@ -28802,15 +28802,25 @@ static CRITICAL_SECTION g_weak_mtx;
 #else
 static pthread_mutex_t g_weak_mtx = PTHREAD_MUTEX_INITIALIZER;
 #endif
-static int g_weak_init = 0;
-
-static void ensure_weak_init(void) {
-    if (!g_weak_init) {
+/* W2 rt-bugs: the Windows lock is initialized exactly once, whichever threads get here first. It was
+   `if (!g_weak_init) { InitializeCriticalSection(&g_weak_mtx); g_weak_init = 1; }` with a plain int:
+   two threads making their first weak refs at once could both initialize the critical section (one
+   of them while the other already held it), or one could see the flag set before the
+   initialization's writes and enter an uninitialized section. InitOnceExecuteOnce (the pattern of
+   nova_rt_ensure_init) runs the callback once and makes every caller wait for it and see its
+   writes. POSIX needs nothing: PTHREAD_MUTEX_INITIALIZER is static. */
 #ifdef _WIN32
-        InitializeCriticalSection(&g_weak_mtx);
+static INIT_ONCE g_weak_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK nova_weak_init_once_cb(PINIT_ONCE o, PVOID param, PVOID* ctx) {
+    (void)o; (void)param; (void)ctx;
+    InitializeCriticalSection(&g_weak_mtx);
+    return TRUE;
+}
 #endif
-        g_weak_init = 1;
-    }
+static void ensure_weak_init(void) {
+#ifdef _WIN32
+    InitOnceExecuteOnce(&g_weak_once, nova_weak_init_once_cb, NULL, NULL);
+#endif
 }
 
 /* The registry lock, shared by weak_create, nova_weak_live_obj (C-01 §8.55) and
