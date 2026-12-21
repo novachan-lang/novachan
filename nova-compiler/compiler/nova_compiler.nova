@@ -11715,7 +11715,16 @@ fn _wb6_is_fresh_alloc(fname: string) -> bool
     // rejects, so dropping one is a no-op; bool_to_str and float_to_str always allocate.
     // RULE for adding to this list: "returns a string" is not enough -- the callee must
     // allocate on EVERY path, with no pass-through and no shared/interned singleton.
-    _wb6_is_fresh_handle(fname)
+    _wb6_is_fresh_handle(fname) or _wb6_is_fresh_string(fname)
+
+// C-01 §8.76: string builtins that return a NEW string on every path of every #ifdef variant
+// (nova_fat_str_create, nova_heap_alloc(n, NOVA_MEM_RAW), or a function already proven so; never a
+// parameter, a literal or a cache slot). tools/check_builtin_kinds.py check 5b proves each name
+// here from the runtime source and fails when a string builtin proven fresh is missing. Listing
+// them waited on §8.76: a dropped temp leaves its container holding the ONLY count, which was
+// unsound while a slot bound to that element held none (`let key = chars[i]` in an_sort_key).
+fn _wb6_is_fresh_string(fname: string) -> bool
+    find("|nova_rt_bin|nova_rt_buffer_str|nova_rt_buffer_to_str|nova_rt_build_toml_format|nova_rt_bytes_to_hex|nova_rt_char_at|nova_rt_chr|nova_rt_cstr_to_string|nova_rt_decode_utf8_lossy|nova_rt_deploy_validate|nova_rt_dict_to_query_string|nova_rt_dns_resolve|nova_rt_doc_to_html|nova_rt_doc_to_markdown|nova_rt_exec|nova_rt_exit_reason|nova_rt_format|nova_rt_from_codepoint|nova_rt_hex|nova_rt_hostname|nova_rt_hot_reload_path|nova_rt_http_get|nova_rt_http_post|nova_rt_int_to_binary|nova_rt_int_to_octal|nova_rt_join|nova_rt_json_encode|nova_rt_json_stringify|nova_rt_json_stringify_pretty|nova_rt_list_to_string|nova_rt_list_to_string_join|nova_rt_lower|nova_rt_oct|nova_rt_path_join|nova_rt_read_file|nova_rt_repeat|nova_rt_reverse_dns|nova_rt_semver_format|nova_rt_str_after|nova_rt_str_between_last|nova_rt_str_camel_case|nova_rt_str_common_prefix|nova_rt_str_common_prefix_n|nova_rt_str_common_suffix|nova_rt_str_extract_between|nova_rt_str_format_int|nova_rt_str_from_char_code|nova_rt_str_from_cstr|nova_rt_str_hex_decode|nova_rt_str_hex_encode|nova_rt_str_join_with|nova_rt_str_kebab_case|nova_rt_str_remove_prefix|nova_rt_str_remove_suffix|nova_rt_str_repeat|nova_rt_str_repeat_char|nova_rt_str_reverse|nova_rt_str_snake_case|nova_rt_str_squeeze|nova_rt_str_swap_case|nova_rt_str_title_case|nova_rt_str_word_at|nova_rt_target_current|nova_rt_tcp_peer_addr|nova_rt_temp_dir|nova_rt_tls_alpn|nova_rt_tls_recv|nova_rt_trim|nova_rt_trim_left|nova_rt_trim_right|nova_rt_upper|nova_rt_which|nova_rt_ws_accept_key|nova_rt_ws_recv|", "|" + fname + "|") != -1
 
 // C-01 §8.69: runtime handles a call hands back with a count the caller owns. The collection and
 // buffer constructors each make a new KINDED raw object (nova_coll_alloc, which nova_rc_free
@@ -11884,6 +11893,611 @@ fn ire_mark_result_box_drops(e: IrEmitter, blocks: list)
             else if not contains(released, d) and contains(rcall, d) and uses[d] == 1
                 e.ire_fullrc_drop["@tmpv@" + d] = 1
 
+
+// C-01 §8.76: what the borrow-parameter pass (_eh_mark_borrow_params) needs of one typed function:
+// [name, param names (non-scalar, by position; "" for a scalar), stores [reg, slot], loads
+// {reg: slot}, copies {reg: src}, possible-borrow defs [reg, op, value, typ], direct user calls
+// [callee, args]]. A function named anywhere but as a direct call's callee (a closure, a function
+// pointer), and every function once a by-name call exists, is noted in refs as "@dyn@" + name: its
+// callers are not all visible, so every parameter may receive a borrow.
+fn _eh_fn_summary(name: string, params: list, blocks: list, refs: dict) -> list
+    let pn = []
+    for prm in params
+        match prm
+            IrParam(pname, ptype) =>
+                if _eh_is_scalar_kind(ptype)
+                    push(pn, "")
+                else
+                    push(pn, pname)
+    let stores = []
+    let loads = {}
+    let copies = {}
+    let defs = []
+    let calls = []
+    for blk in blocks
+        match blk
+            IrBlock(lbl, insts, term) =>
+                for inst in insts
+                    match inst
+                        IrInst(op, dest, typ, args, value, num, eff, ln) =>
+                            if op == "slot_store" and len(args) >= 1
+                                push(stores, [args[0], value])
+                            else if op == "slot_load" and dest != ""
+                                loads[dest] = value
+                            else if op == "copy" and dest != "" and len(args) == 1
+                                copies[dest] = args[0]
+                            else if dest != "" and not _eh_is_scalar_kind(typ) and (op == "call" or op == "index_get" or op == "field_get" or op == "try_unwrap_value" or op == "wrap_error_ctx" or op == "load_error_msg" or op == "dyn_call" or op == "call_by_name")
+                                push(defs, [dest, op, value, typ])
+                            if op == "call" and not starts_with(value, "nova_rt_")
+                                push(calls, [value, args])
+                            else if op == "make_closure" or op == "fn_ptr_of"
+                                refs["@dyn@" + value] = 1
+                            else if op == "call_by_name"
+                                refs["@byname@"] = 1
+    [name, pn, stores, loads, copies, defs, calls]
+
+// C-01 §8.76: a parameter may receive a borrow ("@bp@" + fn + "#" + index in e.ire_s5_byval) when a
+// direct call passes one (a possible-borrow def, or a load of a slot that may hold one: a slot with
+// such a store, or a parameter that may receive one), or when the function has callers that are not
+// all visible ("@dyn@", or no direct caller at all: main, an @export, a destructor or test the
+// runtime calls). A least fixpoint over the call graph; a parameter outside it is never a borrow, so
+// the callee need not count it (ire_mark_elem_slots).
+fn _eh_mark_borrow_params(e: IrEmitter, sums: list, refs: dict)
+    let called = {}
+    for sm in sums
+        for c in sm[6]
+            called[c[0]] = 1
+    let bp = {}
+    for sm in sums
+        let nm = sm[0]
+        if contains(refs, "@byname@") or contains(refs, "@dyn@" + nm) or not contains(called, nm)
+            let i = 0
+            while i < len(sm[1])
+                if sm[1][i] != ""
+                    bp[nm + "#" + str(i)] = 1
+                i = i + 1
+    // possible-borrow defs, per function (the classification needs the module-wide fresh proofs)
+    let bdefs = []
+    for sm in sums
+        let bd = {}
+        for d in sm[5]
+            if _eh_may_borrow(e, d[1], d[2], d[3])
+                bd[d[0]] = 1
+        push(bdefs, bd)
+    let changed = true
+    while changed
+        changed = false
+        let si = 0
+        while si < len(sums)
+            let sm = sums[si]
+            let bd = bdefs[si]
+            let held = {}
+            let pi = 0
+            while pi < len(sm[1])
+                if sm[1][pi] != "" and contains(bp, sm[0] + "#" + str(pi))
+                    held[sm[1][pi]] = 1
+                pi = pi + 1
+            let grew = true
+            while grew
+                grew = false
+                for st in sm[2]
+                    if not contains(held, st[1]) and _eh_is_borrow(st[0], bd, sm[4], sm[3], held)
+                        held[st[1]] = 1
+                        grew = true
+            for c in sm[6]
+                let ai = 0
+                for a in c[1]
+                    let k = c[0] + "#" + str(ai)
+                    if not contains(bp, k) and _eh_is_borrow(a, bd, sm[4], sm[3], held)
+                        bp[k] = 1
+                        changed = true
+                    ai = ai + 1
+            si = si + 1
+    for k in keys(bp)
+        e.ire_s5_byval["@bp@" + k] = 1
+    e.ire_s5_byval["@bp_done@"] = 1
+
+// C-01 §8.76: COUNTED slots (FULLRC only). A slot whose stored value may be a BORROW names an object
+// whose only count a container (or a caller) may hold: an element or field read (index_get,
+// field_get), a Result/Option payload (`?`), or a call result not proven to be a fresh allocation
+// (a user fn like `fn first(xs) xs[0]`, dict_get, unwrap_or). A release of that count while the
+// slot was live (list_set or dict_set over the element, remove, dict_delete, a swap through the
+// slot, a call that does one of these) freed what the slot still named: `let key = chars[i]` then
+// `chars[j + 1] = chars[j]` sorted "listen" to "nlst". Such a slot, when it is LIVE ACROSS a point
+// that may release a count (_eh_release_reach), now holds a count of its own: each store goes
+// through nova_rt_rc_rebind (inc the new value, release the old) and each return releases the last
+// value. A borrow that no release can reach while it is live needs no count, so a read loop
+// (`for s in xs`, `let v = d[k]`, `klen(xs[i])` with klen releasing nothing) emits nothing.
+// In e.ire_fullrc_drop:
+//   "@elem@" + slot   counted (and kept off the W5b local-list drops, which free regardless);
+//   "@elemk@" + slot  a value it holds may leave the frame by a path that takes no count of its own
+//                     (returned, a box payload, a closure capture, a struct field, an argument of a
+//                     call that may keep or return it), so its release keeps a last count rather
+//                     than freeing: a leak at worst, never a dangling value;
+//   "@bv@" + reg      a register whose value may be such a borrow: make_struct and field_set take a
+//                     count of it (SHARE) instead of adopting it as a fresh temp (MOVE), which made
+//                     the struct's drop free the container's element (`Person(xs[0], k)`).
+// A borrowed argument needs nothing at the call: the callee's parameter is a candidate, so the callee
+// counts it when a release it makes (or a callee of it makes) can reach it while it is live.
+// A scalar (int/float/bool) value is never counted, so typed paths emit nothing. A slot whose
+// address is taken (slot_addr, an FFI out-param) is never counted: C writes it behind the count.
+fn ire_mark_elem_slots(e: IrEmitter, fname: string, blocks: list, params: list)
+    let bdef = {}
+    let copyof = {}
+    let ownerof = {}
+    let loadof = {}
+    let storeslots = {}
+    let addr = {}
+    let stores = []
+    for blk in blocks
+        match blk
+            IrBlock(lbl, insts, term) =>
+                for inst in insts
+                    match inst
+                        IrInst(op, dest, typ, args, value, num, eff, ln) =>
+                            if op == "slot_store" and len(args) >= 1
+                                push(stores, [args[0], value])
+                                if not contains(storeslots, args[0])
+                                    storeslots[args[0]] = []
+                                push(storeslots[args[0]], value)
+                            else if op == "slot_addr"
+                                addr[value] = 1
+                            else if dest != "" and op == "slot_load"
+                                loadof[dest] = value
+                            else if dest != "" and op == "copy" and len(args) == 1
+                                copyof[dest] = args[0]
+                            else if dest != "" and _eh_may_borrow(e, op, value, typ)
+                                bdef[dest] = 1
+                                // the object the borrow lives in, for the escape walk below
+                                if len(args) >= 1 and (op == "index_get" or op == "field_get" or op == "try_unwrap_value")
+                                    ownerof[dest] = args[0]
+    // Candidates: a slot any store into which may be a borrow; a load of a candidate is one too. A
+    // parameter a caller may pass a borrow to (`f(xs, xs[0])`, @bp@) is one from entry, and the
+    // callee, which sees its own releases, counts it when it must (no guard at the call).
+    let cand = {}
+    let pnames = []
+    let pix = 0
+    for prm in params
+        match prm
+            IrParam(pname, ptype) =>
+                if not _eh_is_scalar_kind(ptype) and not contains(addr, pname) and (not contains(e.ire_s5_byval, "@bp_done@") or contains(e.ire_s5_byval, "@bp@" + fname + "#" + str(pix)))
+                    cand[pname] = 1
+                    push(pnames, pname)
+        pix = pix + 1
+    let changed = true
+    while changed
+        changed = false
+        for st in stores
+            let sl = st[1]
+            if not contains(cand, sl) and not contains(addr, sl) and _eh_is_borrow(st[0], bdef, copyof, loadof, cand)
+                cand[sl] = 1
+                changed = true
+    // Counted: the candidates live across a release point. A counted slot's own rebind releases, so
+    // grow to a fixpoint (`row` counted can free the row a `cell = row[1]` borrows from).
+    let counted = {}
+    let order = []
+    if len(cand) > 0
+        let groups = _eh_slot_groups(blocks, copyof, loadof, storeslots, cand)
+        let chains = _eh_owner_chains(stores, cand, bdef, copyof, ownerof, loadof)
+        for pn in pnames
+            chains[pn]["*"] = 1
+        let reach = _eh_release_reach(e, blocks, groups, chains, cand)
+        let qi = 0
+        for sl in keys(reach["@all@"])
+            counted[sl] = 1
+            push(order, sl)
+        while qi < len(order)
+            let q = order[qi]
+            qi = qi + 1
+            if contains(reach, "@st@" + q)
+                for sl in keys(reach["@st@" + q])
+                    if not contains(counted, sl)
+                        counted[sl] = 1
+                        push(order, sl)
+    // A borrow that a struct literal or a field write keeps is SHARED (it takes a count).
+    for blk in blocks
+        match blk
+            IrBlock(lbl, insts, term) =>
+                for inst in insts
+                    match inst
+                        IrInst(op, dest, typ, args, value, num, eff, ln) =>
+                            if dest != "" and _eh_is_borrow(dest, bdef, copyof, loadof, cand)
+                                e.ire_fullrc_drop["@bv@" + dest] = 1
+    if len(order) == 0
+        return
+    let keep = {}
+    for blk in blocks
+        match blk
+            IrBlock(lbl, insts, term) =>
+                for inst in insts
+                    match inst
+                        IrInst(op, dest, typ, args, value, num, eff, ln) =>
+                            let ai = 0
+                            while ai < len(args)
+                                if not _eh_use_keeps_no_count(e, op, dest, typ, value, ai)
+                                    _eh_mark_owners(args[ai], copyof, ownerof, loadof, storeslots, counted, keep, true)
+                                ai = ai + 1
+                match term
+                    IrInst(top, tdest, ttyp, targs, tval, tnum, teff, tln) =>
+                        if top == "return"
+                            for tr in targs
+                                _eh_mark_owners(tr, copyof, ownerof, loadof, storeslots, counted, keep, true)
+    // A kept slot's value may be another counted slot's too (`let b = a`, then b is returned): keep
+    // that one as well, or releasing it first (a plain dec) frees what b's kept count protects.
+    let kgrew = true
+    while kgrew
+        kgrew = false
+        for st in stores
+            if contains(keep, st[1]) and _eh_mark_owners(st[0], copyof, ownerof, loadof, storeslots, counted, keep, false) > 0
+                kgrew = true
+    for sl in order
+        e.ire_fullrc_drop["@elem@" + sl] = 1
+        e.ire_slot_escaped[sl] = 1
+        if contains(keep, sl)
+            e.ire_fullrc_drop["@elemk@" + sl] = 1
+
+// C-01 §8.76: each candidate slot's OWNER CHAIN: the slots whose values hold, link by link, the
+// object a borrow stored into it lives in (`cell = row[1]` with `row = grid[0]`: {row, grid}), "*"
+// when a link is unknown (a borrow a call or a closure handed back). While every link keeps its
+// count, the borrowed object keeps one too, so a store that drops a slot's old value (a FULLRC-owned
+// or a counted slot) can free it only when that slot is on the chain; any other release (an element
+// or field write, a call) is assumed to reach it.
+fn _eh_owner_chains(stores: list, cand: dict, bdef: dict, copyof: dict, ownerof: dict, loadof: dict) -> dict
+    let chains = {}
+    for sl in keys(cand)
+        chains[sl] = {}
+    let changed = true
+    while changed
+        changed = false
+        for st in stores
+            if contains(cand, st[1])
+                let ch = chains[st[1]]
+                let before = len(keys(ch))
+                let cur = _eh_copy_root(st[0], copyof)
+                let n = 0
+                while n < 64
+                    n = n + 1
+                    if contains(loadof, cur)
+                        let p = loadof[cur]
+                        ch[p] = 1
+                        if contains(chains, p)
+                            for q in keys(chains[p])
+                                ch[q] = 1
+                        n = 64
+                    else if contains(ownerof, cur)
+                        cur = _eh_copy_root(ownerof[cur], copyof)
+                    else
+                        if contains(bdef, cur)
+                            ch["*"] = 1
+                        n = 64
+                if len(keys(ch)) != before
+                    changed = true
+    chains
+
+// C-01 §8.76: the liveness variables that stand for each candidate slot's value: "@s@" + slot for the
+// slot itself, and every register of a copy group that a candidate is stored from or loaded into
+// (the IR forwards a store to later uses, so `let v = xs[0]` ... `print(v)` may read the stored
+// register itself). Maps each variable to the candidate slots it stands for.
+fn _eh_slot_groups(blocks: list, copyof: dict, loadof: dict, storeslots: dict, cand: dict) -> dict
+    let rootslots = {}
+    let regs = {}
+    for r in keys(storeslots)
+        regs[r] = 1
+    for r in keys(loadof)
+        regs[r] = 1
+    for r in keys(copyof)
+        regs[r] = 1
+        regs[copyof[r]] = 1
+    for r in keys(regs)
+        let root = _eh_copy_root(r, copyof)
+        if not contains(rootslots, root)
+            rootslots[root] = []
+        if contains(loadof, r) and contains(cand, loadof[r])
+            push(rootslots[root], loadof[r])
+        if contains(storeslots, r)
+            for sl in storeslots[r]
+                if contains(cand, sl)
+                    push(rootslots[root], sl)
+    let groups = {}
+    for sl in keys(cand)
+        groups["@s@" + sl] = [sl]
+    for r in keys(regs)
+        let root = _eh_copy_root(r, copyof)
+        if len(rootslots[root]) > 0
+            groups[r] = rootslots[root]
+    groups
+
+fn _eh_copy_root(r: string, copyof: dict) -> string
+    let cur = r
+    let n = 0
+    while contains(copyof, cur) and n < 64
+        cur = copyof[cur]
+        n = n + 1
+    cur
+
+// C-01 §8.76: which candidate slots each release reaches: one of the slot's variables (see
+// _eh_slot_groups) is live right after an instruction that may release a count (_eh_inst_releases),
+// other than its own result, and the release can reach it (a store that drops a slot's old value only
+// through the owner chain, _eh_owner_chains). "@all@" holds the slots reached by releases that hold
+// whatever is counted; "@st@" + q the slots reached by a store into candidate q, a release only once q
+// is counted. Classic backward liveness over the block graph (as ire_liveness), computed once:
+// slot_store is a def of "@s@" + slot, slot_load a use.
+fn _eh_release_reach(e: IrEmitter, blocks: list, groups: dict, chains: dict, cand: dict) -> dict
+    let succ = {}
+    let gen = {}
+    let kill = {}
+    for blk in blocks
+        match blk
+            IrBlock(lbl, insts, term) =>
+                let g = {}
+                let k = {}
+                let i = len(insts) - 1
+                _eh_term_uses(term, groups, g)
+                while i >= 0
+                    match insts[i]
+                        IrInst(op, dest, typ, args, value, num, eff, ln) =>
+                            let dv = _eh_def_var(op, dest, value)
+                            if dv != "" and contains(groups, dv)
+                                k[dv] = 1
+                                if contains(g, dv)
+                                    dict_delete(g, dv)
+                            _eh_inst_uses(op, args, value, groups, g)
+                    i = i - 1
+                gen[lbl] = g
+                kill[lbl] = k
+                succ[lbl] = _eh_succs(term)
+    let live_in = gen
+    let changed = true
+    while changed
+        changed = false
+        let bi = len(blocks) - 1
+        while bi >= 0
+            match blocks[bi]
+                IrBlock(lbl, insts, term) =>
+                    let lin = live_in[lbl]
+                    let kl = kill[lbl]
+                    for sb in succ[lbl]
+                        if contains(live_in, sb)
+                            for v in keys(live_in[sb])
+                                if not contains(kl, v) and not contains(lin, v)
+                                    lin[v] = 1
+                                    changed = true
+            bi = bi - 1
+    let reach = {}
+    reach["@all@"] = {}
+    for blk in blocks
+        match blk
+            IrBlock(lbl, insts, term) =>
+                let live = {}
+                for sb in succ[lbl]
+                    if contains(live_in, sb)
+                        for v in keys(live_in[sb])
+                            live[v] = 1
+                _eh_term_uses(term, groups, live)
+                let i = len(insts) - 1
+                while i >= 0
+                    match insts[i]
+                        IrInst(op, dest, typ, args, value, num, eff, ln) =>
+                            let dv = _eh_def_var(op, dest, value)
+                            if dv != "" and contains(live, dv)
+                                dict_delete(live, dv)
+                            if len(live) > 0
+                                let key = ""
+                                if op == "slot_store"
+                                    if contains(e.ire_fullrc_drop, value)
+                                        key = "@all@"
+                                    else if contains(cand, value)
+                                        key = "@st@" + value
+                                else if _eh_inst_releases(e, op, typ, value)
+                                    key = "@all@"
+                                if key != ""
+                                    if not contains(reach, key)
+                                        reach[key] = {}
+                                    let into = reach[key]
+                                    for v in keys(live)
+                                        for sl in groups[v]
+                                            if op != "slot_store" or contains(chains[sl], "*") or contains(chains[sl], value)
+                                                into[sl] = 1
+                            _eh_inst_uses(op, args, value, groups, live)
+                    i = i - 1
+    reach
+
+fn _eh_def_var(op: string, dest: string, value: string) -> string
+    if op == "slot_store"
+        return "@s@" + value
+    dest
+
+fn _eh_inst_uses(op: string, args: list, value: string, groups: dict, live: dict)
+    if op == "slot_load" and contains(groups, "@s@" + value)
+        live["@s@" + value] = 1
+    for a in args
+        if contains(groups, a)
+            live[a] = 1
+
+fn _eh_term_uses(term: IrInst, groups: dict, live: dict)
+    match term
+        IrInst(top, tdest, ttyp, targs, tval, tnum, teff, tln) =>
+            for a in targs
+                if contains(groups, a)
+                    live[a] = 1
+
+fn _eh_succs(term: IrInst) -> list
+    let out = []
+    match term
+        IrInst(top, tdest, ttyp, targs, tval, tnum, teff, tln) =>
+            if (top == "goto" or top == "branch") and tval != ""
+                push(out, tval)
+            if top == "branch" and len(targs) >= 2
+                push(out, targs[1])
+    out
+
+// C-01 §8.76: may this instruction release a count that a borrow in this frame relies on? Fail
+// closed: an op not named here releases. Element and field writes do (they release the old value),
+// as do a closure or by-name call, a user fn not proven @relfree@ (compile_ir_core_named) and a runtime call not on
+// _eh_rt_release_free. Reads, arithmetic, constructors, the error-flag ops (their runtime helpers
+// are on that list), result_release (it frees only a proven box's header, never a payload) and a
+// write of a scalar field or of a proven int list do not.
+fn _eh_inst_releases(e: IrEmitter, op: string, typ: IrType, value: string) -> bool
+    // a write into a declared int/float/bool field, or a proven int list ("iset"), replaces a scalar
+    if op == "field_set" and _eh_is_scalar_kind(typ)
+        return false
+    if op == "index_set" and value == "iset"
+        return false
+    if op == "call"
+        if starts_with(value, "nova_rt_")
+            return not _eh_rt_release_free(e, value)
+        return not contains(e.ire_s5_byval, "@relfree@" + value)
+    not _eh_op_keeps_counts(op)
+
+// C-01 §8.76: runtime calls that never release a count of an object they did not allocate: no
+// nova_rc_dec / nova_rc_free / drop on any path, no call through a function pointer (a closure). A
+// fiber switch (for_iter_init draining a channel parks) is allowed: what another task does while
+// this one is parked is a race between tasks, not a release by this one. The names (without their
+// nova_rt_ prefix, in _eh_rt_release_free_names) are proven from the runtime source by
+// tools/check_builtin_kinds.py check 6, which fails when a name is not proven (exit, which never
+// returns, is its one audited exception); a runtime call not named counts as a release
+// (fail-closed), which costs a count, never safety. A slot store that drops its old value is
+// judged by _eh_release_reach, which knows which slots drop.
+fn _eh_rt_release_free(e: IrEmitter, fname: string) -> bool
+    if not contains(e.ire_s5_byval, "@rtrf@")
+        e.ire_s5_byval["@rtrf@"] = 1
+        for n in split(_eh_rt_release_free_names(), "|")
+            if n != ""
+                e.ire_s5_byval["@rtrf@nova_rt_" + n] = 1
+    contains(e.ire_s5_byval, "@rtrf@" + fname)
+
+fn _eh_rt_release_free_names() -> string
+    let names = "|exit|for_iter_init|for_destr_init|for_kv_init|add|aligned_struct_alloc|any_to_str|arch_name|args|assert|bool_raw|bool_to_str|bool_to_uniform|box_bool|box_float|build_file_mtime|char_at|chr|clear_is_result|clock_ns|const_get|contains|copy_file|cov_hit|cov_register|dict_create|dict_get|dict_keys|dir_walk|div|div_i64|ends_with|env|eq|eq_int|err|field_get|field_get_abs|field_set|field_set_by_name|file_exists|find|float_bits|floatlist_view|ge|gt|hashed_struct_alloc|index_get|index_get_r|index_key_u|int_pow|int_to_str|is_ok|join|json_stringify|le|len_any|list_append|list_append_bbox|list_append_fbox|list_append_itag|list_append_no_rc|list_concat|list_create|list_dir|list_get|list_get_f|list_get_i|list_is_kind2|list_len|list_mark_int|list_sort|lit_reloc_all|live_count|lower|lt|main_exit_code|match_fail|mkdir_p|mod|mod_i64|mul|neg|neq|neq_int|ok|ord|os_name|parse_float|parse_int|parse_int_safe|path_exists|path_join|path_name|path_parent|print_any|print_int|print_str|raise_error|range_from_to|rc_stats_dump|read_file|register_face_readset_meta|register_face_readset_word|register_fn|register_struct_bitmap|register_struct_drop|register_struct_field|register_struct_meta|register_struct_name|register_struct_redact|register_struct_variant|replace|self_exe_path|set_env|set_error_flag|sha256|slice|slice_any|split|starts_with|stdout_write|str_capitalize|str_concat|str_last_index_of|strlit_strict|struct_alloc|sub|tag_int|take_error_flag|take_error_msg|time_ms|to_bool|to_int|trim|truthy|try_unwrap_value|type_name|type_of|unbox_float|untag_int|unwrap|unwrap_err|upper|which|wrap_error_context|write_file|write_raw|"
+    names
+
+fn _eh_is_scalar_kind(typ: IrType) -> bool
+    match typ
+        IrType(k, tn, tp, tid) =>
+            return k == "int" or k == "float" or k == "bool"
+    false
+
+fn _eh_op_keeps_counts(op: string) -> bool
+    find("|add|sub|mul|div|mod|neg|eq|neq|lt|le|gt|ge|and|or|not|bitand|bitor|bitxor|bitnot|shl|shr|const_int|const_float|const_str|copy|field_get|index_get|list_len|make_list|make_dict|make_struct|make_closure|slot_load|slot_addr|fn_ptr_of|is_error|load_error_msg|try_unwrap_value|wrap_error_ctx|clear_is_result|set_error|raise_error|result_release|", "|" + op + "|") != -1
+
+// C-01 §8.76: emit a counted slot's rebind: inc the new value, release the old (keeping a last count
+// when the slot's values may have left the frame uncounted). new_v "0" is a return's release.
+fn ire_emit_elem_rebind(e: IrEmitter, slot: string, new_v: string)
+    // the "." keeps "sr" + 220 apart from "sr2" + 20 (ire_fresh_tmp appends its counter)
+    let old = ire_fresh_tmp(e, "ehold." + slot + ".")
+    let keep = "0"
+    if contains(e.ire_fullrc_drop, "@elemk@" + slot)
+        keep = "1"
+    ire_indent(e, old + " = load i64, ptr %slot." + slot + ", align 8")
+    ire_indent(e, "call i64 @nova_rc_rebind_inl(i64 " + old + ", i64 " + new_v + ", i64 " + keep + ")")
+
+// C-01 §8.76: the inlined front of nova_rt_rc_rebind. Most rebinds change nothing: a return gives
+// back a counted slot that was never bound (0 -> 0), a loop rebinds the value it already holds.
+// Measured on the compiler compiling itself: 110M of 347M rebind calls were such no-ops.
+fn ire_emit_rc_rebind_inl_def(e: IrEmitter)
+    ire_line(e, "define internal i64 @nova_rc_rebind_inl(i64 %o, i64 %n, i64 %k) alwaysinline nounwind \{")
+    ire_line(e, "entry:")
+    ire_line(e, "  %same = icmp eq i64 %o, %n")
+    ire_line(e, "  br i1 %same, label %done, label %call")
+    ire_line(e, "call:")
+    ire_line(e, "  %r = call i64 @nova_rt_rc_rebind(i64 %o, i64 %n, i64 %k)")
+    ire_line(e, "  br label %done")
+    ire_line(e, "done:")
+    ire_line(e, "  ret i64 0")
+    ire_line(e, "\}")
+
+// C-01 §8.76: may this def hand back an object it does not own a fresh count of? Scalars never;
+// element, field and payload reads, dynamic and by-name calls, and every call not proven to return
+// a fresh allocation or a fresh box may (the safe default for a builtin or a user fn nobody proved).
+fn _eh_may_borrow(e: IrEmitter, op: string, value: string, typ: IrType) -> bool
+    match typ
+        IrType(k, tn, tp, tid) =>
+            if k == "int" or k == "float" or k == "bool"
+                return false
+    if op == "index_get" or op == "field_get" or op == "try_unwrap_value" or op == "wrap_error_ctx" or op == "load_error_msg" or op == "dyn_call" or op == "call_by_name"
+        return true
+    if op == "call"
+        return not (_wb6_is_fresh_alloc(value) or _rb_is_box_call(e, value) or contains(e.ire_s5_byval, "@fresh@" + value) or _eh_call_is_scalar(e, value))
+    false
+
+// C-01 §8.76: is a call's result a scalar? The IR types every builtin call `any`; its int / bool
+// kind comes from the registration (ir_builtin_result_kind, as ir_infer_one reads it), a float one
+// from ir_builtin_returns_raw_double, and a user fn's from its inferred return kind.
+fn _eh_call_is_scalar(e: IrEmitter, value: string) -> bool
+    let bk = ir_builtin_result_kind(e.ire_frt_snapshot, value)
+    if bk == "int" or bk == "bool" or ir_builtin_returns_raw_double(value)
+        return true
+    if starts_with(value, "nova_rt_") or not contains(e.ire_frt_snapshot, value)
+        return false
+    let rk = e.ire_frt_snapshot[value]
+    rk == "int" or rk == "bool" or rk == "float"
+
+// C-01 §8.76: is register r (through copies) a borrow def, or a load of a counted slot?
+fn _eh_is_borrow(r: string, bdef: dict, copyof: dict, loadof: dict, counted: dict) -> bool
+    let cur = r
+    let n = 0
+    while contains(copyof, cur) and n < 64
+        cur = copyof[cur]
+        n = n + 1
+    if contains(bdef, cur)
+        return true
+    contains(loadof, cur) and contains(counted, loadof[cur])
+
+// C-01 §8.76: mark in `keep` every counted slot that holds register r's value, or the object r lives
+// inside: walk back through copies and element/field/payload reads (`row[0]` lives inside the row a
+// counted `row` holds), taking each register's slot loads AND slot stores (the IR forwards a store
+// to a later load, so `return v` may return the stored register itself, not a load of v). Every
+// such slot is marked, not just one: two counted slots holding one value release in either order.
+// follow_owner false walks the value's identity only (copies, loads, stores). Returns how many
+// slots it newly marked.
+fn _eh_mark_owners(r: string, copyof: dict, ownerof: dict, loadof: dict, storeslots: dict, counted: dict, keep: dict, follow_owner: bool) -> int
+    let added = 0
+    let cur = r
+    let n = 0
+    while n < 64
+        if contains(loadof, cur) and contains(counted, loadof[cur]) and not contains(keep, loadof[cur])
+            keep[loadof[cur]] = 1
+            added = added + 1
+        if contains(storeslots, cur)
+            for ss in storeslots[cur]
+                if contains(counted, ss) and not contains(keep, ss)
+                    keep[ss] = 1
+                    added = added + 1
+        if contains(copyof, cur)
+            cur = copyof[cur]
+        else if follow_owner and contains(ownerof, cur)
+            cur = ownerof[cur]
+        else
+            return added
+        n = n + 1
+    added
+
+// C-01 §8.76: does using a value as argument ai of this instruction leave no uncounted reference to
+// it behind? Arithmetic, compares, reads of the value as a container or an index, a store into a slot
+// (which is counted itself) or a copy (followed by the walk), an element write (index_set takes its
+// own count of the value), a list literal (each element is appended: counted), the counting inserts,
+// a string concat, and a runtime call whose result is a scalar or nothing (it reads the value and
+// keeps nothing; the spawn family and box makers keep their argument, so they are excluded).
+// Everything else (a user fn, a closure, a struct literal, a box, a call that may hand back its
+// argument, a return) may keep it without a count.
+fn _eh_use_keeps_no_count(e: IrEmitter, op: string, dest: string, typ: IrType, value: string, ai: int) -> bool
+    if op == "slot_store" or op == "copy" or op == "index_get" or op == "field_get" or op == "index_set" or op == "list_len" or op == "make_list" or op == "result_release" or op == "is_error"
+        return true
+    if op == "add" or op == "sub" or op == "mul" or op == "div" or op == "mod" or op == "neg" or op == "eq" or op == "neq" or op == "lt" or op == "le" or op == "gt" or op == "ge" or op == "and" or op == "or" or op == "not"
+        return true
+    if op == "bitand" or op == "bitor" or op == "bitxor" or op == "bitnot" or op == "shl" or op == "shr" or op == "branch"
+        return true
+    if op != "call" or not starts_with(value, "nova_rt_")
+        return false
+    if _wb6_is_retaining_insert(value) or _wb6_is_borrowing_consumer(value)
+        return true
+    if contains(value, "spawn") or value == "nova_rt_fiber_create" or _rb_is_box_call(e, value)
+        return false
+    if dest == "" or _eh_call_is_scalar(e, value)
+        return true
+    match typ
+        IrType(k, tn, tp, tid) =>
+            return k == "int" or k == "float" or k == "bool"
+    false
 
 // C-01 §8.75: does every `return` of a function hand back a Result/Option box that it made and keeps
 // no other reference to? "" when not; otherwise the callees those boxes come from that are not
@@ -28903,6 +29517,9 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                 // headline leak). nova_rt_rc_drop_reassign skips a self-store and is
                 // pointer-validated, so the only values dropped here are uniquely-owned heap
                 // handles. The set is EMPTY unless NOVA_T8_FULLRC=1 -> no-op + byte-identical off.
+                // C-01 §8.76: a counted slot takes a count of the stored value and gives back the old one's.
+                if contains(e.ire_fullrc_drop, "@elem@" + value)
+                    ire_emit_elem_rebind(e, value, args[0])
                 if contains(e.ire_fullrc_drop, value)
                     let _frc_old = ire_fresh_tmp(e, "frcold." + value)
                     ire_indent(e, _frc_old + " = load i64, ptr %slot." + value + ", align 8")
@@ -29263,7 +29880,9 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                     // (int/float/bool) fields (never dec raw bits) and fields >=63 (bitmap caps at 63).
                     if did_hash_alloc and fi < 63 and fi < len(_s8_ftypes)
                         if ire_field_is_managed(_s8_ftypes[fi])
-                            if contains(e.ire_load_origin, args[fi])
+                            // C-01 §8.76: a value that may be a borrow ("@bv@") is SHARED too: MOVE is
+                            // only for a fresh temp, or the struct's drop frees the container's element.
+                            if contains(e.ire_load_origin, args[fi]) or contains(e.ire_fullrc_drop, "@bv@" + args[fi])
                                 ire_indent(e, "call void @nova_rc_inc(i64 " + args[fi] + ")")
                     fi = fi + 1
                 ire_indent(e, dest + " = ptrtoint ptr " + dest + ".ptr to i64")
@@ -29483,7 +30102,8 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                     ire_line(e, fs_skip + ":")
                 else
                     let _fs_do_inc = "0"
-                    if len(args) >= 2 and contains(e.ire_load_origin, args[1])
+                    // C-01 §8.76: a value that may be a borrow ("@bv@") is SHARED, not MOVEd.
+                    if len(args) >= 2 and (contains(e.ire_load_origin, args[1]) or contains(e.ire_fullrc_drop, "@bv@" + args[1]))
                         _fs_do_inc = "1"
                     let _fs_r = ire_fresh_tmp(e, "_fs.r")
                     if num < 0
@@ -30281,6 +30901,12 @@ fn ire_emit_function(e: IrEmitter, func: IrFunction)
                                         if _w6o == "call" and _w6d != ""
                                             if contains(e.ire_s5_byval, "@fresh@" + _w6v)
                                                 _wb6_owned[_w6d] = 1
+                                            // C-01 §8.76: a fresh Result/Option box (ok/err/some/none, a
+                                            // parser, a user fn proven @fresh_result@) moves into a list
+                                            // or dict too; §8.75 kept its extra count (a leak) while a
+                                            // slot bound to a container element held none.
+                                            if _rb_is_box_call(e, _w6v)
+                                                _wb6_owned[_w6d] = 1
                                         // A string concat RESULT is a fresh allocation too, and it is
                                         // the value most often handed straight to an insert
                                         // (`tmp.push("row-" + str(i))`). Same `add`-with-str-result form
@@ -30338,6 +30964,8 @@ fn ire_emit_function(e: IrEmitter, func: IrFunction)
                             // could never reach it. Each consuming emit site just asks "is this
                             // argument marked?" after emitting.
                             e.ire_fullrc_drop["@tmpv@" + _w6reg] = 1
+                // C-01 §8.76: slots bound to a value a container may own the only count of.
+                ire_mark_elem_slots(e, name, blocks, params)
             // C-01 §8.75: Result/Option boxes, in BOTH memory modes (outside the FULLRC gate above).
             ire_mark_result_box_drops(e, blocks)
             // #15 S5 ABI: build a lookup for this function's by-value param info
@@ -30522,6 +31150,10 @@ fn ire_emit_function(e: IrEmitter, func: IrFunction)
                                         else
                                             ire_indent(e, "%slot." + pname + " = alloca i64, align 8")
                                             ire_indent(e, "store i64 %p" + str(pi2) + ", ptr %slot." + pname + ", align 8")
+                                            // C-01 §8.76: a counted param slot holds a count of the argument too,
+                                            // as its first rebind and the returns give one back.
+                                            if contains(e.ire_fullrc_drop, "@elem@" + pname)
+                                                ire_indent(e, "call void @nova_rc_inc(i64 %p" + str(pi2) + ")")
                                         match ptype
                                             IrType(pk, _, _, _) =>
                                                 if pk == "list" or pk == "intlist"
@@ -30692,6 +31324,13 @@ fn ire_emit_function(e: IrEmitter, func: IrFunction)
                                                         ire_indent(e, dl_reg + " = load i64, ptr %slot." + slot_n + ", align 8")
                                                         ire_indent(e, "call i64 @" + drop_fn + "(i64 " + dl_reg + ")")
                                                         e.ire_dropped[slot_n] = 1
+                        // C-01 §8.76: a return gives back every counted slot's count.
+                        match terminator
+                            IrInst(_eh_top, _, _, _, _, _, _, _) =>
+                                if _eh_top == "return"
+                                    for _eh_k in keys(e.ire_fullrc_drop)
+                                        if starts_with(_eh_k, "@elem@")
+                                            ire_emit_elem_rebind(e, slice(_eh_k, 6, len(_eh_k)), "0")
                         ire_emit_terminator(e, terminator)
             e.ire_dbg_loc = 0
             ire_line(e, "}")
@@ -31519,6 +32158,8 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     ire_line(e, "declare i64 @nova_rt_file_mtime(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_rc_drop_reassign(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_rc_drop_temp(i64) nounwind")
+    ire_line(e, "declare i64 @nova_rt_rc_rebind(i64, i64, i64) nounwind")
+    ire_emit_rc_rebind_inl_def(e)
     ire_line(e, "declare i64 @nova_rt_is_dir(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_make_dir(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_file_chmod(i64, i64) nounwind")
@@ -33816,6 +34457,8 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     // run on the TYPED form — otherwise `return "item-" + str(i)` looks like a plain add and the
     // function is (silently, safely) rejected. Same typing the emit loop applies.
     let _rb_need = {}
+    let _eh_sums = []
+    let _eh_refs = {}
     for _fr_f0 in all_fns
         let _fr_f = ir_infer_types(_fr_f0, frt, fpt)
         match _fr_f
@@ -33853,6 +34496,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                     let _rb_n = _rb_return_needs(_fr_blocks)
                     if _rb_n != ""
                         _rb_need[_fr_name] = _rb_n
+                    push(_eh_sums, _eh_fn_summary(_fr_name, _fr_params, _fr_blocks, _eh_refs))
     // C-01 §8.75: user fns that return a fresh Result/Option box on every path (@fresh_result@), so a
     // caller may release one. Least fixpoint over the callees each relies on: a fn joins once all of
     // them have (a recursive fn never does, which is only a missed release).
@@ -33863,6 +34507,43 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
             if not contains(e.ire_s5_byval, "@fresh_result@" + _rbf) and _rb_needs_met(e, _rb_need[_rbf])
                 e.ire_s5_byval["@fresh_result@" + _rbf] = 1
                 _rb_more = true
+    // C-01 §8.76: user fns that release no count a caller's borrow may rely on (@relfree@), so a call
+    // to one is no release point for _eh_release_reach. A fn joins when
+    // none of its own instructions releases (_eh_inst_releases; its slot stores only drop values its
+    // own slots hold) and every user fn it calls has joined: a greatest fixpoint, so mutual recursion
+    // that releases nothing stays in. An extern, a closure call or an unknown callee keeps it out.
+    let _eh_callees = {}
+    for _eh_f in all_fns
+        match _eh_f
+            IrFunction(_eh_name, _eh_params, _eh_ret, _eh_blocks, _eh_tp, _eh_ext) =>
+                if _eh_ext == 0
+                    let _eh_cs = []
+                    let _eh_ok = true
+                    for _eh_b in _eh_blocks
+                        match _eh_b
+                            IrBlock(_eh_l, _eh_insts, _eh_t) =>
+                                for _eh_i in _eh_insts
+                                    match _eh_i
+                                        IrInst(_eh_o, _eh_d, _eh_ty, _eh_a, _eh_v, _eh_n, _eh_e, _eh_ln) =>
+                                            if _eh_o == "call" and not starts_with(_eh_v, "nova_rt_")
+                                                push(_eh_cs, _eh_v)
+                                            else if _eh_o != "slot_store" and _eh_inst_releases(e, _eh_o, _eh_ty, _eh_v)
+                                                _eh_ok = false
+                    if _eh_ok
+                        _eh_callees[_eh_name] = _eh_cs
+    let _eh_out = {}
+    let _eh_more = true
+    while _eh_more
+        _eh_more = false
+        for _eh_k in keys(_eh_callees)
+            if not contains(_eh_out, _eh_k)
+                for _eh_c in _eh_callees[_eh_k]
+                    if not contains(_eh_out, _eh_k) and (not contains(_eh_callees, _eh_c) or contains(_eh_out, _eh_c))
+                        _eh_out[_eh_k] = 1
+                        _eh_more = true
+    for _eh_k in keys(_eh_callees)
+        if not contains(_eh_out, _eh_k)
+            e.ire_s5_byval["@relfree@" + _eh_k] = 1
     // Track 8 escape analysis + W3 RC elision: ON by default (the perf moat).
     // NOVA_NO_TRACK8=1 disables both for bisection / backward-compat. The
     // existing NOVA_TRACK8=1 env still works (now also enables W4 strict
@@ -33915,6 +34596,12 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                             Expr(_kxat, _kxav, _kxan, _kxac, _kxaf, _kxal) =>
                                 if _kxat == "ann" and (_kxav == "export" or _kxav == "cdecl")
                                     e.ire_keep_external[_kxn] = 1
+    // C-01 §8.76: which parameters may receive a borrow (@bp@), so only those are counted candidates.
+    for _eh_kx in keys(e.ire_keep_external)
+        _eh_refs["@dyn@" + _eh_kx] = 1
+    for _eh_at in keys(e.ire_addr_taken)
+        _eh_refs["@dyn@" + _eh_at] = 1
+    _eh_mark_borrow_params(e, _eh_sums, _eh_refs)
 
     for ir_fn in ir_fns
         let typed_fn = ir_infer_types(ir_fn, frt, fpt)

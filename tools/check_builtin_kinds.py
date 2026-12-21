@@ -16,10 +16,16 @@ hand-kept kinds are the commented exceptions in ir_builtin_kind_exception. This 
   5. (C-01 §8.69) a runtime nova_rt_ function makes a handle with nova_coll_alloc (a kinded object
      nova_rc_free releases) but is not on the compiler's fresh-handle list (_wb6_is_fresh_handle),
      so compiled code would never drop what it returns, or a name on that list has no definition.
-     (C-01 §8.75) The same two-way check for fresh Result/Option boxes (_wb6_is_result_box_alloc):
-     a listed name must return a new box on every path of every definition (NOTBOX), proven from
-     the runtime source by fresh_returns() below, and a function proven so must be listed
-     (UNLISTED), or compiled code never drops its result.
+     (C-01 §8.75) The same two-way check for fresh Result/Option boxes (_wb6_is_result_box_alloc)
+     and (C-01 §8.76) fresh strings (_wb6_is_fresh_string): a listed name must return a new object
+     on every path of every definition (NOTBOX / NOTFRESHSTR), proven from the runtime source by
+     fresh_returns() below, and a function (for strings: a builtin registered to return a string)
+     proven so must be listed (UNLISTED), or compiled code never drops its result.
+  6. (C-01 §8.76) a runtime function on the compiler's release-free list (_eh_rt_release_free_names) can
+     release a count it does not own: on some path it reaches nova_rc_dec / nova_rc_free / a drop,
+     decrements a count itself, or calls something the proof cannot see (a function pointer, i.e. a
+     closure, or an external routine not on EXTERNAL_OK). Compiled code holds no count of a borrowed
+     element across such a call, so a listed name that releases would free a value still in use.
 
 Usage: python3 tools/check_builtin_kinds.py [--compiler-src F] [--runtime F]
 Prints one line per problem and PASS / FAIL. Exit 0 on PASS, 1 on FAIL.
@@ -201,6 +207,7 @@ def is_bool_form(expr, bool_syms, bodies, seen=()):
 # address is never taken and which is never stepped (++, +=). A parameter, a literal, a cache slot
 # or anything else fails, so the proof is fail-closed.
 BOX_BASE = {"nova_sum_pack", "nova_result_pack"}  # a new Result/Option cell (exits on OOM)
+STR_BASE = {"nova_fat_str_create"}                # a new fat string, or NULL on OOM
 CAST = re.compile(r"^\((?:const\s+)?(?:unsigned\s+)?\w+\s*\**\s*\)\s*")
 
 
@@ -249,30 +256,32 @@ def split_ternary(e):
     return None
 
 
-def fresh_form(expr, params, body, proven, base, seen):
+def fresh_form(expr, params, body, proven, base, seen, raw_heap=False):
     e = strip_outer(expr)
     if e in ("0", "NULL"):
         return True
     t = split_ternary(e)
     if t:
-        return all(fresh_form(x, params, body, proven, base, seen) for x in t)
+        return all(fresh_form(x, params, body, proven, base, seen, raw_heap) for x in t)
     while CAST.match(e) and CAST.sub("", e, count=1):
         e = strip_outer(CAST.sub("", e, count=1))
     m = re.match(r"(\w+)\s*\(", e)
     if m and balanced(e, m.end() - 1) == len(e) - 1:
         f = m.group(1)
-        return f in base or f in proven
+        # (strings) nova_heap_alloc(n, NOVA_MEM_RAW) is a new raw string object, or NULL
+        return f in base or f in proven or \
+            (raw_heap and f == "nova_heap_alloc" and e[:-1].rstrip().endswith("NOVA_MEM_RAW"))
     if re.fullmatch(r"[A-Za-z_]\w*", e):
         if e in params or e in seen:
             return False
         if re.search(r"&\s*" + e + r"\b|\b" + e + r"\s*(\+\+|--|[-+*/%&|^]=|<<=|>>=)|(\+\+|--)\s*" + e + r"\b", body):
             return False
         rhs = re.findall(r"(?<![\w.>])" + e + r"\s*=(?!=)\s*([^;]*);", body)
-        return bool(rhs) and all(fresh_form(r, params, body, proven, base, seen | {e}) for r in rhs)
+        return bool(rhs) and all(fresh_form(r, params, body, proven, base, seen | {e}, raw_heap) for r in rhs)
     return False
 
 
-def fresh_returns(defs, base):
+def fresh_returns(defs, base, raw_heap=False):
     """The functions (least fixpoint) every return of every definition of which is a fresh object."""
     proven, more = set(), True
     while more:
@@ -285,13 +294,149 @@ def fresh_returns(defs, base):
                 rs = returns(body)
                 # at least one return must allocate: a function that only returns 0 makes nothing
                 if not any(strip_outer(r) not in ("0", "NULL") for r in rs) or \
-                        not all(fresh_form(r, params, body, proven, base, frozenset()) for r in rs):
+                        not all(fresh_form(r, params, body, proven, base, frozenset(), raw_heap) for r in rs):
                     ok = False
                     break
             if ok:
                 proven.add(f)
                 more = True
     return proven
+
+
+# C-01 §8.76: the proof behind _eh_rt_release_free. A function RELEASES when it is a release
+# primitive, decrements a count itself (a body naming NOVA_RC_COUNT with a decrement or a CAS), makes
+# a call the proof cannot resolve, or names (calls, or passes as a callback) a function that
+# releases: a least fixpoint over every function and function-like macro of the runtime, fail-closed.
+# A body whose braces do not balance within one function (#if branches) is never trusted.
+REL_BASE = {"nova_rc_dec", "nova_rc_dec_internal", "nova_rc_free", "nova_rc_release_keep_last",
+            "nova_rt_rc_drop_temp", "nova_rt_rc_drop_reassign", "nova_rt_rc_rebind"}
+REL_DEC = re.compile(r"--|-=|sub_and_fetch|fetch_sub|sub_fetch|Decrement|compare_exchange|compare_and_swap")
+REL_KEYWORDS = {"if", "for", "while", "switch", "return", "sizeof", "case", "do", "else", "defined",
+                "_Alignof", "alignof", "offsetof", "va_start", "va_end", "va_arg", "va_copy", "typeof",
+                "__typeof__", "__attribute__", "__declspec", "_Static_assert", "static_assert",
+                "__has_builtin", "__has_include", "__has_attribute", "__extension__"}
+# External (libc, POSIX, Win32, OpenSSL) routines that never call back into the runtime, and the
+# type or macro names the call pattern also matches. Registering a callback for thread or process
+# exit (pthread_key_create, FlsAlloc, atexit) is blanked before the scan: it never runs in the call.
+# Anything else unresolved (a function pointer such as fn or next_fn, pthread_create, sigaction,
+# dlsym results) releases. A fiber switch (SwitchToFiber, the inline asm of nova_asm_switch, written
+# `__asm__ volatile (...)`) is not a release by THIS task: it lets other tasks run, and another task
+# releasing a container this frame borrows from is a race between tasks (they run in parallel at N>1
+# carriers), outside what a count held by one frame can fix.
+EXTERNAL_OK = {"volatile", "__volatile__", "SwitchToFiber"} | set("""
+AcceptSecurityContext AcquireCredentialsHandleA CaptureStackBackTrace CertFreeCertificateChain
+CertFreeCertificateContext CertGetCertificateChain CertVerifyCertificateChainPolicy CloseHandle
+CopyFileA CreateDirectoryA CreateFileA CreateFileMappingA CreatePipe CreateSymbolicLinkA
+CryptAcquireContextA CryptGenRandom CryptReleaseContext DecryptMessage DeleteCriticalSection
+DeleteFileA DeleteSecurityContext DeviceIoControl ERR_clear_error EV_SET ElfW EncryptMessage
+EnterCriticalSection FD_ISSET FD_SET FD_ZERO FindClose FindFirstFileA FindNextFileA FlsSetValue
+FreeContextBuffer FreeCredentialsHandle FreeLibrary GetCurrentDirectoryA GetCurrentFiber
+GetCurrentProcessId GetCurrentThreadId GetExceptionCode GetExitCodeProcess GetFileAttributesA
+GetFileAttributesExA GetFileSizeEx GetFinalPathNameByHandleA GetLastError GetModuleFileNameA
+GetModuleFileNameW GetModuleHandleA GetModuleHandleW GetSystemInfo GetSystemTimeAsFileTime
+GetTempPathA GetTickCount IN6_IS_ADDR_V4MAPPED INT64_C InitOnceExecuteOnce
+InitializeConditionVariable InitializeCriticalSection InitializeSecurityContextA
+InterlockedCompareExchange InterlockedCompareExchange64 InterlockedDecrement
+InterlockedDecrement64 InterlockedExchange InterlockedExchangeAdd64 InterlockedIncrement
+InterlockedIncrement64 IsBadReadPtr IsThreadAFiber LeaveCriticalSection LoadLibraryA
+MapViewOfFile MoveFileExA MultiByteToWideChar PeekNamedPipe QueryContextAttributesA
+QueryPerformanceCounter QueryPerformanceFrequency ReadFile RemoveDirectoryA SSL_CTX_free
+SSL_CTX_new SSL_CTX_set_default_verify_paths SSL_CTX_set_verify SSL_CTX_use_PrivateKey_file
+SSL_CTX_use_certificate_file SSL_accept SSL_connect SSL_free SSL_get0_alpn_selected
+SSL_get0_param SSL_get_error SSL_get_verify_result SSL_library_init SSL_load_error_strings
+SSL_new SSL_read SSL_select_next_proto SSL_set_alpn_protos SSL_set_fd SSL_set_tlsext_host_name
+SSL_shutdown SSL_write S_ISDIR S_ISREG SecureZeroMemory SetCurrentDirectoryA SetFileAttributesA
+SetHandleInformation Sleep SleepConditionVariableCS SleepEx SwitchToThread TLS_client_method
+TLS_server_method UnmapViewOfFile VirtualAlloc VirtualFree VirtualQuery WEXITSTATUS WIFEXITED
+WIFSIGNALED WSAGetLastError WSAStartup WTERMSIG WaitForSingleObject WakeAllConditionVariable
+WakeConditionVariable WideCharToMultiByte WinHttpAddRequestHeaders WinHttpCloseHandle
+WinHttpConnect WinHttpOpen WinHttpOpenRequest WinHttpQueryDataAvailable WinHttpReadData
+WinHttpReceiveResponse WinHttpSendRequest WinHttpSetTimeouts WriteFile
+X509_VERIFY_PARAM_set1_host X509_VERIFY_PARAM_set1_ip_asc X509_verify_cert_error_string
+YieldProcessor ZeroMemory _NSGetExecutablePath _chmod _dyld_get_image_header
+_dyld_get_image_vmaddr_slide _dyld_image_count _exit _fileno _fseeki64 _ftelli64 _pclose _popen
+_putenv _resetstkoflw _setmode _strdup _umask _write abort abs accept access acos aligned asin
+atan atan2 atof atoi atoll backtrace backtrace_symbols_fd bind calloc cbrt ceil char chdir chmod
+clock_gettime close closedir connect copysign cos cosh dl_iterate_phdr dlclose dlopen dup2
+epoll_create1 epoll_ctl epoll_wait erf exit exp fabs fclose fcntl feof ferror fflush fgets floor
+fma fmax fmin fmod fopen fprintf fputc fputs fread free freeaddrinfo fseek fseeko fstat ftell
+ftello fwrite getaddrinfo getc getcwd getenv gethostname getnameinfo getpeername getpid
+getsockopt gettimeofday htonl htons hypot inet_ntop inet_pton int int64_t ioctlsocket isalnum
+isalpha isdigit isfinite isinf islower isnan isprint isspace isupper isxdigit kevent kqueue labs
+lgamma listen llabs localtime localtime_r localtime_s log log10 log2 longjmp lstat
+mach_task_self mach_vm_allocate mach_vm_protect malloc memchr memcmp memcpy memmove memset
+memset_s mkdir mktime mmap mprotect munmap nextafter ntohs open opendir pclose pipe poll popen
+pow printf pthread_cond_broadcast pthread_cond_destroy pthread_cond_init pthread_cond_signal
+pthread_cond_timedwait pthread_cond_wait pthread_detach pthread_join pthread_mutex_destroy
+pthread_mutex_init pthread_mutex_lock pthread_mutex_unlock pthread_mutexattr_destroy
+pthread_mutexattr_init pthread_mutexattr_settype pthread_once pthread_self pthread_setspecific
+putchar puts qsort rand read readdir readlink realloc realpath recv recvfrom rename rmdir round
+sched_yield select send sendto setenv setsockopt setvbuf sigaltstack sigemptyset signbit sin
+sinh snprintf socket sprintf sqrt srand sscanf stat strchr strcmp strcpy strdup strerror
+strftime strlen strncmp strncpy strnlen strrchr strstr strtod strtof strtol strtoll strtoul
+strtoull symlink sysconf tan tanh time tolower toupper trunc umask unlink unsetenv usleep
+vsnprintf waitpid write
+""".split())
+UNPARSED = " __unparsed_body__( "
+# Listed although the proof sees a release, each checked by hand: exit runs the runtime's cleanup and
+# never returns, so no borrowed value is read after it.
+REL_NORETURN_OK = {"nova_rt_exit"}
+
+
+def all_defs(rt):
+    """name -> [body] for every function definition (any return type) and function-like macro."""
+    clean = strip_c(rt)
+    out = {}
+    for m in re.finditer(r"^(?:static\s+|inline\s+|extern\s+|NOVA_\w+\s+|__attribute__\(\(\w+\)\)\s+)*"
+                         r"[A-Za-z_][\w\s\*]*?\b([A-Za-z_]\w*)\s*\(([^;{)]*)\)\s*\{", clean, re.M):
+        if m.group(1) in REL_KEYWORDS:
+            continue
+        depth = 0
+        for j in range(m.end() - 1, len(clean)):
+            c = clean[j]
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    out.setdefault(m.group(1), []).append(clean[m.end():j])
+                    break
+            elif c == "\n" and depth > 0 and clean[j + 1:j + 2] not in ("", " ", "\t", "\n", "#", "}") \
+                    and not re.match(r"\w+:", clean[j + 1:j + 64]):
+                out.setdefault(m.group(1), []).append(UNPARSED)
+                break
+    for m in re.finditer(r"^[ \t]*#[ \t]*define[ \t]+(\w+)(\([^)]*\))?([^\n]*(?:\\\n[^\n]*)*)", clean, re.M):
+        out.setdefault(m.group(1), []).append(m.group(3))
+    return out
+
+
+def releasing(d):
+    ident = re.compile(r"\b([A-Za-z_]\w*)\b(\s*\()?")
+    edges, bad = {}, set(REL_BASE)
+    for name, bodies in d.items():
+        es = set()
+        for b in bodies:
+            b = re.sub(r"^[ \t]*#[^\n]*", "", b, flags=re.M)
+            b = re.sub(r"\b(?:pthread_key_create|FlsAlloc|atexit)\s*\([^;]*\)", "0", b)
+            if "NOVA_RC_COUNT" in b and REL_DEC.search(b) and name != "nova_rc_inc":
+                bad.add(name)
+            for m in ident.finditer(b):
+                w, call = m.group(1), m.group(2)
+                if w in d:
+                    if w != name:
+                        es.add(w)
+                elif call and w not in REL_KEYWORDS and w not in EXTERNAL_OK and \
+                        not re.match(r"__(?:builtin|atomic|sync|asan)_", w):
+                    bad.add(name)
+        edges[name] = es
+    changed = True
+    while changed:
+        changed = False
+        for n, es in edges.items():
+            if n not in bad and es & bad:
+                bad.add(n)
+                changed = True
+    return bad
 
 
 def list_names(src, fn):
@@ -357,24 +502,46 @@ def check(src, rt):
             problems.append(f"NOTFRESH {sym}: returns a nova_coll_alloc handle but is not on "
                             "_wb6_is_fresh_handle, so compiled code never drops it")
 
-    # 5b. (C-01 §8.75) fresh Result/Option boxes, both ways
-    proven = fresh_returns(c_defs(rt), BOX_BASE)
-    fn = "_wb6_is_result_box_alloc"
-    listed = list_names(src, fn)
-    if not listed:
-        problems.append(f"PARSER: {fn} not found or empty")
-    for sym in sorted(listed):
-        if sym not in bodies:
-            problems.append(f"NOBODY {sym}: on {fn} but no runtime definition")
-        elif sym not in proven:
-            problems.append(f"NOTBOX {sym}: on {fn}, but a return is not a fresh Result/Option box, "
-                            "so a drop could free a box still named elsewhere")
-        if re.search(r"declare i64 @" + sym + r"\([^\n]*\b(readonly|readnone)\b", src):
-            problems.append(f"READONLY {sym}: on {fn} but declared readonly, so LLVM may merge "
-                            "two calls and both results would be dropped")
-    for sym in sorted(p for p in proven - listed if p.startswith("nova_rt_")):
-        problems.append(f"UNLISTED {sym}: returns a fresh Result/Option box on every path but is "
-                        f"not on {fn}, so compiled code never drops it")
+    # 5b. (C-01 §8.75) fresh Result/Option boxes and (C-01 §8.76) fresh strings, both ways
+    defs5 = c_defs(rt)
+    str_syms = {amap.get(n, "nova_rt_" + n) for n, r in regs.items() if r == "nt_string()"}
+    hand = list_names(src, "_wb6_is_fresh_alloc")   # the commented hand-audited names stay as they are
+    checks = (("_wb6_is_result_box_alloc", fresh_returns(defs5, BOX_BASE),
+               {b for b in bodies if b.startswith("nova_rt_")}, "NOTBOX", "a fresh Result/Option box"),
+              ("_wb6_is_fresh_string", fresh_returns(defs5, STR_BASE, True), str_syms - hand,
+               "NOTFRESHSTR", "a fresh string"))
+    for fn, proven, scope, tag, what in checks:
+        listed = list_names(src, fn)
+        if not listed:
+            problems.append(f"PARSER: {fn} not found or empty")
+        for sym in sorted(listed):
+            if sym not in bodies:
+                problems.append(f"NOBODY {sym}: on {fn} but no runtime definition")
+            elif sym not in proven:
+                problems.append(f"{tag} {sym}: on {fn}, but a return is not {what}, so a drop "
+                                "could free a value still named elsewhere")
+            if re.search(r"declare i64 @" + sym + r"\([^\n]*\b(readonly|readnone)\b", src):
+                problems.append(f"READONLY {sym}: on {fn} but declared readonly, so LLVM may merge "
+                                "two calls and both results would be dropped")
+        for sym in sorted(p for p in (scope & proven) - listed if p.startswith("nova_rt_")):
+            problems.append(f"UNLISTED {sym}: returns {what} on every path but is not on {fn}, "
+                            "so compiled code never drops it")
+
+    # 6. (C-01 §8.76) release-free runtime calls
+    rfn = fn_text(src, "_eh_rt_release_free_names")
+    m = re.search(r'let names = "([^"]*)"', rfn)
+    if not m or len(m.group(1)) < 10:
+        problems.append("PARSER: _eh_rt_release_free_names's names not found")
+    else:
+        defs = all_defs(rt)
+        bad = releasing(defs)
+        for short in sorted(x for x in m.group(1).split("|") if x):
+            sym = "nova_rt_" + short
+            if sym not in defs:
+                problems.append(f"NOBODY {sym}: on _eh_rt_release_free_names but no runtime definition")
+            elif sym in bad and sym not in REL_NORETURN_OK:
+                problems.append(f"RELEASES {sym}: on _eh_rt_release_free_names, but a path can release a "
+                                "count (or makes a call the proof cannot follow)")
     return problems, len(regs), sum(1 for k in verdict.values() if k in ("int", "bool")), len(exc)
 
 

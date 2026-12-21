@@ -17676,6 +17676,35 @@ int64_t nova_rt_rc_drop_temp(int64_t v) {
     return 0;
 }
 
+/* C-01 §8.76: a COUNTED slot (FULLRC). A local bound to a value a container or a caller may own the
+   only count of (`let key = chars[i]`, `let q = first(ys)`) used to hold an uncounted borrow, so
+   `chars[j + 1] = chars[j]` (list_set: inc new, dec old) or a swap through it freed the string the
+   local still named. The compiler now emits, for each such slot, this call at every store (old =
+   the slot's value, new = the value stored) and at every return (new = 0): the slot takes its own
+   count of what it names and gives back the count of what it named. Inc before release, so an old
+   value only reachable through the new one survives; a self-store changes nothing.
+   keep_last = 1 when the old value may have left the frame by an uncounted path (returned, put in
+   a Result/Option box or a closure, passed to a fn that may keep it): then the count is given back
+   only if another holder remains, and a value this slot was the last holder of is kept (a leak,
+   never a use-after-free). Every step is a no-op on a non-heap, immortal or arena value. */
+static void nova_rc_release_keep_last(int64_t v) {
+    if (nova_arena_mode || !nova_rc_counted(v)) return;
+    int32_t* cnt = &NOVA_RC_COUNT((void*)(uintptr_t)v);
+    int32_t c = __atomic_load_n(cnt, __ATOMIC_ACQUIRE);
+    while (c > 1) {
+        if (__atomic_compare_exchange_n(cnt, &c, c - 1, 1, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return;
+    }
+}
+
+int64_t nova_rt_rc_rebind(int64_t oldv, int64_t newv, int64_t keep_last) {
+    if (oldv == newv) return 0;
+    nova_rc_inc(newv);
+    if (keep_last) nova_rc_release_keep_last(oldv);
+    else nova_rc_dec(oldv);
+    return 0;
+}
+
 /* ── EXPLICIT SIMD PATH ─────────────────────────────────────────────────────────────────────
    Elementwise kernels over NOVA float lists. A float list in raw mode (elem_kind == 2) stores
    IEEE-754 double BITS inline and CONTIGUOUSLY in ->data, which is exactly a double[] — so these

@@ -1,0 +1,313 @@
+// Golden for a slot bound to a container element (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.76). Under
+// FULLRC a container can hold an element's ONLY count: a fresh string pushed or stored into it is
+// moved in. A local bound to that element (`let key = chars[i]`, `let q = ys[0]`, `for y in ys`,
+// `let q = first(ys)`, `let v = pick(ys)?`) held an uncounted borrow, so anything that released the
+// container's count while the local was live freed the string the local still named: list_set over
+// it (`chars[j + 1] = chars[j]`, a swap through a held value), dict_set over it, remove, dict_delete.
+// A struct literal or field write from an element MOVEd the borrow into the struct, whose drop then
+// freed the container's element. The VALUE checks read the held value after the release (junk
+// allocations in between reuse freed memory, so a dangling read shows as the wrong text). A slot is
+// counted only when a release can reach it while it is live; a call to a user fn that releases
+// (clobber) is such a point, one that releases nothing (peek) is not. The LEAK checks count live
+// objects across ROUNDS with no allocation inside the loop, so they hold in both memory modes (a
+// FULLRC-only leak probe that replaces a held dict value is kept outside the suite, since
+// NOVA_NO_FULLRC=1 drops nothing by design): a counted slot must give back every count it takes.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 27
+let ROUNDS = 500
+let g_sink = []
+
+type Person
+    name: string
+    age: int
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+fn check_live(label: string, before: int, slack: int)
+    let kept = live_count() - before
+    if kept <= slack
+        check(label, "ok", "ok")
+    else
+        check(label, str(kept) + " objects kept", "at most " + str(slack))
+
+// Fresh strings moved into a new list: the list holds each one's only count.
+fn mkp(pre: string, n: int) -> list
+    let ys = []
+    for i in 0..n
+        ys.push(pre + str(i))
+    return ys
+
+// Allocates strings of the same sizes with other text, so a freed string's memory is reused.
+fn junk(n: int)
+    g_sink.push(len(mkp("J", n)))
+
+fn first(xs)
+    return xs[0]
+
+fn pick(xs) -> Result<string>
+    ok(xs[0])
+
+// std/text/anagram's an_sort_key shape: insertion sort through a held key.
+fn isort(s: string) -> string
+    let chars = []
+    for i in 0..len(s)
+        chars.push(char_at(s, i) + "")
+    let i = 1
+    while i < len(chars)
+        let key = chars[i]
+        let j = i - 1
+        while j >= 0 and chars[j] > key
+            chars[j + 1] = chars[j]
+            j = j - 1
+        chars[j + 1] = key
+        i = i + 1
+    return join(chars, "")
+
+fn swap_held() -> string
+    let ys = mkp("p", 5)
+    let q = ys[0]
+    ys[0] = ys[3]
+    junk(4)
+    ys[3] = q
+    return join(ys, ",")
+
+fn swap_userfn() -> string
+    let ys = mkp("p", 5)
+    let q = first(ys)
+    ys[0] = ys[3]
+    junk(4)
+    ys[3] = q
+    return join(ys, ",")
+
+fn dict_over_held() -> string
+    let d = {}
+    d["a"] = "va" + str(1)
+    let v = d["a"]
+    d["a"] = "vb" + str(2)
+    junk(3)
+    return v + "/" + d["a"]
+
+fn remove_held() -> string
+    let ys = mkp("p", 3)
+    let v = ys[1]
+    ys.remove(v)
+    junk(3)
+    return v + "/" + join(ys, ",")
+
+// The held value is returned after its container gave it up: the slot's count must outlive the frame.
+fn delete_held() -> string
+    let d = {}
+    d["a"] = "va" + str(1)
+    let v = d["a"]
+    dict_delete(d, "a")
+    junk(3)
+    return v
+
+fn foreach_overwrite() -> string
+    let ys = mkp("p", 3)
+    let out = ""
+    for y in ys
+        ys[0] = "z" + str(9)
+        junk(2)
+        out = out + y + ","
+    return out
+
+fn payload_held() -> string
+    let ys = mkp("p", 3)
+    let v = pick(ys)?
+    ys[0] = "z" + str(9)
+    junk(3)
+    return v
+
+fn payload_outer() -> string
+    match payload_held_r()
+        Ok(v) => v
+        Err(m) => "err " + m
+
+fn payload_held_r() -> Result<string>
+    ok(payload_held())
+
+fn alias_returned() -> string
+    let ys = mkp("p", 3)
+    let a = ys[2]
+    let b = a
+    ys[2] = "z" + str(9)
+    junk(3)
+    return b
+
+fn param_rebound(a: string, xs: list) -> string
+    a = xs[1]
+    xs[1] = "z" + str(9)
+    junk(3)
+    return a
+
+fn struct_from_elem() -> string
+    let xs = mkp("p", 3)
+    let out = ""
+    for k in 0..3
+        let p = Person(xs[0], k)
+        out = out + p.name + ","
+    junk(4)
+    return out + xs[0]
+
+fn field_from_elem() -> string
+    let xs = mkp("p", 3)
+    let out = ""
+    for k in 0..3
+        let p = Person("a" + str(k), k)
+        p.name = xs[1]
+        out = out + p.name + ","
+    junk(4)
+    return out + xs[1]
+
+fn row_released() -> string
+    let grid = []
+    grid.push(mkp("p", 2))
+    let row = grid[0]
+    let cell = grid[0][1]
+    grid[0] = mkp("q", 1)
+    junk(4)
+    return join(row, ",") + "/" + cell
+
+fn clobber(xs: list)
+    xs[0] = "z" + str(9)
+
+fn peek(xs: list) -> int
+    return len(xs[0])
+
+// The release happens inside a user fn the held value's container is passed to.
+fn through_callee() -> string
+    let xs = mkp("p", 3)
+    let k = xs[0]
+    clobber(xs)
+    junk(3)
+    return k
+
+// A callee that releases nothing needs no count; the value must still read right.
+fn relfree_callee() -> string
+    let xs = mkp("p", 3)
+    let k = xs[0]
+    let n = peek(xs)
+    return k + str(n)
+
+// A borrowed argument whose container the callee overwrites: the call site holds a count across it.
+fn guard_arg(xs: list, s: string) -> string
+    xs[0] = "z" + str(9)
+    junk(3)
+    return s
+
+fn remove_at_held() -> string
+    let ys = mkp("p", 3)
+    let v = ys[1]
+    list_remove_at(ys, 1)
+    junk(3)
+    return v
+
+fn field_over_held() -> string
+    let p = Person("a" + str(1), 3)
+    let n = p.name
+    p.name = "z" + str(9)
+    junk(3)
+    return n
+
+// The container slot itself is rebound while an element of it is held.
+fn cont_rebind() -> string
+    let xs = mkp("c", 3)
+    let k = xs[0]
+    xs = mkp("d", 2)
+    junk(3)
+    return k + "/" + join(xs, ",")
+
+// The only holder of a row is a counted slot; rebinding that slot releases the row a held cell
+// lives in (the cell's owner chain runs through the slot).
+fn owner_slot_rebound() -> string
+    let grid = [mkp("p", 2)]
+    let row = grid[0]
+    grid[0] = mkp("q", 1)
+    let cell = row[1]
+    row = mkp("r", 1)
+    junk(4)
+    return cell + "/" + join(row, ",")
+
+// Result boxes MOVE into a list (the list holds each box's only count): a swap through a held box.
+fn swap_boxes() -> string
+    let rs = []
+    for i in 0..4
+        rs.push(ok("p" + str(i)))
+    let q = rs[0]
+    rs[0] = rs[3]
+    junk(4)
+    rs[3] = q
+    let out = ""
+    for r in rs
+        match r
+            Ok(v) => out = out + v + ","
+            Err(m) => out = out + "!" + m
+    return out
+
+// A counted slot returned while its container still holds the value: the release at the return
+// keeps no extra count (it gives one back because another holder remains).
+fn get_first(xs) -> string
+    let k = xs[0]
+    xs[1] = xs[2]
+    return k
+
+fn main()
+    check("isort listen", isort("listen"), "eilnst")
+    check("isort anagram", isort("nagaram"), "aaagmnr")
+    check("swap held", swap_held(), "p3,p1,p2,p0,p4")
+    check("swap through user fn", swap_userfn(), "p3,p1,p2,p0,p4")
+    check("dict_set over held", dict_over_held(), "va1/vb2")
+    check("remove held", remove_held(), "p1/p0,p2")
+    check("dict_delete held, returned", delete_held(), "va1")
+    check("for-each overwrite", foreach_overwrite(), "p0,p1,p2,")
+    check("payload held", payload_held(), "p0")
+    check("payload through box", payload_outer(), "p0")
+    check("alias returned", alias_returned(), "p2")
+    check("param rebound", param_rebound("x", mkp("p", 3)), "p1")
+    check("struct literal from element", struct_from_elem(), "p0,p0,p0,p0")
+    check("field write from element", field_from_elem(), "p1,p1,p1,p1")
+    check("row released", row_released(), "p0,p1/p1")
+    check("release inside a callee", through_callee(), "p0")
+    check("callee that releases nothing", relfree_callee(), "p02")
+    let gx = mkp("p", 3)
+    check("borrowed argument guarded", guard_arg(gx, gx[0]), "p0")
+    check("list_remove_at held", remove_at_held(), "p1")
+    check("field write over held field", field_over_held(), "a1")
+    check("container slot rebound", cont_rebind(), "c0/d0,d1")
+    check("boxes moved into a list, swapped", swap_boxes(), "p3,p1,p2,p0,")
+    check("owner slot rebound under a held cell", owner_slot_rebound(), "p1/r0")
+
+    // LEAK: a held element rebound each round over a long-lived list.
+    let base = mkp("b", 4)
+    let mut total = 0
+    let before = live_count()
+    for r in 0..ROUNDS
+        let v = base[r % 4]
+        total = total + len(v)
+    check_live("rebind over list", before, 2)
+    check("rebind total", str(total), str(2 * ROUNDS))
+
+    // LEAK: a returned counted slot gives its count back while the list still holds the value.
+    let fixed = mkp("f", 3)
+    let before3 = live_count()
+    for r in 0..ROUNDS
+        total = total + len(get_first(fixed))
+    check_live("returned slot", before3, 2)
+    check("returned slot value", get_first(fixed), "f0")
+
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)
