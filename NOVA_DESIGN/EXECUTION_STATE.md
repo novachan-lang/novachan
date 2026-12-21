@@ -685,6 +685,12 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     quick sweep PASS vs master, correctness 95 pass / 10 xfail in both memory modes. Release dry run:
     the Linux bundle builds and runs hello with no NOVA_* set (it links with the system ld: the
     official lld needs libxml2.so.2, which ubuntu-latest lacks).
+  - [x] 7.3 release pipeline (2026-12-21, worker 3): `nova-compiler/scripts/package_release.sh`,
+    `site/install.sh`, `site/install.ps1`; release.yml dry run 50753088317 green on Linux, macOS and
+    Windows (each bundle runs hello with no NOVA_* set). Master 52777d06 CI green: cross-platform
+    50754932350, Windows from source 50754924495 (Windows platform smoke 11/11). Not done: a tagged
+    release (owner's call); `--target windows` still means msvc, not the mingw ABI the bundle ships
+    (windows_toolchain_abi.md, never implemented); site/download.html still describes NOVA_HOME setup.
   - [x] 7.5 docs audit (2026-12-21, branch `w3-docs-audit`): `tools/check_perf_claims.py` flags any
     speed or safety comparison ("1.04x C", "150x slower", "faster than Go", "C-level", "same
     safety as Rust", "| NOVA vs. C |") in README, NOVA_COMMANDS, `docs/`, `site/`, nova-compiler/docs
