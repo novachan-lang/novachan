@@ -1,0 +1,118 @@
+// Golden for roadmap 3.2 and 3.10, fail closed in the checker (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md
+// §8.86). A bare `const` name in a pattern compares with the constant; it used to bind a variable
+// that matched everything, so `LIMIT =>` caught every value and the arms after it never ran. A
+// match that no arm matches at run time stops the program naming the file:line and the value;
+// it used to warn and go on with 0. The compile-time halves (an int or string match with no
+// catch-all, a guarded arm counted as covering, a function that can reach its end without a value)
+// are compile errors; their negative rows are in correctness/ (fail32_*).
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+const LIMIT = 10
+const NEG = -3
+const CMD = "go"
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 12
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+fn classify(n: int) -> string
+    match n
+        LIMIT => "limit"
+        NEG => "neg"
+        _ => "other"
+
+fn command(s: string) -> int
+    match s
+        CMD => 1
+        _ => 0
+
+// A const in an or-pattern and as a constructor's payload.
+fn edge(n: int) -> string
+    match n
+        0 | LIMIT => "edge"
+        _ => "inside"
+
+fn payload(o) -> string
+    match o
+        Some(LIMIT) => "some limit"
+        Some(_) => "some other"
+        None => "none"
+
+// A local const is a pattern in the statements after it.
+fn local_const(n: int) -> string
+    const STOP = 7
+    match n
+        STOP => "stop"
+        _ => "go"
+
+// A parameter of the same name shadows the const here, so the pattern binds (as an expression
+// reading LIMIT in this function reads the parameter).
+fn shadowed(LIMIT: int) -> int
+    match LIMIT + 1
+        LIMIT => LIMIT
+        _ => 0
+
+// Exhaustive without a catch-all: every variant, nested.
+enum Light
+    Red
+    Amber(secs)
+    Green
+
+fn light_name(o) -> string
+    match o
+        Some(Red) => "red"
+        Some(Amber(s)) => "amber " + str(s)
+        Some(Green) => "green"
+        None => "off"
+
+// Every path gives a value: the `while true` never ends without its return.
+fn first_over(xs: list, k: int) -> int
+    let i = 0
+    while true
+        if i >= len(xs) or xs[i] > k
+            return i
+        i = i + 1
+
+type Box
+    v: int
+
+fn box_value(b) -> int
+    match b
+        Box(v) => v
+
+// A list of mixed values: the checker types the element `any`, so only the run time sees that
+// box_value got a string. That match matches no arm and the process stops.
+fn feed_wrong()
+    let xs: list = [Box(1), "not a box"]
+    print(box_value(xs[1]))
+
+fn main()
+    check("const int pattern compares", classify(10), "limit")
+    check("const int pattern does not bind", classify(3), "other")
+    check("negative const pattern", classify(-3), "neg")
+    check("string const pattern", str(command("go")) + str(command("stop")), "10")
+    check("const in or-pattern", edge(10) + "," + edge(5), "edge,inside")
+    check("const in payload", payload(some(10)) + "," + payload(some(3)), "some limit,some other")
+    check("local const pattern", local_const(7) + "," + local_const(8), "stop,go")
+    check("shadowed const binds", str(shadowed(4)), "5")
+    check("nested exhaustive enum", light_name(some(Amber(3))) + "," + light_name(none), "amber 3,off")
+    check("while true returns", str(first_over([1, 5, 9], 4)), "1")
+    let p = spawn feed_wrong()
+    let m = monitor(p)
+    check("unmatched match stops the process", str(receive(m)), "1")
+    let why = exit_reason(p)
+    check("the stop names the match and the value", str(contains(why, "c01_fail32_golden.nova:") and contains(why, "unmatched match") and contains(why, "not a box")), "true")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

@@ -5183,7 +5183,7 @@ fn parse_program(tokens: list, pe: list) -> list
     let _p2 = inject_entity(inject_service(inject_middleware(inject_inject(inject_deprecated(inject_comptime(_p1, pe))))))
     let _p3 = inject_builder(inject_validate(inject_log(inject_retry(inject_timeout(inject_singleton(_p2))))))
     let _p4 = inject_observable(inject_async(inject_cache(inject_event(_p3))))
-    inline_module_consts(lower_impure_consts(expand_derives(_p4)))
+    inline_module_consts(lower_impure_consts(resolve_const_patterns(expand_derives(_p4), pe)))
 
 fn _to_lower_char(ch: string) -> string
     let lc = {}
@@ -6327,6 +6327,161 @@ fn _has_const_stmt(stmts: list) -> bool
                 if tag == "const" or _has_const_stmt(body) or _has_const_stmt(eb)
                     return true
     false
+
+// C-01 §8.86 (roadmap 3.2): a bare name in a pattern that names a `const` compares the subject
+// with the constant, as in Rust and Swift; it used to bind a new variable that matched every value,
+// so `MAX => ...` caught everything and the arms below it never ran. The pattern becomes the
+// literal of the constant's value (pat_lit or pat_str, so every match form, the exhaustiveness
+// check and both backends treat it as written out); a constant that is not an int or string
+// known at compile time cannot be a pattern (E1022). Scope follows how the same name reads in an
+// expression: a top-level const everywhere, a local one in the statements after it, and a
+// parameter or `let` of the same name in a function shadows it there (the pattern binds).
+// Runs at parse time, before lower_impure_consts turns a computed const into a variable.
+// NOVA_FAIL_OPEN=1 keeps the old binding.
+type CpCtx
+    fns: dict
+    pe: list
+    hits: list
+
+fn resolve_const_patterns(stmts: list, pe: list) -> list
+    if nova_fail_open() or not _has_const_stmt(stmts)
+        return stmts
+    let fns = {}
+    let top = {}
+    for s in stmts
+        match s
+            Stmt(tag, name, expr, body, params, eb, ann, sl) =>
+                if tag == "fn"
+                    fns[name] = s
+                else if tag == "const"
+                    top[name] = expr
+    let cx = CpCtx(fns, pe, [0])
+    _cp_rw_list(stmts, top, cx)
+
+fn _cp_rw_list(xs: list, scope0: dict, cx: CpCtx) -> list
+    let before = cx.hits[0]
+    let scope = scope0
+    let own = false
+    let out = []
+    for x in xs
+        match x
+            Stmt(tag, name, expr, body, params, eb, ann, sl) =>
+                if tag == "const"
+                    if not own
+                        scope = _cp_copy(scope)
+                        own = true
+                    scope[name] = expr
+            _ => own = own
+        push(out, _cp_rw_any(x, scope, cx))
+    if cx.hits[0] == before
+        return xs
+    out
+
+fn _cp_copy(d: dict) -> dict
+    let c = {}
+    for k in keys(d)
+        c[k] = d[k]
+    c
+
+fn _cp_rw_any(x, scope: dict, cx: CpCtx)
+    match x
+        Expr(et, ev, en, ec, ef, el) =>
+            return _cp_rw_e(x, scope, cx)
+        Stmt(st, sn, se, sb, sp, seb, sa, sl) =>
+            return _cp_rw_s(x, scope, cx)
+        _ => return x
+    x
+
+fn _cp_rw_e(e: Expr, scope: dict, cx: CpCtx) -> Expr
+    match e
+        Expr(t, v, n, ch, f, ln) =>
+            let before = cx.hits[0]
+            let nch = _cp_rw_list(ch, scope, cx)
+            if t == "arm" and len(nch) > 0
+                let rest = [_cp_pat(nch[0], scope, cx)]
+                let i = 1
+                while i < len(nch)
+                    push(rest, nch[i])
+                    i = i + 1
+                nch = rest
+            let nf = _cp_rw_list(f, scope, cx)
+            if cx.hits[0] == before
+                return e
+            return Expr(t, v, n, nch, nf, ln)
+    e
+
+fn _cp_rw_s(s: Stmt, scope0: dict, cx: CpCtx) -> Stmt
+    match s
+        Stmt(tag, name, expr, body, params, eb, anns, sl) =>
+            let before = cx.hits[0]
+            let scope = scope0
+            if tag == "fn"
+                scope = _cp_unshadow(scope0, params, body)
+            let nexpr = _cp_rw_e(expr, scope, cx)
+            if tag == "arm"
+                nexpr = _cp_pat(nexpr, scope, cx)
+            let nbody = _cp_rw_list(body, scope, cx)
+            let neb = _cp_rw_list(eb, scope, cx)
+            let nanns = _cp_rw_list(anns, scope, cx)
+            if cx.hits[0] == before
+                return s
+            return Stmt(tag, name, nexpr, nbody, params, neb, nanns, sl)
+    s
+
+// `scope` without the names a function's parameters or `let`s (its own, not a nested fn's) bind.
+fn _cp_unshadow(scope: dict, params: list, body: list) -> dict
+    let names = []
+    for p in params
+        match p
+            Param(pn, pt, pd) =>
+                push(names, pn)
+    _cp_let_names(body, names)
+    let hit = false
+    for nm in names
+        if contains(scope, nm)
+            hit = true
+    if not hit
+        return scope
+    let out = {}
+    for k in keys(scope)
+        if not list_contains(names, k)
+            out[k] = scope[k]
+    out
+
+fn _cp_let_names(stmts: list, out: list)
+    for s in stmts
+        match s
+            Stmt(tag, name, expr, body, params, eb, ann, sl) =>
+                if tag == "assign" and name != ""
+                    push(out, name)
+                if tag != "fn"
+                    _cp_let_names(body, out)
+                    _cp_let_names(eb, out)
+            _ => continue
+
+// A pattern with every bare name of a constant in scope replaced by the constant's literal.
+fn _cp_pat(p: Expr, scope: dict, cx: CpCtx) -> Expr
+    match p
+        Expr(pt, pv, pn, pc, pf, pl) =>
+            if pt == "pat_var" and contains(scope, pv)
+                cx.hits[0] = cx.hits[0] + 1
+                let ctl = ce_new_ctl()
+                let cv = ce_eval_expr(ctl, {}, cx.fns, scope[pv])
+                if not ctl["failed"] and cv.kind == "int"
+                    return Expr("pat_lit", str(cv.v), cv.v, [], [], pl)
+                if not ctl["failed"] and cv.kind == "str"
+                    return Expr("pat_str", cv.v, 0, [], [], pl)
+                push(cx.pe, "error[E1022]: const '" + pv + "' cannot be a pattern: only an int or string constant known at compile time can be compared in a match arm (write `x if x == " + pv + " =>` to compare another value) [line " + str(pl) + "]")
+                return p
+            if pt == "pat_ctor" or pt == "pat_tuple" or pt == "pat_or"
+                let before = cx.hits[0]
+                let nc = []
+                for c in pc
+                    push(nc, _cp_pat(c, scope, cx))
+                if cx.hits[0] == before
+                    return p
+                return Expr(pt, pv, pn, nc, pf, pl)
+    p
 
 // §8.57: evaluate every const that cannot be pasted exactly ONCE. Such a const becomes the `let`
 // it is equivalent to, so it takes the storage every top-level variable has: in the main file a
@@ -11857,7 +12012,11 @@ fn ire_mark_result_box_drops(e: IrEmitter, blocks: list)
                                     rcall[r] = 1
                                 else if op == "copy" or (op == "slot_store" and ai == 0)
                                     copied[r] = 1
-                                else if not (ai == 0 and _rb_is_reader_op(op))
+                                else if not (ai == 0 and (_rb_is_reader_op(op) or (op == "call" and value == "nova_rt_any_to_str")))
+                                    // C-01 §8.86: any_to_str renders a box into a new string and keeps
+                                    // nothing of it; every match's no-arm exit passes it the subject,
+                                    // and counting that as a non-read kept a matched-on box alive. It
+                                    // is no reader call either: the match exit's release still frees.
                                     nonread[r] = 1
                                 ai = ai + 1
                 match term
@@ -14846,21 +15005,11 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                     m_arm_idx = m_arm_idx + 1
                     m_ai = m_ai + 1
                 ir_start_block(b, m_fall)
-                // C-04: no arm matched -- the old code silently produced 0, with nothing
-                // anywhere saying so. nova_rt_match_fail NAMES it on stderr and, by
-                // default, RETURNS (NOVA_MATCH_STRICT=1 makes it panic instead). The
-                // 0-store below is therefore the LIVE default path, not merely IR
-                // bookkeeping: it reproduces the historical value exactly, which is what
-                // keeps code written against the old fall-through working.
-                let m_fp_msg = ir_fresh_reg(b)
-                ir_emit_inst(b, "const_str", m_fp_msg, ir_type_str(), [], "unmatched match: no arm matched the subject value", 0)
-                // C-01 §8.80: the value stored is the call's raw 0 typed `any`, the absent value the
-                // statement form's `return 0` gives, not an int 0: an int constant is tagged to 1
-                // in the uniform slot with tags on, and a string-typed match (`return match n` with
-                // string arms) handed address 1 to print (a fuzz finding). Raw 0 reads as "" for a
-                // string consumer and as 0 for an int one, in both modes.
-                let m_fp_r = ir_fresh_reg(b)
-                ir_emit_side(b, "call", m_fp_r, ir_type_any(), [m_fp_msg], "nova_rt_match_fail", 0)
+                // C-04 / C-01 §8.86: no arm matched -- stops the program (ir_emit_match_fail).
+                // C-01 §8.80: the value stored (reached only under NOVA_FAIL_OPEN=1) is the call's raw
+                // 0 typed `any`, not an int 0: an int constant is tagged to 1 in the uniform slot with
+                // tags on, and a string consumer read address 1. Raw 0 reads as "" and as 0.
+                let m_fp_r = ir_emit_match_fail(b, m_subject, eline)
                 ir_emit_inst(b, "slot_store", "", ir_type_void(), [m_fp_r], m_slot, 0)
                 ir_finish_block(b, IrInst("goto", "", ir_type_void(), [], m_exit, 0, "pure", b.ir_cur_line))
                 ir_start_block(b, m_exit)
@@ -15031,9 +15180,25 @@ fn ir_variant_field_name(b: IrBuilder, sname: string, idx: int) -> string
                     return _vfn_pn
     "__f" + str(idx)
 
+// C-01 §8.86 (roadmap 3.2): the exit a match takes when no arm matched. nova_rt_match_fail stops
+// the program naming the match (file:line) and the value (any_to_str of the subject); it used to
+// warn and return, and every caller went on with a silent 0. The exhaustiveness check rejects at
+// compile time every match whose arms provably leave a value out (a guarded arm covers nothing),
+// so this is reached only through a value of a type the subject's static type did not predict
+// (an `any` that holds something else). The call's
+// result (raw 0, typed `any`) is what the exit stores under NOVA_FAIL_OPEN=1, where it returns.
+fn ir_emit_match_fail(b: IrBuilder, subject: string, line: int) -> string
+    let where = ir_fresh_reg(b)
+    ir_emit_inst(b, "const_str", where, ir_type_str(), [], b.ir_filename + ":" + str(line) + ": unmatched match: no arm matched the value", 0)
+    let shown = ir_fresh_reg(b)
+    ir_emit_side(b, "call", shown, ir_type_str(), [subject], "nova_rt_any_to_str", 0)
+    let r = ir_fresh_reg(b)
+    ir_emit_side(b, "call", r, ir_type_any(), [where, shown], "nova_rt_match_fail", 0)
+    r
+
 // C-01 §8.63: a bare identifier pattern that names a user enum variant (`Light =>` for `enum Theme`
 // `Light` `Dark`) is that variant's tag test, not a binder. Inference already reads it so
-// (ti_check_exhaustive counts it as the variant, ti_infer_pattern rejects it against a scalar
+// (ti_check_exhaustive_g counts it as the variant, ti_infer_pattern rejects it against a scalar
 // subject); the lowering took it as a catch-all binder, so the first such arm matched every value.
 fn ir_resolve_pattern(b: IrBuilder, pat: Expr) -> Expr
     match pat
@@ -15187,9 +15352,11 @@ fn ir_lower_or_pattern(b: IrBuilder, subject: string, hash: string, alts: list, 
 // the lowering sites treated the four names as unconditionally built-in, so a user
 // enum variant named `Ok` was TYPED as the user enum (inference is shadow-sensitive)
 // but LOWERED with the builtin sum-tag compare -- silent wrong-arm dispatch.
+// C-01 §8.86: a user `type Some` shadows the builtin too, as it does at construction (`Some(42)`
+// builds the user struct); its patterns compared the builtin sum tag, so no arm ever matched.
 fn ir_is_builtin_sum_ctor(b: IrBuilder, name: string) -> bool
     if name == "Ok" or name == "Err" or name == "Some" or name == "None"
-        return not contains(b.ir_enum_variants, name)
+        return not contains(b.ir_enum_variants, name) and not contains(b.ir_sdefs, name)
     false
 
 // C-01 §8.75: is this match pattern Ok/Err/Some/None (an inference-verified sum match, or an
@@ -15221,6 +15388,34 @@ fn ir_ctor_expected_tag(b: IrBuilder, pv: string, pn: int) -> int
         return 1
     type_name_hash(pv)
 
+// C-01 §8.86: branch to `fail_label` unless `val` equals the literal pattern `pat` (pat_lit,
+// pat_str) or lies in the range `pat` (pat_range, both ends included); continues in a new block.
+fn ir_emit_lit_test(b: IrBuilder, val: string, pat: Expr, fail_label: string)
+    match pat
+        Expr(pt, pv, pn, pc, pf, pl) =>
+            let cmp = ir_fresh_reg(b)
+            let lit = ir_fresh_reg(b)
+            if pt == "pat_str"
+                ir_emit_inst(b, "const_str", lit, ir_type_str(), [], pv, 0)
+                ir_emit_inst(b, "eq", cmp, ir_type_str(), [val, lit], "==", 0)
+            else if pt == "pat_range" and len(pc) > 0
+                ir_emit_inst(b, "const_int", lit, ir_type_int(), [], pv, pn)
+                let ge = ir_fresh_reg(b)
+                ir_emit_inst(b, "ge", ge, ir_type_int(), [val, lit], ">=", 0)
+                let hi = ir_fresh_reg(b)
+                match pc[0]
+                    Expr(ht, hv, hn, hc, hf, hl) =>
+                        ir_emit_inst(b, "const_int", hi, ir_type_int(), [], hv, hn)
+                let le = ir_fresh_reg(b)
+                ir_emit_inst(b, "le", le, ir_type_int(), [val, hi], "<=", 0)
+                ir_emit_inst(b, "and", cmp, ir_type_int(), [ge, le], "and", 0)
+            else
+                ir_emit_inst(b, "const_int", lit, ir_type_int(), [], pv, pn)
+                ir_emit_inst(b, "eq", cmp, ir_type_int(), [val, lit], "==", 0)
+            let ok = ir_fresh_label(b, "plit_ok_")
+            ir_finish_block(b, IrInst("branch", "", ir_type_void(), [cmp, fail_label], ok, 0, "pure", b.ir_cur_line))
+            ir_start_block(b, ok)
+
 // 2.1 NESTED CONSTRUCTOR PATTERNS — bind a ctor pattern's payload fields off `subj`.
 //
 // A flat binder is stored to its slot exactly as the three inline copies did before (this is
@@ -15233,8 +15428,8 @@ fn ir_ctor_expected_tag(b: IrBuilder, pv: string, pn: int) -> int
 // Label uniqueness needs no counter of its own: ir_fresh_label already bumps b.ir_lc and
 // appends it, so sibling and deeper nested patterns cannot collide. Depth is unbounded.
 //
-// Literal/string/wildcard sub-patterns are treated as binders/ignored here, matching the
-// pre-2.1 behaviour for a field position; only ctor nesting adds a test.
+// A wildcard field is ignored; an int, string or range literal is a test too (C-01 §8.86,
+// ir_emit_lit_test; it used to bind a variable named after the literal).
 fn ir_destructure_ctor(b: IrBuilder, subj: string, pv: string, pfields: list, next_label: string, subj_expr: Expr)
     let _dc_fi = 1
     for _dc_fp in pfields
@@ -15256,6 +15451,13 @@ fn ir_destructure_ctor(b: IrBuilder, subj: string, pv: string, pfields: list, ne
                     ir_finish_block(b, IrInst("branch", "", ir_type_void(), [_dc_cmp, next_label], _dc_ok, 0, "pure", b.ir_cur_line))
                     ir_start_block(b, _dc_ok)
                     ir_destructure_ctor(b, _dc_fd, _dc_fv, _dc_fc, next_label, subj_expr)
+                else if _dc_ft == "pat_lit" or _dc_ft == "pat_str" or _dc_ft == "pat_range"
+                    // C-01 §8.86: a literal in a payload position compares. It used to take the
+                    // binder path below and bind a variable named after the literal, so `Some(10)`
+                    // matched every Some (and the arms after it never ran).
+                    let _dc_lty = ir_bind_variant_payload_type(b, pv, _dc_fi - 1, _hyg_name("plit"))
+                    let _dc_lv = ir_emit_field_read(b, _dc_lty, subj, ir_variant_field_name(b, pv, _dc_fi - 1), _dc_fi)
+                    ir_emit_lit_test(b, _dc_lv, _dc_fp, next_label)
                 else if _dc_fv != "_"
                     let _dc_ps = ir_match_ok_payload_stype(b, subj_expr, pv)
                     let _dc_ty = ir_type_any()
@@ -16344,13 +16546,8 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                     arm_idx = arm_idx + 1
                 ir_start_block(b, fall_label)
                 if b.ir_clabel != ""
-                    // C-04: no arm matched -- was a silent no-op. Now NAMED on stderr;
-                    // returns by default, panics under NOVA_MATCH_STRICT=1. Unreachable
-                    // whenever an arm always matches (wildcard or proven-exhaustive).
-                    let mf_msg = ir_fresh_reg(b)
-                    ir_emit_inst(b, "const_str", mf_msg, ir_type_str(), [], "unmatched match: no arm matched the subject value", 0)
-                    let mf_r = ir_fresh_reg(b)
-                    ir_emit_side(b, "call", mf_r, ir_type_int(), [mf_msg], "nova_rt_match_fail", 0)
+                    // C-04 / C-01 §8.86: no arm matched -- stops the program (ir_emit_match_fail).
+                    ir_emit_match_fail(b, subject, sline)
                     ir_finish_block(b, IrInst("goto", "", ir_type_void(), [], exit_label, 0, "pure", b.ir_cur_line))
                 ir_start_block(b, exit_label)
                 // C-01 §8.75: every arm has read the subject's tag and payload by here; a Result or
@@ -16582,14 +16779,10 @@ fn ir_lower_last_stmt(b: IrBuilder, stmt: Stmt)
                     arm_idx = arm_idx + 1
                 ir_start_block(b, fall_label)
                 if b.ir_clabel != ""
-                    // C-04: no arm matched -- the old code silently returned 0. Now NAMED
-                    // on stderr; returns by default, panics under NOVA_MATCH_STRICT=1.
-                    // The `return 0` below is the live default path (and keeps the IR
-                    // well-formed on the strict path, where the call does not return).
-                    let rmf_msg = ir_fresh_reg(b)
-                    ir_emit_inst(b, "const_str", rmf_msg, ir_type_str(), [], "unmatched match: no arm matched the subject value", 0)
-                    let rmf_r = ir_fresh_reg(b)
-                    ir_emit_side(b, "call", rmf_r, ir_type_int(), [rmf_msg], "nova_rt_match_fail", 0)
+                    // C-04 / C-01 §8.86: no arm matched -- stops the program (ir_emit_match_fail).
+                    // The `return 0` below is reached only under NOVA_FAIL_OPEN=1 and keeps the IR
+                    // well-formed.
+                    ir_emit_match_fail(b, subject, sline)
                     ir_emit_defers(b)
                     ir_finish_block(b, IrInst("return", "", ir_type_void(), ["0"], "", 0, "pure", b.ir_cur_line))
             else if tag == "if"
@@ -21002,8 +21195,11 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                             let ufcs_ret = ti_fresh(st)
                             ti_constrain(st, fresh_fn, nt_fn(ufcs_arg_types, ufcs_ret), eline)
                             return ufcs_ret
-                else if contains(st.ti_fn_types, value)
-                    let ufcs_fn_t = st.ti_fn_types[value]
+                else if contains(st.ti_fn_types, value) and ti_has_name(st, value) == 1
+                    // C-01 §8.86: the function's type, not ti_fn_types (its IR kind, a string such
+                    // as "int"): the constraint unified a string as a type, which the walk's match
+                    // let through silently until an unmatched match became a stop.
+                    let ufcs_fn_t = ti_lookup(st, value, eline)
                     let ufcs_ret = ti_fresh(st)
                     ti_constrain(st, ufcs_fn_t, nt_fn(ufcs_arg_types, ufcs_ret), eline)
                     return ufcs_ret
@@ -21681,6 +21877,7 @@ fn ti_infer_stmt_inner(st: TiState, stmt: Stmt) -> NType
                 for s in body
                     last_t = ti_infer_stmt(st, s)
                 st.ti_let_writes = saved_let_writes
+                ti_check_fn_end(st, name, expr, body, sline)
                 let is_nothing = false
                 match last_t
                     NType(lk, ln, lp, li) =>
@@ -22254,7 +22451,8 @@ fn ti_infer_pattern(st: TiState, pat: Expr, expected: NType)
                 let is_sum_match = false
                 match pc_w
                     NType(pwk, pwn, pwp, pwi) =>
-                        if (pwk == "sum" or pwk == "any" or pwk == "var") and not contains(st.ti_variant_enum, value)
+                        // C-01 §8.86: nor by a user struct of that name (ir_is_builtin_sum_ctor).
+                        if (pwk == "sum" or pwk == "any" or pwk == "var") and not contains(st.ti_variant_enum, value) and not contains(st.ti_structs, value)
                             if value == "Ok" or value == "Err" or value == "Some" or value == "None"
                                 is_sum_match = true
                 if is_sum_match
@@ -22338,180 +22536,436 @@ fn ti_infer_pattern(st: TiState, pat: Expr, expected: NType)
                         _pl_i = _pl_i + 1
 
 // ── Match exhaustiveness check ───────────────────────────────────────────────
+//
+// C-01 §8.86 (roadmap 3.2): one pattern-matrix check for every match form, Maranget's usefulness
+// algorithm with a witness ("Warnings for pattern matching", JFP 2007; what rustc and OCaml run).
+// It replaces two heuristics that each declined what they could not decide: the outer check
+// skipped ints, strings, tuples, or-patterns and every guarded arm (a guarded `_ if c` counted as
+// a catch-all), and the nested one skipped multi-field payloads, bare unit variants in a payload
+// and anything deeper than one level. Each skip was a match that compiled and then fell through.
+//
+// The arms form a matrix of rows, one column per position; a GUARDED arm is left out (its guard
+// may be false, so it covers nothing). Column 0's constructors decide: a finite family (an enum's
+// variants, Ok/Err, Some/None, one tuple arity, and the struct types the column names -- a type
+// switch over an untyped subject; a value of another type is one the checker cannot name, and it
+// stops at run time, ir_emit_match_fail) that the column names in full is split per constructor,
+// each payload becoming new columns; any other column -- an int or string (an open domain), an
+// enum named in part, or a mix of families -- leaves only the rows whose head is a binder or `_`. A row list that runs out of columns with no row left is
+// a value no arm matches, and the constructors chosen on the way name it for the error.
+//
+// NOVA_FAIL_OPEN=1 (the roadmap's one-phase migration flag) restores the old leniency: guarded
+// arms count, and an open domain or a mix of families is accepted without a catch-all.
 
-// ── 2.9: INNER exhaustiveness for NESTED constructor patterns ────────────────
-//
-// The outer check below verifies every variant of the scrutinee's enum is named by some
-// arm. With 2.1 nested patterns that is no longer sufficient: `Wrap(IntVal(n))` and
-// `Empty()` names both outer variants, so the outer check passes -- yet a
-// `Wrap(StrVal(...))` value matches NO arm and falls through to "" silently, which is
-// exactly the class of bug this campaign exists to remove.
-//
-// This is a focused version of Rust's usefulness algorithm rather than the full pattern
-// matrix: group the arms by outer constructor, and for any constructor whose arms ALL
-// destructure their payload with a nested ctor, require those nested ctors to cover the
-// payload enum. That handles the shape real ADT code actually has (single-payload
-// wrappers: Result-of-X, tree nodes, protocol frames).
-//
-// SOUND BY CONSTRUCTION -- it declines to check anything it cannot decide, so it can
-// report a MISSING variant but never rejects a valid match. Every bail-out below is
-// deliberate:
-//   * a payload bound by a plain binder or `_` covers the whole payload -> nothing to check
-//   * a GUARDED arm may not fire, so it is treated as covering everything (conservative;
-//     the guard-vs-exhaustiveness hole is pre-existing and noted in the plan, not widened here)
-//   * a variant with more than one payload field needs the cross-product of positions --
-//     a real matrix -- so multi-field payloads are skipped rather than guessed
-//   * inner ctors from different enums, or ones not in ti_variant_enum, are skipped
-fn ti_check_nested_exhaustive(st: TiState, patterns: list, guarded: list, line: int)
-    // C-01 §8.78: a wildcard or binder arm (`_ =>`, `other =>`) matches every value, so no
-    // payload can fall through and there is nothing to check. Without this an arm list such as
-    // `Some(Ready(n)) => ...  _ => ...` was a false "non-exhaustive nested match". A guarded
-    // catch-all counts too, as a guarded ctor arm does below (this check reports only what it can
-    // decide; the guard hole is the outer check's, noted above).
-    for cpat in patterns
-        match cpat
-            Expr(cpt, cpv, cpn, cpc, cpf, cpl) =>
-                if cpt == "pat_wild" or (cpt == "pat_var" and not contains(st.ti_variant_enum, cpv))
-                    return
-    // outer ctor name -> the inner ctor names seen in its arms
-    let nx_inner = {}
-    // outer ctor name -> 1 when some arm covers that variant's payload wholesale
-    let nx_open = {}
-    let nx_names = []
-    let nx_i = 0
-    for pat in patterns
-        match pat
-            Expr(pt, pv, pn, pc, pf, pl) =>
-                if pt == "pat_ctor"
-                    if not contains(nx_inner, pv)
-                        nx_inner[pv] = []
-                        push(nx_names, pv)
-                    let nx_g = false
-                    if nx_i < len(guarded)
-                        if guarded[nx_i] == 1
-                            nx_g = true
-                    if nx_g
-                        nx_open[pv] = 1
-                    else if len(pc) != 1
-                        // 0 fields: nothing nested to check. >1 field: needs a real
-                        // pattern matrix over positions -- decline.
-                        nx_open[pv] = 1
-                    else
-                        match pc[0]
-                            Expr(st0, sv0, sn0, sc0, sf0, sl0) =>
-                                if st0 == "pat_ctor"
-                                    push(nx_inner[pv], sv0)
-                                else
-                                    // binder / wildcard / literal in payload position
-                                    nx_open[pv] = 1
-        nx_i = nx_i + 1
-    for nx_o in nx_names
-        if not contains(nx_open, nx_o)
-            let nx_list = nx_inner[nx_o]
-            if len(nx_list) > 0
-                // Every inner ctor must belong to ONE enum for the comparison to mean
-                // anything; a mixed or unknown set is not decidable here.
-                let nx_enum = ""
-                let nx_ok = true
-                for nx_c in nx_list
-                    if contains(st.ti_variant_enum, nx_c)
-                        let nx_e = st.ti_variant_enum[nx_c]
-                        if nx_enum == ""
-                            nx_enum = nx_e
-                        else if nx_enum != nx_e
-                            nx_ok = false
-                    else
-                        nx_ok = false
-                if nx_ok and nx_enum != "" and contains(st.ti_enum_variants, nx_enum)
-                    let nx_all = st.ti_enum_variants[nx_enum]
-                    let nx_missing = []
-                    for nx_v in nx_all
-                        if not list_contains(nx_list, nx_v)
-                            push(nx_missing, nx_v)
-                    if len(nx_missing) > 0
-                        let nx_msg = "non-exhaustive nested match: '" + nx_o + "' is only matched with "
-                        let nx_j = 0
-                        while nx_j < len(nx_list)
-                            if nx_j > 0
-                                nx_msg = nx_msg + ", "
-                            nx_msg = nx_msg + nx_list[nx_j] + "(...)"
-                            nx_j = nx_j + 1
-                        nx_msg = nx_msg + ", so a '" + nx_o + "' holding "
-                        let nx_k = 0
-                        while nx_k < len(nx_missing)
-                            if nx_k > 0
-                                nx_msg = nx_msg + " or "
-                            nx_msg = nx_msg + nx_missing[nx_k] + "(...)"
-                            nx_k = nx_k + 1
-                        nx_msg = nx_msg + " matches no arm and would fall through"
-                        ti_error(st, nx_msg, line)
+fn nova_fail_open() -> bool
+    env("NOVA_FAIL_OPEN") == "1"
+
+// C-01 §8.86 (roadmap 3.10): a function that returns a value on some path must give one on every
+// path. Where it can reach its end with no value, the lowering returns a synthesized 0
+// (ir_lower_last_stmt's `return 0` after a non-value last statement, an `if` with no `else`, a
+// `while` or `for`), and that 0 reaches the caller as an int, an empty string or a null struct.
+// "Returns a value" means a `return <value>` in the function's own body (not a nested fn or
+// lambda) or a declared return type that is not unit. A tail expression is the value of its path
+// unless it is a call to a function known to return unit (`print(..)`, whose 0 is the same silent
+// value); a `while true` (or `while 1`) with no `break` that leaves it never reaches the end. `main` is exempt:
+// reaching its end is exit status 0, as in C.
+fn ti_check_fn_end(st: TiState, name: string, rexpr: Expr, body: list, sline: int)
+    if nova_fail_open() or name == "main"
+        return
+    let gives = ti_stmts_give_value(body)
+    if not gives
+        match rexpr
+            Expr(rt, rv, rn, rc, rf, rl) =>
+                if rt == "rettype" and rv != "" and rv != "void" and rv != "unit" and rv != "()" and rv != "Never" and rv != "never"
+                    gives = true
+    if not gives
+        return
+    let at = ti_stmts_fall_line(st, body, sline)
+    if at >= 0
+        ti_error_full(st, "E1021", "function '" + name + "' (line " + str(sline) + ") returns a value on some paths but can reach its end here without one", at, "return a value on this path too (or end the function with an expression); a missing value used to be a silent 0")
+
+fn ti_stmts_give_value(stmts: list) -> bool
+    for s in stmts
+        match s
+            Stmt(tag, name, expr, body, params, eb, anns, sl) =>
+                if tag == "return"
+                    match expr
+                        Expr(et, ev, en, ec, ef, el) =>
+                            if et != "null"
+                                return true
+                else if tag != "fn"
+                    if ti_stmts_give_value(body) or ti_stmts_give_value(eb)
+                        return true
+            _ => continue
+    false
+
+// The line of the statement after which `stmts`, ending a function, reaches the end with no
+// value, or -1 when every path returns, yields a tail value or never ends. `line` stands for an
+// empty list. Mirrors ir_lower_last_stmt.
+fn ti_stmts_fall_line(st: TiState, stmts: list, line: int) -> int
+    if len(stmts) == 0
+        return line
+    match stmts[len(stmts) - 1]
+        Stmt(tag, name, expr, body, params, eb, anns, sl) =>
+            if tag == "return"
+                return -1
+            if tag == "expr"
+                if ti_expr_is_unit_call(st, expr)
+                    return sl
+                return -1
+            if tag == "block" or tag == "unsafe_block"
+                return ti_stmts_fall_line(st, body, sl)
+            if tag == "if"
+                let t = ti_stmts_fall_line(st, body, sl)
+                if t >= 0
+                    return t
+                return ti_stmts_fall_line(st, eb, sl)
+            if tag == "match"
+                for arm in body
+                    match arm
+                        Stmt(at, an, ae, ab, ap, aeb, aa, al) =>
+                            let a = ti_stmts_fall_line(st, ab, al)
+                            if a >= 0
+                                return a
+                        _ => continue
+                return -1
+            if tag == "while" and ti_expr_is_true(expr) and not ti_stmts_break(body, 0)
+                return -1
+            return sl
+        _ => return line
+    line
+
+// Is `e` a call to a function whose type, as inferred so far, returns unit?
+fn ti_expr_is_unit_call(st: TiState, e: Expr) -> bool
+    match e
+        Expr(et, ev, en, ec, ef, el) =>
+            if et == "call" and ti_has_name(st, ev) == 1
+                let ft = ti_walk(st, ti_lookup(st, ev, el))
+                match ft
+                    NType(fk, fnm, fps, fid) =>
+                        if fk == "fn" and len(fps) > 0
+                            return nt_get_kind(ti_walk(st, fps[len(fps) - 1])) == "unit"
+    false
+
+fn ti_expr_is_true(e: Expr) -> bool
+    match e
+        Expr(et, ev, en, ec, ef, el) =>
+            return (et == "bool" and ev == "true") or (et == "int" and en != 0)
+    false
+
+// Does a `break` in `stmts` leave the loop they are the body of? An unlabelled one does unless
+// a nested loop holds it (`depth` counts those); a labelled one is assumed to.
+fn ti_stmts_break(stmts: list, depth: int) -> bool
+    for s in stmts
+        match s
+            Stmt(tag, name, expr, body, params, eb, anns, sl) =>
+                if tag == "break"
+                    if name != "" or depth == 0
+                        return true
+                else if tag != "fn"
+                    let d = depth
+                    if tag == "while" or tag == "for"
+                        d = depth + 1
+                    if ti_stmts_break(body, d) or ti_stmts_break(eb, d)
+                        return true
+            _ => continue
+    false
 
 fn ti_check_exhaustive_g(st: TiState, patterns: list, guarded: list, line: int)
-    ti_check_exhaustive(st, patterns, line)
-    ti_check_nested_exhaustive(st, patterns, guarded, line)
+    // A match with no arms is reported where it is parsed ("match has no arms").
+    if len(patterns) == 0
+        return
+    let fo = nova_fail_open()
+    let rows = []
+    let i = 0
+    while i < len(patterns)
+        if fo or i >= len(guarded) or guarded[i] != 1
+            push(rows, [patterns[i]])
+        i = i + 1
+    let w = ti_ex_missing(st, rows, 1, 0, fo)
+    if len(w) == 0
+        return
+    let shown = ti_ex_show(w[0][0])
+    if len(rows) == 0
+        ti_error(st, "non-exhaustive match: every arm has a guard, and a guard may be false; add an arm without one (`_ =>`)", line)
+    else if shown == "_"
+        ti_error(st, "non-exhaustive match: the arms mix kinds of pattern (an enum's variants, other types, literals), so a value can match none of them; add a `_ =>` arm", line)
+    else
+        ti_error(st, "non-exhaustive match: " + shown + " matches no arm", line)
 
-fn ti_check_exhaustive(st: TiState, patterns: list, line: int)
-    let ex_catchall = false
-    let ex_covered = []
-    let ex_enum = ""
-    let ex_is_enum = true
-    let has_ok = false
-    let has_err = false
-    let has_some = false
-    let has_none = false
-    for pat in patterns
-        match pat
-            Expr(pt, pv, pn, pc, pf, pl) =>
-                if pt == "pat_wild"
-                    ex_catchall = true
-                else if pt == "pat_var"
-                    if contains(st.ti_variant_enum, pv)
-                        push(ex_covered, pv)
-                        ex_enum = st.ti_variant_enum[pv]
-                    else
-                        ex_catchall = true
-                else if pt == "pat_ctor"
-                    if contains(st.ti_variant_enum, pv)
-                        push(ex_covered, pv)
-                        ex_enum = st.ti_variant_enum[pv]
-                    else if pv == "Ok"
-                        has_ok = true
-                    else if pv == "Err"
-                        has_err = true
-                    else if pv == "Some"
-                        has_some = true
-                    else if pv == "None"
-                        has_none = true
-                    else
-                        ex_is_enum = false
-                else
-                    ex_is_enum = false
-    if ex_is_enum and not ex_catchall and ex_enum != ""
-        let ex_all = st.ti_enum_variants[ex_enum]
-        let ex_missing = []
-        for ev in ex_all
-            if not list_contains(ex_covered, ev)
-                push(ex_missing, ev)
-        if len(ex_missing) > 0
-            let ex_msg = "non-exhaustive match on enum '" + ex_enum + "': missing "
-            let emi = 0
-            while emi < len(ex_missing)
-                if emi > 0
-                    ex_msg = ex_msg + ", "
-                ex_msg = ex_msg + ex_missing[emi]
-                emi = emi + 1
-            ti_error(st, ex_msg, line)
-    if not ex_catchall
-        if (has_ok or has_err) and not (has_ok and has_err)
-            if has_ok and not has_err
-                ti_error(st, "non-exhaustive match on Result: missing Err(...) arm -- an unmatched Err will silently fall through", line)
-            else
-                ti_error(st, "non-exhaustive match on Result: missing Ok(...) arm -- an unmatched Ok will silently fall through", line)
-        if (has_some or has_none) and not (has_some and has_none)
-            if has_some and not has_none
-                ti_error(st, "non-exhaustive match on Option: missing None arm -- an unmatched None will silently fall through", line)
-            else
-                ti_error(st, "non-exhaustive match on Option: missing Some(...) arm -- an unmatched Some will silently fall through", line)
+// The witness search. `rows` are lists of `n` patterns; returns [] when every value is matched,
+// else [witness], the witness a list of `n` patterns no row matches. `depth` bounds the search
+// (a pathological match is accepted rather than explored without end).
+fn ti_ex_missing(st: TiState, rows0: list, n: int, depth: int, fo: bool) -> list
+    if n == 0
+        if len(rows0) == 0
+            return [[]]
+        return []
+    if depth > 64
+        return []
+    let rows = []
+    for r0 in rows0
+        ti_ex_expand(st, r0, rows)
+    let heads = []
+    let fam = ""
+    for r in rows
+        let k = ti_ex_key(st, r[0])
+        if k != ""
+            if not list_contains(heads, k)
+                push(heads, k)
+            let f = ti_ex_family(st, r[0])
+            if fam == ""
+                fam = f
+            else if fam != f
+                fam = "mixed"
+    let all = ti_ex_all(st, fam, heads)
+    let complete = len(all) > 0
+    for c in all
+        if not list_contains(heads, c)
+            complete = false
+    if complete
+        for c in all
+            let a = ti_ex_arity(st, rows, c)
+            let w = ti_ex_missing(st, ti_ex_specialize(st, rows, c, a), a + n - 1, depth + 1, fo)
+            if len(w) > 0
+                return [ti_ex_rebuild(c, a, w[0])]
+        return []
+    if len(heads) > 0 and len(all) == 0 and fo
+        return []
+    let dw = ti_ex_missing(st, ti_ex_default(st, rows), n - 1, depth + 1, fo)
+    if len(dw) == 0
+        return []
+    let out = [ti_ex_pick(st, fam, all, heads, rows)]
+    for x in dw[0]
+        push(out, x)
+    [out]
+
+// Row `r` with its head made canonical, pushed to `out`: an or-pattern becomes one row per
+// alternative, a bare unit variant (`Red`) its constructor; anything else as it is.
+fn ti_ex_expand(st: TiState, r: list, out: list)
+    match r[0]
+        Expr(pt, pv, pn, pc, pf, pl) =>
+            if pt == "pat_or"
+                for alt in pc
+                    ti_ex_expand(st, ti_ex_with_head(r, alt), out)
+                return
+            if pt == "pat_var" and contains(st.ti_variant_enum, pv)
+                push(out, ti_ex_with_head(r, Expr("pat_ctor", pv, 0, [], [], pl)))
+                return
+    push(out, r)
+
+fn ti_ex_with_head(r: list, h: Expr) -> list
+    let out = [h]
+    let i = 1
+    while i < len(r)
+        push(out, r[i])
+        i = i + 1
+    out
+
+// The constructor a head pattern names ("" for a binder or `_`, which match everything):
+// "c:Name" for a variant, Ok/Err/Some/None or a struct, "t:N" for an N-tuple, "i:..." for an int
+// literal or range and "s:..." for a string or atom literal.
+fn ti_ex_key(st: TiState, h: Expr) -> string
+    match h
+        Expr(pt, pv, pn, pc, pf, pl) =>
+            if pt == "pat_ctor"
+                return "c:" + pv
+            if pt == "pat_tuple"
+                return "t:" + str(len(pc))
+            if pt == "pat_lit" or pt == "pat_range"
+                return "i:" + pv + ":" + str(len(pc))
+            if pt == "pat_str"
+                return "s:" + pv
+    ""
+
+// Which constructor family a (non-wild) head belongs to.
+fn ti_ex_family(st: TiState, h: Expr) -> string
+    match h
+        Expr(pt, pv, pn, pc, pf, pl) =>
+            if pt == "pat_ctor"
+                if contains(st.ti_variant_enum, pv)
+                    return "enum:" + st.ti_variant_enum[pv]
+                if contains(st.ti_structs, pv)
+                    return "structs"
+                if pv == "Ok" or pv == "Err"
+                    return "result"
+                if pv == "Some" or pv == "None"
+                    return "option"
+                return "structs"
+            if pt == "pat_tuple"
+                return "tuple:" + str(len(pc))
+            if pt == "pat_lit" or pt == "pat_range"
+                return "int"
+    "str"
+
+// Every constructor of a finite family, as keys; [] for an open one (ints, strings, a mix).
+fn ti_ex_all(st: TiState, fam: string, heads: list) -> list
+    let out = []
+    if starts_with(fam, "enum:")
+        let en = slice(fam, 5, len(fam))
+        if contains(st.ti_enum_variants, en)
+            for v in st.ti_enum_variants[en]
+                push(out, "c:" + v)
+    else if fam == "result"
+        out = ["c:Ok", "c:Err"]
+    else if fam == "option"
+        out = ["c:Some", "c:None"]
+    else if fam == "structs"
+        out = heads
+    else if starts_with(fam, "tuple:")
+        push(out, "t:" + slice(fam, 6, len(fam)))
+    out
+
+// The number of columns constructor `c`'s payload opens: the most fields any row gives it (a row
+// that gives fewer is padded with `_`).
+fn ti_ex_arity(st: TiState, rows: list, c: string) -> int
+    let a = 0
+    for r in rows
+        if ti_ex_key(st, r[0]) == c
+            match r[0]
+                Expr(pt, pv, pn, pc, pf, pl) =>
+                    if len(pc) > a
+                        a = len(pc)
+    a
+
+fn ti_ex_wild() -> Expr
+    Expr("pat_wild", "_", 0, [], [], 0)
+
+// The rows that can match constructor `c`, its payload spread into `a` leading columns.
+fn ti_ex_specialize(st: TiState, rows: list, c: string, a: int) -> list
+    let out = []
+    for r in rows
+        let k = ti_ex_key(st, r[0])
+        if k == c or k == ""
+            let nr = []
+            match r[0]
+                Expr(pt, pv, pn, pc, pf, pl) =>
+                    let j = 0
+                    while j < a
+                        if k != "" and j < len(pc)
+                            push(nr, pc[j])
+                        else
+                            push(nr, ti_ex_wild())
+                        j = j + 1
+            let i = 1
+            while i < len(r)
+                push(nr, r[i])
+                i = i + 1
+            push(out, nr)
+    out
+
+// The rows whose head matches everything, without that column.
+fn ti_ex_default(st: TiState, rows: list) -> list
+    let out = []
+    for r in rows
+        if ti_ex_key(st, r[0]) == ""
+            let nr = []
+            let i = 1
+            while i < len(r)
+                push(nr, r[i])
+                i = i + 1
+            push(out, nr)
+    out
+
+// Constructor `c` around the first `a` patterns of `w`, followed by the rest of `w`.
+fn ti_ex_rebuild(c: string, a: int, w: list) -> list
+    let kids = []
+    let i = 0
+    while i < a
+        push(kids, w[i])
+        i = i + 1
+    let name = slice(c, 2, len(c))
+    let h = Expr("pat_ctor", name, 0, kids, [], 0)
+    if starts_with(c, "t:")
+        h = Expr("pat_tuple", "", 0, kids, [], 0)
+    let out = [h]
+    while i < len(w)
+        push(out, w[i])
+        i = i + 1
+    out
+
+// A value of column family `fam` that no head names: the first variant left out, an int no
+// literal or range covers, a string no literal is, or `_` (the column mixes families).
+fn ti_ex_pick(st: TiState, fam: string, all: list, heads: list, rows: list) -> Expr
+    for c in all
+        if not list_contains(heads, c)
+            let name = slice(c, 2, len(c))
+            let kids = []
+            let ar = 1
+            if name == "None"
+                ar = 0
+            else if contains(st.ti_variant_ptypes, name)
+                ar = len(st.ti_variant_ptypes[name])
+            let j = 0
+            while j < ar
+                push(kids, ti_ex_wild())
+                j = j + 1
+            return Expr("pat_ctor", name, 0, kids, [], 0)
+    if fam == "int"
+        let v = ti_ex_free_int(rows)
+        return Expr("pat_lit", str(v), v, [], [], 0)
+    if fam == "str"
+        let s = ""
+        let taken = true
+        while taken
+            taken = false
+            for r in rows
+                match r[0]
+                    Expr(pt, pv, pn, pc, pf, pl) =>
+                        if pt == "pat_str" and pv == s
+                            taken = true
+            if taken
+                s = s + "x"
+        return Expr("pat_str", s, 0, [], [], 0)
+    ti_ex_wild()
+
+// The smallest int >= 0 that no literal or range head of `rows` covers (searching down from -1
+// when the ranges run to the top of the int range).
+fn ti_ex_free_int(rows: list) -> int
+    let v = 0
+    let step = 1
+    let moved = true
+    while moved
+        moved = false
+        for r in rows
+            match r[0]
+                Expr(pt, pv, pn, pc, pf, pl) =>
+                    let lo = pn
+                    let hi = pn
+                    if pt == "pat_range" and len(pc) > 0
+                        match pc[0]
+                            Expr(ht, hv, hn, hc, hf, hl) =>
+                                hi = hn
+                    if (pt == "pat_lit" or pt == "pat_range") and v >= lo and v <= hi
+                        if step > 0 and hi < 9223372036854775807
+                            v = hi + 1
+                        else if step > 0
+                            step = -1
+                            v = -1
+                        else
+                            v = lo - 1
+                        moved = true
+    v
+
+// How the error shows a witness pattern.
+fn ti_ex_show(p: Expr) -> string
+    match p
+        Expr(pt, pv, pn, pc, pf, pl) =>
+            if pt == "pat_lit"
+                return pv
+            if pt == "pat_str"
+                if starts_with(pv, ":")
+                    return pv
+                return "\"" + pv + "\""
+            if pt == "pat_ctor" or pt == "pat_tuple"
+                let parts = []
+                for c in pc
+                    push(parts, ti_ex_show(c))
+                if pt == "pat_tuple"
+                    return "(" + join(parts, ", ") + ")"
+                if len(parts) == 0
+                    return pv
+                return pv + "(" + join(parts, ", ") + ")"
+    "_"
 
 // ── Resolved type to IR type kind ────────────────────────────────────────────
 
@@ -22574,8 +23028,13 @@ fn ti_to_ir_stype(t: NType) -> string
 
 // ── Unused-variable analysis (catches typos like `counte = counter + 1`) ─────
 
-fn unused_reads_expr(e: Expr, reads: dict)
+// `e` is an Expr, or a Stmt an expression holds (a `catch` block's body): C-01 §8.86, the match
+// had no arm for a Stmt and fell through silently until an unmatched match became a stop. A
+// statement's reads count as the expression's (its writes are not tracked here, as before).
+fn unused_reads_expr(e, reads: dict)
     match e
+        Stmt(st, sn, se, sb, sp, seb, sa, sl) =>
+            unused_walk_stmt(e, {}, reads)
         Expr(tag, value, num, children, fields, line) =>
             if tag == "ident"
                 reads[value] = 1
@@ -22752,16 +23211,16 @@ fn move_expr_uses(e: Expr, moved: dict, errors: list, track_send: int)
                 if mv_name == ""
                     push(errors, "error[E1003]: move() needs a variable, not a temporary, on line " + str(eline))
                     move_expr_uses(children[0], moved, errors, track_send)
-                    return 0
+                    return
                 if contains(moved, mv_name)
                     let _fw = moved[mv_name]
                     let _fp = split(_fw, "#")
                     push(errors, "error[E1003]: value '" + mv_name + "' moved twice -- first by " + _fp[0] + " on line " + _fp[1] + ", again on line " + str(eline))
-                    return 0
+                    return
                 // Record HOW and WHERE, so the diagnostic can name the real cause. Storing only
                 // the line made every message blame send(), including moves that came from move().
                 moved[mv_name] = "move()#" + str(eline)
-                return 0
+                return
             if tag == "call" and value == "send" and len(children) >= 2 and track_send == 1
                 // First arg (channel) is allowed to be a moved var? In
                 // practice channels are values themselves; we conservatively
@@ -22776,7 +23235,7 @@ fn move_expr_uses(e: Expr, moved: dict, errors: list, track_send: int)
                         else if at != "ident"
                             move_expr_uses(children[1], moved, errors, track_send)
                 moved[move_arg_name(children[1])] = "send()#" + str(eline)
-                return 0
+                return
             if tag == "ident"
                 if contains(moved, value)
                     let _mw = moved[value]
@@ -22784,7 +23243,7 @@ fn move_expr_uses(e: Expr, moved: dict, errors: list, track_send: int)
                     let _mkind = _mp[0]
                     let _mline = _mp[1]
                     push(errors, "error[E1003]: value '" + value + "' used on line " + str(eline) + " after being moved by " + _mkind + " on line " + _mline)
-                return 0
+                return
             for ch in children
                 move_expr_uses(ch, moved, errors, track_send)
 
@@ -33451,7 +33910,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     ire_line(e, "declare i64 @nova_rt_panic(i64) nounwind")
     // C-04: unmatched-match handler. NOT readnone/readonly -- it writes stderr and may
     // abort, so the optimiser must never sink, CSE or delete a call to it.
-    ire_line(e, "declare i64 @nova_rt_match_fail(i64) nounwind")
+    ire_line(e, "declare i64 @nova_rt_match_fail(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_field_missing(i64, i64) nounwind")   // 3.6: panics
     ire_line(e, "declare i64 @nova_rt_field_get_strict(i64, i64) nounwind")   // 3.6: panics on a missing field
     ire_line(e, "declare i64 @nova_rt_field_read_uniform(i64, i64) nounwind")   // C-01 §8.35c: can box
@@ -36863,10 +37322,10 @@ fn nova_check_version_compat(input_dir: string)
     let toml_path = path_join(input_dir, "nova.toml")
     let toml = read_file(toml_path)
     if len(toml) == 0
-        return 0
+        return
     let required = nova_toml_scalar(toml, "nova-version")
     if len(required) == 0
-        return 0
+        return
     let compiler_ver = nova_find_version()
     let req = _sv_parse_triple(required)
     let cur = _sv_parse_triple(compiler_ver)
@@ -36879,7 +37338,7 @@ fn nova_pkg_init()
     let existing = read_file("nova.toml")
     if len(existing) > 0
         print("nova.toml already exists")
-        return 0
+        return
     let content = nova_toml_default("my-project")
     write_file("nova.toml", content)
     print("Created nova.toml")
@@ -37989,45 +38448,45 @@ fn nova_fmt_file_ast(path: string)
     let stmts1 = fmt_parse_raw(tokens1, pe1)
     if len(pe1) > 0
         nova_fmt_file(path)
-        return 0
+        return
     let ctx = {}
     ctx["unsupported"] = 0
     let comments1 = fmt_collect_comments(content, ctx)
     if ctx["unsupported"] == 1
         nova_fmt_file(path)
-        return 0
+        return
     let src2 = fmt_reprint(stmts1, comments1, ctx)
     if ctx["unsupported"] == 1
         nova_fmt_file(path)
-        return 0
+        return
     if len(src2) == 0 and len(stmts1) > 0
         nova_fmt_file(path)
-        return 0
+        return
     let tokens2 = tokenize(src2)
     let pe2 = []
     let stmts2 = fmt_parse_raw(tokens2, pe2)
     if len(pe2) > 0
         nova_fmt_file(path)
-        return 0
+        return
     if not fmt_ast_equal_list(stmts1, stmts2)
         nova_fmt_file(path)
-        return 0
+        return
     let ctx2 = {}
     ctx2["unsupported"] = 0
     let comments2 = fmt_collect_comments(src2, ctx2)
     if ctx2["unsupported"] == 1
         nova_fmt_file(path)
-        return 0
+        return
     let texts1 = fmt_comment_texts(comments1)
     let texts2 = fmt_comment_texts(comments2)
     if len(texts1) != len(texts2)
         nova_fmt_file(path)
-        return 0
+        return
     let ti = 0
     while ti < len(texts1)
         if texts1[ti] != texts2[ti]
             nova_fmt_file(path)
-            return 0
+            return
         ti = ti + 1
     write_file(path, src2)
     print("Formatted (AST): " + path)
@@ -38098,7 +38557,7 @@ fn nova_pkg_test()
                 push(test_files, f)
     if len(test_files) == 0
         print("No test files found (looking for *_test.nova in ./ or tests/)")
-        return 0
+        return
     print("Running " + str(len(test_files)) + " test file(s)...")
     let passed = 0
     let failed = 0
@@ -38514,7 +38973,7 @@ fn nova_pkg_install()
     let dep_keys = keys(deps)
     if len(dep_keys) == 0
         print("No dependencies to install")
-        return 0
+        return
     if use_lock == 0
         print("Installing " + str(len(dep_keys)) + " package(s)...")
     let installed = 0

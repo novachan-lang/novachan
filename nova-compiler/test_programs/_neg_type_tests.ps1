@@ -198,7 +198,7 @@ Test-ShouldReject "correctness\ctor_local_name.nova"          "a variable cannot
 # exhaustiveness check remained OUTER-level only -- Wrap(IntVal(n)) + Empty() names both Outer
 # variants so it passed, while a Wrap(StrVal(...)) value matched no arm and fell through to "".
 # Adding a feature had added a soundness hole; this is the check that closes it.
-Test-ShouldReject "_negty_nested_exhaustive.nova"  "non-exhaustive nested match"
+Test-ShouldReject "_negty_nested_exhaustive.nova"  "non-exhaustive match"
 
 # C-01 §8.78: module-qualified constructors are typed like the bare ones and must name one real
 # type; every module's functions share one namespace (a clash is E1012, never a link error); a
@@ -216,7 +216,7 @@ Test-ShouldReject "_negty_modctor_lam_generic_use.nova"    "expected int, found 
 Test-ShouldReject "_negty_modctor_lam_reassign.nova"       "expected int, found string"
 Test-ShouldReject "_negty_modctor_lam_field.nova"          "expected P, found int"
 Test-ShouldReject "_negty_modctor_lam_method.nova"         "expected Sq, found int"
-Test-ShouldReject "_negty_modctor_nested_missing.nova"     "non-exhaustive nested match"
+Test-ShouldReject "_negty_modctor_nested_missing.nova"     "non-exhaustive match"
 
 # PARSE-STATE CASCADE (WEAPON_PARITY 5.6 follow-up). `match true` with comparison arms is NOT valid
 # NOVA -- a comparison is not a pattern -- and rejecting it is correct. The DEFECT was that the

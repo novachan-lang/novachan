@@ -388,39 +388,50 @@ int64_t nova_rt_panic(int64_t msg_ptr) {
     return 0;                                 /* unreachable */
 }
 
-/* UNMATCHED-MATCH handler (C-04). A match whose subject matched NO arm used to yield a
-   silent 0/"" -- precisely the silent-wrong-result class this codebase exists to remove.
-   Panicking UNCONDITIONALLY, however, breaks code written against the old fall-through:
-   PRISM's caps KAT deliberately forges an out-of-range enum tag and documents the empty
-   name it gets back ("[known compiler gap, not scored] ... kind_name=''"). So the failure
-   is VISIBLE by default and FATAL on demand:
+/* UNMATCHED-MATCH handler (C-04; C-01 §8.86, roadmap 3.2). A match whose subject matched NO arm
+   used to yield a silent 0/"" -- the silent-wrong-result class this codebase exists to remove --
+   and then only warned. It now STOPS the program like any panic (contained if spawned, fatal in
+   main), naming the match and the value: `where` is "file:line: unmatched match: no arm matched
+   the value" (built by the compiler, ir_emit_match_fail), `shown` the subject as any_to_str
+   renders it, cut to 200 bytes so a huge list or dict does not flood the message.
 
-     default             -> name the site on stderr, then RETURN. Every call site's IR
-                            already stores the old 0 default immediately after this call,
-                            so behaviour is exactly what it was before the check existed.
-     NOVA_MATCH_STRICT=1 -> panic. The strict end-state, once a corpus is clean.
+     default             -> panic.
+     NOVA_FAIL_OPEN=1    -> warn on stderr and RETURN 0, the old fall-through (roadmap Phase 3's
+                            one-phase migration flag; every call site stores or returns that 0).
+                            `shown` is not freed on this path: any_to_str may hand back the
+                            subject's own string, so freeing it is not safe (a small leak, once
+                            per unmatched match, in the deprecated mode only).
 
-   Mirrors NOVA_TI_STRICT's opt-out shape, phased the other way round because the existing
-   corpus predates the check. Under wasm getenv() is the freestanding shim's stub (returns
-   NULL), so wasm always takes the warn path -- correct, and it must never hard-fail there.
+   Under wasm getenv() is the freestanding shim's stub (returns NULL), so wasm always panics.
+   The exhaustiveness check (ti_check_exhaustive_g) rejects at compile time every match whose arms
+   provably leave a value out (a guarded arm covers nothing), so this is reached only through a
+   value the subject's static type did not predict (an `any` that holds something else).
 
-   THREAD SAFETY: the `strict` cache is a benign idempotent race -- concurrent initialisers
-   read the same immutable environment variable and write the same value, so no lock is
-   needed and no torn state is observable (int write is atomic on every target we emit for). */
-int64_t nova_rt_match_fail(int64_t msg_ptr) {
-    const char* msg = (const char*)(uintptr_t)msg_ptr;
-    if (!msg) msg = "unmatched match";
-    static int nova_match_strict = -1;
-    if (nova_match_strict < 0) {
-        const char* e = getenv("NOVA_MATCH_STRICT");
-        nova_match_strict = (e && e[0] == '1') ? 1 : 0;
+   THREAD SAFETY: the `fail_open` cache is a benign idempotent race -- concurrent initialisers
+   read the same immutable environment variable and write the same value (an int write is atomic
+   on every target we emit for). The message buffer is on the stack. */
+int64_t nova_rt_match_fail(int64_t where_ptr, int64_t shown_ptr) {
+    const char* where = (const char*)(uintptr_t)where_ptr;
+    const char* shown = (const char*)(uintptr_t)shown_ptr;
+    if (!where) where = "unmatched match: no arm matched the value";
+    if (!shown) shown = "";
+    static int nova_fail_open = -1;
+    if (nova_fail_open < 0) {
+        const char* e = getenv("NOVA_FAIL_OPEN");
+        nova_fail_open = (e && e[0] == '1' && e[1] == 0) ? 1 : 0;
     }
-    if (nova_match_strict) {
+    char msg[512];
+    size_t sl = strlen(shown);
+    if (sl > 200)
+        snprintf(msg, sizeof(msg), "%s %.200s...", where, shown);
+    else
+        snprintf(msg, sizeof(msg), "%s %s", where, shown);
+    if (!nova_fail_open) {
         fprintf(stderr, "nova: panic: %s\n", msg);
         nova_panic(msg);
         return 0;                             /* unreachable */
     }
-    fprintf(stderr, "nova: warning: %s (set NOVA_MATCH_STRICT=1 to make this fatal)\n", msg);
+    fprintf(stderr, "nova: warning: %s (NOVA_FAIL_OPEN=1)\n", msg);
     return 0;
 }
 
@@ -10231,7 +10242,7 @@ int64_t nova_rt_print_int(int64_t val) {
 }
 
 /* A string register can hold 0: a string-valued `match` that no arm matched returns the old 0
-   default (nova_rt_match_fail warns and returns, see there). The other string paths read 0 as ""
+   default under NOVA_FAIL_OPEN=1 (nova_rt_match_fail, see there), and 0 is also the null string. The other string paths read 0 as ""
    (concat gives "[]" for "[" + s + "]", len gives 0), so print does too; puts(NULL) segfaulted
    (fuzz triage 2026-12-15, correctness row print_str_null). */
 int64_t nova_rt_print_str(int64_t val) {
