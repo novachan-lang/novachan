@@ -11840,6 +11840,30 @@ static void nova_install_fiber_veh(void) {
    NULL on the clean path -> no-op. Frees the innermost arena; a rare nested-arena panic leaks the outer
    scopes (acceptable on an exceptional path) but never corrupts -- active_arena=NULL is the safe baseline. */
 
+/* The __except filter for a fiber's hardware stack overflow. As on POSIX (see
+   nova_stack_guard_handler), an overflow whose faulting instruction lies outside the program's own
+   image happened inside a C library call (the CRT's malloc/stdio may hold a lock); unwinding out
+   of it can deadlock the carrier, so it is fatal: one line on stderr, then the process ends without
+   running any more code that could need that lock (TerminateProcess, not exit). */
+static int nova_win_ovf_filter(EXCEPTION_POINTERS* ep) {
+    if (!ep || !ep->ExceptionRecord || ep->ExceptionRecord->ExceptionCode != EXCEPTION_STACK_OVERFLOW)
+        return EXCEPTION_CONTINUE_SEARCH;
+    uintptr_t base = (uintptr_t)GetModuleHandleW(NULL);
+    if (base) {
+        const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)base;
+        const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)(base + (uintptr_t)dos->e_lfanew);
+        uintptr_t end = base + (uintptr_t)nt->OptionalHeader.SizeOfImage;
+        uintptr_t pc = (uintptr_t)ep->ExceptionRecord->ExceptionAddress;
+        if (pc < base || pc >= end) {
+            static const char msg[] = "nova: fatal: stack overflow inside a C library call\n";
+            DWORD wr = 0;
+            WriteFile(GetStdHandle(STD_ERROR_HANDLE), msg, (DWORD)(sizeof(msg) - 1), &wr, NULL);
+            TerminateProcess(GetCurrentProcess(), 1);
+        }
+    }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
 static void CALLBACK nova_fiber_entry(LPVOID param) {
     NovaFiber* f = (NovaFiber*)param;
     NOVA_TLS(nova_current_fiber) = f;
@@ -11870,8 +11894,7 @@ static void CALLBACK nova_fiber_entry(LPVOID param) {
             nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
             fn(f->entry_fn, 0);
         }
-    } __except (GetExceptionCode() == EXCEPTION_STACK_OVERFLOW
-                ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+    } __except (nova_win_ovf_filter(GetExceptionInformation())) {
         /* HARDWARE stack overflow at this fiber's reserve boundary (e.g. unbounded user
            recursion — which is unguarded, since the depth counter is opt-in). The stack auto-
            grew from its 4KB initial commit up to the reserve; the fault fires at the reserve,
@@ -12196,6 +12219,43 @@ static void nova_chain_previous(int sig, siginfo_t* si, void* uctx) {
     raise(sig);
 }
 
+/* A guard-page hit whose faulting instruction is NOT in the program's own image happened inside a
+   C library call (malloc, stdio, ...). Jumping back out of it would abandon whatever lock that
+   call holds (malloc's arena lock, a FILE lock), and the next call that needs it on this carrier
+   deadlocks: a module-variable initializer that allocated a list per frame hung that way. Such
+   an overflow is fatal instead (lead's decision, 2026-12-21): one line on stderr, _exit(1).
+   The program image's executable segments are recorded once, outside the handler, from the
+   first object dl_iterate_phdr reports (the main program); the handler only compares the PC. */
+#if defined(__linux__) && !defined(NOVA_FREESTANDING) && (defined(__x86_64__) || defined(__aarch64__))
+#define NOVA_OVF_PC_CHECK 1
+#define NOVA_MAIN_TEXT_MAX 8
+static uintptr_t g_main_text_lo[NOVA_MAIN_TEXT_MAX], g_main_text_hi[NOVA_MAIN_TEXT_MAX];
+static int g_main_text_n = 0;
+static int nova_main_text_cb(struct dl_phdr_info* info, size_t sz, void* data) {
+    (void)sz; (void)data;
+    for (int i = 0; i < info->dlpi_phnum && g_main_text_n < NOVA_MAIN_TEXT_MAX; i++) {
+        const ElfW(Phdr)* ph = &info->dlpi_phdr[i];
+        if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_X)) continue;
+        g_main_text_lo[g_main_text_n] = (uintptr_t)info->dlpi_addr + (uintptr_t)ph->p_vaddr;
+        g_main_text_hi[g_main_text_n] = g_main_text_lo[g_main_text_n] + (uintptr_t)ph->p_memsz;
+        g_main_text_n++;
+    }
+    return 1;   /* the first object is the main program: stop */
+}
+static int nova_pc_in_foreign_code(void* uctx) {
+    if (!uctx || g_main_text_n == 0) return 0;   /* unknown: keep the old behaviour */
+    ucontext_t* uc = (ucontext_t*)uctx;
+#if defined(__x86_64__)
+    uintptr_t pc = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
+#else
+    uintptr_t pc = (uintptr_t)uc->uc_mcontext.pc;
+#endif
+    for (int i = 0; i < g_main_text_n; i++)
+        if (pc >= g_main_text_lo[i] && pc < g_main_text_hi[i]) return 0;
+    return 1;
+}
+#endif
+
 static void nova_stack_guard_handler(int sig, siginfo_t* si, void* uctx) {
     NovaFiber* f = NOVA_TLS(nova_current_fiber);
     if (f && f != &NOVA_TLS(nova_carrier_fiber) && f->ovf_active && f->stack_mem && si) {
@@ -12203,6 +12263,14 @@ static void nova_stack_guard_handler(int sig, siginfo_t* si, void* uctx) {
         uintptr_t lo   = (uintptr_t)f->stack_mem;
         uintptr_t hi   = lo + (uintptr_t)NOVA_POSIX_GUARD_SIZE;
         if (addr >= lo && addr < hi) {
+#ifdef NOVA_OVF_PC_CHECK
+            if (nova_pc_in_foreign_code(uctx)) {
+                static const char msg[] = "nova: fatal: stack overflow inside a C library call\n";
+                ssize_t _w = write(2, msg, sizeof(msg) - 1);   /* async-signal-safe */
+                (void)_w;
+                _exit(1);
+            }
+#endif
             f->ovf_active = 0;              /* one shot: a fault while unwinding is a real bug */
             siglongjmp(f->ovf_buf, 1);
         }
@@ -12211,6 +12279,9 @@ static void nova_stack_guard_handler(int sig, siginfo_t* si, void* uctx) {
 }
 
 static void nova_install_stack_guard_once(void) {
+#ifdef NOVA_OVF_PC_CHECK
+    dl_iterate_phdr(nova_main_text_cb, NULL);   /* the program's own code ranges, for the handler */
+#endif
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = nova_stack_guard_handler;
