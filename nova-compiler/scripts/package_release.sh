@@ -305,8 +305,16 @@ if [ "$OS" != "windows" ]; then
         fi
         {
             echo "# Written by nova-compiler/scripts/package_release.sh for the NOVA bundle."
-            echo "# Link with the bundled lld rather than the system ld."
-            echo "-fuse-ld=lld"
+            if [ "$OS" = "linux" ]; then
+                # Linux links with the system ld (binutils). The official lld binary needs
+                # libxml2.so.2, which newer distributions (and GitHub's ubuntu-latest) no longer
+                # ship: the first release dry run failed exactly there. lld stays in bin/ for
+                # those who have it (-fuse-ld=lld).
+                echo "# Link with the system ld; the bundled lld needs libxml2.so.2."
+            else
+                echo "# Link with the bundled lld rather than the system ld."
+                echo "-fuse-ld=lld"
+            fi
             if [ -n "$rtlib" ] && [ "$cfg" = "clang.cfg" ]; then
                 echo "# compiler-rt builtins and crtbegin/crtend ship in lib/clang/, so no GCC install is needed."
                 echo "$rtlib"
@@ -386,9 +394,9 @@ fi
     echo
     case "$OS" in
         linux)
-            echo "Needs from the system: the glibc development files (libc6-dev on Debian/Ubuntu,"
-            echo "glibc-devel on Fedora) for headers and crt1.o, and libstdc++, zlib and libxml2,"
-            echo "which the bundled clang and lld link against. No system clang, GCC or binutils." ;;
+            echo "Needs from the system: the glibc development files and a linker (on Debian/Ubuntu"
+            echo "apt install libc6-dev binutils; on Fedora dnf install glibc-devel binutils), and"
+            echo "libstdc++ and zlib, which the bundled clang links against. No system clang or GCC." ;;
         macos)
             echo "Needs from the system: the Xcode Command Line Tools SDK (xcode-select --install),"
             echo "for the macOS headers and libSystem. The bundled clang finds it through xcrun." ;;
