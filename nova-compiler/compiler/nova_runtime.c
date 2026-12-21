@@ -24364,30 +24364,53 @@ int64_t nova_rt_result_or_else(int64_t handle, int64_t closure) {
 
 /* ── String formatting: format(template, args_list) ─────────────────────── */
 
-static void fmt_pad(char* out, int* pos, int max, const char* val, int vlen,
-                    int width, char fill, char align) {
-    if (width <= vlen || width <= 0) {
-        for (int i = 0; i < vlen && *pos < max - 1; i++)
-            out[(*pos)++] = val[i];
-        return;
+/* The output of format() and format_one(): a growable byte buffer. Both used fixed stack arrays and
+   cut their output without a word: format() at 8,191 bytes, format_one() (an interpolation spec
+   such as "{s:>5}") at 511, and every string or str() value at 255, so format("<{}>", [s]) of a
+   400-char s gave 257 chars and a 9,000-wide pad gave 8,191. Out of memory stops the program. */
+typedef struct { char* p; size_t len, cap; } NovaFmtBuf;
+static void nova_fmtbuf_put(NovaFmtBuf* b, const char* src, size_t n, size_t times) {
+    if (n == 0 || times == 0) return;
+    size_t need = b->len + n * times + 1;
+    if (need > b->cap) {
+        size_t cap = b->cap ? b->cap : 64;
+        while (cap < need) cap *= 2;
+        char* np = (char*)realloc(b->p, cap);
+        if (!np) { fprintf(stderr, "nova: out of memory in format\n"); nova_panic("out of memory in format"); }
+        b->p = np; b->cap = cap;
     }
-    int pad = width - vlen;
-    if (align == '>') {
-        for (int i = 0; i < pad && *pos < max - 1; i++) out[(*pos)++] = fill;
-        for (int i = 0; i < vlen && *pos < max - 1; i++) out[(*pos)++] = val[i];
-    } else if (align == '^') {
-        int lpad = pad / 2;
-        int rpad = pad - lpad;
-        for (int i = 0; i < lpad && *pos < max - 1; i++) out[(*pos)++] = fill;
-        for (int i = 0; i < vlen && *pos < max - 1; i++) out[(*pos)++] = val[i];
-        for (int i = 0; i < rpad && *pos < max - 1; i++) out[(*pos)++] = fill;
-    } else {
-        for (int i = 0; i < vlen && *pos < max - 1; i++) out[(*pos)++] = val[i];
-        for (int i = 0; i < pad && *pos < max - 1; i++) out[(*pos)++] = fill;
-    }
+    for (size_t t = 0; t < times; t++) { memcpy(b->p + b->len, src, n); b->len += n; }
+    b->p[b->len] = 0;
+}
+static int64_t nova_fmtbuf_finish(NovaFmtBuf* b) {
+    char* r = nova_fat_str_create(b->p ? b->p : "", b->len);
+    free(b->p);
+    return r ? (int64_t)(uintptr_t)r : 0;
 }
 
-static void nova_format_value(int64_t val, const char* spec, char* out, int* pos, int max);
+static void fmt_pad(NovaFmtBuf* out, const char* val, size_t vlen,
+                    size_t width, char fill, char align) {
+    size_t pad = width > vlen ? width - vlen : 0;
+    size_t lpad = align == '>' ? pad : (align == '^' ? pad / 2 : 0);
+    nova_fmtbuf_put(out, &fill, 1, lpad);
+    nova_fmtbuf_put(out, val, vlen, 1);
+    nova_fmtbuf_put(out, &fill, 1, pad - lpad);
+}
+
+/* A float under a precision, into vbuf when it fits and into a heap copy when it does not
+   ("{:.300f}" of 1e300 needs 600 bytes; the old code read past its 256-byte buffer). */
+static const char* fmt_double(char* vbuf, size_t cap, int precision, double d, char** heap, size_t* vlen) {
+    int n = snprintf(vbuf, cap, "%.*f", precision, d);
+    if (n < 0) { *vlen = 0; return vbuf; }
+    *vlen = (size_t)n;
+    if ((size_t)n < cap) return vbuf;
+    *heap = (char*)malloc((size_t)n + 1);
+    if (!*heap) { fprintf(stderr, "nova: out of memory in format\n"); nova_panic("out of memory in format"); }
+    snprintf(*heap, (size_t)n + 1, "%.*f", precision, d);
+    return *heap;
+}
+
+static void nova_format_value(int64_t val, const char* spec, NovaFmtBuf* out);
 
 int64_t nova_rt_format(int64_t template_s, int64_t args_handle) {
     nova_list_deopt(args_handle);  /* C-01 gap 2 M2 §8.6: uniform storage on entry (kind 1 and kind 2) */
@@ -24395,19 +24418,17 @@ int64_t nova_rt_format(int64_t template_s, int64_t args_handle) {
     NovaList* args = (NovaList*)(uintptr_t)args_handle;
     int tlen = (int)strlen(tmpl);
 
-    char out[8192];
-    int pos = 0;
+    NovaFmtBuf out = {0};
     int arg_idx = 0;
-    int max = sizeof(out);
 
-    for (int i = 0; i < tlen && pos < max - 1; i++) {
+    for (int i = 0; i < tlen; i++) {
         if (tmpl[i] == '{' && i + 1 < tlen && tmpl[i+1] == '{') {
-            out[pos++] = '{';
+            nova_fmtbuf_put(&out, "{", 1, 1);
             i++;
             continue;
         }
         if (tmpl[i] == '}' && i + 1 < tlen && tmpl[i+1] == '}') {
-            out[pos++] = '}';
+            nova_fmtbuf_put(&out, "}", 1, 1);
             i++;
             continue;
         }
@@ -24425,24 +24446,22 @@ int64_t nova_rt_format(int64_t template_s, int64_t args_handle) {
                A placeholder with no argument left formats 0, as before (Phase 3: an error). */
             int64_t val = (args && arg_idx < args->size) ? args->data[arg_idx++] : 0;
             const char* colon = strchr(spec, ':');
-            nova_format_value(val, colon ? colon + 1 : "", out, &pos, max);
+            nova_format_value(val, colon ? colon + 1 : "", &out);
         } else {
-            out[pos++] = tmpl[i];
+            nova_fmtbuf_put(&out, tmpl + i, 1, 1);
         }
     }
-    out[pos] = 0;
-    char* result = nova_fat_str_create(out, (size_t)pos);
-    return result ? (int64_t)(uintptr_t)result : 0;
+    return nova_fmtbuf_finish(&out);
 }
 
 /* Format one value by a spec (the text after ':' in "{:>8.2f}": fill, align, width, precision,
    type) and append it to out[*pos..max). The one formatter behind format() and format_one():
    format() had its own copy that read an int with no type as a string and crashed. */
-static void nova_format_value(int64_t val, const char* spec, char* out, int* pos, int max) {
+static void nova_format_value(int64_t val, const char* spec, NovaFmtBuf* out) {
 
     char fill = ' ';
     char align_ch = '<';
-    int width = 0;
+    size_t width = 0;
     int precision = -1;
     char type_ch = 0;
 
@@ -24453,16 +24472,19 @@ static void nova_format_value(int64_t val, const char* spec, char* out, int* pos
         align_ch = *sp; sp++;
     }
     if (*sp == '0') { fill = '0'; align_ch = '>'; sp++; }
-    while (*sp >= '0' && *sp <= '9') { width = width * 10 + (*sp - '0'); sp++; }
+    /* Saturated, so a long run of digits cannot overflow (the width then fails as out of memory). */
+    while (*sp >= '0' && *sp <= '9') { if (width < ((size_t)1 << 40)) width = width * 10 + (size_t)(*sp - '0'); sp++; }
     if (*sp == '.') {
         sp++; precision = 0;
-        while (*sp >= '0' && *sp <= '9') { precision = precision * 10 + (*sp - '0'); sp++; }
+        while (*sp >= '0' && *sp <= '9') { if (precision < 100000000) precision = precision * 10 + (*sp - '0'); sp++; }
     }
     if (*sp == 'd' || *sp == 'f' || *sp == 's' || *sp == 'x' || *sp == 'o' || *sp == 'b')
         type_ch = *sp;
 
     char vbuf[256];
-    int vlen = 0;
+    const char* vp = vbuf;      /* the text to pad: vbuf, a string's own bytes, or vheap */
+    char* vheap = NULL;
+    size_t vlen = 0;
 
     if (type_ch == 'd') {
         int64_t ival;
@@ -24477,18 +24499,18 @@ static void nova_format_value(int64_t val, const char* spec, char* out, int* pos
         else if (NOVA_TAGS_ACTIVE && (val & 1)) { ival = nova_tag_decode(val); }
         /* C-01-OVERFLOW: and an overflow int would have printed its BOX ADDRESS. */
         else { ival = nova_int_box_val(val); }
-        vlen = snprintf(vbuf, sizeof(vbuf), "%lld", (long long)ival);
+        vlen = (size_t)snprintf(vbuf, sizeof(vbuf), "%lld", (long long)ival);
     } else if (type_ch == 'x') {
-        vlen = snprintf(vbuf, sizeof(vbuf), "%llx", (long long)nova_rt_unbox(val));
+        vlen = (size_t)snprintf(vbuf, sizeof(vbuf), "%llx", (long long)nova_rt_unbox(val));
     } else if (type_ch == 'o') {
-        vlen = snprintf(vbuf, sizeof(vbuf), "%llo", (long long)nova_rt_unbox(val));
+        vlen = (size_t)snprintf(vbuf, sizeof(vbuf), "%llo", (long long)nova_rt_unbox(val));
     } else if (type_ch == 'b') {
         int64_t v = nova_rt_unbox(val);
         if (v == 0) { vbuf[0] = '0'; vlen = 1; }
         else {
             char tmp[66]; int ti = 0;
-            int64_t uv = v < 0 ? -v : v;
-            while (uv > 0) { tmp[ti++] = '0' + (int)(uv & 1); uv >>= 1; }
+            uint64_t uv = v < 0 ? (uint64_t)0 - (uint64_t)v : (uint64_t)v;   /* INT64_MIN printed "-" */
+            while (uv > 0) { tmp[ti++] = (char)('0' + (int)(uv & 1)); uv >>= 1; }
             if (v < 0) { vbuf[0] = '-'; vlen = 1; }
             for (int j = ti - 1; j >= 0; j--) vbuf[vlen++] = tmp[j];
         }
@@ -24502,16 +24524,15 @@ static void nova_format_value(int64_t val, const char* spec, char* out, int* pos
         else if (NOVA_TAGS_ACTIVE && (val & 1)) { d = (double)nova_tag_decode(val); }
         else { d = (double)nova_int_box_val(val); }
         if (precision < 0) precision = 6;
-        vlen = snprintf(vbuf, sizeof(vbuf), "%.*f", precision, d);
+        vp = fmt_double(vbuf, sizeof(vbuf), precision, d, &vheap, &vlen);
     } else if (type_ch == 's') {
         /* Only a string is read as one; anything else is shown as str() shows it. Reading an
            int as a char pointer crashed (study 2026-12-12: format("{:>5}", [42])). */
         const char* s = (const char*)(uintptr_t)(nova_elem_is_str(val) ? val : nova_rt_any_to_str(val));
         if (s) {
-            vlen = (int)strlen(s);
-            if (precision >= 0 && vlen > precision) vlen = precision;
-            if (vlen > 255) vlen = 255;
-            memcpy(vbuf, s, (size_t)vlen); vbuf[vlen] = 0;
+            vlen = strlen(s);
+            if (precision >= 0 && vlen > (size_t)precision) vlen = (size_t)precision;
+            vp = s;
         }
     } else {
         if (precision >= 0) {
@@ -24523,31 +24544,25 @@ static void nova_format_value(int64_t val, const char* spec, char* out, int* pos
                same two gated lines, same reason. */
             else if (NOVA_TAGS_ACTIVE && (val & 1)) { d = (double)nova_tag_decode(val); }
             else { d = (double)nova_int_box_val(val); }
-            vlen = snprintf(vbuf, sizeof(vbuf), "%.*f", precision, d);
+            vp = fmt_double(vbuf, sizeof(vbuf), precision, d, &vheap, &vlen);
         } else {
             /* no-spec tail delegates to nova_rt_any_to_str, which is tag- and box-int-aware. */
             int64_t s = nova_rt_any_to_str(val);
             const char* sv = (const char*)(uintptr_t)s;
-            if (sv) {
-                vlen = (int)strlen(sv);
-                if (vlen > 255) vlen = 255;
-                memcpy(vbuf, sv, (size_t)vlen); vbuf[vlen] = 0;
-            }
+            if (sv) { vlen = strlen(sv); vp = sv; }
         }
     }
 
-    fmt_pad(out, pos, max, vbuf, vlen, width, fill, align_ch);
+    fmt_pad(out, vp, vlen, width, fill, align_ch);
+    free(vheap);
 }
 
 int64_t nova_rt_format_one(int64_t val, int64_t spec_str) {
     const char* spec = (const char*)(uintptr_t)spec_str;
     if (!spec || *spec == 0) return nova_rt_any_to_str(val);
-    char out[512];
-    int pos = 0;
-    nova_format_value(val, spec, out, &pos, (int)sizeof(out));
-    out[pos] = 0;
-    char* r = nova_fat_str_create(out, (size_t)pos);
-    return r ? (int64_t)(uintptr_t)r : 0;
+    NovaFmtBuf out = {0};
+    nova_format_value(val, spec, &out);
+    return nova_fmtbuf_finish(&out);
 }
 
 int64_t nova_rt_center(int64_t s_handle, int64_t width, int64_t fill_char) {
@@ -29467,17 +29482,40 @@ int64_t nova_rt_free_raw(int64_t ptr_val) {
    Supports [section] headers and key = "value" / key = integer lines.
    Returns a flat dict with "section.key" → value entries.
    Also stores current_section.key for convenience. */
+/* One line of any length from f, without its newline, into a growing heap buffer; 0 at end of file.
+   The parser read with fgets into 1,024 bytes, so a longer line came back as two lines (its tail
+   parsed as a key of its own). */
+static int nova_toml_read_line(FILE* f, char** buf, size_t* cap) {
+    size_t len = 0;
+    int c, got = 0;
+    while ((c = fgetc(f)) != EOF) {
+        got = 1;
+        if (c == '\n') break;
+        if (len + 2 > *cap) {
+            size_t nc = *cap ? *cap * 2 : 256;
+            char* nb = (char*)realloc(*buf, nc);
+            if (!nb) { fprintf(stderr, "nova: out of memory reading a TOML file\n"); nova_panic("out of memory reading a TOML file"); }
+            *buf = nb; *cap = nc;
+        }
+        (*buf)[len++] = (char)c;
+    }
+    if (!got) return 0;
+    if (!*buf) { *buf = (char*)malloc(1); *cap = 1; if (!*buf) { nova_panic("out of memory reading a TOML file"); } }
+    (*buf)[len] = '\0';
+    return 1;
+}
+
 int64_t nova_rt_build_toml_parse(int64_t path_val) {
     int64_t result = nova_rt_dict_create();
     if (!path_val) return result;
     const char* path = (const char*)(uintptr_t)path_val;
     FILE* f = fopen(path, "r");
     if (!f) return result;
-    char line[1024];
-    /* Sized from `line`: a section name is part of one line, so it always fits. It was 256
-       bytes, and a longer [section] overflowed the stack (study 2026-12-12). */
-    char section[sizeof(line)] = "";
-    while (fgets(line, sizeof(line), f)) {
+    char* line = NULL; size_t line_cap = 0;
+    /* The section name and "section.key" are heap strings sized from the line they come from
+       (a fixed 256-byte section buffer overflowed the stack, study 2026-12-12). */
+    char* section = NULL;
+    while (nova_toml_read_line(f, &line, &line_cap)) {
         /* strip trailing newline/cr */
         size_t len = strlen(line);
         while (len > 0 && (line[len-1] == '\n' || line[len-1] == '\r' || line[len-1] == ' '))
@@ -29487,7 +29525,12 @@ int64_t nova_rt_build_toml_parse(int64_t path_val) {
         /* section header */
         if (line[0] == '[') {
             char* end = strchr(line+1, ']');
-            if (end) { size_t slen = (size_t)(end-(line+1)); memcpy(section, line+1, slen); section[slen] = '\0'; }
+            if (end) {
+                size_t slen = (size_t)(end-(line+1));
+                char* ns = (char*)realloc(section, slen + 1);
+                if (!ns) { nova_panic("out of memory reading a TOML file"); }
+                section = ns; memcpy(section, line+1, slen); section[slen] = '\0';
+            }
             continue;
         }
         /* key = value */
@@ -29504,16 +29547,22 @@ int64_t nova_rt_build_toml_parse(int64_t path_val) {
         /* strip surrounding quotes if present */
         if (vlen >= 2 && v[0] == '"' && v[vlen-1] == '"') { v[vlen-1] = '\0'; v++; vlen -= 2; }
         /* build full_key = "section.key" if section is set */
-        char full_key[sizeof(section) + 1 + sizeof(line)];
-        if (section[0]) snprintf(full_key, sizeof(full_key), "%s.%s", section, k);
-        else            snprintf(full_key, sizeof(full_key), "%s", k);
+        size_t klen = strlen(k);
+        size_t sec_len = (section && section[0]) ? strlen(section) : 0;
+        char* full_key = (char*)malloc(sec_len + 1 + klen + 1);
+        if (!full_key) { nova_panic("out of memory reading a TOML file"); }
+        if (sec_len) { memcpy(full_key, section, sec_len); full_key[sec_len] = '.'; memcpy(full_key + sec_len + 1, k, klen + 1); }
+        else         memcpy(full_key, k, klen + 1);
         int64_t k_str = nova_rt_create_string((void*)full_key);
+        free(full_key);
         int64_t v_str = nova_rt_create_string((void*)v);
         nova_rt_dict_set(result, k_str, v_str);
         /* also store bare key without section prefix */
         int64_t bare_k = nova_rt_create_string((void*)k);
         nova_rt_dict_set(result, bare_k, v_str);
     }
+    free(line);
+    free(section);
     fclose(f);
     return result;
 }
