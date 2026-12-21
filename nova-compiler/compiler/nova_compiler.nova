@@ -4575,6 +4575,139 @@ fn _desugar_trail_fns(stmts: list) -> list
                     push(_dt_out, Stmt(tag, name, expr, _dt_nb2, params, _dt_ne2, anns, sline))
     _dt_out
 
+// Roadmap 3.4: keep the speed of `f(n - a) + f(n - b)` recursion under overflow checks.
+// LLVM turns the unchecked form into a loop that calls f once per step (accumulator recursion); a
+// checked add blocks that, and fib_recursive ran 51% more instructions. For one exact shape:
+//     fn f(p: int) -> int
+//         if p < K            (or p <= K; K' = K, or K + 1 for <=)
+//             return B        (B is p, or an int literal >= 0)
+//         return f(p - c1) + f(p - c2)     (1 <= c1, c2 <= K')
+// we can prove no add or subtract overflows while p <= T, so f starts with `if p <= T: return
+// __ar_f(p)`, where __ar_f is the same function with wrapping (unchecked) adds and subtracts.
+// Proof: for p >= K' the argument p - c is >= 0, so a recursive call never sees a negative argument;
+// for 0 <= p < K', f(p) = B is in [0, M] with M = max(1, K' - 1, literal). By induction every result
+// for an argument in [K' - 1, T] is at most M * 2^(p - K' + 1), and T is picked so that bound is
+// <= 2^62: every sum of two results is then below 2^63. The subtractions p - c with p >= K' >= c
+// cannot overflow. So __ar_f gives the exact same value with the same calls in the same order, and
+// for p > T the original checked body still runs, so overflow stops at the same add and line.
+fn _acc_rec_ident(e: Expr, name: string) -> bool
+    match e
+        Expr(t, v, n, c, f, l) =>
+            return t == "ident" and v == name
+    false
+
+fn _acc_rec_int(e: Expr) -> int
+    match e
+        Expr(t, v, n, c, f, l) =>
+            if t == "int" and find(v, "#") < 0
+                return n
+    0 - 1
+
+// c in f(p - c), or -1 when `e` is not exactly that call.
+fn _acc_rec_call_step(e: Expr, fname: string, pname: string) -> int
+    match e
+        Expr(t, v, n, c, f, l) =>
+            if t == "call" and v == fname and len(c) == 1 and len(f) == 0
+                match c[0]
+                    Expr(at, av, an, ac, af, al) =>
+                        if at == "binop" and av == "-" and len(ac) == 2 and _acc_rec_ident(ac[0], pname)
+                            let k = _acc_rec_int(ac[1])
+                            if k >= 1
+                                return k
+    0 - 1
+
+fn _acc_rec_rewrite(s: Stmt) -> list
+    match s
+        Stmt(tag, name, ret, body, params, else_body, anns, ln) =>
+            if tag != "fn" or len(params) != 1 or len(body) != 2 or len(anns) != 0 or len(else_body) != 0
+                return [s]
+            let rt = ""
+            match ret
+                Expr(rtt, rtv, rtn, rtc, rtf, rtl) =>
+                    if rtt == "rettype"
+                        rt = rtv
+            if rt != "int"
+                return [s]
+            let pname = ""
+            match params[0]
+                Param(pn, pt, pd) =>
+                    if pt != "int"
+                        return [s]
+                    pname = pn
+            let kk = 0 - 1
+            let base = null_expr()
+            let base_ok = false
+            match body[0]
+                Stmt(itag, iname, icond, ibody, iparams, ielse, ianns, iln) =>
+                    if itag != "if" or len(ielse) != 0 or len(ibody) != 1
+                        return [s]
+                    match icond
+                        Expr(ct, cv, cn, cc, cf, cl) =>
+                            if ct == "binop" and len(cc) == 2 and _acc_rec_ident(cc[0], pname)
+                                let lim = _acc_rec_int(cc[1])
+                                if lim >= 0 and cv == "<"
+                                    kk = lim
+                                else if lim >= 0 and cv == "<="
+                                    kk = lim + 1
+                    match ibody[0]
+                        Stmt(btag, bname, bexpr, bbody, bparams, belse, banns, bln) =>
+                            if btag == "return"
+                                base = bexpr
+                                base_ok = _acc_rec_ident(bexpr, pname) or _acc_rec_int(bexpr) >= 0
+            if kk < 1 or not base_ok
+                return [s]
+            let sum = null_expr()
+            match body[1]
+                Stmt(rtag, rname, rexpr, rbody, rparams, relse, ranns, rln) =>
+                    if rtag != "return" and rtag != "expr"
+                        return [s]
+                    sum = rexpr
+            let c1 = 0 - 1
+            let c2 = 0 - 1
+            match sum
+                Expr(st, sv, sn, sc, sf, sl) =>
+                    if st == "binop" and sv == "+" and len(sc) == 2
+                        c1 = _acc_rec_call_step(sc[0], name, pname)
+                        c2 = _acc_rec_call_step(sc[1], name, pname)
+            if c1 < 1 or c2 < 1 or c1 > kk or c2 > kk
+                return [s]
+            // M and T (see the proof above).
+            let mm = kk - 1
+            let lit = _acc_rec_int(base)
+            if lit > mm
+                mm = lit
+            if mm < 1
+                mm = 1
+            let lg = 0
+            let pw = 1
+            while lg < 62 and pw < mm
+                lg = lg + 1
+                pw = pw * 2
+            if lg >= 62
+                return [s]
+            let tt = kk - 1 + (62 - lg)
+            let cname = "__ar_" + name
+            let e_p = Expr("ident", pname, 0, [], [], ln)
+            let e_c1 = Expr("call", "wrapping_sub", 0, [e_p, Expr("int", str(c1), c1, [], [], ln)], [], ln)
+            let e_c2 = Expr("call", "wrapping_sub", 0, [e_p, Expr("int", str(c2), c2, [], [], ln)], [], ln)
+            let e_sum = Expr("call", "wrapping_add", 0, [Expr("call", cname, 0, [e_c1], [], ln), Expr("call", cname, 0, [e_c2], [], ln)], [], ln)
+            let cbody = [body[0], Stmt("return", "", e_sum, [], [], [], [], ln)]
+            let clone = Stmt(tag, cname, ret, cbody, params, else_body, anns, ln)
+            let guard_cond = Expr("binop", "<=", 0, [e_p, Expr("int", str(tt), tt, [], [], ln)], [], ln)
+            let guard = Stmt("if", "", guard_cond, [Stmt("return", "", Expr("call", cname, 0, [e_p], [], ln), [], [], [], [], ln)], [], [], [], ln)
+            let nb = [guard, body[0], body[1]]
+            return [Stmt(tag, name, ret, nb, params, else_body, anns, ln), clone]
+    [s]
+
+fn _acc_rec_program(stmts: list) -> list
+    if not nova_overflow_checks_on()
+        return stmts
+    let out = []
+    for s in stmts
+        for r in _acc_rec_rewrite(s)
+            push(out, r)
+    out
+
 fn _expand_destruct_list(stmts: list) -> list
     let out = []
     for s in stmts
@@ -27624,8 +27757,10 @@ fn ire_emit_f32_round(e: IrEmitter, dest: string, src: string, w: string) -> str
 // a branch that is marked unlikely, and a call that never returns on the rare side, so the hot path
 // is one extra compare-and-branch that LLVM removes where it can prove the result fits.
 // Sized ints (i8..u64) keep their own wrap rule (ire_emit_width_wrap); wrapping_add/sub/mul opt out.
+// On by default (roadmap 3.4; coordinator's decision of 2026-12-21, the owner can override).
+// NOVA_FAIL_OPEN=1 is the one-phase migration switch back to wrapping arithmetic.
 fn nova_overflow_checks_on() -> bool
-    env("NOVA_CHECK_OVERFLOW") == "1"
+    env("NOVA_FAIL_OPEN") != "1"
 
 fn ire_overflow_checked(e: IrEmitter) -> bool
     nova_overflow_checks_on()
@@ -30484,6 +30619,8 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
             print(perr)
         print("compilation failed: " + str(len(parse_errors)) + " error(s)")
         exit(1)
+    // Roadmap 3.4: accumulator form for `f(p - a) + f(p - b)` recursion (see _acc_rec_rewrite).
+    stmts = _acc_rec_program(stmts)
 
     // Split source into lines for error display
     let source_lines = split(source, "\n")
@@ -34497,7 +34634,7 @@ fn nova_compile_file(input_path: string, output_path: string, use_ir: int, targe
 // listed here, because it can change the emitted .ll, or listed in tools/check_cache_key.py as
 // only naming where files and tools are; that script fails CI when a new read is in neither.
 fn nova_cache_key(target: string) -> string
-    let keyed = ["NOVA_AUTO_ARENA", "NOVA_CHECK_IMPORTS", "NOVA_CHECK_OVERFLOW", "NOVA_COV", "NOVA_DBG", "NOVA_DWARF_VARS", "NOVA_EMIT_TAGS", "NOVA_ESCAPE_STATS", "NOVA_EXPLAIN_ANY", "NOVA_EXPLAIN_BOXING", "NOVA_EXP_DBG", "NOVA_EXP_NOMARK", "NOVA_FIRSTCLASS_NULL", "NOVA_NO_FULLRC", "NOVA_NO_SROA", "NOVA_NO_TRACK8", "NOVA_S4_ESCAPE", "NOVA_S5_ABI", "NOVA_S5_HOF", "NOVA_STRUCT_RET", "NOVA_T8_NO_DROP", "NOVA_T8_W8", "NOVA_TI_STRICT", "NOVA_TRACK8"]
+    let keyed = ["NOVA_AUTO_ARENA", "NOVA_CHECK_IMPORTS", "NOVA_COV", "NOVA_DBG", "NOVA_DWARF_VARS", "NOVA_EMIT_TAGS", "NOVA_ESCAPE_STATS", "NOVA_EXPLAIN_ANY", "NOVA_EXPLAIN_BOXING", "NOVA_EXP_DBG", "NOVA_EXP_NOMARK", "NOVA_FAIL_OPEN", "NOVA_FIRSTCLASS_NULL", "NOVA_NO_FULLRC", "NOVA_NO_SROA", "NOVA_NO_TRACK8", "NOVA_S4_ESCAPE", "NOVA_S5_ABI", "NOVA_S5_HOF", "NOVA_STRUCT_RET", "NOVA_T8_NO_DROP", "NOVA_T8_W8", "NOVA_TI_STRICT", "NOVA_TRACK8"]
     let exe = self_exe_path()
     let key = "nova-ll-cache 1\ntarget=" + target + "\ncompiler=" + exe + " " + str(build_file_mtime(exe))
     for name in keyed
