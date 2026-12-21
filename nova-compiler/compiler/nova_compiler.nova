@@ -17743,10 +17743,8 @@ type TiState
     // or diagnostics, so they cannot change compiler output or reconverge behavior.
     ti_def_scope: list
     ti_hover_log: list
-    ti_check_imports: bool         // C-06c: NOVA_CHECK_IMPORTS=1 opt-in -- also infer imported module
-                                    // BODIES (not just signatures) as a post-pass; see
-                                    // ti_check_imported_bodies. OFF (default) = zero behavior change
-                                    // (historical signature-only path).
+    ti_check_imports: bool         // C-01 §8.87: infer imported modules' bodies (ti_check_module);
+                                    // on by default, NOVA_CHECK_IMPORTS=0 turns it off
     ti_ptr_extern_fns: dict        // C-01-S3: same-file `extern fn` names whose declared return type
                                     // names an `@opaque` type -- i.e. the return value is a RAW FFI
                                     // POINTER that the type checker otherwise types as an ordinary
@@ -17771,6 +17769,11 @@ type TiState
     ti_local_nt: dict
     ti_fn_sig_ir: dict
     ti_local_ir: dict
+    // C-01 §8.87: every module this compile has checked or is checking (resolved path -> 1), shared
+    // by the entry file's state and every module's own state, so a module is checked once and an
+    // import cycle back to one is not entered again.
+    ti_mod_cache: dict
+    ti_is_module: bool             // C-01 §8.87: this state checks an imported module (ti_check_module)
 
 // ── NType constructors ───────────────────────────────────────────────────────
 
@@ -17965,15 +17968,13 @@ fn ti_new_named(source_lines: list, filename: string) -> TiState
     // idiom directly above. Unset/any other value = false = zero behavior change (the historical path).
     let _ti_explain_any_env = env("NOVA_EXPLAIN_ANY")
     let _ti_explain_any = len(_ti_explain_any_env) > 0 and _ti_explain_any_env[0] == "1"
-    // C-06c: NOVA_CHECK_IMPORTS=1 opt-in diagnostic -- also infer imported module BODIES (not just
-    // their signatures) and report their errors, naming the module. Mirrors the NOVA_TI_STRICT /
-    // NOVA_EXPLAIN_ANY idiom directly above. Unset/any other value = false = zero behavior change
-    // (the historical signature-only path) -- see ti_check_imported_bodies for the full contract.
+    // C-01 §8.87: imported modules' bodies are checked by default (ti_check_module);
+    // NOVA_CHECK_IMPORTS=0 checks only the entry file, reading imports' signatures as declared.
     let _ti_check_imports_env = env("NOVA_CHECK_IMPORTS")
-    let _ti_check_imports = len(_ti_check_imports_env) > 0 and _ti_check_imports_env[0] == "1"
+    let _ti_check_imports = not (len(_ti_check_imports_env) > 0 and _ti_check_imports_env[0] == "0")
     // C-22: trailing [{}], [] are ti_def_scope (starts with one empty frame, matching ti_scope's
     // initial [{}]) and ti_hover_log (starts empty, grows only via ti_define_at / the ident-use log).
-    TiState(1, {}, [], [], [], [{}], {}, {}, nt_unit(), "", stdlib, 0, false, _ti_strict, source_lines, {}, {}, {}, filename, {}, {}, {}, {}, {}, {}, [], {}, 0, 0, {}, {}, {}, {}, [], {}, {}, {}, {}, false, [], {}, {}, {}, {}, {}, {}, {}, _ti_explain_any, [{}], [], _ti_check_imports, {}, {}, {}, 0, {}, {}, {})
+    TiState(1, {}, [], [], [], [{}], {}, {}, nt_unit(), "", stdlib, 0, false, _ti_strict, source_lines, {}, {}, {}, filename, {}, {}, {}, {}, {}, {}, [], {}, 0, 0, {}, {}, {}, {}, [], {}, {}, {}, {}, false, [], {}, {}, {}, {}, {}, {}, {}, _ti_explain_any, [{}], [], _ti_check_imports, {}, {}, {}, 0, {}, {}, {}, {}, false)
 
 fn ti_fresh(st: TiState) -> NType
     let vid = st.ti_next_id
@@ -18107,76 +18108,103 @@ fn ti_ret_join_bind(st: TiState, retvar: NType, seen: list, line: int) -> bool
     let wret = ti_walk(st, retvar)
     match wret
         NType(wk, wn, wp, wid) =>
-            if wk != "var"
-                return false
-            // int/float/bool are mutually-coercible numerics (mirror the IR join + ti_unify's
-            // numeric rule): a fn returning float in one branch and int in another is FLOAT, not
-            // `any`. Non-numeric concrete kinds must match; numeric+non-numeric or two different
-            // non-numerics -> `any`.
-            let has_float = false
-            let has_int = false
-            let has_fn = false
-            let has_any = false             // a return is genuinely `any` (e.g. a list element / dynamic
-                                            // value) -> the whole return is `any` (DOMINANT). Distinct
-                                            // from unit/nothing/var (no-value/unresolved = absorbed).
-            let chosen_fn = nt_any()        // a function return is CALLABLE; `return f ... 0` is the
-                                            // `fn OR null` idiom (NOVA has no null for fns) -> keep the
-                                            // fn type, treat int/float as null-ish. Distinct from mixed
-                                            // DATA returns (int+str) which are genuinely heterogeneous.
-            let nonnum = ""
-            let chosen_nonnum = nt_any()    // preserve the full first non-numeric NType (keeps list<T> etc.)
-            let nonnum_conflict = false
+            if wk == "var"
+                let j = ti_ret_join(st, seen)
+                ti_bind(st, wid, j[0])
+                return j[1]
+            // C-01 §8.87: already bound -- by a use of a recursive call's result (`if r == "FAIL"`
+            // in std/typesystem/type_hm's _thm_w) before the returns were joined. That binding is one
+            // more return to join with the collected ones. When the join is `any` the function returns
+            // a dynamic value, so the binding's class (the return variable and every recursive result
+            // unified with it) becomes `any`: it was typed `-> string` although it returns lists, and
+            // the IR read those lists with the string reader.
+            let all = [wret]
             for t in seen
-                let wt = ti_walk(st, t)
-                match wt
-                    NType(tk, tn, tp, tid) =>
-                        if tk == "float"
-                            has_float = true
-                        else if tk == "int" or tk == "bool"
-                            has_int = true
-                        else if tk == "fn"
-                            has_fn = true
-                            chosen_fn = wt
-                        else if tk == "any"
-                            has_any = true
-                        else if tk != "var" and tk != "unit" and tk != "nothing"
-                            if nonnum == ""
-                                nonnum = tk
-                                chosen_nonnum = wt
-                            else if nonnum != tk
-                                nonnum_conflict = true
-            let has_num = has_float or has_int
-            // A genuinely-`any` return (dynamic value) makes the whole result `any` — it dominates a
-            // concrete fallback (e.g. `return list_elem ... 0`: the fn stays callable/dynamic, not int).
-            if has_any
-                ti_bind(st, wid, nt_any())
-                return false
-            if nonnum_conflict
-                ti_bind(st, wid, nt_any())
-                return true
-            if has_fn
-                // fn + another non-numeric DATA kind (list/str/...) is genuinely mixed -> any.
-                // fn + int/float (null-ish) keeps the callable fn type.
-                if nonnum != ""
-                    ti_bind(st, wid, nt_any())
-                    return true
-                ti_bind(st, wid, chosen_fn)
-                return false
-            if nonnum != "" and has_num
-                ti_bind(st, wid, nt_any())
-                return true
-            if nonnum != ""
-                ti_bind(st, wid, chosen_nonnum)
-                return false
-            if has_float
-                ti_bind(st, wid, nt_float())
-                return false
-            if has_int
-                ti_bind(st, wid, nt_int())
-                return false
-            ti_bind(st, wid, nt_any())
-            return false
+                push(all, t)
+            let jb = ti_ret_join(st, all)
+            match jb[0]
+                NType(jk, jn, jp, jid) =>
+                    if jk == "any"
+                        ti_bind(st, ti_chain_root_var(st, retvar), nt_any())
+            return jb[1]
     false
+
+// The join of a function's collected return types: [the type, whether they genuinely disagree].
+fn ti_ret_join(st: TiState, seen: list) -> list
+    // int/float/bool are mutually-coercible numerics (mirror the IR join + ti_unify's
+    // numeric rule): a fn returning float in one branch and int in another is FLOAT, not
+    // `any`. Non-numeric concrete kinds must match; numeric+non-numeric or two different
+    // non-numerics -> `any`.
+    let has_float = false
+    let has_int = false
+    let has_fn = false
+    let has_any = false             // a return is genuinely `any` (e.g. a list element / dynamic
+                                    // value) -> the whole return is `any` (DOMINANT). Distinct
+                                    // from unit/nothing/var (no-value/unresolved = absorbed).
+    let chosen_fn = nt_any()        // a function return is CALLABLE; `return f ... 0` is the
+                                    // `fn OR null` idiom (NOVA has no null for fns) -> keep the
+                                    // fn type, treat int/float as null-ish. Distinct from mixed
+                                    // DATA returns (int+str) which are genuinely heterogeneous.
+    let nonnum = ""
+    let chosen_nonnum = nt_any()    // preserve the full first non-numeric NType (keeps list<T> etc.)
+    let nonnum_conflict = false
+    for t in seen
+        let wt = ti_walk(st, t)
+        match wt
+            NType(tk, tn, tp, tid) =>
+                if tk == "float"
+                    has_float = true
+                else if tk == "int" or tk == "bool"
+                    has_int = true
+                else if tk == "fn"
+                    has_fn = true
+                    chosen_fn = wt
+                else if tk == "any"
+                    has_any = true
+                else if tk != "var" and tk != "unit" and tk != "nothing"
+                    if nonnum == ""
+                        nonnum = tk
+                        chosen_nonnum = wt
+                    else if nonnum != tk
+                        nonnum_conflict = true
+    let has_num = has_float or has_int
+    // A genuinely-`any` return (dynamic value) makes the whole result `any` — it dominates a
+    // concrete fallback (e.g. `return list_elem ... 0`: the fn stays callable/dynamic, not int).
+    if has_any
+        return [nt_any(), false]
+    if nonnum_conflict
+        return [nt_any(), true]
+    if has_fn
+        // fn + another non-numeric DATA kind (list/str/...) is genuinely mixed -> any.
+        // fn + int/float (null-ish) keeps the callable fn type.
+        if nonnum != ""
+            return [nt_any(), true]
+        return [chosen_fn, false]
+    if nonnum != "" and has_num
+        return [nt_any(), true]
+    if nonnum != ""
+        return [chosen_nonnum, false]
+    if has_float
+        return [nt_float(), false]
+    if has_int
+        return [nt_int(), false]
+    [nt_any(), false]
+
+// C-01 §8.87: the last variable in `t`'s chain of bindings (the one bound to a concrete type).
+fn ti_chain_root_var(st: TiState, t: NType) -> int
+    let cur = t
+    let root = -1
+    let more = true
+    while more
+        more = false
+        match cur
+            NType(k, n, ps, id) =>
+                if k == "var"
+                    root = id
+                    if contains(st.ti_bindings, str(id))
+                        cur = st.ti_bindings[str(id)]
+                        more = true
+    root
 
 // One diagnostic in the shared `kind[CODE]: msg / --> file:line / source line / help` shape.
 // ti_error_full, ti_warn_full and resolve_module_ctors (C-01 §8.78, which runs before inference
@@ -18763,6 +18791,10 @@ fn ti_build_stdlib() -> dict
     reg["keys"] = NTypeScheme([-1, -2], nt_fn([nt_dict(T, U)], nt_list(T)))
     reg["values"] = NTypeScheme([-1, -2], nt_fn([nt_dict(T, U)], nt_list(U)))
     reg["items"] = NTypeScheme([-1, -2], nt_fn([nt_dict(T, U)], nt_list(nt_list(nt_any()))))
+    // C-01 §8.87: the IR's spellings of the same three builtins (std/text/similarity uses dict_keys).
+    reg["dict_keys"] = reg["keys"]
+    reg["dict_values"] = reg["values"]
+    reg["dict_items"] = reg["items"]
     reg["__destr_iter"] = NTypeScheme([-1], nt_fn([T], nt_list(nt_any())))
     reg["sort"] = NTypeScheme([-1], nt_fn([nt_list(T)], nt_list(T)))
     reg["sorted"] = NTypeScheme([-1], nt_fn([nt_list(T)], nt_list(T)))
@@ -19561,7 +19593,9 @@ fn ti_build_stdlib_ext(reg: dict)
     reg["any_match"] = NTypeScheme([-1], nt_fn([nt_list(T), nt_fn([T], nt_bool())], nt_bool()))
     reg["all_match"] = NTypeScheme([-1], nt_fn([nt_list(T), nt_fn([T], nt_bool())], nt_bool()))
     reg["index_of"] = NTypeScheme([-1], nt_fn([nt_list(T), T], nt_int()))
-    reg["sort_by"] = NTypeScheme([-1], nt_fn([nt_list(T), nt_fn([T], nt_int())], nt_list(T)))
+    // C-01 §8.87: the key may be any comparable kind; nova_rt_sort_by orders int, float and string
+    // keys (forge_natsort sorts by a string key). An int-only key was a false E1001.
+    reg["sort_by"] = NTypeScheme([-1, -2], nt_fn([nt_list(T), nt_fn([T], U)], nt_list(T)))
     reg["dict_merge"] = NTypeScheme([-1, -2], nt_fn([nt_dict(T, U), nt_dict(T, U)], nt_dict(T, U)))
     reg["str_count"] = NTypeScheme([], nt_fn([nt_string(), nt_string()], nt_int()))
     reg["lstrip"] = NTypeScheme([], nt_fn([nt_string()], nt_string()))
@@ -20929,6 +20963,14 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                         ti_error(st, "calling raw-memory primitive '" + value + "' requires an enclosing 'unsafe' block/expression (it can read or write arbitrary memory -- outside NOVA's safety envelope; wrap it as 'unsafe " + value + "(...)' or put it inside an `unsafe` block)", eline)
                 if value == "orm_with_tx"
                     _orm_check_tx_escape(st, children, eline)
+                // C-01 §8.87: `unsafe nova_rt_x(...)` calls the C runtime by name (the IR emits a
+                // call to that symbol); the checker has no signature for it, so the call is dynamic.
+                // std/lib code does this (forge's path_within, os_random, tls_*), and it reached
+                // the checker once imported bodies were checked.
+                if st.ti_unsafe_depth > 0 and starts_with(value, "nova_rt_") and ti_has_name(st, value) == 0
+                    for _rt_a in children
+                        ti_infer_expr(st, _rt_a)
+                    return nt_any()
                 let fn_t = ti_lookup(st, value, eline)
                 // C-22: a call's callee NAME is resolved directly via ti_lookup here, not through
                 // the generic "ident" Expr branch above -- so without this it would never reach
@@ -21842,7 +21884,14 @@ fn ti_infer_stmt_inner(st: TiState, stmt: Stmt) -> NType
                 let gbounds = ti_extract_bounds(annotations)
                 let gmap = {}
                 for gn in gnames
-                    gmap[gn] = ti_fresh(st)
+                    // C-01 §8.87: in an imported module a type parameter is `any`, for the reason an
+                    // unannotated parameter is (see param_types below): its importers instantiate it
+                    // freely, so the body may not narrow it -- prism_secret's `fn <T> sec_eq` reads
+                    // a T with ct_eq, which pinned T to string, a type its int secrets contradict.
+                    if st.ti_is_module
+                        gmap[gn] = nt_any()
+                    else
+                        gmap[gn] = ti_fresh(st)
                 if len(gbounds) > 0
                     let fn_bounds = {}
                     let pbi = 0
@@ -21858,8 +21907,23 @@ fn ti_infer_stmt_inner(st: TiState, stmt: Stmt) -> NType
                 for p in params
                     match p
                         Param(pname, ptype, pdefault) =>
+                            // C-01 §8.87: a written `any` is a dynamic value here as at every other
+                            // binding (an import's or extern's `any` parameter is nt_any too). It was a
+                            // fresh variable, which the body's first use pinned: `fn h(x: any)` that
+                            // reads x with char_at under `type_of(x) == "string"` and indexes it
+                            // otherwise became string-only, and a caller passing a list was E1001.
+                            //   C-01 §8.87: so is any unannotated parameter in an imported module. Its
+                            // importers see its functions' unannotated parameters as `any` (the import
+                            // branch of ti_infer_program_mod), so what they pass is unchecked, and a
+                            // private helper's arguments come from those parameters through the `any`
+                            // escape, which binds nothing. A parameter narrowed by the body's own uses
+                            // would type the module against a contract its callers do not follow:
+                            // std/data/yamlemit's _ye_flow dispatches on type_of, and its dict branch
+                            // made `value` a dict that its list callers contradict.
                             let pt = ti_fresh(st)
-                            if ptype != "" and ptype != "any"
+                            if ptype == "any" or (ptype == "" and st.ti_is_module)
+                                pt = nt_any()
+                            else if ptype != ""
                                 pt = ti_ann_to_type_g(st, ptype, gmap)
                             push(param_types, pt)
                 let ret_var = ti_fresh(st)
@@ -23386,7 +23450,15 @@ fn ti_infer_program(stmts: list, source_lines: list) -> TiState
 // (nova_check_file, the LSP paths) just pass a throwaway `{}`: identical cost to before, since
 // nothing else ever reads it.
 fn ti_infer_program_named(stmts: list, source_lines: list, filename: string, mod_parse_cache: dict) -> TiState
+    ti_infer_program_mod(stmts, source_lines, filename, mod_parse_cache, {}, false)
+
+// C-01 §8.87: infers one file -- the entry file, or an imported module (ti_check_module) -- in a
+// state of its own; `mod_cache` (TiState.ti_mod_cache) is shared by every file of the compile, so
+// each module is checked once.
+fn ti_infer_program_mod(stmts: list, source_lines: list, filename: string, mod_parse_cache: dict, mod_cache: dict, is_module: bool) -> TiState
     let st = ti_new_named(source_lines, filename)
+    st.ti_mod_cache = mod_cache
+    st.ti_is_module = is_module
     let seen_fns = {}
     let seen_externs = {}
     // L11 collision detection: track the source module of each EXPORTED module fn name, so two
@@ -23396,11 +23468,6 @@ fn ti_infer_program_named(stmts: list, source_lines: list, filename: string, mod
     let fn_src_path = {}
     let fn_src_mod = {}
     let base_dir = path_dir(filename)
-    // C-06c: NOVA_CHECK_IMPORTS=1 opt-in -- collects [mod_alias, mod_path, mod_source, mod_stmts]
-    // for every cleanly-parsed import below, so ti_check_imported_bodies can body-check them as a
-    // POST-PASS once every import's signature (this loop, below) is fully registered. Left empty
-    // (and never read) when the flag is off, so this is a zero-cost, zero-behavior no-op by default.
-    let _ic_pending = []
     // Pre-scan transparent type aliases first, so any declaration (extern_fn,
     // fn signature, struct field) can resolve an alias regardless of where it
     // appears in source order. Aliases are compile-time-only synonyms.
@@ -23432,19 +23499,14 @@ fn ti_infer_program_named(stmts: list, source_lines: list, filename: string, mod
                         let mod_source = read_file(mod_path)
                         if len(mod_source) > 0
                             // C-21: reuse a cache entry for this RESOLVED path when one exists.
-                            // Gated OFF whenever NOVA_CHECK_IMPORTS=1 (st.ti_check_imports): that flag
-                            // later runs ti_infer_pattern over these exact statement objects (via
-                            // ti_check_imported_bodies's same-file "fn" inference path), which MUTATES
-                            // a pat_ctor Expr's `num` field in place (built-in sum-match marking,
-                            // ~19954/~13576) -- the ONLY AST mutation found anywhere in this compiler.
-                            // Sharing a cache entry across that mutation would hand codegen an AST it
-                            // never independently parsed, so caching is disabled outright whenever the
-                            // flag is set: every module is then parsed exactly as before, and the
-                            // cache is left untouched (codegen's own lookups simply miss).
+                            // C-01 §8.87: checking the module (ti_check_module) marks its built-in
+                            // Ok/Err/Some/None patterns in place (pat.num = 1, ti_infer_pattern), as the
+                            // entry file's own check does; codegen reads that mark the same way for
+                            // both, so the module's statements are shared with codegen through the
+                            // cache like the entry file's.
                             let mod_stmts = []
                             let mod_pe = []
-                            let _c21_use_cache = not st.ti_check_imports
-                            if _c21_use_cache and contains(mod_parse_cache, mod_path)
+                            if contains(mod_parse_cache, mod_path)
                                 mod_stmts = mod_parse_cache[mod_path]
                             else
                                 // C-06(a): tokenize_file (not tokenize) so a parse error in the imported
@@ -23460,8 +23522,13 @@ fn ti_infer_program_named(stmts: list, source_lines: list, filename: string, mod
                                 if len(mod_pe) > 0
                                     for _mod_perr in mod_pe
                                         push(st.ti_errors, "error[E0001]: module '" + mod_alias + "' (imported at line " + str(sline) + ") has an error:\n" + _mod_perr)
-                                else if _c21_use_cache
+                                else
                                     mod_parse_cache[mod_path] = mod_stmts
+                            // C-01 §8.87: check the module's bodies (once per compile) before reading
+                            // its functions' types below. Not when it failed to parse: that error is
+                            // reported above.
+                            if st.ti_check_imports and len(mod_pe) == 0
+                                ti_check_module(st, mod_alias, mod_path, mod_source, mod_stmts, mod_parse_cache)
                             let mod_fn_types = {}
                             for ms in mod_stmts
                                 match ms
@@ -23611,14 +23678,6 @@ fn ti_infer_program_named(stmts: list, source_lines: list, filename: string, mod
                                             // wrong outright if struct fields ever gain defaults.
                                             // Parity with the same-file path IS the fix.
                             st.ti_modules[mod_alias] = mod_fn_types
-                            // C-06c: queue this module for opt-in body-checking (see _ic_pending
-                            // above). Skipped when the module itself failed to parse (mod_pe non-
-                            // empty) -- that failure is already surfaced above, and walking a
-                            // best-effort/partial AST from a broken parse would only add noise.
-                            if st.ti_check_imports and len(mod_pe) == 0
-                                // C-01 §8.78: body-check the module with its qualified constructors
-                                // in the bare form, as its compile lowers them.
-                                push(_ic_pending, [mod_alias, mod_path, mod_source, resolve_module_ctors(mod_stmts, path_dir(mod_path), {}, [])])
                 if tag == "fn"
                     if contains(seen_fns, name)
                         ti_error(st, "duplicate function definition: '" + name + "' was already defined on line " + str(seen_fns[name]), sline)
@@ -23819,11 +23878,6 @@ fn ti_infer_program_named(stmts: list, source_lines: list, filename: string, mod
         st.ti_fn_sig_ir[d_fn_name] = ti_to_ir_type(d_resolved)
     ti_export_ir_types(st)
     ti_check_bounds(st)
-    // C-06c: opt-in post-pass -- infer every cleanly-parsed imported module's function bodies and
-    // report their errors, naming the module. `_ic_pending` is empty (and this is a no-op) unless
-    // NOVA_CHECK_IMPORTS=1; see ti_check_imported_bodies for the full contract.
-    if st.ti_check_imports
-        ti_check_imported_bodies(st, _ic_pending)
     st
 
 // C-01 §8.82 (roadmap 2.1): the one place the final substitution reaches the locals. Runs after the
@@ -23843,219 +23897,37 @@ fn ti_export_ir_types(st: TiState)
         if same
             st.ti_local_ir[k] = ti_to_ir_type(first)
 
-// C-06c: NOVA_CHECK_IMPORTS=1 opt-in diagnostic -- infer each imported module's function BODIES
-// (not just their signatures) and report any type errors found, naming the module. Historically,
-// ti_infer_program_named (above) registered an imported fn's SIGNATURE only (param/return types
-// read off its own annotations) and never walked its body -- a type error inside a dependency was
-// invisible until that file was compiled standalone. This closes that gap, but strictly behind the
-// flag: st.ti_check_imports is false unless NOVA_CHECK_IMPORTS=1 (see ti_new_named), and every
-// caller above gates BOTH the collection of `pending` and this call on that same flag -- so with
-// the flag unset, `pending` is always [], this function is never invoked, and behavior is BYTE
-// IDENTICAL to before this change.
-//
-// Isolation, precisely: runs as a POST-PASS, after ti_infer_program_named's own two loops have
-// finished -- i.e. after EVERY import's signature (not just this one's) is already registered, so
-// a module that references another (peer) imported module's exports resolves regardless of import
-// order. Each module gets its own pushed/popped ti_scope frame: first every one of the module's OWN
-// top-level fns (public AND private/underscore-prefixed -- a public fn calling a private same-
-// module helper is the common case, and a private helper gets NO signature at all on the normal
-// signature-only path above, which would otherwise make body-checking flood on spurious "unknown
-// identifier" noise) is pre-registered with fresh type vars, mirroring the exact fresh-var pre-scan
-// ti_infer_program_named itself runs for the main file's own top-level fns. Then each is run through
-// the SAME ti_infer_stmt("fn") path a same-file function goes through -- so intra-module forward /
-// mutually-recursive calls resolve via the pre-scan, and every check that path already does (arg
-// arity, field access, return-vs-signature agreement, ...) applies identically. ti_filename /
-// ti_source_lines are swapped to the MODULE's own file + text for the duration (and every new
-// ti_errors entry is additionally prefixed identifying the module by alias+path), so an error's
-// "--> file:line" + source snippet name the true module, not the importing file. Both fields are
-// restored, and the module's scope frame is popped, before moving to the next pending module.
-//
-// KNOWN, ACCEPTED CAVEATS of this diagnostic (by design -- not oversights):
-//  1. ti_infer_stmt's "fn" path also (re-)writes a handful of bare-name-keyed dicts codegen reads
-//     (ti_fn_types, ti_min_arity, ti_fn_pnames, ti_variadic, ti_fn_bounds). Those dicts are NOT
-//     scope-restricted like ti_scope is, so re-running that path here can leave a checked import's
-//     re-derived value sitting in one of those slots (harmless: it's recomputed from the SAME
-//     annotations, so it agrees with the original), or newly populate one for a previously-
-//     unregistered private helper. The only failure mode is two DIFFERENT modules (or a module and
-//     the main file) sharing an identical bare PRIVATE helper name, where the last one checked would
-//     leave its value in that shared slot. The transitive registration described below has the same
-//     property, for the same reason. This is exactly why NOVA_CHECK_IMPORTS is an AUDIT tool (run
-//     it, read st.ti_errors, fix the source, then compile normally) and not a mode also meant to
-//     hand back a trustworthy compiled binary from the SAME run.
-//  2. Trait-bound conformance (ti_check_bounds) is NOT re-run for bounds collected during this pass
-//     -- ti_check_bounds drains st.ti_bound_checks, which already ran (above) before this pass adds
-//     to it; calling it again would re-report the main file's own bounds a second time. A generic
-//     imported fn's bound violations are therefore not caught by this flag (a narrower, separate gap
-//     than the one this task closes).
-//  3. A private (underscore-prefixed) STRUCT TYPE defined in an imported module is not pre-
-//     registered here (the signature-only pass above only registers non-underscore struct types),
-//     so a function body that constructs or field-accesses one will report a spurious error. Private
-//     helper FUNCTIONS (the common case) are handled; private helper TYPES are not, in this version.
-//  4. TRANSITIVE imports (a checked module's own `import` statements) are handled, but by a
-//     DELIBERATELY MINIMAL recursive mirror of the direct-import registration above (see
-//     _ic_register_module): fn signatures (with simple generics), struct/enum field maps and
-//     constructors, and the dunder Type__method table -- enough for identifiers to RESOLVE and
-//     basic types to unify -- but NOT arity tracking (ti_min_arity/ti_fn_pnames/ti_variadic) or
-//     named-argument reordering. Without this, checking almost any real module would flood with
-//     spurious "unknown identifier" errors for its own dependencies' exports (this corpus has 600+
-//     files that use `import`, so a module with no further imports of its own is the exception, not
-//     the rule) -- that noise would drown out the genuine type errors this flag exists to find. A
-//     transitive import that itself fails to parse is silently left unregistered (not surfaced as
-//     an error): C-06c's contract is to report errors IN THE DIRECTLY-imported module, not to
-//     recursively audit the whole dependency graph.
-fn ti_check_imported_bodies(st: TiState, pending: list)
-    // Shared outer frame: transitive-closure signatures for every module reachable from ANY
-    // pending module, INCLUDING the pending modules' own signatures in the same simplified form
-    // (so two PEER pending modules that cross-reference each other also resolve). Popped once, at
-    // the very end, after every pending module's own more-precise body-check (below) has run --
-    // ti_lookup searches innermost-first, so while a module's OWN body is being checked (in the
-    // inner frame pushed below), its OWN names resolve to ITS precise pass-1/pass-2 treatment, not
-    // to this shared/approximate one; only OTHER (peer or transitive) names fall through to it.
-    ti_push_scope(st)
-    let _ic_visited = {}
-    for _ic0 in pending
-        _ic_register_module(st, _ic0[1], _ic_visited)
-    for _ic in pending
-        let _ic_alias = _ic[0]
-        let _ic_path = _ic[1]
-        let _ic_source = _ic[2]
-        let _ic_stmts = _ic[3]
-        let _ic_saved_filename = st.ti_filename
-        let _ic_saved_lines = st.ti_source_lines
-        st.ti_filename = _ic_path
-        st.ti_source_lines = split(_ic_source, "\n")
-        let _ic_err_before = len(st.ti_errors)
-        ti_push_scope(st)
-        // §8.50: the module's variables, set up at first use, are names its functions may use
-        // (as ti_infer_program_named binds the main file's).
-        for _ic_mv in import_var_table(_ic_stmts)[0]
-            ti_define(st, _ic_mv, ti_mono(ti_fresh(st)))
-        // Pass 1: fresh-var pre-scan of EVERY top-level fn in this module (public and private
-        // alike, "main" excluded) -- mirrors the main-file pre-scan in ti_infer_program_named so
-        // forward / mutually-recursive intra-module calls resolve before pass 2 walks bodies.
-        for _ic_s in _ic_stmts
-            match _ic_s
-                Stmt(_ic_tag, _ic_name, _ic_expr, _ic_body, _ic_params, _ic_eb, _ic_ann, _ic_sl) =>
-                    if _ic_tag == "fn" and _ic_name != "main"
-                        let _ic_pts = []
-                        for _ic_p in _ic_params
-                            push(_ic_pts, ti_fresh(st))
-                        let _ic_rv = ti_fresh(st)
-                        ti_define(st, _ic_name, ti_mono(nt_fn(_ic_pts, _ic_rv)))
-        // Pass 2: real inference. ti_infer_stmt's own "fn" handling reads this Stmt's real
-        // annotations, unifies against the pass-1 fresh placeholder, walks the body (reporting
-        // every mismatch it finds via ti_error/ti_error_full, which read the swapped
-        // ti_filename/ti_source_lines above), and re-defines the name with its resolved type --
-        // all confined to the frame pushed above.
-        for _ic_s2 in _ic_stmts
-            match _ic_s2
-                Stmt(_ic_tag2, _ic_name2, _ic_expr2, _ic_body2, _ic_params2, _ic_eb2, _ic_ann2, _ic_sl2) =>
-                    if _ic_tag2 == "fn" and _ic_name2 != "main"
-                        ti_infer_stmt(st, _ic_s2)
-        ti_pop_scope(st)
-        st.ti_filename = _ic_saved_filename
-        st.ti_source_lines = _ic_saved_lines
-        // Prefix every error this module's body-check produced with an explicit module attribution,
-        // matching the existing "module '<alias>' ... failed to parse" convention used above for
-        // import parse errors -- the file+line inside the message already names the real module
-        // file (via the swap above); this makes the ATTRIBUTION (which pass found it, and why)
-        // explicit too, so it reads as a NOVA_CHECK_IMPORTS finding rather than a normal compile error.
-        let _ic_i = _ic_err_before
-        while _ic_i < len(st.ti_errors)
-            st.ti_errors[_ic_i] = "note: NOVA_CHECK_IMPORTS found an error while checking the body of imported module '" + _ic_alias + "' (" + _ic_path + "):\n" + st.ti_errors[_ic_i]
-            _ic_i = _ic_i + 1
-    ti_pop_scope(st)
-
-// C-06c helper for ti_check_imported_bodies: recursively registers a module's fn/struct/enum
-// signatures (a DELIBERATELY MINIMAL mirror of the direct-import registration in
-// ti_infer_program_named -- see caveat 4 above) for every module reachable via a chain of
-// `import` statements starting at `mod_path`, INCLUDING `mod_path` itself. `visited` (path -> 1)
-// is shared across the whole ti_check_imported_bodies call: it prevents re-processing a module
-// reached more than once (a diamond dependency, or two pending modules sharing a common import)
-// and terminates a circular import chain. Registers directly into the CURRENT top ti_scope frame
-// (the shared outer frame ti_check_imported_bodies pushes) -- never pushes/pops one of its own.
-//
-// Deliberately narrower than the direct-import path: no L11 duplicate-export collision check, no
-// ti_min_arity / ti_fn_pnames / ti_variadic (arity tracking), no named-argument reordering support.
-// None of those are needed for a NAME to RESOLVE or a basic type to UNIFY, which is this helper's
-// only job; skipping them keeps a hand-written recursive mirror small enough to reason about.
-fn _ic_register_module(st: TiState, mod_path: string, visited: dict)
-    if contains(visited, mod_path)
+// C-01 §8.87 (roadmap 2.1 for std/lib): checks an imported module's bodies, once per compile. The
+// module is inferred in a state of its own (ti_infer_program_mod), exactly as an entry file is --
+// its own imports (checked first, recursively, through the shared cache), its module variables and
+// top-level code, private functions and types, its own solve and bounds check -- so nothing it
+// binds can collide with the importer's names. Its errors name its own file and line (the state's
+// filename and source lines are the module's) and are reported here, under a note naming the
+// module; a module's errors reach the entry file through each importer, each module's once (an
+// error already under such a note is passed on unchanged). Its warnings stay with its own check
+// (`nova check` on the module): importing a library must not print its lints. Importers see the
+// module's functions as declared (the import branch), and the module is checked against that same
+// contract: an unannotated parameter or type parameter is `any` in its body too (ti_is_module, see
+// the fn handler), since no checker sees what other files pass it.
+//   Its types do not reach the IR (ir_hm_seed stays entry-file only): a module's kinds rest on
+// rules the IR cannot trust there yet -- `r == "FAIL"` narrows a value that is a string or a list
+// (std/typesystem/type_hm's `_thm_w` result) to string, and the `any` escape binds nothing -- and
+// seeding them changed the output of _type_hm_test and _type_infer_test for a 0.9% cut in dynamic
+// dispatch (C01 §8.87).
+fn ti_check_module(st: TiState, alias: string, path: string, source: string, stmts: list, parse_cache: dict)
+    if contains(st.ti_mod_cache, path)
         return
-    visited[mod_path] = 1
-    let _icr_source = read_file(mod_path)
-    if len(_icr_source) == 0
-        return
-    let _icr_tokens = tokenize_file(_icr_source, mod_path)
-    let _icr_pe = []
-    let _icr_stmts = parse_program(_icr_tokens, _icr_pe)
-    if len(_icr_pe) > 0
-        // A broken transitive import: nothing usable to register. Left unresolved rather than
-        // registered from a partial/garbage AST -- see caveat 4 above.
-        return
-    let _icr_base_dir = path_dir(mod_path)
-    // Recurse into THIS module's own imports FIRST, so its own signatures (registered below) can
-    // reference them.
-    for _icr_is in _icr_stmts
-        match _icr_is
-            Stmt(_icr_is_tag, _icr_is_name, _icr_is_expr, _icr_is_body, _icr_is_params, _icr_is_eb, _icr_is_ann, _icr_is_sl) =>
-                if _icr_is_tag == "import"
-                    let _icr_sub = resolve_module_file(_icr_is_name, _icr_base_dir)
-                    if _icr_sub != ""
-                        _ic_register_module(st, _icr_sub, visited)
-    for _icr_ms in _icr_stmts
-        match _icr_ms
-            Stmt(_icr_mtag, _icr_mname, _icr_mexpr, _icr_mbody, _icr_mparams, _icr_meb, _icr_man, _icr_msl) =>
-                if _icr_mtag == "fn" and len(_icr_mname) > 0 and _icr_mname != "main"
-                    let _icr_gnames = ti_extract_generics(_icr_man)
-                    let _icr_gmap = {}
-                    for _icr_gn in _icr_gnames
-                        _icr_gmap[_icr_gn] = ti_fresh(st)
-                    let _icr_ptypes = []
-                    for _icr_p in _icr_mparams
-                        match _icr_p
-                            Param(_icr_pn, _icr_pt, _icr_pd) =>
-                                if _icr_pt != "" and _icr_pt != "any"
-                                    push(_icr_ptypes, ti_ann_to_type_g(st, _icr_pt, _icr_gmap))
-                                else
-                                    push(_icr_ptypes, nt_any())
-                    let _icr_rett = nt_any()
-                    match _icr_mexpr
-                        Expr(_icr_mrt, _icr_mrv, _icr_mrn, _icr_mrc, _icr_mrf, _icr_mrl) =>
-                            if _icr_mrt == "rettype" and _icr_mrv != "" and _icr_mrv != "any"
-                                _icr_rett = ti_ann_to_type_g(st, _icr_mrv, _icr_gmap)
-                    let _icr_ftype = nt_fn(_icr_ptypes, _icr_rett)
-                    if len(_icr_gnames) > 0
-                        ti_define(st, _icr_mname, ti_generalize(st, ti_zonk(st, _icr_ftype)))
-                    else
-                        ti_define(st, _icr_mname, ti_mono(_icr_ftype))
-                    let _icr_dunder = find(_icr_mname, "__")
-                    if _icr_dunder > 0
-                        let _icr_tname = slice(_icr_mname, 0, _icr_dunder)
-                        let _icr_meth = slice(_icr_mname, _icr_dunder + 2, len(_icr_mname))
-                        if not contains(st.ti_type_methods, _icr_tname)
-                            st.ti_type_methods[_icr_tname] = []
-                        if not list_contains(st.ti_type_methods[_icr_tname], _icr_meth)
-                            push(st.ti_type_methods[_icr_tname], _icr_meth)
-                if _icr_mtag == "enum"
-                    let _icr_vnames = []
-                    for _icr_variant in _icr_mbody
-                        match _icr_variant
-                            Stmt(_icr_vtag, _icr_vname, _icr_vexpr, _icr_vbody, _icr_vparams, _icr_velse, _icr_vann, _icr_vln) =>
-                                if _icr_vtag == "type"
-                                    push(_icr_vnames, _icr_vname)
-                                    st.ti_variant_enum[_icr_vname] = _icr_mname
-                                    let _icr_vptypes = []
-                                    for _icr_vp in _icr_vparams
-                                        match _icr_vp
-                                            Param(_icr_vpn, _icr_vpt, _icr_vpd) =>
-                                                push(_icr_vptypes, _icr_vpt)
-                                    st.ti_variant_ptypes[_icr_vname] = _icr_vptypes
-                                    ti_define_ctor(st, _icr_vname, ti_extract_generics(_icr_man), _icr_vparams, _icr_mname)
-                    st.ti_enum_variants[_icr_mname] = _icr_vnames
-                if _icr_mtag == "type" and len(_icr_mname) > 0
-                    let _icr_gnames2 = ti_extract_generics(_icr_man)
-                    ti_define_ctor(st, _icr_mname, _icr_gnames2, _icr_mparams, _icr_mname)
+    st.ti_mod_cache[path] = 1
+    // C-01 §8.78: the module's qualified constructors in the bare form, as its compile lowers them
+    // (codegen reports their errors).
+    let mstmts = resolve_module_ctors(stmts, path_dir(path), parse_cache, [])
+    let ms = ti_infer_program_mod(mstmts, split(source, "\n"), path, parse_cache, st.ti_mod_cache, true)
+    let note = "note: error in imported module '"
+    for e in ms.ti_errors
+        if starts_with(e, note)
+            push(st.ti_errors, e)
+        else
+            push(st.ti_errors, note + alias + "' (" + path + "):\n" + e)
 
 // C-22: LSP real-semantics query over an already-inferred TiState's ti_hover_log. Looks for the
 // entry recorded at EXACTLY (line_num, word) -- every logging site above records the real source
@@ -36473,10 +36345,9 @@ fn compile_module_ir(b: IrBuilder, mod_source: string, mod_name: string, visited
     let _cmi_saved_file = b.ir_filename
     b.ir_filename = mod_path
     // C-21: reuse a cache entry for this RESOLVED path (populated either by
-    // ti_infer_program_named's signature-extraction pass for a module the entry file imports
-    // DIRECTLY, or by an earlier call to this very function for a diamond-shaped import graph --
-    // either producer stores only a CLEAN, never-mutated parse; see ti_infer_program_named's
-    // comment for why NOVA_CHECK_IMPORTS=1 disables writes to this cache entirely). A MISS parses
+    // the checker's import pass for a module any checked file imports, or by an earlier call to
+    // this very function for a diamond-shaped import graph; C-01 §8.87: the checker's only in-place
+    // change, the built-in sum-pattern mark, is read here as it is for the entry file). A MISS parses
     // exactly as before and, on success, stores the result for the next consumer to find.
     let stmts = []
     if contains(parse_cache, mod_path)
