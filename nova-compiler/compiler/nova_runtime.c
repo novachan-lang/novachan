@@ -224,17 +224,52 @@ static void nova_mvar_abandon(NovaTaskState* t);
 #define NOVA_DEFAULT_STACK_MAX 100000
 #endif
 
+/* MIGRATION-SAFE THREAD-LOCAL ACCESS (roadmap 5.2, work stealing).
+   A green task's fiber can be resumed on a different carrier thread than the one it last ran on
+   once an idle carrier steals it. A function that is on the task's stack across that switch
+   (fiber_yield, channel_recv's park loop, ...) must then use the NEW thread's thread-locals. Plain
+   `__thread` access does not guarantee that: LLVM treats a thread-local's address as constant
+   within a function (llvm.threadlocal.address is readnone), so it computes `%fs:0 + offset` once
+   and reuses it after the switch. Measured on this file at -O2: nova_rt_fiber_yield kept
+   &nova_current_fiber in %r14 across nova_asm_switch, and nova_rt_channel_recv hoisted the
+   addresses of nova_sched_current, nova_current_fiber, nova_carrier_fiber and nova_current_task
+   out of its park loop. A migrated task then writes the OLD carrier's nova_current_fiber and
+   nova_current_task (the "pollution" and carrier wedge recorded in MN_PER_CARRIER_DEQUE_DESIGN.md,
+   which is why tasks were pinned) and reads the old carrier's nova_sched_current.
+   NOVA_TLS(var) recomputes the address from the thread pointer at every use, in an asm volatile
+   the optimizer cannot merge or hoist. Linux x86-64 and AArch64 executables only (local-exec TLS;
+   the runtime is always linked into the program, never a shared object); everywhere else it is
+   the plain access and the scheduler never migrates a started task (see nova_steal_enabled). */
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__)) && !defined(NOVA_FREESTANDING) && !defined(NOVA_TLS_PLAIN)
+#define NOVA_TLS_FRESH 1
+#if defined(__x86_64__)
+#define NOVA_TLS_ADDR(var) ({ __typeof__(&(var)) _nova_tls_p; \
+    __asm__ volatile("movq %%fs:0, %0\n\tleaq " #var "@tpoff(%0), %0" : "=r"(_nova_tls_p)); _nova_tls_p; })
+#else
+#define NOVA_TLS_ADDR(var) ({ __typeof__(&(var)) _nova_tls_p; \
+    __asm__ volatile("mrs %0, tpidr_el0\n\tadd %0, %0, #:tprel_hi12:" #var ", lsl #12\n\t" \
+                     "add %0, %0, #:tprel_lo12_nc:" #var : "=r"(_nova_tls_p)); _nova_tls_p; })
+#endif
+/* `used`: with every access in asm text, the compiler would otherwise drop the variable. */
+#define NOVA_TLS_DECL __attribute__((used))
+#else
+#define NOVA_TLS_FRESH 0
+#define NOVA_TLS_ADDR(var) (&(var))
+#define NOVA_TLS_DECL
+#endif
+#define NOVA_TLS(var) (*NOVA_TLS_ADDR(var))
+
 #ifdef _WIN32
 static __declspec(thread) NovaTaskState nova_tls_task = {0, 0, 0};
 __declspec(thread) NovaTaskState* nova_current_task = 0;
 #else
-static __thread NovaTaskState nova_tls_task = {0, 0, 0};
-__thread NovaTaskState* nova_current_task = 0;
+static NOVA_TLS_DECL __thread NovaTaskState nova_tls_task = {0, 0, 0};
+NOVA_TLS_DECL __thread NovaTaskState* nova_current_task = 0;
 #endif
 
 static NovaTaskState* nova_cur(void) {
-    if (!nova_current_task) nova_current_task = &nova_tls_task;
-    return nova_current_task;
+    if (!NOVA_TLS(nova_current_task)) NOVA_TLS(nova_current_task) = &NOVA_TLS(nova_tls_task);
+    return NOVA_TLS(nova_current_task);
 }
 
 void nova_rt_clear_is_result(void) { nova_cur()->is_result = 0; }
@@ -698,7 +733,7 @@ typedef struct NovaOaMagazine {
 static __declspec(thread) NovaOaMagazine* nova_oa_mag = NULL;
 static DWORD g_oa_mag_fls = 0;   /* set to a real index (or FLS_OUT_OF_INDEXES on failure) in nova_oa_do_init */
 #else
-static __thread NovaOaMagazine* nova_oa_mag = NULL;
+static NOVA_TLS_DECL __thread NovaOaMagazine* nova_oa_mag = NULL;
 #if !defined(NOVA_FREESTANDING)
 /* wasm/freestanding has no real pthread_key_t (there is exactly one execution context and no
    thread-exit event to hook), so the destructor-registration key exists only where it can matter. */
@@ -1061,7 +1096,7 @@ static void nova_oa_mag_reclaim(void* p) {
     if (!m) return;
     nova_oa_mag_drain(m);
     free(m);
-    nova_oa_mag = NULL;   /* safe: this callback runs ON the owning (exiting) thread itself */
+    NOVA_TLS(nova_oa_mag) = NULL;   /* safe: this callback runs ON the owning (exiting) thread itself */
 }
 
 /* Create this OS thread's magazine and register it for exit-time reclaim. The __declspec(thread)/
@@ -1076,12 +1111,12 @@ static void nova_oa_mag_reclaim(void* p) {
    ever fiber-converted, so on Windows FLS degrades to ordinary per-thread storage for them (MSDN:
    the callback fires at ordinary thread exit for a thread never converted to a fiber) -- no trap. */
 static NovaOaMagazine* nova_oa_mag_init(void) {
-    if (nova_oa_mag) return nova_oa_mag;   /* already registered on this OS thread */
+    if (NOVA_TLS(nova_oa_mag)) return NOVA_TLS(nova_oa_mag);   /* already registered on this OS thread */
     nova_oa_ensure_init();
     NovaOaMagazine* m = (NovaOaMagazine*)malloc(sizeof(NovaOaMagazine));
     if (!m) return NULL;
     memset(m->count, 0, sizeof(m->count));
-    nova_oa_mag = m;
+    NOVA_TLS(nova_oa_mag) = m;
 #ifdef _WIN32
     if (g_oa_mag_fls != FLS_OUT_OF_INDEXES) FlsSetValue(g_oa_mag_fls, m);
 #elif !defined(NOVA_FREESTANDING)
@@ -1159,7 +1194,7 @@ static void* nova_oa_alloc(size_t size) {
         size_t csz = 0;
         int cls = nova_oa_class_of(probe, &csz);
         if (cls >= 0 && cls < NOVA_OA_SMALL_CLASSES) {
-            NovaOaMagazine* m = nova_oa_mag ? nova_oa_mag : nova_oa_mag_init();
+            NovaOaMagazine* m = NOVA_TLS(nova_oa_mag) ? NOVA_TLS(nova_oa_mag) : nova_oa_mag_init();
             if (m) {
                 if (m->count[cls] == 0) nova_oa_mag_refill(m, cls);
                 if (m->count[cls] > 0) {
@@ -1200,7 +1235,7 @@ static void nova_oa_free(void* ptr) {
        locked slow path (unchanged below) for huge/big classes, a corrupt class value, or if the
        magazine itself could not be created (OOM). */
     if (cls >= 0 && cls < NOVA_OA_SMALL_CLASSES) {
-        NovaOaMagazine* m = nova_oa_mag ? nova_oa_mag : nova_oa_mag_init();
+        NovaOaMagazine* m = NOVA_TLS(nova_oa_mag) ? NOVA_TLS(nova_oa_mag) : nova_oa_mag_init();
         if (m) {
             if (m->count[cls] >= NOVA_OA_MAG_CAP) nova_oa_mag_flush(m, cls);
             if (m->count[cls] < NOVA_OA_MAG_CAP) {
@@ -11389,6 +11424,29 @@ int64_t nova_rt_channel_recv_timeout(int64_t handle, int64_t timeout_ms) {
 void __asan_unpoison_memory_region(void const volatile* addr, size_t size);
 #endif
 
+/* ThreadSanitizer fiber annotations (POSIX asm switch only). TSan keeps one shadow call stack and
+   one vector clock per OS thread; a fiber switch it is not told about leaves the old stack's frames
+   on it, and a fiber RESUMED ON ANOTHER THREAD (5.2 work stealing) pops frames that thread never
+   pushed -- the sanitized program crashed with a SEGV inside libtsan. Each fiber gets its own TSan
+   context, and every nova_asm_switch is announced with __tsan_switch_to_fiber (flags 0: the switch
+   orders the two sides, as the real hand-off through the run queue does). Compiled out otherwise. */
+#if defined(__SANITIZE_THREAD__)
+#  define NOVA_TSAN_FIBERS 1
+#elif defined(__has_feature)
+#  if __has_feature(thread_sanitizer)
+#    define NOVA_TSAN_FIBERS 1
+#  endif
+#endif
+#ifdef NOVA_TSAN_FIBERS
+void* __tsan_get_current_fiber(void);
+void* __tsan_create_fiber(unsigned flags);
+void  __tsan_destroy_fiber(void* fiber);
+void  __tsan_switch_to_fiber(void* fiber, unsigned flags);
+#define NOVA_TSAN_SWITCH(to) do { if ((to)->tsan_fiber) __tsan_switch_to_fiber((to)->tsan_fiber, 0); } while (0)
+#else
+#define NOVA_TSAN_SWITCH(to) ((void)0)
+#endif
+
 typedef struct NovaFiber {
     NovaTaskState     task;
     int               status;       /* 0=created 1=running 2=suspended 3=finished */
@@ -11425,6 +11483,9 @@ typedef struct NovaFiber {
        ever running, or a non-ASan build). */
     const void*       asan_stack_bottom;
     size_t            asan_stack_size;
+#endif
+#ifdef NOVA_TSAN_FIBERS
+    void*             tsan_fiber;   /* this fiber's TSan context (the thread's own for a carrier) */
 #endif
 } NovaFiber;
 
@@ -11469,9 +11530,9 @@ static __declspec(thread) NovaFiber* nova_current_fiber = NULL;
 static __declspec(thread) NovaFiber  nova_carrier_fiber;
 static __declspec(thread) int        nova_carrier_ready = 0;
 #else
-static __thread NovaFiber* nova_current_fiber = NULL;
-static __thread NovaFiber  nova_carrier_fiber;
-static __thread int        nova_carrier_ready = 0;
+static NOVA_TLS_DECL __thread NovaFiber* nova_current_fiber = NULL;
+static NOVA_TLS_DECL __thread NovaFiber  nova_carrier_fiber;
+static NOVA_TLS_DECL __thread int        nova_carrier_ready = 0;
 #endif
 
 /* Are we executing on a green-task / generator fiber (fixed 32KB stack) rather than
@@ -11498,8 +11559,8 @@ static __thread int        nova_carrier_ready = 0;
    has no managed stack (stack_mem is NULL), so it is simply unchecked -- the same guard the
    SIGSEGV handler uses. */
 void nova_rt_stack_check(void) {
-    NovaFiber* f = nova_current_fiber;
-    if (!f || f == &nova_carrier_fiber || !f->stack_floor) return;  /* not on a managed fiber stack */
+    NovaFiber* f = NOVA_TLS(nova_current_fiber);
+    if (!f || f == &NOVA_TLS(nova_carrier_fiber) || !f->stack_floor) return;  /* not on a managed fiber stack */
     char probe;
     if ((uintptr_t)&probe < f->stack_floor) {
         /* SAFE POINT: at function entry, so no libc or runtime lock is held and the ordinary
@@ -11588,25 +11649,28 @@ static void nova_stack_floor_init(NovaFiber* f) {
 }
 
 static int nova_on_fiber_stack(void) {
-    return nova_current_fiber != NULL && nova_current_fiber != &nova_carrier_fiber;
+    return NOVA_TLS(nova_current_fiber) != NULL && NOVA_TLS(nova_current_fiber) != &NOVA_TLS(nova_carrier_fiber);
 }
 
 static void nova_fiber_limit_stack(void);
 
 static void nova_ensure_carrier(void) {
-    if (nova_carrier_ready) return;
-    memset(&nova_carrier_fiber, 0, sizeof(NovaFiber));
+    if (NOVA_TLS(nova_carrier_ready)) return;
+    memset(&NOVA_TLS(nova_carrier_fiber), 0, sizeof(NovaFiber));
 #ifdef _WIN32
     if (IsThreadAFiber())
-        nova_carrier_fiber.handle = GetCurrentFiber();
+        NOVA_TLS(nova_carrier_fiber).handle = GetCurrentFiber();
     else {
-        nova_carrier_fiber.handle = ConvertThreadToFiber(NULL);
-        if (!nova_carrier_fiber.handle) return;
+        NOVA_TLS(nova_carrier_fiber).handle = ConvertThreadToFiber(NULL);
+        if (!NOVA_TLS(nova_carrier_fiber).handle) return;
     }
 #endif
-    nova_carrier_fiber.status = 1;
-    nova_carrier_ready = 1;
-    nova_current_fiber = &nova_carrier_fiber;
+    NOVA_TLS(nova_carrier_fiber).status = 1;
+#ifdef NOVA_TSAN_FIBERS
+    NOVA_TLS(nova_carrier_fiber).tsan_fiber = __tsan_get_current_fiber();
+#endif
+    NOVA_TLS(nova_carrier_ready) = 1;
+    NOVA_TLS(nova_current_fiber) = &NOVA_TLS(nova_carrier_fiber);
     /* R-22: register this carrier's allocation magazine WHILE still on the carrier's own
        persistent fiber identity (nova_current_fiber == &nova_carrier_fiber right here), never
        lazily from inside a green-task fiber. On Windows this is load-bearing: FlsSetValue binds
@@ -11875,8 +11939,8 @@ static void nova_install_fiber_veh(void) {
 
 static void CALLBACK nova_fiber_entry(LPVOID param) {
     NovaFiber* f = (NovaFiber*)param;
-    nova_current_fiber = f;
-    nova_current_task = &f->task;
+    NOVA_TLS(nova_current_fiber) = f;
+    NOVA_TLS(nova_current_task) = &f->task;
     f->status = 1;
 
     nova_fiber_limit_stack();
@@ -11943,7 +12007,7 @@ static void CALLBACK nova_fiber_entry(LPVOID param) {
     f->status = 3;
     /* return to the CURRENT carrier if a carrier resumed us (migration/corruption-safe), else to
        the task that resumed us (nested sched_run / generator). */
-    NovaFiber* back = (g_carrier_count > 1 && f->is_task) ? &nova_carrier_fiber : f->resumer;
+    NovaFiber* back = (g_carrier_count > 1 && f->is_task) ? &NOVA_TLS(nova_carrier_fiber) : f->resumer;
     nova_trace(3, f, back);
     if (back && back->handle)
         SwitchToFiber(back->handle);
@@ -11977,9 +12041,9 @@ int64_t nova_rt_fiber_resume(int64_t handle) {
        task when nesting a generator / explicit sched_run). The top-level carrier loop cleanses
        nova_current_fiber to &nova_carrier_fiber before each resume (see nova_rt_sched_run), so a
        migrated task can never leave a carrier resuming with a stale task fiber as `me`. */
-    NovaFiber* me = nova_current_fiber;
+    NovaFiber* me = NOVA_TLS(nova_current_fiber);
     if (!me) return -1;
-    if (g_watchdog_on && me != &nova_carrier_fiber) {
+    if (g_watchdog_on && me != &NOVA_TLS(nova_carrier_fiber)) {
         InterlockedIncrement(&g_pollution_count);
         if (g_pol_at < 0) g_pol_at = (long)g_trace_idx;   /* freeze the trace ring on first pollution */
     }
@@ -11997,13 +12061,13 @@ int64_t nova_rt_fiber_resume(int64_t handle) {
         }
         if (g_watchdog_on) nova_trace(1, f, me);
     }
-    nova_current_task = &f->task;   /* RACE-17: the resuming carrier sets the resumed task's TLS
+    NOVA_TLS(nova_current_task) = &f->task;   /* RACE-17: the resuming carrier sets the resumed task's TLS
                                        BEFORE the switch, so a fiber migrated to a different carrier
                                        sees its own task (not the resumer's). Restored to me below. */
     SwitchToFiber(f->handle);
     if (g_watchdog_on || g_carrier_count > 1) { f->active = 0; if (g_watchdog_on) nova_trace(2, f, me); }
-    nova_current_fiber = me;
-    nova_current_task = &me->task;   /* restore the RESUMER's own task state (Stage 2 F7):
+    NOVA_TLS(nova_current_fiber) = me;
+    NOVA_TLS(nova_current_task) = &me->task;   /* restore the RESUMER's own task state (Stage 2 F7):
                                         correct for the carrier loop AND for nested fibers
                                         (a generator resuming an upstream generator). */
     me->status = 1;
@@ -12011,16 +12075,16 @@ int64_t nova_rt_fiber_resume(int64_t handle) {
 }
 
 int64_t nova_rt_fiber_yield(void) {
-    NovaFiber* me = nova_current_fiber;
+    NovaFiber* me = NOVA_TLS(nova_current_fiber);
     if (!me) return 0;
-    NovaFiber* back = (g_carrier_count > 1 && me->is_task) ? &nova_carrier_fiber : me->resumer;
+    NovaFiber* back = (g_carrier_count > 1 && me->is_task) ? &NOVA_TLS(nova_carrier_fiber) : me->resumer;
     if (!back || !back->handle) return 0;
     me->status = 2;
     nova_trace(4, me, back);
     SwitchToFiber(back->handle);
     nova_trace(5, me, NULL);
-    nova_current_fiber = me;
-    nova_current_task = &me->task;
+    NOVA_TLS(nova_current_fiber) = me;
+    NOVA_TLS(nova_current_task) = &me->task;
     me->status = 1;
     return 0;
 }
@@ -12032,7 +12096,7 @@ int64_t nova_rt_fiber_is_done(int64_t handle) {
 
 /* ── Lazy generator primitives (Windows) ──────────────────────────────── */
 int64_t nova_rt_gen_yield(int64_t value) {
-    NovaFiber* me = nova_current_fiber;
+    NovaFiber* me = NOVA_TLS(nova_current_fiber);
     if (me) me->yield_value = value;
     nova_rt_fiber_yield();
     return 0;
@@ -12204,8 +12268,8 @@ void nova_asm_switch(uint64_t* from_sp, uint64_t* to_sp) {
 /* 64-byte aligned: ASAN's PlatformUnpoisonStacks queries the installed sigaltstack and CHECKs
    that its address is shadow-granularity aligned. An unaligned __thread buffer aborted the
    sanitizer runtime outright ("CHECK failed: asan_poisoning.cpp AddrIsAlignedByGranularity"). */
-static __thread uint8_t nova_altstack[NOVA_ALTSTACK_SIZE] __attribute__((aligned(64)));
-static __thread int     nova_altstack_ready = 0;
+static NOVA_TLS_DECL __thread uint8_t nova_altstack[NOVA_ALTSTACK_SIZE] __attribute__((aligned(64)));
+static NOVA_TLS_DECL __thread int     nova_altstack_ready = 0;
 static struct sigaction nova_prev_segv;
 static struct sigaction nova_prev_bus;
 static pthread_once_t   nova_segv_once = PTHREAD_ONCE_INIT;
@@ -12230,8 +12294,8 @@ static void nova_chain_previous(int sig, siginfo_t* si, void* uctx) {
 }
 
 static void nova_stack_guard_handler(int sig, siginfo_t* si, void* uctx) {
-    NovaFiber* f = nova_current_fiber;
-    if (f && f != &nova_carrier_fiber && f->ovf_active && f->stack_mem && si) {
+    NovaFiber* f = NOVA_TLS(nova_current_fiber);
+    if (f && f != &NOVA_TLS(nova_carrier_fiber) && f->ovf_active && f->stack_mem && si) {
         uintptr_t addr = (uintptr_t)si->si_addr;
         uintptr_t lo   = (uintptr_t)f->stack_mem;
         uintptr_t hi   = lo + (uintptr_t)NOVA_POSIX_GUARD_SIZE;
@@ -12268,13 +12332,13 @@ static void nova_ensure_stack_guard(void) {
        Verified: an ASAN build with this guard reports exactly what the pre-change runtime did. */
     return;
 #else
-    if (!nova_altstack_ready) {
+    if (!NOVA_TLS(nova_altstack_ready)) {
         stack_t ss;
-        ss.ss_sp = nova_altstack;
+        ss.ss_sp = NOVA_TLS(nova_altstack);
         ss.ss_size = NOVA_ALTSTACK_SIZE;
         ss.ss_flags = 0;
         if (sigaltstack(&ss, NULL) == 0)
-            nova_altstack_ready = 1;
+            NOVA_TLS(nova_altstack_ready) = 1;
     }
     pthread_once(&nova_segv_once, nova_install_stack_guard_once);
 #endif
@@ -12309,8 +12373,8 @@ static void nova_ensure_stack_guard(void) {
    enough to leap the margin, but with this in front it is no longer the primary mechanism. */
 
 static void nova_posix_fiber_trampoline(void) {
-    NovaFiber* f = nova_current_fiber;
-    nova_current_task = &f->task;
+    NovaFiber* f = NOVA_TLS(nova_current_fiber);
+    NOVA_TLS(nova_current_task) = &f->task;
     f->status = 1;
 
     nova_fiber_limit_stack();
@@ -12345,9 +12409,12 @@ static void nova_posix_fiber_trampoline(void) {
     nova_task_arena_cleanup();   /* panic longjmp'd over arena_scope_exit -> free + reset (no leak/corruption) */
 
     f->status = 3;
-    NovaFiber* back = (g_carrier_count > 1 && f->is_task) ? &nova_carrier_fiber : f->resumer;
+    NovaFiber* back = (g_carrier_count > 1 && f->is_task) ? &NOVA_TLS(nova_carrier_fiber) : f->resumer;
     if (back)
+    {
+        NOVA_TSAN_SWITCH(back);
         nova_asm_switch(&f->saved_sp, &back->saved_sp);
+    }
     for (;;) { }
 }
 
@@ -12369,6 +12436,9 @@ int64_t nova_rt_fiber_create(int64_t closure) {
     f->stack_alloc = total;
     f->entry_fn = closure;
     f->status = 0;
+#ifdef NOVA_TSAN_FIBERS
+    f->tsan_fiber = __tsan_create_fiber(0);
+#endif
 
     uint64_t* sp = (uint64_t*)(f->stack_mem + total);
     sp = (uint64_t*)((uintptr_t)sp & ~0xFULL);
@@ -12399,16 +12469,17 @@ int64_t nova_rt_fiber_resume(int64_t handle) {
     NovaFiber* f = (NovaFiber*)(uintptr_t)handle;
     if (!f || f->status == 3) return 1;
     nova_ensure_carrier();
-    NovaFiber* me = nova_current_fiber;
+    NovaFiber* me = NOVA_TLS(nova_current_fiber);
     if (!me) return -1;
     f->resumer = me;
     me->status = 2;
-    nova_current_fiber = f;
-    nova_current_task = &f->task;   /* RACE-17: set the resumed task's TLS before the switch
+    NOVA_TLS(nova_current_fiber) = f;
+    NOVA_TLS(nova_current_task) = &f->task;   /* RACE-17: set the resumed task's TLS before the switch
                                        (thread-migration safety under M:N). Restored to me below. */
+    NOVA_TSAN_SWITCH(f);
     nova_asm_switch(&me->saved_sp, &f->saved_sp);
-    nova_current_fiber = me;
-    nova_current_task = &me->task;   /* restore the RESUMER's own task state (Stage 2 F7):
+    NOVA_TLS(nova_current_fiber) = me;
+    NOVA_TLS(nova_current_task) = &me->task;   /* restore the RESUMER's own task state (Stage 2 F7):
                                         correct for the carrier loop AND for nested fibers
                                         (a generator resuming an upstream generator). */
     me->status = 1;
@@ -12416,14 +12487,15 @@ int64_t nova_rt_fiber_resume(int64_t handle) {
 }
 
 int64_t nova_rt_fiber_yield(void) {
-    NovaFiber* me = nova_current_fiber;
+    NovaFiber* me = NOVA_TLS(nova_current_fiber);
     if (!me) return 0;
-    NovaFiber* target = (g_carrier_count > 1 && me->is_task) ? &nova_carrier_fiber : me->resumer;
+    NovaFiber* target = (g_carrier_count > 1 && me->is_task) ? &NOVA_TLS(nova_carrier_fiber) : me->resumer;
     if (!target) return 0;
     me->status = 2;
+    NOVA_TSAN_SWITCH(target);
     nova_asm_switch(&me->saved_sp, &target->saved_sp);
-    nova_current_fiber = me;
-    nova_current_task = &me->task;
+    NOVA_TLS(nova_current_fiber) = me;
+    NOVA_TLS(nova_current_task) = &me->task;
     me->status = 1;
     return 0;
 }
@@ -12439,7 +12511,7 @@ int64_t nova_rt_fiber_is_done(int64_t handle) {
    suspending; gen_next resumes the fiber; gen_value reads the slot. */
 
 int64_t nova_rt_gen_yield(int64_t value) {
-    NovaFiber* me = nova_current_fiber;
+    NovaFiber* me = NOVA_TLS(nova_current_fiber);
     if (me) me->yield_value = value;
     nova_rt_fiber_yield();
     return 0;
@@ -12543,6 +12615,15 @@ typedef struct NovaSchedTask {
        mailbox -- is a separate RC'd channel, unaffected.) */
     int64_t  generation;
     int64_t  slot_index;
+    /* 5.2 work stealing. steal_ok: 1 while the task is suspended at a point another carrier may resume
+       it from -- a channel/select/mailbox park (nova_sched_yield_now) or a cooperative yield
+       (nova_sched_yield_runnable: reschedule, reduction preemption, select polling). Every other
+       suspension (socket, sleep, offload) leaves it 0, so those tasks resume where they parked: their
+       runtime frames read errno after the switch, and glibc's __errno_location is `const`, so the
+       compiler may reuse the OLD thread's errno address. Set by the task before it switches out,
+       cleared by the carrier before every resume. pinned: placed by sched_spawn_on, never stolen. */
+    int      steal_ok;
+    int      pinned;
 } NovaSchedTask;
 
 #ifndef NOVA_POLL_READ
@@ -12589,8 +12670,8 @@ static NovaSchedTask* nova_rq_tail = NULL;
 static __declspec(thread) NovaSchedTask* nova_sched_current = NULL;
 static __declspec(thread) int nova_carrier_id = 0;
 #else
-static __thread NovaSchedTask* nova_sched_current = NULL;
-static __thread int nova_carrier_id = 0;
+static NOVA_TLS_DECL __thread NovaSchedTask* nova_sched_current = NULL;
+static NOVA_TLS_DECL __thread int nova_carrier_id = 0;
 #endif
 /* Scheduler-wide flags that several carriers, the poller and main_dispatch read and write. Plain
    int accesses were data races (ThreadSanitizer reported 3 to 5 in EVERY program, even print(1), at
@@ -12804,7 +12885,10 @@ static volatile long  g_carrier_loops[64];   /* sched_run loop iterations, to de
 
 /* ── M:N per-carrier run-queue (NOVA_DESIGN/MN_PER_CARRIER_DEQUE_DESIGN.md) ──────────────────
    NO-MIGRATION PINNING (2026-06-22): each green task is pinned to a HOME carrier on first run; thereafter
-   ONLY that carrier resumes it, so a fiber only ever executes on ONE OS thread over its life. This eliminates
+   ONLY that carrier resumes it, so a fiber only ever executes on ONE OS thread over its life.
+   [2026-12-21, 5.2: the wedge below was the compiler caching thread-local addresses across the fiber
+   switch (see NOVA_TLS). With NOVA_TLS a task may move: nova_deque_steal re-homes a stealable task to an
+   idle carrier. Wakes still go to the (possibly new) home deque, as described here.] This eliminates
    the PROVEN root cause of the N>1 deadlock -- a migration-induced carrier WEDGE (a resume's SwitchToFiber
    never returns -> leaked f->active -> the carrier-produced park commit never runs -> a waker spins forever).
    Three flag-based fixes (deferred-wake, boolean, epoch) all failed because none touched migration.
@@ -12863,7 +12947,7 @@ static void nova_deque_init_all(int ncar) {
    the owner pops (decrements count), so a stale `count` it reads is at worst LOW (a missed remote push) ->
    false-EMPTY -> a 1ms idle retry next loop, never a false-NON-empty (the locked re-check below covers that). */
 static NovaSchedTask* nova_deque_pop_local(void) {
-    NovaCarrierDeque* d = &g_carriers[nova_carrier_id & 63];
+    NovaCarrierDeque* d = &g_carriers[NOVA_TLS(nova_carrier_id) & 63];
     if (!d->inited || nova_i64_peek(&d->count) <= 0) return NULL;
     NovaSchedTask* t = NULL;
 #ifdef _WIN32
@@ -12885,6 +12969,81 @@ static NovaSchedTask* nova_deque_pop_local(void) {
     pthread_mutex_unlock(&d->lock);
 #endif
     return t;
+}
+
+/* ── 5.2 WORK STEALING between carriers ──────────────────────────────────────────────────────
+   Tasks are still claimed by the first carrier to pop them from the global injector and every wake
+   still goes to the task's home deque, so in the common case nothing migrates. When a carrier has
+   nothing of its own and the injector is empty, it takes ONE task from another carrier's deque and
+   becomes that task's home (later wakes follow it). A task is taken only when all of these hold,
+   checked under the victim's deque lock (the leaf lock; nothing else is held):
+     - park_committed is 1 (acquire): the carrier that last ran it has finished switching away from
+       its fiber, so its saved context is complete and no carrier is still inside that fiber. Every
+       wake path already waits for this before it enqueues; the yield_runnable re-enqueue pushes
+       first and commits right after, and a thief that sees 0 simply skips the task.
+     - steal_ok: it suspended at a channel/select park or a cooperative yield (see NovaSchedTask).
+     - not pinned by sched_spawn_on.
+   The victim must have a backlog: 2+ queued, or 1 queued while it is running another task. A thief
+   never blocks on a busy victim and never takes more than one task per pop (NOVA tasks are heavy,
+   so steal-one; it pops again next loop).
+   Migration safety of the task's own stack rests on NOVA_TLS (fresh thread-local addresses), which
+   is why stealing exists only where NOVA_TLS_FRESH is 1. NOVA_STEAL=0 turns it off; NOVA_STEAL=2 drops
+   the backlog condition (stress testing: maximal migration). */
+static int g_steal_on = 0;                       /* 0 off, 1 on, 2 stress; set once in nova_rt_main_dispatch */
+static volatile int64_t g_steal_count = 0;       /* successful steals (NOVA_CARRIER_STATS) */
+static volatile int g_carrier_busy[64];          /* 1 while carrier i is inside a task resume */
+static volatile int g_carrier_idle[64];          /* 1 while carrier i waits in nova_carrier_idle_wait */
+#define NOVA_STEAL_SCAN 8                        /* queued tasks a thief looks at per victim */
+
+static NovaSchedTask* nova_deque_steal(int self) {
+    int n = g_carrier_count;
+    if (n < 2) return NULL;
+    /* Start at a per-thief rotating victim so thieves spread out; the scan visits every victim once. */
+    int start = (int)((unsigned)(self * 7 + (int)nova_i64_peek(&g_steal_count)) % (unsigned)n);
+    for (int k = 0; k < n; k++) {
+        int v = (start + k) % n;
+        if (v == self) continue;
+        NovaCarrierDeque* d = &g_carriers[v & 63];
+        if (!d->inited) continue;
+        int64_t c = nova_i64_peek(&d->count);
+        if (c < 1 || (g_steal_on < 2 && c < 2 && !nova_flag_get(&g_carrier_busy[v & 63]))) continue;
+        NovaSchedTask* got = NULL;
+#ifdef _WIN32
+        EnterCriticalSection(&d->lock);
+#else
+        pthread_mutex_lock(&d->lock);
+#endif
+        NovaSchedTask* prev = NULL;
+        NovaSchedTask* t = d->head;
+        for (int scanned = 0; t && scanned < NOVA_STEAL_SCAN; scanned++) {
+            if (t->steal_ok && !t->pinned && t->status != 3 && nova_flag_get(&t->park_committed)) {
+                if (prev) prev->next = t->next; else d->head = t->next;
+                if (d->tail == t) d->tail = prev;
+                t->next = NULL;
+                t->in_rq = 0;
+                nova_i64_put(&d->count, d->count - 1);
+                t->home_carrier = self;   /* re-home: its next wakes go to the thief's deque */
+                got = t;
+                break;
+            }
+            prev = t;
+            t = t->next;
+        }
+#ifdef _WIN32
+        LeaveCriticalSection(&d->lock);
+#else
+        pthread_mutex_unlock(&d->lock);
+#endif
+        if (got) {
+#ifdef _WIN32
+            InterlockedIncrement64((volatile LONG64*)&g_steal_count);
+#else
+            __atomic_add_fetch(&g_steal_count, 1, __ATOMIC_RELAXED);
+#endif
+            return got;
+        }
+    }
+    return NULL;
 }
 
 /* M:N per-carrier-deque migration -- STAGE 0 (NOVA_DESIGN/MN_PER_CARRIER_DEQUE_DESIGN.md).
@@ -12922,10 +13081,10 @@ static NovaSchedTask* nova_rq_pop(void) {
        and spawn does the same (S-c) for an already-pinned task. So the local deque is the normal path
        for WAKES; the global injector below is reached only by a task with no home yet — a fresh spawn
        awaiting its claim — which is exactly what it is for.
-       Still genuinely absent: WORK-STEALING (an idle carrier taking from a busy carrier's deque, the
-       Stage-2b design at the bottom of this file). Without it an unlucky pinning distribution leaves a
-       carrier idle while another has a backlog. Measured impact today is nil on the perf gate:
-       best-of-5 on 4 physical cores gives 3.21x at N=4 (~80% efficiency) vs the >1.8x requirement.
+       WORK STEALING (5.2, 2026-12-21): when both the local deque and the injector are empty, an idle
+       carrier takes one stealable task from another carrier's deque (nova_deque_steal, below). Before
+       it, an unlucky claim distribution left carriers idle beside a backlog: 64 CPU-bound tasks all
+       claimed by one carrier ran in 7.2 s at N=4 on that carrier alone, 2.1 s with stealing.
        At N=1 the deque path is skipped entirely (the existing linked-list pop, byte-identical). */
     if (g_carrier_count > 1) {
         NovaSchedTask* lt = nova_deque_pop_local();
@@ -12939,9 +13098,10 @@ static NovaSchedTask* nova_rq_pop(void) {
            global injector -> thereafter every wake routes it back to THIS carrier's queue (no migration). The
            claim is race-free: the global pop is under g_sched_lock, so exactly one carrier extracts a given
            task; home_carrier is then immutable for the task's life. Gated N>1; at N=1 home stays -1 forever. */
-        if (g_carrier_count > 1 && t->home_carrier < 0) t->home_carrier = nova_carrier_id;
+        if (g_carrier_count > 1 && t->home_carrier < 0) t->home_carrier = NOVA_TLS(nova_carrier_id);
     }
     nova_sched_unlock();
+    if (!t && g_steal_on) t = nova_deque_steal(NOVA_TLS(nova_carrier_id));   /* 5.2: nothing local or global */
     return t;
 }
 
@@ -12949,6 +13109,7 @@ static NovaSchedTask* nova_rq_pop(void) {
    re-enqueueing a task homed on another carrier); only the owner pops. Caller may hold ch->lock (OUTER) or
    g_sched_lock -- the per-carrier lock is LEAF, so this is lock-order-legal. in_rq double-enqueue guard
    mirrors nova_rq_push (a double-enqueue at N>1 = two carriers run one task = corruption -> abort loudly). */
+static void nova_wake_idle_thief(int except);   /* 5.2, defined after nova_carrier_signal */
 static void nova_carrier_enqueue(int home_id, NovaSchedTask* t) {
     NovaCarrierDeque* d = &g_carriers[home_id & 63];
     if (t->in_rq && (g_watchdog_on || g_carrier_count > 1)) {
@@ -12966,6 +13127,7 @@ static void nova_carrier_enqueue(int home_id, NovaSchedTask* t) {
     if (d->tail) d->tail->next = t; else d->head = t;
     d->tail = t;
     nova_i64_put(&d->count, d->count + 1);   /* under d->lock; atomic store for the owner's unlocked peek */
+    int64_t _newc = d->count;
     /* S-a: wake the owner carrier if it's parked in nova_carrier_idle_wait. Signalled UNDER the deque lock,
        so it is serialized with idle_wait's count re-check (which is also under this lock) -> no lost wakeup:
        if our count++ landed before idle_wait's check, it sees count>0 and won't block; if it blocked first,
@@ -12982,6 +13144,10 @@ static void nova_carrier_enqueue(int home_id, NovaSchedTask* t) {
 #else
     pthread_mutex_unlock(&d->lock);
 #endif
+    /* 5.2: a backlog on this carrier -> wake one idle carrier so it can steal now instead of after its
+       idle timeout (that timeout stays the backstop, so a missed wake only costs latency). After the
+       unlock: deque locks are leaf locks and are never nested. */
+    if (g_steal_on && _newc >= (g_steal_on == 2 ? 1 : 2)) nova_wake_idle_thief(home_id);
 }
 
 /* S-a: wake a carrier parked in nova_carrier_idle_wait. Acquires the deque lock so the signal is serialized
@@ -13005,8 +13171,17 @@ static void nova_carrier_signal(int cid) {
    BOUNDED timeout. The under-lock count re-check + the enqueue's under-lock cv signal are the lost-wakeup-free
    mechanism; the timeout is only a backstop for any event the cv path can't observe (a missed external kick).
    The carrier loop re-checks nova_rq_pop after this returns, so a spurious/timeout wake is harmless. */
+static void nova_wake_idle_thief(int except) {
+    int n = g_carrier_count;
+    for (int k = 1; k < n; k++) {
+        int i = (except + k) % n;
+        if (nova_flag_get(&g_carrier_idle[i & 63])) { nova_carrier_signal(i); return; }
+    }
+}
+
 static void nova_carrier_idle_wait(int cid, int ms) {
     NovaCarrierDeque* d = &g_carriers[cid & 63];
+    if (g_steal_on) nova_flag_set(&g_carrier_idle[cid & 63], 1);
 #ifdef _WIN32
     EnterCriticalSection(&d->lock);
     if (d->count == 0 && !nova_flag_get(&g_sched_shutdown)) SleepConditionVariableCS(&d->cv, &d->lock, (DWORD)ms);
@@ -13023,6 +13198,7 @@ static void nova_carrier_idle_wait(int cid, int ms) {
     }
     pthread_mutex_unlock(&d->lock);
 #endif
+    if (g_steal_on) nova_flag_set(&g_carrier_idle[cid & 63], 0);
 }
 
 /* PINNING-aware re-enqueue: a task that has run before has a home carrier >= 0 -> route it back to THAT
@@ -13033,10 +13209,10 @@ static void nova_sched_enqueue_task(NovaSchedTask* t) {
     else nova_rq_push(t);
 }
 
-static int nova_sched_in_task(void) { return nova_flag_get(&nova_sched_running) && nova_sched_current != NULL; }
+static int nova_sched_in_task(void) { return nova_flag_get(&nova_sched_running) && NOVA_TLS(nova_sched_current) != NULL; }
 
 static void nova_sched_park_on(NovaChannel* ch) {
-    NovaSchedTask* t = nova_sched_current;
+    NovaSchedTask* t = NOVA_TLS(nova_sched_current);
     if (!t) return;
     nova_trace(9, t, ch);
     t->status = 2;
@@ -13044,22 +13220,27 @@ static void nova_sched_park_on(NovaChannel* ch) {
     ch->green_waiters = (void*)t;
 }
 static void nova_sched_park_send(NovaChannel* ch) {
-    NovaSchedTask* t = nova_sched_current;
+    NovaSchedTask* t = NOVA_TLS(nova_sched_current);
     if (!t) return;
     t->status = 2;
     t->next = (NovaSchedTask*)ch->green_send_waiters;  /* push front of the send-waiter list */
     ch->green_send_waiters = (void*)t;
 }
-static void nova_sched_yield_now(void) { nova_rt_fiber_yield(); }
+static void nova_sched_yield_now(void) {
+    NovaSchedTask* t = NOVA_TLS(nova_sched_current);
+    if (t) t->steal_ok = 1;   /* parked on a channel/select waiter list: another carrier may resume it */
+    nova_rt_fiber_yield();
+}
 static void nova_sched_yield_runnable(void) {
-    if (nova_sched_current) {
-        nova_sched_current->status = 0;
+    if (NOVA_TLS(nova_sched_current)) {
+        NOVA_TLS(nova_sched_current)->steal_ok = 1;   /* cooperative yield: stealable (5.2) */
+        NOVA_TLS(nova_sched_current)->status = 0;
         /* M:N: do NOT self-push to the run-queue here. A self-push exposes the task to a 2nd carrier
            popping + resuming it while THIS carrier is still inside SwitchToFiber (double-resume =
            stack corruption -- the latent N>1 UAF). Flag it instead; the carrier re-enqueues after the
            fiber has fully switched back (park-then-commit, the same discipline the wake paths use).
            N=1: functionally identical (the lone carrier re-pushes it on the next loop iteration). */
-        nova_sched_current->yield_runnable = 1;
+        NOVA_TLS(nova_sched_current)->yield_runnable = 1;
     }
     nova_rt_fiber_yield();
 }
@@ -13086,7 +13267,7 @@ static void nova_sched_yield_runnable(void) {
 static NovaSchedTask* nova_task_deref(int64_t handle);   /* fwd: defined with the slot map below */
 
 static void nova_sched_safepoint(void) {
-    NovaSchedTask* t = nova_sched_current;
+    NovaSchedTask* t = NOVA_TLS(nova_sched_current);
     if (!t || !t->kill_requested) return;
     t->kill_requested = 0;                 /* consume, so teardown paths cannot re-trigger */
     /* Unwind through the RUNNING task's own fault boundary. nova_current_task is this thread's
@@ -13140,7 +13321,7 @@ static int64_t g_nova_reds_quantum = NOVA_REDS_DEFAULT;
 #ifdef _WIN32
 static __declspec(thread) int64_t g_nova_reds = NOVA_REDS_DEFAULT;
 #else
-static __thread int64_t g_nova_reds = NOVA_REDS_DEFAULT;
+static NOVA_TLS_DECL __thread int64_t g_nova_reds = NOVA_REDS_DEFAULT;
 #endif
 
 /* Resolved EAGERLY from nova_rt_init, never per call: a getenv on a per-iteration path
@@ -13156,13 +13337,13 @@ static void nova_preempt_init(void) {
         if (v <= 0) g_nova_reds_quantum = 0;
         else g_nova_reds_quantum = (int64_t)v;
     }
-    g_nova_reds = g_nova_reds_quantum;
+    NOVA_TLS(g_nova_reds) = g_nova_reds_quantum;
 }
 
 int64_t nova_rt_preempt_check(void) {
     if (g_nova_reds_quantum == 0) return 0;          /* disabled */
-    if (--g_nova_reds > 0) return 0;                 /* the common case: one dec + one branch */
-    g_nova_reds = g_nova_reds_quantum;
+    if (--NOVA_TLS(g_nova_reds) > 0) return 0;                 /* the common case: one dec + one branch */
+    NOVA_TLS(g_nova_reds) = g_nova_reds_quantum;
     /* Outside a green task this is a no-op. The main thread and the OS worker pool are
        preempted by the operating system already, and yielding there would hand control to
        a scheduler that is not running. */
@@ -13192,7 +13373,7 @@ int64_t nova_rt_kill(int64_t pid) {
 /* nova_rt_kill_pending(): 1 if THIS task has a kill request outstanding. Lets a task with a
    cleanup obligation notice and exit its own loop cleanly instead of being unwound. */
 int64_t nova_rt_kill_pending(void) {
-    NovaSchedTask* t = nova_sched_current;
+    NovaSchedTask* t = NOVA_TLS(nova_sched_current);
     return (t && t->kill_requested) ? 1 : 0;
 }
 
@@ -13260,9 +13441,9 @@ static void nova_sched_wake_one(NovaChannel* ch) {
        park_committed (after the yield completed). No-op at N=1 (the task always finished
        yielding before any wake can run on the same single carrier). */
     if (g_carrier_count > 1) {
-        if (g_watchdog_on) { int cid = nova_carrier_id & 63; g_carrier_pc[cid] = 3; g_carrier_spin[cid] = t; }
+        if (g_watchdog_on) { int cid = NOVA_TLS(nova_carrier_id) & 63; g_carrier_pc[cid] = 3; g_carrier_spin[cid] = t; }
         nova_f1_wait_committed(t);   /* R-16: bounded pause-spin, then yield if still uncommitted */
-        if (g_watchdog_on) { int cid = nova_carrier_id & 63; g_carrier_pc[cid] = 0; g_carrier_spin[cid] = NULL; }
+        if (g_watchdog_on) { int cid = NOVA_TLS(nova_carrier_id) & 63; g_carrier_pc[cid] = 0; g_carrier_spin[cid] = NULL; }
     }
     nova_sched_enqueue_task(t);                     /* PINNING: back to the task's HOME carrier's queue */
 }
@@ -13273,9 +13454,9 @@ static void nova_sched_wake_send_one(NovaChannel* ch) {
     t->next = NULL;
     t->status = 0;
     if (g_carrier_count > 1) {
-        if (g_watchdog_on) { int cid = nova_carrier_id & 63; g_carrier_pc[cid] = 3; g_carrier_spin[cid] = t; }
+        if (g_watchdog_on) { int cid = NOVA_TLS(nova_carrier_id) & 63; g_carrier_pc[cid] = 3; g_carrier_spin[cid] = t; }
         nova_f1_wait_committed(t);   /* R-16: see nova_sched_wake_one */
-        if (g_watchdog_on) { int cid = nova_carrier_id & 63; g_carrier_pc[cid] = 0; g_carrier_spin[cid] = NULL; }
+        if (g_watchdog_on) { int cid = NOVA_TLS(nova_carrier_id) & 63; g_carrier_pc[cid] = 0; g_carrier_spin[cid] = NULL; }
     }
     nova_sched_enqueue_task(t);                     /* PINNING: back to the task's HOME carrier's queue */
 }
@@ -13287,7 +13468,7 @@ static void nova_sched_wake_all(NovaChannel* ch) {
 /* Park the current green task on I/O: register its FD + desired events and
    yield to the carrier. The carrier's poll loop will wake it when ready. */
 static void nova_sched_park_io_ex(int64_t fd, int events, int is_listener, int exclusive) {
-    NovaSchedTask* t = nova_sched_current;
+    NovaSchedTask* t = NOVA_TLS(nova_sched_current);
     if (!t) return;
     NovaIOWaiter* w = (NovaIOWaiter*)calloc(1, sizeof(NovaIOWaiter));
     if (!w) return;
@@ -13349,7 +13530,7 @@ static int64_t nova_sched_now_ms(void) {
    it is removed from the run queue, so unlike a busy-poll this does NOT starve the netpoller or other tasks.
    timeout_ms <= 0 == wait forever (deadline 0). Used for WebSocket keepalive / idle-timeout reads. */
 static void nova_sched_park_io_timeout(int64_t fd, int events, int64_t timeout_ms) {
-    NovaSchedTask* t = nova_sched_current;
+    NovaSchedTask* t = NOVA_TLS(nova_sched_current);
     if (!t) return;
     NovaIOWaiter* w = (NovaIOWaiter*)calloc(1, sizeof(NovaIOWaiter));
     if (!w) return;
@@ -13394,7 +13575,7 @@ static int nova_sched_wake_sleepers(void) {
 }
 
 static void nova_sched_park_sleep(int64_t ms) {
-    NovaSchedTask* t = nova_sched_current;
+    NovaSchedTask* t = NOVA_TLS(nova_sched_current);
     if (!t) return;
     NovaSleepWaiter* w = (NovaSleepWaiter*)calloc(1, sizeof(NovaSleepWaiter));
     if (!w) return;
@@ -13904,7 +14085,7 @@ static void nova_offload_ensure(void) {
 static void nova_offload_run(NovaOffloadJob* job) {
     if (!nova_sched_in_task()) { job->fn(job->arg); job->done = 1; return; }
     nova_offload_ensure();
-    job->task = nova_sched_current;
+    job->task = NOVA_TLS(nova_sched_current);
     job->done = 0;
     /* Register on the waiter list BEFORE enqueueing, so the carrier sees it the instant we yield.
        Under the SAME lock the scan (nova_sched_check_offload) uses: at N>1 another carrier may scan
@@ -13912,7 +14093,7 @@ static void nova_offload_run(NovaOffloadJob* job) {
        lost updates. nova_sched_lock is a no-op at N=1 (g_carrier_count<=1) -> zero cost on the default
        path. Released BEFORE the offload-queue lock below -> no lock nesting / no ordering deadlock. */
     nova_sched_lock();
-    nova_sched_current->status = 2;   /* Stage 3a: PARKED inside the publish lock, BEFORE the job is
+    NOVA_TLS(nova_sched_current)->status = 2;   /* Stage 3a: PARKED inside the publish lock, BEFORE the job is
                                          visible in nova_offload_waiters (and before it's handed to the
                                          offload worker below), so a check_offload scan on another carrier
                                          can't set status=0 and then have it clobbered by the old
@@ -14059,6 +14240,9 @@ static void nova_sched_reclaim_fiber(NovaSchedTask* t) {
 #ifdef _WIN32
     if (fib->handle) DeleteFiber(fib->handle);
 #else
+#ifdef NOVA_TSAN_FIBERS
+    if (fib->tsan_fiber) __tsan_destroy_fiber(fib->tsan_fiber);
+#endif
     if (fib->stack_mem) munmap(fib->stack_mem, fib->stack_alloc);
 #endif
     free(fib);
@@ -14180,6 +14364,8 @@ static int64_t nova_rt_sched_spawn_at(int64_t closure, int home) {
     t->finished = 0;
     nova_flag_set(&t->park_committed, 0);
     t->home_carrier = home;   /* S-c: spawn_on pins to a carrier (home>=0); plain spawn = -1 (unbound) */
+    t->pinned = (home >= 0);  /* 5.2: a spawn_on task is never stolen */
+    t->steal_ok = 0;
     /* Erlang frontier Stage-0: per-task inbound mailbox. It must OUTLIVE any per-request arena
        active at spawn (the task drains it at finish, possibly AFTER arena_scope_exit). channel_create
        -> nova_heap_alloc routes to the active arena, so clear active_arena around it -> RC heap.
@@ -14220,7 +14406,7 @@ int64_t nova_rt_self(void) {
        needs. (The raw task ptr is calloc'd with no RC header -> find_tag reads OOB when the pid is
        deep-copied inside a message; ASAN-confirmed. That is why the PID is the mailbox, not the task.)
        rc_inc so the caller owns an independent ref; the task's t->mailbox base ref keeps it alive. */
-    NovaSchedTask* t = nova_sched_current;
+    NovaSchedTask* t = NOVA_TLS(nova_sched_current);
     if (!t || !t->mailbox) return 0;   /* 0 outside a green task (OS-pool = Stage 2) */
     nova_rc_inc(t->mailbox);
     return t->mailbox;
@@ -14246,7 +14432,7 @@ int64_t nova_rt_pid_send(int64_t pid, int64_t msg) {
     return nova_rt_channel_send(pid, msg);
 }
 int64_t nova_rt_receive(void) {
-    NovaSchedTask* t = nova_sched_current;
+    NovaSchedTask* t = NOVA_TLS(nova_sched_current);
     if (!t || !t->mailbox) return 0;   /* not in a green task / no mailbox: Stage-0 no-op (OS-pool = Stage 2) */
     return nova_rt_channel_recv(t->mailbox);   /* parks (green-aware) until a message arrives */
 }
@@ -14266,7 +14452,7 @@ int64_t nova_rt_mailbox_len(int64_t pid) {
 }
 int64_t nova_rt_try_receive(void) {
     /* Non-blocking receive from own mailbox -> [got, msg] (mirrors nova_rt_try_recv; [0,0] if empty). */
-    NovaSchedTask* t = nova_sched_current;
+    NovaSchedTask* t = NOVA_TLS(nova_sched_current);
     if (!t || !t->mailbox) { int64_t r = nova_rt_list_create(); nova_rt_list_append(r, nova_int_to_uniform(0)); nova_rt_list_append(r, 0); return r; }
     return nova_rt_try_recv(t->mailbox);
 }
@@ -14286,7 +14472,7 @@ static int64_t nova_recv_ensure_sq(NovaSchedTask* t) {
     return t->save_queue;
 }
 int64_t nova_rt_recv_begin(void) {
-    NovaSchedTask* t = nova_sched_current;
+    NovaSchedTask* t = NOVA_TLS(nova_sched_current);
     if (!t) return 0;
     nova_recv_ensure_sq(t);
     t->recv_cursor = 0;
@@ -14298,7 +14484,7 @@ int64_t nova_rt_recv_begin(void) {
 int64_t nova_rt_recv_next(void) {
     /* Returns the next candidate as an OWNED ref: saved -> peek + rc_inc; mailbox -> channel_recv
        (already owned). The desugar binds it; commit/defer reconcile the save-queue's ref. */
-    NovaSchedTask* t = nova_sched_current;
+    NovaSchedTask* t = NOVA_TLS(nova_sched_current);
     if (!t) return 0;
     if (t->recv_cursor < t->recv_initial) {
         t->recv_src = 1;
@@ -14316,7 +14502,7 @@ int64_t nova_rt_recv_commit(void) {
     /* The candidate matched. Saved -> remove it from the save-queue (rc_dec's the list's ref; the
        caller still owns the rc_inc'd ref from recv_next, so the arm body is safe). Mailbox -> nothing
        (already dequeued). */
-    NovaSchedTask* t = nova_sched_current;
+    NovaSchedTask* t = NOVA_TLS(nova_sched_current);
     if (!t) return 0;
     if (t->recv_src == 1) {
         nova_rt_list_remove_at(t->save_queue, t->recv_cursor);
@@ -14329,7 +14515,7 @@ int64_t nova_rt_recv_defer(void) {
     /* No arm matched the stashed candidate (recv_last). Saved -> advance the cursor (it stays in the
        save-queue). Mailbox -> append it to the save-queue (deferred for future receives, beyond
        recv_initial so not re-scanned this receive). */
-    NovaSchedTask* t = nova_sched_current;
+    NovaSchedTask* t = NOVA_TLS(nova_sched_current);
     if (!t) return 0;
     if (t->recv_src == 1) {
         /* Stays in the save-queue at its slot; release the subject ref recv_next rc_inc'd
@@ -14354,7 +14540,7 @@ int64_t nova_rt_recv_defer(void) {
    passes (then src=3). Poll-yield (not a true park) is the established NOVA channel-or-timeout pattern
    (select_timeout) -- sound on green tasks (yields the carrier, never starves siblings) at N=1. */
 int64_t nova_rt_recv_begin_timed(int64_t timeout_ms) {
-    NovaSchedTask* t = nova_sched_current;
+    NovaSchedTask* t = NOVA_TLS(nova_sched_current);
     if (!t) return 0;
     nova_recv_ensure_sq(t);
     t->recv_cursor = 0;
@@ -14367,7 +14553,7 @@ int64_t nova_rt_recv_begin_timed(int64_t timeout_ms) {
     return 0;
 }
 int64_t nova_rt_recv_next_timed(void) {
-    NovaSchedTask* t = nova_sched_current;
+    NovaSchedTask* t = NOVA_TLS(nova_sched_current);
     if (!t) return 0;
     /* Saved candidates first (instant, never times out) -- mirror recv_next src=1. */
     if (t->recv_cursor < t->recv_initial) {
@@ -14412,7 +14598,7 @@ int64_t nova_rt_recv_next_timed(void) {
 /* 1 iff the last __recv_next_timed timed out (src=3). The desugar branches on this BEFORE matching,
    so the timeout sentinel never has to live in the message value-space (no sentinel collision). */
 int64_t nova_rt_recv_timed_out(void) {
-    NovaSchedTask* t = nova_sched_current;
+    NovaSchedTask* t = NOVA_TLS(nova_sched_current);
     if (!t) return 0;
     return (t->recv_src == 3) ? 1 : 0;
 }
@@ -14462,7 +14648,7 @@ int64_t nova_rt_sched_run(void) {
         return 0;
     }
     nova_flag_set(&nova_sched_running, 1);
-    int _wcid = nova_carrier_id & 63;
+    int _wcid = NOVA_TLS(nova_carrier_id) & 63;
     while (nova_live_get() > 0) {
         if (g_watchdog_on) { g_carrier_loops[_wcid]++; g_carrier_pc[_wcid] = 1; }
         nova_sched_wake_sleepers();
@@ -14507,7 +14693,7 @@ int64_t nova_rt_sched_run(void) {
                 if (nova_sched_root_task && nova_flag_get(&g_sched_root_done)) break;
                 if (g_watchdog_on) g_carrier_pc[_wcid] = 4;
                 if (g_single_poller_mode) {
-                    nova_carrier_idle_wait(nova_carrier_id, 10);   /* S-a: park on the per-carrier cv (the poller drives io/sleep/offload) */
+                    nova_carrier_idle_wait(NOVA_TLS(nova_carrier_id), 10);   /* S-a: park on the per-carrier cv (the poller drives io/sleep/offload) */
                 } else {
 #ifdef _WIN32
                     Sleep(1);
@@ -14539,19 +14725,22 @@ int64_t nova_rt_sched_run(void) {
         }
         if (t->status == 3) continue;
         if (g_watchdog_on) { g_carrier_pc[_wcid] = 2; g_carrier_spin[_wcid] = t; }
-        nova_sched_current = t;
+        NOVA_TLS(nova_sched_current) = t;
         t->status = 1;
         nova_flag_set(&t->park_committed, 0);   /* M:N F1: clear before resume; set to 1 below once it parks */
+        t->steal_ok = 0;                        /* 5.2: the next suspension point decides again */
         /* M:N migration cleanse: this carrier loop runs ON the carrier fiber, so nova_current_fiber
            MUST be this carrier when we resume. A task that previously ran here, parked, and migrated
            to another carrier can leave nova_current_fiber pointing at itself (a task fiber); without
            this reset fiber_resume captures that stale task as `me`, corrupting me->status / resumer
            and propagating (pollution) -> manifests as a lost-wakeup. Forcing it to the carrier makes
            `me` correct and breaks the propagation. N=1: g_carrier_count<=1 -> skipped (no migration). */
-        if (g_carrier_count > 1) nova_current_fiber = &nova_carrier_fiber;
+        if (g_carrier_count > 1) NOVA_TLS(nova_current_fiber) = &NOVA_TLS(nova_carrier_fiber);
+        if (g_steal_on) nova_flag_set(&g_carrier_busy[_wcid], 1);
         int64_t done = nova_rt_fiber_resume(t->fiber);
-        nova_sched_current = NULL;
-        if (g_carrier_count > 1) g_carrier_tasks_run[nova_carrier_id & 63]++;
+        if (g_steal_on) nova_flag_set(&g_carrier_busy[_wcid], 0);
+        NOVA_TLS(nova_sched_current) = NULL;
+        if (g_carrier_count > 1) g_carrier_tasks_run[NOVA_TLS(nova_carrier_id) & 63]++;
         if (done == 1) {
             /* Read crash status from the FIBER's task state (nova_cur() is the
                carrier at this point, not the finished fiber) */
@@ -14667,17 +14856,23 @@ static int nova_green_enabled(void) {
    on one carrier may be resumed on another. */
 #ifdef _WIN32
 static DWORD WINAPI nova_carrier_thread(LPVOID arg) {
-    nova_carrier_id = (int)(intptr_t)arg;
+    NOVA_TLS(nova_carrier_id) = (int)(intptr_t)arg;
     nova_ensure_carrier();          /* ConvertThreadToFiber for this carrier */
-    if (g_watchdog_on) g_carrier_fiber_addr[nova_carrier_id & 63] = nova_current_fiber;
+    if (g_watchdog_on) g_carrier_fiber_addr[NOVA_TLS(nova_carrier_id) & 63] = NOVA_TLS(nova_current_fiber);
     nova_rt_sched_run();
     return 0;
 }
 #else
 static void* nova_carrier_thread(void* arg) {
-    nova_carrier_id = (int)(intptr_t)arg;
+    NOVA_TLS(nova_carrier_id) = (int)(intptr_t)arg;
     nova_ensure_carrier();
-    if (g_watchdog_on) g_carrier_fiber_addr[nova_carrier_id & 63] = nova_current_fiber;
+#if defined(__x86_64__) || defined(__aarch64__)
+    /* 5.2: a fiber stolen from another carrier can hit its guard page HERE, so this thread needs its
+       own alternate signal stack even if it never starts a fiber itself (the trampoline sets it up
+       only on the thread where a fiber first runs). No-op under ASan (see the function). */
+    if (g_steal_on) nova_ensure_stack_guard();
+#endif
+    if (g_watchdog_on) g_carrier_fiber_addr[NOVA_TLS(nova_carrier_id) & 63] = NOVA_TLS(nova_current_fiber);
     nova_rt_sched_run();
     return NULL;
 }
@@ -14854,6 +15049,13 @@ void nova_rt_main_dispatch(int64_t main_fn) {
                 if (getenv("NOVA_SCHED_RECLAIM_TASK") == NULL) g_reclaim_task = 1;
                 nova_deque_init_all(ncar);   /* M:N Stage A: per-carrier deque locks + cvs (before carriers spawn) */
                 g_single_poller_mode = 1;     /* S-a: one poller thread owns select(); idle carriers park on their cv */
+                {   /* 5.2: work stealing needs migration-safe thread-locals (NOVA_TLS_FRESH); NOVA_STEAL=0 disables it */
+                    const char* se = getenv("NOVA_STEAL");
+                    g_steal_on = NOVA_TLS_FRESH && !(se && se[0] == '0');
+                    /* NOVA_STEAL=2 (stress testing): steal any stealable queued task, no backlog needed,
+                       so tasks migrate as often as possible. */
+                    if (g_steal_on && se && se[0] == '2') g_steal_on = 2;
+                }
                 nova_flag_set(&nova_sched_running, 1);       /* set ONCE; carriers don't reset it (main_dispatch does, post-join) */
                 if (getenv("NOVA_SCHED_WATCHDOG")) {
                     g_watchdog_on = 1; g_watchdog_ncar = ncar;
@@ -14872,9 +15074,12 @@ void nova_rt_main_dispatch(int64_t main_fn) {
             if (nova_sched_root_task && nova_sched_root_task->fiber)
                 ((NovaFiber*)(uintptr_t)nova_sched_root_task->fiber)->task.is_root = 1;
             if (ncar > 1) {
-                nova_carrier_id = 0;          /* main thread is carrier 0 */
+                NOVA_TLS(nova_carrier_id) = 0;          /* main thread is carrier 0 */
                 nova_ensure_carrier();
-                if (g_watchdog_on) g_carrier_fiber_addr[0] = nova_current_fiber;
+#if !defined(_WIN32) && (defined(__x86_64__) || defined(__aarch64__))
+                if (g_steal_on) nova_ensure_stack_guard();   /* 5.2: see nova_carrier_thread */
+#endif
+                if (g_watchdog_on) g_carrier_fiber_addr[0] = NOVA_TLS(nova_current_fiber);
 #ifdef _WIN32
                 HANDLE* th = (HANDLE*)malloc(sizeof(HANDLE) * (size_t)(ncar - 1));
                 for (int i = 1; i < ncar; i++)
@@ -14933,7 +15138,8 @@ void nova_rt_main_dispatch(int64_t main_fn) {
                 if (getenv("NOVA_CARRIER_STATS")) {
                     int active = 0;
                     for (int i = 0; i < ncar; i++) if (g_carrier_tasks_run[i]) active++;
-                    fprintf(stderr, "[carriers] %d/%d active (pollution=%ld):", active, ncar, g_pollution_count);
+                    fprintf(stderr, "[carriers] %d/%d active (pollution=%ld, steals=%lld):", active, ncar, g_pollution_count,
+                            (long long)nova_i64_peek(&g_steal_count));
                     for (int i = 0; i < ncar; i++) fprintf(stderr, " c%d=%ld", i, g_carrier_tasks_run[i]);
                     fprintf(stderr, "\n");
                 }
@@ -22948,7 +23154,7 @@ static DWORD WINAPI nova_matmul_thread(LPVOID arg) { nova_matmul_run_chunk((Nova
 static __declspec(thread) int nova_in_par_matmul = 0;
 #else
 static void* nova_matmul_thread(void* arg) { nova_matmul_run_chunk((NovaMatmulChunk*)arg); return NULL; }
-static __thread int nova_in_par_matmul = 0;
+static NOVA_TLS_DECL __thread int nova_in_par_matmul = 0;
 #endif
 #define NOVA_MATMUL_MAX_THREADS 64
 
@@ -22985,7 +23191,7 @@ int64_t nova_rt_tensor_matmul(int64_t a_h, int64_t b_h) {
     int nthreads = ncores;
     if ((int64_t)nthreads > m) nthreads = (int)m;
     if (nthreads > NOVA_MATMUL_MAX_THREADS) nthreads = NOVA_MATMUL_MAX_THREADS;
-    int do_parallel = (!nova_in_par_matmul) && (nthreads >= 2) && (work >= 1000000);
+    int do_parallel = (!NOVA_TLS(nova_in_par_matmul)) && (nthreads >= 2) && (work >= 1000000);
 
     if (!do_parallel) {
         NovaMatmulChunk c; c.rd = rd; c.ad = ad; c.bd = bd; c.n = n; c.k = k; c.row_start = 0; c.row_end = m;
@@ -22993,7 +23199,7 @@ int64_t nova_rt_tensor_matmul(int64_t a_h, int64_t b_h) {
         return r;
     }
 
-    nova_in_par_matmul = 1;
+    NOVA_TLS(nova_in_par_matmul) = 1;
     NovaMatmulChunk chunks[NOVA_MATMUL_MAX_THREADS];
     int64_t per = (m + nthreads - 1) / nthreads;
     for (int t = 0; t < nthreads; t++) {
@@ -23020,7 +23226,7 @@ int64_t nova_rt_tensor_matmul(int64_t a_h, int64_t b_h) {
     nova_matmul_run_chunk(&chunks[0]);                   /* caller participates */
     for (int t = 1; t < nthreads; t++) if (ok[t]) pthread_join(th[t], NULL);
 #endif
-    nova_in_par_matmul = 0;
+    NOVA_TLS(nova_in_par_matmul) = 0;
     return r;
 }
 

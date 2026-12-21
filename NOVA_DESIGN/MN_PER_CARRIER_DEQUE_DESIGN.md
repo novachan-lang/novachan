@@ -262,3 +262,36 @@ its own resume until the task fully yields) picks it up next loop -> no double-r
   separate TOCTOU; fix that first. Memory grows with task count at N>1 until then (bounded per run).
 - No work-stealing -> load imbalance possible (acknowledged; a later, separately-gated optimization).
 - Socket/netpoller at N>1 not re-validated here (green_scale is channel/sleep/offload). Forge runs N=1.
+
+## ★★★ 2026-12-21 — 5.2 WORK STEALING: the migration root cause, and stealing on top of it
+**Why migration wedged (proven, Linux x86-64, clang 18 -O2):** LLVM treats a thread-local's address as
+constant inside a function (`llvm.threadlocal.address` is readnone), so it computes `%fs:0 + offset` once
+and keeps it in a callee-saved register across calls -- including across the fiber switch. In
+`nova_rt_fiber_yield` the address of `nova_current_fiber` was formed before `nova_asm_switch` and the
+post-switch `nova_current_fiber = me` stored through it; `nova_rt_channel_recv` hoisted the addresses of
+`nova_sched_current`, `nova_current_fiber`, `nova_carrier_fiber` and `nova_current_task` out of its park
+loop. A task resumed on another carrier therefore wrote the OLD carrier's `nova_current_fiber` /
+`nova_current_task` (the "pollution" and the task-fiber-as-resumer seen in the June traces: the old
+carrier's next resume/yield then saves into the wrong fiber, which is the wedge) and read the old
+carrier's `nova_sched_current`. No park/commit flag could fix that; pinning avoided it by never
+migrating. glibc's `__errno_location` is `const`, so `errno` has the same problem.
+
+**Fix (runtime):**
+- `NOVA_TLS(var)`: every access to the runtime's 12 `__thread` variables recomputes the address from the
+  thread pointer in an `asm volatile` (x86-64 `mov %fs:0; lea var@tpoff`, AArch64 `mrs tpidr_el0; add
+  :tprel_hi12:; add :tprel_lo12_nc:`). Verified in the -O2 assembly: all 3405 TLS references are inside
+  those asm blocks, none formed by the compiler. Linux x86-64/AArch64 executables only
+  (`NOVA_TLS_FRESH`); elsewhere it is the plain access and stealing is off.
+- Stealing: an idle carrier with an empty deque and an empty injector takes one task from another
+  carrier's deque (under that deque's leaf lock) and becomes its home. A task is taken only if
+  `park_committed` is 1 (acquire), it is not `pinned` (sched_spawn_on), and `steal_ok` is 1: it suspended
+  in `nova_sched_yield_now` (channel/select/mailbox park) or `nova_sched_yield_runnable` (reschedule,
+  reduction preemption, select polling). Socket, sleep and offload parks leave `steal_ok` 0: the runtime
+  frames on those stacks read errno after the switch. Checked on the IR: no function that can reach a
+  stealable park, and no runtime function that calls a closure, reads errno.
+- A victim needs a backlog (2+ queued, or 1 queued while it runs another task). A push that leaves 2+
+  in a deque wakes one idle carrier (`g_carrier_idle`); the 10 ms idle timeout remains the backstop.
+- Each carrier thread installs its signal stack (a stolen fiber can overflow there).
+- ThreadSanitizer builds announce every switch with `__tsan_switch_to_fiber` (each fiber has its own
+  TSan context); without it a migrated fiber crashed libtsan.
+- `NOVA_STEAL=0` disables stealing; `NOVA_CARRIER_STATS=1` prints the steal count.
