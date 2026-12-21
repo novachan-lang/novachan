@@ -34627,7 +34627,9 @@ fn cimport_generate(hdr: string, lib: string, base_dir: string, source: string, 
         if f != ""
             if prev_tl == "\"includedFrom\": \{"
                 parent[cur_file] = f
-                if hdr_path == "" and _ci_norm(f) == _ci_norm(cfile)
+                // The main file is ours; compare by its unique name, since clang may print the
+                // temp folder in another form than TMPDIR/TEMP gave it (Windows short names).
+                if hdr_path == "" and ends_with(_ci_norm(f), "nova_ci_" + key + ".c")
                     hdr_path = cur_file
             else
                 cur_file = f
@@ -37139,6 +37141,68 @@ fn nova_pkg_install()
     if use_lock == 0 and installed > 0
         if nova_lock_write("nova.lock", resolved, resolved_hashes) == 1
             print("Wrote nova.lock (" + str(len(keys(resolved))) + " packages pinned)")
+
+// Roadmap D.2: `nova doc <file.nova>` writes Markdown API docs: each top-level fn (its
+// signature) and type (its fields), with the // comment lines right above it, in file order.
+// Names starting with `_` are private and left out. Returns 0, or 1 when the file is missing.
+fn nova_doc_file(path: string, out_path: string) -> int
+    let content = read_file(path)
+    if len(content) == 0
+        print("error: cannot read '" + path + "'")
+        return 1
+    let lines = split(content, "\n")
+    let md = "# " + path_basename_nova(path) + "\n"
+    let pending = []
+    let n_fn = 0
+    let n_ty = 0
+    let i = 0
+    while i < len(lines)
+        let l = replace(lines[i], "\r", "")
+        let t = trim(l)
+        if starts_with(l, "//")
+            let c = trim(slice(t, 2, len(t)))
+            if starts_with(c, "/")
+                c = trim(slice(c, 1, len(c)))
+            push(pending, c)
+        else if starts_with(l, "fn ") or starts_with(l, "type ") or starts_with(l, "enum ")
+            let is_fn = starts_with(l, "fn ")
+            let kw = 5
+            if is_fn
+                kw = 3
+            let name = trim(slice(t, kw, len(t)))
+            let cut = 0
+            while cut < len(name) and (is_alpha(name[cut]) or is_digit(name[cut]) or name[cut] == "_")
+                cut = cut + 1
+            let short = slice(name, 0, cut)
+            if len(short) > 0 and not starts_with(short, "_")
+                md = md + "\n## " + short + "\n\n```nova\n" + t + "\n"
+                if not is_fn
+                    // the indented member lines of a type or enum
+                    let j = i + 1
+                    while j < len(lines) and (starts_with(lines[j], "    ") or trim(lines[j]) == "") and j - i < 200
+                        if trim(lines[j]) != "" and not starts_with(trim(lines[j]), "//")
+                            md = md + "    " + trim(replace(lines[j], "\r", "")) + "\n"
+                        j = j + 1
+                    n_ty = n_ty + 1
+                else
+                    n_fn = n_fn + 1
+                md = md + "```\n"
+                if len(pending) > 0
+                    md = md + "\n" + join(pending, "\n") + "\n"
+            pending = []
+        else if t == "" or not starts_with(l, " ")
+            pending = []
+        i = i + 1
+    write_file(out_path, md)
+    print("Wrote " + out_path + ": " + str(n_fn) + " functions, " + str(n_ty) + " types")
+    0
+
+fn path_basename_nova(p: string) -> string
+    let q = replace(p, "\\", "/")
+    let k = len(q) - 1
+    while k >= 0 and q[k] != "/"
+        k = k - 1
+    slice(q, k + 1, len(q))
 
 fn nova_pkg_get(pkg_spec: string)
     let pkg_name = pkg_spec
@@ -39828,8 +39892,10 @@ fn compiler_main()
         print("  wasm <file.nova>      Compile to a runnable WebAssembly bundle (.wasm + JS loader)")
         print("")
         print("Package commands:")
-        print("  get <package>[@ver]   Add a dependency to nova.toml")
+        print("  add <package>[@ver]   Add a dependency to nova.toml and download it (also: get)")
         print("  install               Download all dependencies from nova.toml")
+        print("  doc <file.nova>       Write <file>.md: every fn and type with its comment")
+        print("  publish               Not available yet: there is no package registry to publish to")
         print("")
         print("Tools:")
         print("  setup                 Pre-compile build cache (one-time, makes builds instant)")
@@ -40157,9 +40223,23 @@ fn compiler_main()
             print("error: repl link failed (exit " + str(lret) + ")")
             exit(1)
         exit(system(nova_run_exe_cmd(exe)))
-    if cmd == "get"
+    if cmd == "publish"
+        // Roadmap D.2: say so plainly instead of "cannot read 'publish'".
+        print("nova publish: not available yet. NOVA has no package registry to publish to; share a")
+        print("package as a git repository, and others add it with `nova add <name>` once its registry")
+        print("entry exists.")
+        exit(1)
+    if cmd == "doc"
         if len(arguments) < 3
-            print("Usage: nova get <package>[@version]")
+            print("Usage: nova doc <file.nova> [-o out.md]")
+            exit(1)
+        let doc_out = nova_replace_ext(arguments[2], ".nova", ".md")
+        if len(arguments) >= 5 and arguments[3] == "-o"
+            doc_out = arguments[4]
+        exit(nova_doc_file(arguments[2], doc_out))
+    if cmd == "get" or cmd == "add"
+        if len(arguments) < 3
+            print("Usage: nova add <package>[@version]")
             exit(1)
         nova_pkg_get(arguments[2])
         exit(0)
