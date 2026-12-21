@@ -713,6 +713,16 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     quick sweep PASS vs master, correctness 95 pass / 10 xfail in both memory modes. Release dry run:
     the Linux bundle builds and runs hello with no NOVA_* set (it links with the system ld: the
     official lld needs libxml2.so.2, which ubuntu-latest lacks).
+  - [~] Workstream B.1 C header import (2026-12-21, worker 3, branch `claude/w3-platforms`):
+    `import c "zlib.h" link "z"` runs `clang -fsyntax-only -Xclang -ast-dump=json`, keeps the
+    declarations of that header (and of headers it pulls in from its own subfolders, for glibc's
+    bits/), resolves typedefs, and puts `extern fn` and `const` lines for the names the file uses
+    ahead of its tokens (line numbers unchanged). Skipped and listed: variadic, struct by value,
+    32-bit float, static or inline-only, NOVA builtin names (zlib's crc32). Found and fixed on the
+    way: a non-variable argument to an `out<T>` extern parameter emitted an undefined
+    %slot.__bad_out (now passed as the pointer value, so `0` is NULL); nova_sweep.py now links
+    LINK_SOURCE/LINK_LIB/LINK_OBJECT like `nova build`. Checked: zlib adler32 = Python's,
+    sqlite3 open/exec/close on :memory:, math.h cbrt/hypot, cimport_test in both memory modes.
   - [x] 7.3 release pipeline (2026-12-21, worker 3): `nova-compiler/scripts/package_release.sh`,
     `site/install.sh`, `site/install.ps1`; release.yml dry run 50753088317 green on Linux, macOS and
     Windows (each bundle runs hello with no NOVA_* set). Master 52777d06 CI green: cross-platform
