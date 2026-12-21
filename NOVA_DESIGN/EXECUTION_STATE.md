@@ -663,6 +663,13 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     using `env`, `set_env` or slicing (466) identical in both memory modes, gate on no change; ASan
     and UBSan clean on a slice and an env probe. Still costly: `nova_mem_find_tag` 37% (goes with
     1.9), and a linear `list_contains` over the function-name list (10%), next.
+  - [~] 6.3, second batch (worker 4, same day): "is this name a function" was a scan of the whole
+    function list (`list_contains(b.ir_fnames, ...)`, 24 sites plus `filter_captures`), about 7% of the
+    self-compile. `IrBuilder` now keeps `ir_fname_set` beside the list (`ir_add_fname` writes both,
+    `ir_has_fname` asks). Self-compile 13.8 s to 13.2 s (two runs each, noisy machine). Proof:
+    fixpoint 5c2abe9e4f059d31; old and new compiler give byte-identical IR on 575 programs (quick
+    tier plus every program with closures, `spawn` or `extern`) in both memory modes; gate on same
+    output (one program flagged noise, its gate-on IR checked byte-identical by hand).
 - **Phase 7, every platform and honest numbers**: portable launch, bootstraps, release pipeline,
   ARM layout, docs audit. Gate: CI green on Linux, macOS and Windows; no uncited performance claim.
 - Workstreams beside the phases: A memory safety without lifetimes, B ecosystem (C headers,
