@@ -12584,7 +12584,7 @@ typedef struct NovaSchedTask {
                                       still inside SwitchToFiber (double-resume = stack corruption). N=1: a no-op
                                       in effect (the lone carrier re-pushes it next iteration). */
     int      home_carrier;         /* M:N: carrier this task is bound to (-1 = unbound); used in later steps */
-    volatile int in_rq;            /* M:N detector: 1 while linked in the run-queue (guarded by g_sched_lock) */
+    volatile int in_rq;            /* M:N detector: 1 while linked in the run-queue (guarded by g_inject_lock or the deque lock) */
     /* LOCK-5: kill request. Set by nova_rt_kill() from ANY task/thread; observed by the TARGET
        task itself at a safepoint, which then unwinds via its own fault_buf. Deliberately
        cooperative — asynchronously tearing a task down mid-operation would free RC objects it is
@@ -12711,14 +12711,18 @@ static volatile int nova_sched_running = 0;
 static volatile int g_sched_root_done = 0;
 static volatile int64_t nova_sched_live = 0;
 static NovaIOWaiter* nova_io_waiters = NULL;
-static NovaSleepWaiter* nova_sleep_waiters = NULL;
+/* 5.3: one sleep list per carrier (a task parks on the list of the carrier it runs on; each carrier
+   wakes its own list in its loop and the single poller sweeps them all), each under its own
+   g_timer_lock_c[i]. nova_sleep_waiters is list 0, the only one at N=1. */
+static NovaSleepWaiter* nova_sleep_waiters_c[64];
+#define nova_sleep_waiters (nova_sleep_waiters_c[0])
 
 #ifdef __linux__
 /* R-21-EPOLL (milestone 2): a refcounted per-fd epoll interest map, kept in sync with
    nova_io_waiters at every one of its mutation sites -- grepped exhaustively: nova_io_waiters is
    touched ONLY by nova_sched_park_io_ex (add a waiter), nova_sched_park_io_timeout (add a waiter),
    the wake-scan inside nova_sched_poll_io/_epoll (remove a waiter it just woke), and
-   nova_rt_tcp_close (remove every waiter on a closed fd). All four run with nova_sched_lock held
+   nova_rt_tcp_close (remove every waiter on a closed fd). All four run with g_io_lock held
    (already true today for the first three; tcp_close already takes it too), and nova_sched_poll_io
    itself is NEVER invoked concurrently with itself (N=1: the lone carrier calls it inline; N>1:
    g_single_poller_mode is unconditionally 1, so ONE dedicated poller thread owns it -- see
@@ -12754,7 +12758,7 @@ static int g_epoll_init_tried = 0;
 static NovaEpollInterest* g_epoll_interest = NULL;
 
 /* Permanently abandon epoll for the rest of the process (see the block comment above). Must be
-   called with nova_sched_lock already held (every caller holds it). */
+   called with g_io_lock already held (every caller holds it). */
 static void nova_epoll_disable(void) {
     if (g_epoll_fd >= 0) close(g_epoll_fd);
     g_epoll_fd = -1;
@@ -12769,7 +12773,7 @@ static void nova_epoll_disable(void) {
 
 /* Lazily create the epoll instance. Returns the fd, or -1 if unavailable (never created, or
    disabled after a runtime failure -- see nova_epoll_disable). Must be called with
-   nova_sched_lock already held. */
+   g_io_lock already held. */
 static int nova_epoll_ensure(void) {
     if (!g_epoll_init_tried) {
         g_epoll_init_tried = 1;
@@ -12787,7 +12791,7 @@ static NovaEpollInterest* nova_epoll_find(int64_t fd) {
    epoll_ctl ADD (first interest on this fd) or MOD (the combined mask grew) -- or nothing at all if
    the mask is unchanged (e.g. a 2nd read waiter arriving on an fd that already has one: read_refs
    goes 1->2, EPOLLIN was already set, no syscall needed). Called from nova_sched_park_io_ex and
-   nova_sched_park_io_timeout, both already under nova_sched_lock. A failure disables epoll for the
+   nova_sched_park_io_timeout, both already under g_io_lock. A failure disables epoll for the
    rest of the process (see nova_epoll_disable) instead of leaving this waiter registered nowhere
    and unreachable -- the poll()-backend that takes over reads nova_io_waiters directly, so the
    waiter this call was registering for is still woken correctly, just via the other backend. */
@@ -12822,7 +12826,7 @@ static void nova_epoll_add_interest(int64_t fd, int events) {
    close() -- see the ordering note on that call site: the fd must be deregistered from epoll
    before its number can legally be reused by a new socket()). Safe to call for an fd epoll never
    registered, or after a prior nova_epoll_disable -- both no-op. Both callers already hold
-   nova_sched_lock. */
+   g_io_lock. */
 static void nova_epoll_remove_interest(int64_t fd, int events) {
     if (g_epoll_fd < 0) return;
     NovaEpollInterest** pp = &g_epoll_interest;
@@ -12848,28 +12852,61 @@ static void nova_epoll_remove_interest(int64_t fd, int events) {
 }
 #endif /* __linux__ */
 
-/* M:N scheduler synchronization. nova_sched_lock/unlock + nova_live_* are NO-OPS when
-   g_carrier_count<=1 (the single-carrier default), so the existing hot path is byte-identical;
-   the global lock + atomic live counter engage only once >1 carrier starts (NOVA_CARRIERS>1).
-   This Step-1 coarse single lock guards the run-queue + all waiter lists + wake paths; later
-   steps replace it with per-carrier deques + lock-free work-stealing. (g_carrier_count is
-   declared earlier, above the fiber primitives.) */
+/* M:N scheduler synchronization (roadmap 5.3, 2026-12-21). The locks below and nova_live_* are
+   NO-OPS when g_carrier_count<=1 (the single-carrier default), so that hot path is unchanged.
+   History: one global RECURSIVE g_sched_lock used to guard the injector, the io/sleep/offload waiter
+   lists and every wake path (the recursion was needed because a list scan held it and then pushed to
+   the injector, which took it again). It is split by what it protected:
+     g_inject_lock   the global injector (nova_rq_head/tail) -- unhomed tasks (fresh spawns). Its
+                     length is mirrored in g_inject_count so an idle carrier peeks without locking.
+     g_io_lock       nova_io_waiters + the epoll interest map (park_io*, poll_io*, tcp_close, the
+                     has_timed_io/has_listener scans).
+     g_timer_lock_c[i]  carrier i's sleep list nova_sleep_waiters_c[i] (park_sleep, wake_sleepers,
+                     select deadlines): per carrier, so a carrier parking or waking its own sleepers
+                     only meets the poller, never the other carriers.
+     g_offload_wlock nova_offload_waiters (offload_run, check_offload).
+   Per-carrier state (each carrier's run deque, its idle cv) is under that carrier's deque lock
+   (NovaCarrierDeque.lock), as before. None of these locks is recursive.
+   LOCK ORDER (outer -> inner; a thread only ever takes locks in this order):
+     ch->lock  ->  g_io_lock  ->  g_timer_lock_c[i]  ->  g_inject_lock  ->  deque lock (leaf)
+     ch->lock  ->  g_offload_wlock ->  g_inject_lock  ->  deque lock (leaf)
+   g_io_lock -> g_timer_lock_c[i] (one at a time) is the only nesting of two list locks (poll_io reads the nearest sleep
+   deadline to size its wait). A select waiter's lock (NovaSelWaiter.m, OS threads only) is a leaf
+   taken under ch->lock or a timer lock. Wakers may enqueue (inject/deque) while holding a list lock or a
+   channel lock; nothing ever takes a channel or list lock while holding g_inject_lock or a deque lock. */
 #ifdef _WIN32
-static CRITICAL_SECTION g_sched_lock;
-static int g_sched_lock_inited = 0;
-static inline void nova_sched_lock(void)   { if (g_carrier_count > 1) EnterCriticalSection(&g_sched_lock); }
-static inline void nova_sched_unlock(void) { if (g_carrier_count > 1) LeaveCriticalSection(&g_sched_lock); }
+typedef CRITICAL_SECTION NovaSchedMutex;
+static NovaSchedMutex g_inject_lock, g_io_lock, g_timer_lock_c[64], g_offload_wlock;
+static int g_sched_locks_inited = 0;
+static void nova_sched_locks_init(void) {
+    if (g_sched_locks_inited) return;
+    InitializeCriticalSection(&g_inject_lock); InitializeCriticalSection(&g_io_lock);
+    for (int i = 0; i < 64; i++) InitializeCriticalSection(&g_timer_lock_c[i]);
+    InitializeCriticalSection(&g_offload_wlock);
+    g_sched_locks_inited = 1;
+}
+static inline void nova_slock(NovaSchedMutex* m)   { if (g_carrier_count > 1) EnterCriticalSection(m); }
+static inline void nova_sunlock(NovaSchedMutex* m) { if (g_carrier_count > 1) LeaveCriticalSection(m); }
 static inline int64_t nova_live_get(void)  { return (g_carrier_count > 1) ? InterlockedCompareExchange64((volatile LONG64*)&nova_sched_live, 0, 0) : nova_sched_live; }
 static inline void nova_live_inc(void)      { if (g_carrier_count > 1) InterlockedIncrement64((volatile LONG64*)&nova_sched_live); else nova_sched_live++; }
 static inline void nova_live_dec(void)      { if (g_carrier_count > 1) InterlockedDecrement64((volatile LONG64*)&nova_sched_live); else nova_sched_live--; }
 #else
-static pthread_mutex_t g_sched_lock = PTHREAD_MUTEX_INITIALIZER;
-static inline void nova_sched_lock(void)   { if (g_carrier_count > 1) pthread_mutex_lock(&g_sched_lock); }
-static inline void nova_sched_unlock(void) { if (g_carrier_count > 1) pthread_mutex_unlock(&g_sched_lock); }
+typedef pthread_mutex_t NovaSchedMutex;
+static NovaSchedMutex g_inject_lock = PTHREAD_MUTEX_INITIALIZER;
+static NovaSchedMutex g_io_lock = PTHREAD_MUTEX_INITIALIZER;
+static NovaSchedMutex g_timer_lock_c[64] = { [0 ... 63] = PTHREAD_MUTEX_INITIALIZER };
+static NovaSchedMutex g_offload_wlock = PTHREAD_MUTEX_INITIALIZER;
+static void nova_sched_locks_init(void) { }
+static inline void nova_slock(NovaSchedMutex* m)   { if (g_carrier_count > 1) pthread_mutex_lock(m); }
+static inline void nova_sunlock(NovaSchedMutex* m) { if (g_carrier_count > 1) pthread_mutex_unlock(m); }
 static inline int64_t nova_live_get(void)  { return (g_carrier_count > 1) ? __atomic_load_n(&nova_sched_live, __ATOMIC_ACQUIRE) : nova_sched_live; }
 static inline void nova_live_inc(void)      { if (g_carrier_count > 1) __atomic_add_fetch(&nova_sched_live, 1, __ATOMIC_ACQ_REL); else nova_sched_live++; }
 static inline void nova_live_dec(void)      { if (g_carrier_count > 1) __atomic_sub_fetch(&nova_sched_live, 1, __ATOMIC_ACQ_REL); else nova_sched_live--; }
 #endif
+/* Number of tasks in the global injector, written under g_inject_lock and read without it: a carrier
+   whose own deque is empty peeks it before taking g_inject_lock (most idle loop turns then take no
+   shared lock at all), and an idle carrier re-checks it before blocking (nova_carrier_idle_wait). */
+static volatile int64_t g_inject_count = 0;
 
 /* Diagnostic only (NOVA_CARRIER_STATS=1): per-carrier count of task resumes, so a
    test can confirm work actually spread across >1 carrier. Zero cost at N=1. */
@@ -12897,7 +12934,7 @@ static volatile long  g_carrier_loops[64];   /* sched_run loop iterations, to de
    runnable (a task is parked-on-a-waiter-list XOR runnable-in-a-queue, never both; sleep/io/offload parks use
    a SEPARATE waiter struct's next, not t->next). Unbounded = no overflow = no spill-to-global = no accidental
    migration (the ring's fatal flaw: a spilled home>=0 task in the global queue would run on a non-home carrier).
-   The per-carrier lock is a LEAF lock (never held while taking g_sched_lock or a channel lock). At N=1 this is
+   The per-carrier lock is a LEAF lock (never held while taking a list lock, g_inject_lock or a channel lock). At N=1 this is
    never touched -- the global-injector path stays byte-identical. */
 typedef struct {
     NovaSchedTask* head;        /* pop end: the owner carrier dequeues here (FIFO) */
@@ -12917,7 +12954,7 @@ typedef struct {
 static NovaCarrierDeque g_carriers[64];
 /* S-a single-poller (FORGE_ACCEPT_POLLER_PLAN.md): ONE dedicated poller thread owns select(); idle carriers
    park on their per-carrier cv instead of each polling the global nova_io_waiters (which was a thundering herd
-   fighting g_sched_lock). Gated single_poller_mode = g_carrier_count>1. N=1 takes NONE of this (byte-identical:
+   fighting the old global scheduler lock). Gated single_poller_mode = g_carrier_count>1. N=1 takes NONE of this (byte-identical:
    no poller thread, no cv use, the existing carrier-polls idle branch). */
 static volatile int g_poller_stop = 0;       /* poller loop exits when set (shutdown) */
 static volatile int g_sched_shutdown = 0;    /* carriers stop blocking in idle_wait + break when set */
@@ -13047,12 +13084,11 @@ static NovaSchedTask* nova_deque_steal(int self) {
 }
 
 /* M:N per-carrier-deque migration -- STAGE 0 (NOVA_DESIGN/MN_PER_CARRIER_DEQUE_DESIGN.md).
-   LOCK ORDER (the law every later stage obeys): ch->lock is OUTER, g_sched_lock (recursive) is INNER,
-   per-carrier deque locks are LEAF (never acquired while holding a deque lock). The recursion in
-   g_sched_lock is LOAD-BEARING: wake_sleepers/poll_io/check_offload hold it then call nova_rq_push which
-   re-acquires -- do NOT split it. */
+   LOCK ORDER: see "M:N scheduler synchronization" above (ch->lock and the waiter-list locks are outer,
+   g_inject_lock is inner, per-carrier deque locks are LEAF). 5.3 split the old recursive g_sched_lock;
+   the injector now has its own non-recursive g_inject_lock, which nothing else nests inside. */
 static void nova_rq_push(NovaSchedTask* t) {
-    nova_sched_lock();
+    nova_slock(&g_inject_lock);
     /* SINGLE-OWNER-PER-TASK invariant: a task is in the run-queue/injector AT MOST ONCE. in_rq enforces it.
        Promoted from a watchdog-only log to a HARD guard at N>1: a double-push == a double-enqueue, which at
        N>1 means two carriers run the same task -> double live_dec (live-count goes negative -> premature
@@ -13069,14 +13105,24 @@ static void nova_rq_push(NovaSchedTask* t) {
     if (nova_rq_tail) nova_rq_tail->next = t; else nova_rq_head = t;
     nova_rq_tail = t;
     nova_trace(6, t, NULL);
-    nova_sched_unlock();
+#ifdef _WIN32
+    InterlockedIncrement64((volatile LONG64*)&g_inject_count);
+#else
+    __atomic_add_fetch(&g_inject_count, 1, __ATOMIC_SEQ_CST);
+#endif
+    nova_sunlock(&g_inject_lock);
+    /* 5.3 note: no idle carrier is signalled here on purpose. Waking one so it claims the fresh task at
+       once was measured (spawn + per-task channel ping-pong, N=4): 12% SLOWER, because the task then
+       talks to its spawner across carriers instead of being claimed by the spawner's own carrier
+       when it next idles. An idle carrier still finds it within its 10 ms idle timeout, and the
+       idle wait below re-checks g_inject_count before it blocks. */
 }
 static NovaSchedTask* nova_rq_pop(void) {
     /* M:N: at N>1 a carrier drains its OWN deque first (locality, no global lock).
        STALE-COMMENT FIX (2026-08-02): this used to claim the local deque is "empty until Stage B
        pushes to it, so today this always falls through to the global injector". That has NOT been
        true for some time and the note actively misleads a reader into thinking every dispatch takes
-       g_sched_lock. Stage B IS live: nova_sched_enqueue_task() routes a task with a home carrier to
+       the global lock. Stage B IS live: nova_sched_enqueue_task() routes a task with a home carrier to
        that carrier's deque and "REPLACES the bare nova_rq_push in every WAKE / yield_runnable site",
        and spawn does the same (S-c) for an already-pinned task. So the local deque is the normal path
        for WAKES; the global injector below is reached only by a task with no home yet — a fresh spawn
@@ -13090,24 +13136,34 @@ static NovaSchedTask* nova_rq_pop(void) {
         NovaSchedTask* lt = nova_deque_pop_local();
         if (lt) return lt;
     }
-    nova_sched_lock();
-    NovaSchedTask* t = nova_rq_head;
+    NovaSchedTask* t = NULL;
+    /* 5.3: peek the injector's length first, so an idle carrier's loop takes no shared lock when there
+       is nothing there (a stale 0 is only a missed hint: the idle wait re-checks it under its own lock). */
+    if (g_carrier_count <= 1 || nova_i64_peek(&g_inject_count) > 0) {
+    nova_slock(&g_inject_lock);
+    t = nova_rq_head;
     if (t) {
         nova_rq_head = t->next; if (!nova_rq_head) nova_rq_tail = NULL; t->next = NULL; t->in_rq = 0; nova_trace(7, t, NULL);
+#ifdef _WIN32
+        InterlockedDecrement64((volatile LONG64*)&g_inject_count);
+#else
+        __atomic_sub_fetch(&g_inject_count, 1, __ATOMIC_SEQ_CST);
+#endif
         /* PINNING claim: a freshly-spawned (home<0) task is CLAIMED by the first carrier to pop it from the
            global injector -> thereafter every wake routes it back to THIS carrier's queue (no migration). The
-           claim is race-free: the global pop is under g_sched_lock, so exactly one carrier extracts a given
+           claim is race-free: the global pop is under g_inject_lock, so exactly one carrier extracts a given
            task; home_carrier is then immutable for the task's life. Gated N>1; at N=1 home stays -1 forever. */
         if (g_carrier_count > 1 && t->home_carrier < 0) t->home_carrier = NOVA_TLS(nova_carrier_id);
     }
-    nova_sched_unlock();
+    nova_sunlock(&g_inject_lock);
+    }
     if (!t && g_steal_on) t = nova_deque_steal(NOVA_TLS(nova_carrier_id));   /* 5.2: nothing local or global */
     return t;
 }
 
 /* PINNING MPSC push: enqueue a woken task to a SPECIFIC carrier's queue. Any carrier may call this (a waker
    re-enqueueing a task homed on another carrier); only the owner pops. Caller may hold ch->lock (OUTER) or
-   g_sched_lock -- the per-carrier lock is LEAF, so this is lock-order-legal. in_rq double-enqueue guard
+   a waiter-list lock or g_inject_lock -- the per-carrier lock is LEAF, so this is lock-order-legal. in_rq double-enqueue guard
    mirrors nova_rq_push (a double-enqueue at N>1 = two carriers run one task = corruption -> abort loudly). */
 static void nova_wake_idle_thief(int except);   /* 5.2, defined after nova_carrier_signal */
 static void nova_carrier_enqueue(int home_id, NovaSchedTask* t) {
@@ -13179,16 +13235,29 @@ static void nova_wake_idle_thief(int except) {
     }
 }
 
+/* 5.3: the idle flag is set (seq_cst) before the carrier re-checks, under its deque lock, its own
+   count and the injector's count; a pusher that bumps a count and then reads the flag (the 5.2 thief
+   wake) therefore either finds the flag set and signals, or the idle carrier sees the new work. */
+#ifdef _WIN32
+static inline void nova_idle_flag_put(int cid, int v) { InterlockedExchange((volatile LONG*)&g_carrier_idle[cid & 63], (LONG)v); }
+static inline int  nova_idle_flag_seq(int cid)        { return (int)InterlockedCompareExchange((volatile LONG*)&g_carrier_idle[cid & 63], 0, 0); }
+static inline int64_t nova_inject_count_seq(void)     { return InterlockedCompareExchange64((volatile LONG64*)&g_inject_count, 0, 0); }
+#else
+static inline void nova_idle_flag_put(int cid, int v) { __atomic_store_n(&g_carrier_idle[cid & 63], v, __ATOMIC_SEQ_CST); }
+static inline int  nova_idle_flag_seq(int cid)        { return __atomic_load_n(&g_carrier_idle[cid & 63], __ATOMIC_SEQ_CST); }
+static inline int64_t nova_inject_count_seq(void)     { return __atomic_load_n(&g_inject_count, __ATOMIC_SEQ_CST); }
+#endif
+
 static void nova_carrier_idle_wait(int cid, int ms) {
     NovaCarrierDeque* d = &g_carriers[cid & 63];
-    if (g_steal_on) nova_flag_set(&g_carrier_idle[cid & 63], 1);
+    nova_idle_flag_put(cid, 1);
 #ifdef _WIN32
     EnterCriticalSection(&d->lock);
-    if (d->count == 0 && !nova_flag_get(&g_sched_shutdown)) SleepConditionVariableCS(&d->cv, &d->lock, (DWORD)ms);
+    if (d->count == 0 && nova_inject_count_seq() == 0 && !nova_flag_get(&g_sched_shutdown)) SleepConditionVariableCS(&d->cv, &d->lock, (DWORD)ms);
     LeaveCriticalSection(&d->lock);
 #else
     pthread_mutex_lock(&d->lock);
-    if (d->count == 0 && !nova_flag_get(&g_sched_shutdown)) {
+    if (d->count == 0 && nova_inject_count_seq() == 0 && !nova_flag_get(&g_sched_shutdown)) {
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
         ts.tv_sec  += ms / 1000;
@@ -13198,7 +13267,7 @@ static void nova_carrier_idle_wait(int cid, int ms) {
     }
     pthread_mutex_unlock(&d->lock);
 #endif
-    if (g_steal_on) nova_flag_set(&g_carrier_idle[cid & 63], 0);
+    nova_idle_flag_put(cid, 0);
 }
 
 /* PINNING-aware re-enqueue: a task that has run before has a home carrier >= 0 -> route it back to THAT
@@ -13478,12 +13547,12 @@ static void nova_sched_park_io_ex(int64_t fd, int events, int is_listener, int e
     w->is_listener = is_listener;   /* N1-exit: only tcp_accept passes 1 */
     w->exclusive = exclusive;       /* S-b: only tcp_accept at N>1 passes 1 (wake-one) */
     w->poll_idx = -1;   /* R-21: explicit, never rely on calloc's 0 (which would alias a real pollfd slot) */
-    nova_sched_lock();
+    nova_slock(&g_io_lock);
     t->status = 2;   /* Stage 3a: PARKED — set INSIDE the publish lock, BEFORE the waiter is visible in
                         nova_io_waiters, so a poll-scan on another carrier never sees the waiter with a
                         stale status and then has its status=0 clobbered by a post-unlock status=2 (the
                         clobber left the task enqueued-but-status=2 -> mis-parked -> permanent HANG).
-                        N=1: g_sched_lock is a no-op; this is a straight-line reorder, byte-identical. */
+                        N=1: g_io_lock is a no-op; this is a straight-line reorder, byte-identical. */
     if (exclusive) {
         /* S-b: TAIL-insert exclusive (acceptor) waiters so the poller's HEAD-first drain wakes the OLDEST
            acceptor first (FIFO) -> no single acceptor monopolizes the listener (the review's blocking #1,
@@ -13500,7 +13569,7 @@ static void nova_sched_park_io_ex(int64_t fd, int events, int is_listener, int e
 #ifdef __linux__
     nova_epoll_add_interest(fd, events);   /* R-21-EPOLL: keep the interest map in sync, still under the lock */
 #endif
-    nova_sched_unlock();
+    nova_sunlock(&g_io_lock);
     nova_rt_fiber_yield();
 }
 /* N1-exit/S-b: thin wrapper -> a normal (non-listener, non-exclusive) park. All callers except tcp_accept. */
@@ -13540,38 +13609,77 @@ static void nova_sched_park_io_timeout(int64_t fd, int events, int64_t timeout_m
     w->poll_idx = -1;   /* R-21: explicit, never rely on calloc's 0 (which would alias a real pollfd slot) */
     /* +1 so a sub-ms remainder still parks for at least the requested time (now_ms floors to whole ms). */
     w->deadline_ms = (timeout_ms > 0) ? (nova_sched_now_ms() + timeout_ms + 1) : 0;
-    nova_sched_lock();
+    nova_slock(&g_io_lock);
     t->status = 2;   /* Stage 3a: PARKED inside the publish lock (see nova_sched_park_io). */
     w->next = nova_io_waiters;
     NOVA_PTR_PUT(nova_io_waiters, w);   /* head is peeked without the lock */
 #ifdef __linux__
     nova_epoll_add_interest(fd, events);   /* R-21-EPOLL: keep the interest map in sync, still under the lock */
 #endif
-    nova_sched_unlock();
+    nova_sunlock(&g_io_lock);
     nova_rt_fiber_yield();
 }
 
-static int nova_sched_wake_sleepers(void) {
-    if (!NOVA_PTR_PEEK(nova_sleep_waiters)) return 0;   /* lock-free hint; re-checked under the lock */
-    nova_sched_lock();
+static inline int nova_sleep_lists(void) { return g_carrier_count > 1 ? (g_carrier_count < 64 ? g_carrier_count : 64) : 1; }
+
+/* 5.3: expired sleepers are unlinked under their list's timer lock and collected (through t->next,
+   which is free while a task is parked on a sleep waiter); the F1 commit spin and the enqueue then run
+   with no lock held, so a task that is slow to finish switching out stalls no park_sleep behind it.
+   cid >= 0: that carrier's own list (the carrier loop); cid < 0: every list (the single poller). */
+static int nova_sched_wake_sleepers_one(int cid) {
+    if (!NOVA_PTR_PEEK(nova_sleep_waiters_c[cid])) return 0;   /* lock-free hint; re-checked under the lock */
+    NovaSchedTask* wake_head = NULL;
+    NovaSchedTask** wake_tail = &wake_head;
+    nova_slock(&g_timer_lock_c[cid]);
     int64_t now = nova_sched_now_ms();
     int woken = 0;
-    NovaSleepWaiter** pp = &nova_sleep_waiters;
+    NovaSleepWaiter** pp = &nova_sleep_waiters_c[cid];
     while (*pp) {
         NovaSleepWaiter* w = *pp;
         if (now >= w->wake_time_ms) {
             NOVA_PTR_PUT(*pp, w->next);   /* may be the list head: peeked without the lock */
             w->task->status = 0;
-            if (g_carrier_count > 1) nova_f1_wait_committed(w->task);   /* R-16: bounded spin, then yield */
-            nova_sched_enqueue_task(w->task);   /* PINNING: route to the task's HOME carrier */
+            w->task->next = NULL;
+            *wake_tail = w->task; wake_tail = &w->task->next;
             free(w);
             woken++;
         } else {
             pp = &w->next;
         }
     }
-    nova_sched_unlock();
+    nova_sunlock(&g_timer_lock_c[cid]);
+    while (wake_head) {
+        NovaSchedTask* t = wake_head;
+        wake_head = t->next;
+        t->next = NULL;
+        if (g_carrier_count > 1) nova_f1_wait_committed(t);   /* R-16: bounded spin, then yield */
+        nova_sched_enqueue_task(t);   /* PINNING: route to the task's HOME carrier */
+    }
     return woken;
+}
+static int nova_sched_wake_sleepers_cid(int cid) {
+    if (cid >= 0) return nova_sched_wake_sleepers_one(cid & 63);
+    int woken = 0, n = nova_sleep_lists();
+    for (int i = 0; i < n; i++) woken += nova_sched_wake_sleepers_one(i);
+    return woken;
+}
+static int nova_sched_wake_sleepers(void) { return nova_sched_wake_sleepers_cid(-1); }
+
+/* The nearest sleep deadline caps a poll's wait (#19). Called by poll_io with g_io_lock held
+   (g_io_lock -> one timer lock at a time is the one allowed nesting of two list locks). */
+static int nova_sleep_min_timeout(int timeout_ms, int64_t now_d) {
+    int n = nova_sleep_lists();
+    for (int i = 0; i < n; i++) {
+        if (!NOVA_PTR_PEEK(nova_sleep_waiters_c[i])) continue;
+        nova_slock(&g_timer_lock_c[i]);
+        for (NovaSleepWaiter* s = nova_sleep_waiters_c[i]; s; s = s->next) {
+            int64_t rem = s->wake_time_ms - now_d;
+            if (rem < 0) rem = 0;
+            if (rem < (int64_t)timeout_ms) timeout_ms = (int)rem;
+        }
+        nova_sunlock(&g_timer_lock_c[i]);
+    }
+    return timeout_ms;
 }
 
 static void nova_sched_park_sleep(int64_t ms) {
@@ -13584,11 +13692,12 @@ static void nova_sched_park_sleep(int64_t ms) {
        whole ms, so a bare "+ ms" deadline can be satisfied ~1ms early (the park instant's
        sub-ms fraction is truncated). sleep(ms) must never return before ms elapses. */
     w->wake_time_ms = nova_sched_now_ms() + ms + (ms > 0 ? 1 : 0);
-    nova_sched_lock();
+    int cid = (g_carrier_count > 1) ? (NOVA_TLS(nova_carrier_id) & 63) : 0;   /* 5.3: this carrier's list */
+    nova_slock(&g_timer_lock_c[cid]);
     t->status = 2;   /* Stage 3a: PARKED inside the publish lock (see nova_sched_park_io). */
-    w->next = nova_sleep_waiters;
-    NOVA_PTR_PUT(nova_sleep_waiters, w);   /* head is peeked without the lock */
-    nova_sched_unlock();
+    w->next = nova_sleep_waiters_c[cid];
+    NOVA_PTR_PUT(nova_sleep_waiters_c[cid], w);   /* head is peeked without the lock */
+    nova_sunlock(&g_timer_lock_c[cid]);
     nova_rt_fiber_yield();
 }
 
@@ -13625,9 +13734,9 @@ static void nova_sched_park_sleep(int64_t ms) {
    protocol (status=0, F1 spin, home-carrier enqueue) are copied verbatim from the poll()-backend
    below so the two backends are observationally identical to every caller. */
 static int nova_sched_poll_io_epoll(int timeout_ms) {
-    nova_sched_lock();
+    nova_slock(&g_io_lock);
     int epfd = nova_epoll_ensure();
-    if (epfd < 0) { nova_sched_unlock(); return -1; }
+    if (epfd < 0) { nova_sunlock(&g_io_lock); return -1; }
     /* Shorten the epoll_wait to the nearest waiter/sleeper deadline, exactly mirroring the
        select()/poll() paths' logic (kept in lock-step with them; see their comments). */
     {
@@ -13639,11 +13748,7 @@ static int nova_sched_poll_io_epoll(int timeout_ms) {
                 if (rem < (int64_t)timeout_ms) timeout_ms = (int)rem;
             }
         }
-        for (NovaSleepWaiter* s = nova_sleep_waiters; s; s = s->next) {
-            int64_t rem = s->wake_time_ms - now_d;
-            if (rem < 0) rem = 0;
-            if (rem < (int64_t)timeout_ms) timeout_ms = (int)rem;
-        }
+        timeout_ms = nova_sleep_min_timeout(timeout_ms, now_d);   /* 5.3: under the timer locks */
     }
     int n_interest = 0;
     for (NovaEpollInterest* e = g_epoll_interest; e; e = e->next) n_interest++;
@@ -13656,10 +13761,10 @@ static int nova_sched_poll_io_epoll(int timeout_ms) {
            epoll_wait with a 0-sized buffer: disable and let the poll()-backend take over, which
            depends on nova_io_waiters directly and not on this map. */
         nova_epoll_disable();
-        nova_sched_unlock();
+        nova_sunlock(&g_io_lock);
         return -1;
     }
-    nova_sched_unlock();
+    nova_sunlock(&g_io_lock);
 
     if (timeout_ms < 0) timeout_ms = 0;
     struct epoll_event* evs = (struct epoll_event*)calloc((size_t)n_interest, sizeof(struct epoll_event));
@@ -13679,7 +13784,7 @@ static int nova_sched_poll_io_epoll(int timeout_ms) {
 
     int64_t now_w = nova_sched_now_ms();
     int woken = 0;
-    nova_sched_lock();   /* guard nova_io_waiters + the interest map mutation */
+    nova_slock(&g_io_lock);   /* guard nova_io_waiters + the interest map mutation */
     int64_t excl_woken[16]; int n_excl = 0;   /* S-b: fds that already woke an exclusive waiter THIS round */
     NovaIOWaiter** pp = &nova_io_waiters;
     while (*pp) {
@@ -13718,7 +13823,7 @@ static int nova_sched_poll_io_epoll(int timeout_ms) {
             pp = &w->next;
         }
     }
-    nova_sched_unlock();
+    nova_sunlock(&g_io_lock);
     free(evs);
     return woken;
 }
@@ -13737,7 +13842,7 @@ static int nova_sched_poll_io(int timeout_ms) {
     FD_ZERO(&wfds);
     FD_ZERO(&efds);
     int maxfd = 0;
-    nova_sched_lock();
+    nova_slock(&g_io_lock);
     /* Shorten the select() wait to the nearest waiter deadline so a timed park wakes on time (Phase 3
        timed-park; no-op when no waiter has a deadline). */
     {
@@ -13755,13 +13860,9 @@ static int nova_sched_poll_io(int timeout_ms) {
            beyond the caller's cap (the cap stays the ceiling). This only SIZES the blocking
            wait — the actual wake is still done solely by nova_sched_wake_sleepers() on the
            carrier (gated on now>=wake_time_ms, idempotent), so no fiber is resumed off-thread
-           and the sleep(ms)>=ms duration guarantee is preserved. Same lock already held;
-           wake_time_ms is a scalar, nothing retained past the lock. */
-        for (NovaSleepWaiter* s = nova_sleep_waiters; s; s = s->next) {
-            int64_t rem = s->wake_time_ms - now_d;
-            if (rem < 0) rem = 0;
-            if (rem < (int64_t)timeout_ms) timeout_ms = (int)rem;
-        }
+           and the sleep(ms)>=ms duration guarantee is preserved. Read under the timer locks
+           (nested inside g_io_lock); wake_time_ms is a scalar, nothing retained past the lock. */
+        timeout_ms = nova_sleep_min_timeout(timeout_ms, now_d);   /* 5.3: under the timer locks */
     }
     /* FD_SETSIZE GUARD (POSIX). On Windows fd_set is { u_int fd_count; SOCKET fd_array[FD_SETSIZE]; },
        so raising FD_SETSIZE above (to 4096) genuinely resizes it and FD_SET is bounded by fd_count.
@@ -13795,7 +13896,7 @@ static int nova_sched_poll_io(int timeout_ms) {
         if ((int)w->fd > maxfd) maxfd = (int)w->fd;
 #endif
     }
-    nova_sched_unlock();
+    nova_sunlock(&g_io_lock);
     /* An out-of-range descriptor cannot be in any fd_set, so select() knows nothing about it.
        Cap the blocking wait so the retry-wake below happens promptly instead of after the caller's
        full timeout. */
@@ -13814,7 +13915,7 @@ static int nova_sched_poll_io(int timeout_ms) {
     int sel_ready = (n > 0);
     int64_t now_w = nova_sched_now_ms();
     int woken = 0;
-    nova_sched_lock();   /* guard nova_io_waiters mutation (Step 1 coarse; Step 2 -> per-carrier) */
+    nova_slock(&g_io_lock);   /* guard nova_io_waiters mutation (Step 1 coarse; Step 2 -> per-carrier) */
     int64_t excl_woken[16]; int n_excl = 0;   /* S-b: fds that already woke an exclusive waiter THIS round */
     NovaIOWaiter** pp = &nova_io_waiters;
     while (*pp) {
@@ -13854,7 +13955,7 @@ static int nova_sched_poll_io(int timeout_ms) {
             pp = &w->next;
         }
     }
-    nova_sched_unlock();
+    nova_sunlock(&g_io_lock);
     return woken;
 #else
 #ifdef __linux__
@@ -13871,7 +13972,7 @@ static int nova_sched_poll_io(int timeout_ms) {
        size, so every waiter gets a real array slot and a real revents answer, however many there are.
        This removes the select()-path's FD_SETSIZE guard/over-limit degrade-hack (the 1ms busy-cap that
        force-woke every over-limit waiter every round) entirely: that logic simply does not exist here. */
-    nova_sched_lock();
+    nova_slock(&g_io_lock);
     /* Shorten the poll() wait to the nearest waiter deadline, exactly mirroring the select()-path logic
        above (kept in lock-step with it; see its comments for the fairness/#19 rationale). */
     {
@@ -13883,11 +13984,7 @@ static int nova_sched_poll_io(int timeout_ms) {
                 if (rem < (int64_t)timeout_ms) timeout_ms = (int)rem;
             }
         }
-        for (NovaSleepWaiter* s = nova_sleep_waiters; s; s = s->next) {
-            int64_t rem = s->wake_time_ms - now_d;
-            if (rem < 0) rem = 0;
-            if (rem < (int64_t)timeout_ms) timeout_ms = (int)rem;
-        }
+        timeout_ms = nova_sleep_min_timeout(timeout_ms, now_d);   /* 5.3: under the timer locks */
     }
     /* Build one pollfd entry PER WAITER (no dedup needed: POSIX poll() evaluates each array entry
        independently against ITS OWN requested events, so N acceptors parked on one shared listener --
@@ -13921,7 +14018,7 @@ static int nova_sched_poll_io(int timeout_ms) {
             i++;
         }
     }
-    nova_sched_unlock();
+    nova_sunlock(&g_io_lock);
 
     if (timeout_ms < 0) timeout_ms = 0;   /* defensive: every call site already clamps to >=0 */
     poll(pfds, nfds, timeout_ms);
@@ -13934,7 +14031,7 @@ static int nova_sched_poll_io(int timeout_ms) {
 
     int64_t now_w = nova_sched_now_ms();
     int woken = 0;
-    nova_sched_lock();   /* guard nova_io_waiters mutation (Step 1 coarse; Step 2 -> per-carrier) */
+    nova_slock(&g_io_lock);   /* guard nova_io_waiters mutation (Step 1 coarse; Step 2 -> per-carrier) */
     int64_t excl_woken[16]; int n_excl = 0;   /* S-b: fds that already woke an exclusive waiter THIS round */
     NovaIOWaiter** pp = &nova_io_waiters;
     while (*pp) {
@@ -13966,7 +14063,7 @@ static int nova_sched_poll_io(int timeout_ms) {
             pp = &w->next;
         }
     }
-    nova_sched_unlock();
+    nova_sunlock(&g_io_lock);
     free(pfds);
     return woken;
 #endif
@@ -13978,11 +14075,11 @@ static int nova_sched_poll_io(int timeout_ms) {
    I/O waiters (deadline 0) are unaffected: pure I/O-blocked idle still exits as before. */
 static int nova_sched_has_timed_io(void) {
     int has = 0;
-    nova_sched_lock();
+    nova_slock(&g_io_lock);
     for (NovaIOWaiter* w = nova_io_waiters; w; w = w->next) {
         if (w->deadline_ms > 0) { has = 1; break; }
     }
-    nova_sched_unlock();
+    nova_sunlock(&g_io_lock);
     return has;
 }
 
@@ -13995,11 +14092,11 @@ static int nova_sched_has_timed_io(void) {
    terminates via the root-exit (status==3) check, so this is N=1-only and N>1 stays byte-identical. */
 static int nova_sched_has_listener(void) {
     int has = 0;
-    nova_sched_lock();
+    nova_slock(&g_io_lock);
     for (NovaIOWaiter* w = nova_io_waiters; w; w = w->next) {
         if (w->is_listener && w->task && w->task->status != 3) { has = 1; break; }
     }
-    nova_sched_unlock();
+    nova_sunlock(&g_io_lock);
     return has;
 }
 
@@ -14110,9 +14207,9 @@ static void nova_offload_run(NovaOffloadJob* job) {
     /* Register on the waiter list BEFORE enqueueing, so the carrier sees it the instant we yield.
        Under the SAME lock the scan (nova_sched_check_offload) uses: at N>1 another carrier may scan
        this list (or another task may insert) concurrently, so the lock-free push raced the scan and
-       lost updates. nova_sched_lock is a no-op at N=1 (g_carrier_count<=1) -> zero cost on the default
+       lost updates. g_offload_wlock is a no-op at N=1 (g_carrier_count<=1) -> zero cost on the default
        path. Released BEFORE the offload-queue lock below -> no lock nesting / no ordering deadlock. */
-    nova_sched_lock();
+    nova_slock(&g_offload_wlock);
     NOVA_TLS(nova_sched_current)->status = 2;   /* Stage 3a: PARKED inside the publish lock, BEFORE the job is
                                          visible in nova_offload_waiters (and before it's handed to the
                                          offload worker below), so a check_offload scan on another carrier
@@ -14120,7 +14217,7 @@ static void nova_offload_run(NovaOffloadJob* job) {
                                          post-unlock status=2 (-> enqueued-but-parked -> permanent HANG). */
     job->wnext = nova_offload_waiters;
     nova_offload_waiters = job;
-    nova_sched_unlock();
+    nova_sunlock(&g_offload_wlock);
 #ifdef _WIN32
     EnterCriticalSection(&nova_offload_lock);
     job->qnext = NULL;
@@ -14144,7 +14241,7 @@ static void nova_offload_run(NovaOffloadJob* job) {
    thread. The job memory is on the resumed task's stack — freed by that task. */
 static int nova_sched_check_offload(void) {
     int woken = 0;
-    nova_sched_lock();
+    nova_slock(&g_offload_wlock);
     NovaOffloadJob** pp = &nova_offload_waiters;
     while (*pp) {
         NovaOffloadJob* j = *pp;
@@ -14158,7 +14255,7 @@ static int nova_sched_check_offload(void) {
             pp = &j->wnext;
         }
     }
-    nova_sched_unlock();
+    nova_sunlock(&g_offload_wlock);
     return woken;
 }
 
@@ -14671,7 +14768,7 @@ int64_t nova_rt_sched_run(void) {
     int _wcid = NOVA_TLS(nova_carrier_id) & 63;
     while (nova_live_get() > 0) {
         if (g_watchdog_on) { g_carrier_loops[_wcid]++; g_carrier_pc[_wcid] = 1; }
-        nova_sched_wake_sleepers();
+        nova_sched_wake_sleepers_cid(g_carrier_count > 1 ? _wcid : -1);   /* 5.3: own sleep list (the poller sweeps all) */
         NovaSchedTask* t = nova_rq_pop();
         if (!t && !g_single_poller_mode && (nova_io_waiters || nova_sleep_waiters || nova_offload_waiters)) {
             /* S-a: in single_poller_mode this whole carrier-side poll is SKIPPED — the dedicated poller
@@ -14785,7 +14882,7 @@ int64_t nova_rt_sched_run(void) {
                channel (it is in the snapshot -> notified) or, arriving after, sees finished==1 and
                self-notifies -- never lost, and its realloc can never race our read of t->monitors. Notify
                is enqueue+wake (non-blocking) but done outside the lock to avoid a
-               g_green_monitor_lock -> g_sched_lock nesting. N=1 cooperative -> no lock; the reorder
+               g_green_monitor_lock -> scheduler-lock nesting. N=1 cooperative -> no lock; the reorder
                (finished set here vs below) is unobservable single-threaded. */
             int _gml = (g_carrier_count > 1);
             if (_gml) NOVA_CS_LOCK(g_green_monitor_lock);
@@ -14805,7 +14902,7 @@ int64_t nova_rt_sched_run(void) {
                memory without bound). The old `N<=1 only` guard was STALE PRE-PINNING conservatism (when a
                task could migrate and finish on a non-home carrier). Post-pinning (commit 71a651d) a
                CLAIMED task runs ONLY on its home carrier (home set on the sole global-injector claim at
-               nova_rq_pop, under g_sched_lock; every wake re-enqueues to home -> no migration), so a
+               nova_rq_pop, under g_inject_lock; every wake re-enqueues to home -> no migration), so a
                FINISHED fiber is touched ONLY by its home carrier HERE: no other carrier resumes it
                (pinning + status=3 terminal), and the watchdog dereferences st->fiber ONLY for
                g_carrier_spin tasks (parked-being-woken, never finishing). reclaim_fiber zeros t->fiber
@@ -14900,10 +14997,10 @@ static void* nova_carrier_thread(void* arg) {
 
 /* S-a: the dedicated single-poller thread. In single_poller_mode it is the SOLE owner of select()
    (nova_sched_poll_io) and of waking sleep/offload waiters -> kills the thundering herd (carriers no longer
-   each poll the global nova_io_waiters, fighting g_sched_lock). It enqueues woken tasks to their HOME carrier
+   each poll the global nova_io_waiters, fighting the old global scheduler lock). It enqueues woken tasks to their HOME carrier
    and signals that carrier's cv (in nova_carrier_enqueue). A 1ms poll cap keeps new-waiter + shutdown latency
    low; with no io waiters it sleeps 1ms (sleep/offload waiters are reaped each loop). Exits on g_poller_stop.
-   NOT a carrier (no fiber / no nova_carrier_id role; it only mutates shared lists under g_sched_lock). */
+   NOT a carrier (no fiber / no nova_carrier_id role; it only mutates shared lists under their own locks). */
 #ifdef _WIN32
 static DWORD WINAPI nova_poller_thread(LPVOID arg) {
 #else
@@ -15047,19 +15144,9 @@ void nova_rt_main_dispatch(int64_t main_fn) {
             }
             if (ncar > 1) {
                 /* Engage the locks/atomics/F1-spins BEFORE any task can run. */
-#ifdef _WIN32
-                if (!g_sched_lock_inited) { InitializeCriticalSection(&g_sched_lock); g_sched_lock_inited = 1; }
-#else
-                {
-                    pthread_mutexattr_t a;
-                    pthread_mutexattr_init(&a);
-                    pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
-                    pthread_mutex_init(&g_sched_lock, &a);
-                    pthread_mutexattr_destroy(&a);
-                }
-#endif
+                nova_sched_locks_init();   /* 5.3: the split scheduler locks (Windows needs explicit init) */
                 nova_is_multithreaded = 1;   /* engages atomic RC across carriers */
-                g_carrier_count = ncar;      /* >1 => every nova_sched_lock/live/F1-spin activates */
+                g_carrier_count = ncar;      /* >1 => every nova_slock/live/F1-spin activates */
                 /* Default the task-slot reclaim ON at N>1 (validated safe: slot reuse/deref is serialized
                    under g_green_monitor_lock, and a finished fiber is freed only by its home carrier via
                    pinning + terminal status). This bounds the per-task NovaSchedTask leak on long-running
@@ -21405,7 +21492,7 @@ int64_t nova_rt_tcp_close(int64_t sock_val) {
        (serve_req_n), so this is a no-op there -> behavior unchanged for every existing test. N=1: the lock
        is a no-op and the F1 spin is skipped -> a plain list sweep. The wake enqueues to the task's HOME
        carrier (pinning), so the close can run from any task/thread. */
-    nova_sched_lock();
+    nova_slock(&g_io_lock);
     NovaIOWaiter** pp = &nova_io_waiters;
     while (*pp) {
         NovaIOWaiter* w = *pp;
@@ -21431,7 +21518,7 @@ int64_t nova_rt_tcp_close(int64_t sock_val) {
             pp = &w->next;
         }
     }
-    nova_sched_unlock();
+    nova_sunlock(&g_io_lock);
     NOVA_CLOSE_SOCKET(sock);
     return 0;
 }
