@@ -24,16 +24,19 @@ NOVA_DESIGN holds the current plan and state next to many older design notes and
     believed on that date, and its name is its source; rewriting it would falsify history.
   * A file whose first 10 lines carry the header `<!-- perf-claims: historical -->` is an older
     design note or plan that the roadmap has replaced. Its general claims are exempt, but the three
-    claims roadmap 7.5 names (NAMED below: "0.98x C", "same safety as Rust", "50 to 100x faster
-    than Python", and their spellings) are still checked there, so they cannot survive anywhere.
+    claims roadmap 7.5 names are still checked there, so they cannot survive anywhere: "0.98x C"
+    (any factor 0.98x), "50-100x" / "50 to 100x", "safer than Rust", "Rust-level safety", and
+    "same safety" in a paragraph that, or whose previous paragraph, mentions Rust (checked on the
+    joined paragraph, so a phrase broken over two lines is found).
   * Every other NOVA_DESIGN file (ROADMAP.md, EXECUTION_STATE.md, the index, the as-built
     architecture, ...) presents current status and is checked in full.
 
 What counts as a claim
 ----------------------
 A claim is a statement that compares speed, memory or safety against another language or
-runtime, or that gives a speed-up / slow-down factor. Matched case-insensitively, per line, after
-HTML tags are removed. LANG is one of C, C++, Rust, Go, Python, CPython, PyPy, Java, JavaScript,
+runtime, or that gives a speed-up / slow-down factor. Matched per line after HTML tags are removed,
+case-insensitively except the language names, which must be capitalised ("match c" in NOVA code
+or "go to" is not a language). One finding is reported per line. LANG is one of C, C++, Rust, Go, Python, CPython, PyPy, Java, JavaScript,
 JS, Node, Zig, Swift, Erlang, Elixir, Haskell, Julia, Mojo, clang, gcc, cuBLAS, NumPy.
 
   1. a factor next to a language:      "0.98x C", "1.04× C", "~8x C gap", "within 2x of Go",
@@ -62,7 +65,8 @@ What counts as a CI source
 --------------------------
 The claim's paragraph (for Markdown: the run of non-blank lines around it, so a table or a list
 is one paragraph; for HTML: the same line, because each element of these pages sits on one line)
-must reference a GitHub Actions run:
+must reference a GitHub Actions run (HTML is read as its visible text plus the content, title, alt
+and aria-label attributes, so a <meta name="description"> is checked too):
 
   * a URL containing `actions/runs/<id>` (or `actions/runs/<id>/job/<id>`), or
   * the words `CI run <id>` / `run <id>` with the run's numeric id (8 digits or more), as in
@@ -99,7 +103,7 @@ LANG = (r"(?-i:C\+\+|C#|C|Rust|Go|Golang|Python|CPython|PyPy|Java|JavaScript|JS|
 L = r"(?<![\w.+#-])" + LANG + r"(?![\w+#])"
 NUM = r"~?\d+(?:[.,]\d+)?(?:\s*[-–]\s*\d+(?:[.,]\d+)?)?"
 X = r"\s?(?:x|×)"
-DIRECTION = r"(?:faster|slower|quicker|slower|leaner|smaller|bigger|larger|less memory|more memory)"
+DIRECTION = r"(?:faster|slower|quicker|leaner|smaller|bigger|larger|less memory|more memory)"
 
 CLAIM_PATTERNS = [
     ("factor vs language", re.compile(
@@ -193,8 +197,13 @@ def classify(rel, lines):
     return "full"
 
 
+ATTR = re.compile(r"""\b(?:content|title|alt|aria-label)\s*=\s*("[^"]*"|'[^']*')""", re.I)
+
+
 def plain(line):
-    text = TAG.sub(" ", line)
+    # Visible text plus the attributes people read (meta descriptions, titles, alt text).
+    attrs = " ".join(m.group(1)[1:-1] for m in ATTR.finditer(line))
+    text = TAG.sub(" ", line) + (" " + attrs if attrs else "")
     return ENTITY.sub(lambda m: ENTITIES.get(m.group(0), " "), text)
 
 

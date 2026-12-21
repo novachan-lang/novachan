@@ -672,6 +672,15 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     output (one program flagged noise, its gate-on IR checked byte-identical by hand).
 - **Phase 7, every platform and honest numbers**: portable launch, bootstraps, release pipeline,
   ARM layout, docs audit. Gate: CI green on Linux, macOS and Windows; no uncited performance claim.
+  - [x] 7.5 docs audit (2026-12-21, branch `w3-docs-audit`): `tools/check_perf_claims.py` flags any
+    speed or safety comparison ("1.04x C", "150x slower", "faster than Go", "C-level", "same
+    safety as Rust", "| NOVA vs. C |") in README, NOVA_COMMANDS, `docs/`, `site/`, nova-compiler/docs
+    and `NOVA_DESIGN/*.md` that has no CI run in its paragraph; goals carry `<!-- perf-target -->`;
+    dated reports are exempt and 35 superseded plans carry `<!-- perf-claims: historical -->` (only
+    the three named claims checked there). Run in CI job `linux-selfhosted`. Claims now quote
+    cross-language-bench CI run 49476000924 (master f7e9bed6, 2026-12-15: fib 1.50x, list<float>
+    1.16x, dict 1.17x, untyped list 293x, strcat 1288x, structs 35.5x, chan 4.66x, spawn 8.21x of
+    the fastest of C, Rust, Go) or were reworded without a number. Effect on the compiler: none.
 - Workstreams beside the phases: A memory safety without lifetimes, B ecosystem (C headers,
   CPython 3.12+, Rust crates), C AI and performance (SIMD, GPU via LLVM backends, tensors, autodiff;
   waits on Phase 2), D developer experience, E supply-chain safety.
