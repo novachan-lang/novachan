@@ -1,3 +1,4 @@
+<!-- perf-claims: historical --><!-- Speed and safety comparisons in this file are its own estimates and targets from when it was written, not CI measurements. Measured numbers: CI job cross-language-bench (ROADMAP 0.2); rules: tools/check_perf_claims.py. -->
 # NOVA Implementation Audit — Honest Status Ledger
 
 **Created:** 2026-05-28. **Auditor:** Chief Language Architect (Claude).
@@ -80,7 +81,7 @@ Both compiler-soundness findings (#1 value model, #2 shadowing) are RESOLVED + b
 | **14** mobile/embedded | targets | **TODO** | not started |
 | **core** value model | `Any`-typed int/float/bool through scalar/list/dict + JSON | **REAL ✓ (FINDING #1)** | box-address-range design; bool/float boxed at typed sites; 71/71 + 7 fixpoints |
 | **core** compiler soundness | user fns shadow built-ins | **REAL ✓ (FINDING #2)** | shadow_test; bootstrap fixpoint |
-| **core** self-host | gen25 compiles itself deterministically @ 0.98× C | **REAL ✓** | byte-identical fixpoints (last DB7DDE366DAA648E) |
+| **core** self-host | gen25 compiles itself deterministically | **REAL ✓** | byte-identical fixpoints (last DB7DDE366DAA648E) |
 
 **Summary:** Phases 7, 7.5, 8 (core), 9 (devtools), 10 are REAL. Phase 11 networking is REAL (client side;
 TLS server + distributed fault-tolerance remain). Phase 12 WASM/GPU compute is REAL within documented scope.
@@ -265,7 +266,7 @@ This is the hard, real work. Verified by 65/65 regression tests + deterministic 
 | Lexer, parser, parser error recovery | REAL | Track 4, multi-error programs don't crash |
 | Type inference + generics + trait bounds | REAL | Track 3/5/6, soundness holes closed |
 | IR + optimizer (TCO, const-fold, DCE) | REAL | Tracks 1–4 |
-| LLVM codegen @ 0.98× C | REAL | GATE 5: primes 0.87x, sieve 1.07x, matmul 0.99x |
+| LLVM codegen near C on GATE 5 | REAL | GATE 5: primes 0.87x, sieve 1.07x, matmul 0.99x |
 | Self-hosting bootstrap (deterministic) | REAL | gen11→gen12 byte-identical (918,528 bytes) |
 | Error handling: error/catch/try/? unified | REAL | Track 6 |
 | LSP server (diagnostics/hover/go-to-def) | REAL | Track 5 |

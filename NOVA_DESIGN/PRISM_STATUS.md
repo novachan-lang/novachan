@@ -79,7 +79,7 @@ create-1k-rows.** Penalty scales *inversely* with work per operation = high fixe
 
 **Controls that break the general claim:** Leptos (1.24×) and Dioxus (1.08×) cross the *same*
 boundary on the *same* test and pay nothing. And **Blazor AOT is slower (5.82 vs 5.73) while shipping
-2.14× more bytes** — so native codegen quality is *not* the lever. **NOVA's ~1.04×C speed buys
+2.14× more bytes** — so native codegen quality is *not* the lever. **NOVA's native speed buys
 nothing for UI throughput.**
 
 ### F2 — The batched linear-memory patch protocol **ALREADY EXISTS AND LOST**

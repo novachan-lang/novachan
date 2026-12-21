@@ -1,3 +1,4 @@
+<!-- perf-claims: historical --><!-- Speed and safety comparisons in this file are its own estimates and targets from when it was written, not CI measurements. Measured numbers: CI job cross-language-bench (ROADMAP 0.2); rules: tools/check_perf_claims.py. -->
 # NOVA Competitive Domination Plan — Outperform Every Language at Its Own Strength
 
 **Created:** 2026-06-09
@@ -95,7 +96,7 @@ Before the gaps — the truth: NOVA's core is already genuinely competitive.
 | Struct spread `{ ...p, x: 10 }` | ✅ REAL | Functional update, left-to-right override semantics |
 | `defer`, lazy generators, `cfg()`, comptime | ✅ REAL | Resource cleanup, lazy sequences, conditional compilation |
 | Hot reload (file watching) | ✅ REAL | `nova_rt_hot_reload_watch/check/path` |
-| LLVM backend, 0.98x C perf | ✅ REAL | GATE 5 passed: primes 0.87x, sieve 1.07x, matmul 0.99x |
+| LLVM backend, C-class perf on GATE 5 | ✅ REAL | GATE 5 passed: primes 0.87x, sieve 1.07x, matmul 0.99x |
 | 349+ tests, bootstrap gen5==gen6 | ✅ REAL | Self-hosting reconverges byte-identical |
 
 **This is NOT a toy.** The gaps below are about going from "competitive" to "dominant."
@@ -118,7 +119,7 @@ Before the gaps — the truth: NOVA's core is already genuinely competitive.
 | **Constexpr (compile-time evaluation)** | ⚠️ PARTIAL — have `comptime` predicates, not arbitrary eval | ✅ YES — but interpreter needed | NOVA way = `const` blocks that the compiler evaluates at compile time via a simple AST interpreter. NOT C++'s constexpr mess — just "if this expression is all literals/const, evaluate it now." | MEDIUM |
 
 **Can we beat C?** YES on developer experience (same perf, zero manual memory management). Perf parity
-is already 0.98x; stack-alloc + LTO closes the remaining 2%. We won't have explicit SIMD intrinsics
+on the GATE-5 micro-benchmarks was measured locally (primes 0.87x, sieve 1.07x, matmul 0.99x); stack-alloc + LTO closes the rest. We won't have explicit SIMD intrinsics
 (that's C's complexity tax), but auto-vectorization covers 90% of real workloads.
 
 **Verdict: ACHIEVABLE. Stack-alloc is the big win — escape analysis already exists, needs codegen hookup.**
@@ -157,12 +158,12 @@ most cases. NOT worth adding C++-style template instantiation — that's the roa
 | **`unsafe` blocks** | ⚠️ HAVE `unsafe` keyword | N/A | For FFI and low-level. Already in the compiler. | DONE |
 
 **Can we beat Rust?** YES — on SIMPLICITY. Rust's safety is real but costs developer productivity
-(fighting the borrow checker, lifetime annotations, `Pin<Box<dyn Future>>`). NOVA gives the same
-safety guarantee (no data races, no use-after-free, no null derefs) via process isolation — which
+(fighting the borrow checker, lifetime annotations, `Pin<Box<dyn Future>>`). NOVA aims at the
+same guarantees (no data races, no use-after-free, no null derefs) via process isolation — which
 requires ZERO annotations. The tradeoff: NOVA uses slightly more memory (deep copy vs borrow). For
 99% of programs, this tradeoff is overwhelmingly worth it.
 
-**Verdict: DIFFERENT MODEL, SAME SAFETY, ZERO COMPLEXITY. We already win.**
+**Verdict: DIFFERENT MODEL, RUST'S SAFETY AS THE GOAL, ZERO COMPLEXITY. Not met yet: see NOVA_VS_LANGUAGES_STUDY_2026_12_12.md.**
 
 ---
 
@@ -197,7 +198,7 @@ Go's concurrency + Erlang's fault tolerance in ONE model.
 | **`**kwargs` / dynamic dispatch** | ❌ NO — Python's way, not NOVA's | N/A | NOVA has named arguments already. Dynamic kwargs would break type inference. | N/A |
 
 **Can we beat Python?** ALREADY DO for most code. NOVA is as readable, has zero type annotations,
-AND is 50-100x faster. The REPL would be huge for adoption but is not a core language gap. Dict
+AND compiles to native code. The REPL would be huge for adoption but is not a core language gap. Dict
 comprehensions are polish, not a blocker.
 
 **Verdict: ALREADY WINNING. Dict comprehensions = small polish. REPL = adoption accelerator (not urgent).**
@@ -233,7 +234,7 @@ WASM is the unlock — once it ships, "one language, browser to server" becomes 
 | **JIT optimization** | ❌ NOT NEEDED | N/A | NOVA's AOT via LLVM BEATS JIT for peak performance and eliminates warmup. Java needs JIT because it compiles to bytecode; NOVA compiles to native. AOT > JIT for latency-sensitive code (no warmup, no deoptimization). | WON |
 | **Annotation processing** | ❌ NOT NEEDED | N/A | NOVA's automatic structural identity + `expand_derives` + comptime = annotation processing without annotations. The compiler IS the annotation processor. | WON |
 
-**Can we beat Java?** Already do on performance (no GC pauses, no warmup, 0.98x C vs Java's ~0.5-0.7x C),
+**Can we beat Java?** Already do on performance (no GC pauses, no warmup),
 on simplicity (no boilerplate, no getters/setters, no `AbstractFactoryFactory`), and on safety (no null
 pointer exceptions — Option type). Java's only real advantage is ecosystem maturity, which is not a
 language design problem.
@@ -328,7 +329,7 @@ This is worth marketing as a HEADLINE feature. "Write blocking code. Get async p
 
 ### GENUINELY NOT NEEDED (and here's why):
 
-- **Borrow checker / lifetimes** — NOVA's process isolation IS the answer. Different model, same safety.
+- **Borrow checker / lifetimes** — NOVA's process isolation IS the answer. Different model, aiming at the same guarantees.
 - **Move semantics** — RC + elision + COW covers this without language complexity.
 - **C++-style templates** — Type erasure + LLVM inlining achieves 90% of the benefit at 0% of the complexity.
 - **`async`/`await` keywords** — The green scheduler IS async. No coloring. This is BETTER.
@@ -344,7 +345,7 @@ This is worth marketing as a HEADLINE feature. "Write blocking code. Get async p
 This is ONE coherent model that gives you:
 - Go's concurrency (green tasks + channels)
 - Erlang's fault tolerance (supervisors + monitors + let-it-crash)
-- Rust's safety (process isolation = no data races, no UAF)
+- Rust's safety as the goal (process isolation = no data races, no UAF)
 - Python's simplicity (zero annotations, code reads like English)
 - C's performance (LLVM AOT, RC elision, stack alloc)
 

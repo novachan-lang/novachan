@@ -1,3 +1,4 @@
+<!-- perf-claims: historical --><!-- Speed and safety comparisons in this file are its own estimates and targets from when it was written, not CI measurements. Measured numbers: CI job cross-language-bench (ROADMAP 0.2); rules: tools/check_perf_claims.py. -->
 # NOVA Multi-Agent Loop — Execution Strategy
 
 How we execute CORE_COMPLETION_BACKLOG.md (40 items, priority order 1→40) with a multi-agent loop that is

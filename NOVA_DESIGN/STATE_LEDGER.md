@@ -1,3 +1,4 @@
+<!-- perf-claims: historical --><!-- Speed and safety comparisons in this file are its own estimates and targets from when it was written, not CI measurements. Measured numbers: CI job cross-language-bench (ROADMAP 0.2); rules: tools/check_perf_claims.py. -->
 # NOVA — Verified State Ledger (updated 2026-06-02)
 
 **Purpose:** The honest, evidence-verified record of what is COMPLETED vs NOT in NOVA
@@ -26,7 +27,7 @@ protocol — 4 derives on one `expand_derives` substrate; Serialize next). Dead-
 follow-up (all fns emit external `define`). See TYPED_RESULT_PLAN/REFLECTION_DESIGN/DEEP_TIER_ROADMAP.
 
 **Headline:** The external critique largely audited the *old Java-bootstrap, design-doc-era*
-NOVA. The current **self-hosted** compiler (`gen3_test.exe`, native PE32+, ~0.98× C,
+NOVA. The current **self-hosted** compiler (`gen3_test.exe`, native PE32+,
 137/137 tests) is far more complete than that critique claimed. Roughly half its
 "blocking" items are already done. The genuinely-missing items are finite and listed
 below — those are the real work. **Do not spend effort "fixing" the stale non-problems.**
@@ -36,7 +37,7 @@ below — those are the real work. **Do not spend effort "fixing" the stale non-
 ## ✅ COMPLETED — verified real
 
 ### Language & compiler
-- Self-hosted compiler: `nova_compiler.nova` (~12k LOC) → LLVM IR → clang → native; deterministic byte-identical bootstrap; ~0.98× C on GATE-5 (primes 0.87×, sieve 1.07×, matmul 0.99×).
+- Self-hosted compiler: `nova_compiler.nova` (~12k LOC) → LLVM IR → clang → native; deterministic byte-identical bootstrap; GATE-5 against C (primes 0.87×, sieve 1.07×, matmul 0.99×).
 - Hindley-Milner type inference; generics (compile-time erased, uniform i64 slots); traits (bounds, default methods, dynamic dispatch, operator overloading).
 - Pattern matching (exhaustive), closures, default args, modules (`import`/`as`/selective, merged IR — verified live on 4 multi-file tests).
 - **Diagnostics are rustc-class** (critique WRONG): error codes (E0001, E0010-13, E1000-E1012, E1003), `file:line:col`, source snippets, `help:` text, Levenshtein "did you mean?".

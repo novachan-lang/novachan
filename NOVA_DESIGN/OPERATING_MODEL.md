@@ -24,7 +24,7 @@ state accurate). Nothing below is optional; it is how we avoid wasting the one b
 ## 2. State-First Protocol (anti-forget, anti-re-discovery) — MANDATORY every session
 1. Read PROJECT_STATE.md + this file.
 2. **Verify before acting.** Before picking ANY task, grep the live code to confirm its status.
-   Docs drift; code does not. (This session the "160×C float" gap was really 1.7×; four "missing"
+   Docs drift; code does not. (This session the "160×C float" gap was really 1.7×; <!-- perf-quote --> four "missing"
    ledger items were already done. A 30-second grep prevents hours of misdirected work.)
 3. Pick the top dependency-unblocked item. Do it. Gate it. Update PROJECT_STATE in the same commit.
 4. When a doc's claim and the code disagree, FIX THE DOC as part of the work — never silently.
@@ -39,7 +39,7 @@ state accurate). Nothing below is optional; it is how we avoid wasting the one b
   adversarial verification + memory note. Build gen4 and KAT FIRST (cheap failure) before reconverge.
 - Kill-on-timeout every binary run. Revert anything that does not reconverge or regresses. Never
   ship a crash or a silent-wrong.
-- **PACE — batch the gate, don't serialize it (≈3× faster).** The reconverge (~9 min) + both-mode
+- **PACE — batch the gate, don't serialize it (much faster).** The reconverge (~9 min) + both-mode
   regression (~10 min) is the price of byte-identical self-hosting; do NOT pay it once per item.
   Instead: verify each RED change in the FAST inner loop (build gen4 + its KAT, ~2-3 min), accumulate
   several changes, then run ONE reconverge+CI for the whole batch, then make the individual commits.

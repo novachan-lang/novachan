@@ -1,3 +1,4 @@
+<!-- perf-claims: historical --><!-- Speed and safety comparisons in this file are its own estimates and targets from when it was written, not CI measurements. Measured numbers: CI job cross-language-bench (ROADMAP 0.2); rules: tools/check_perf_claims.py. -->
 # NOVA Perf Endgame — Stages 3-5 Execution Plan (Float C-parity → Beat C)
 
 **Created:** 2026-06-11  **Status:** ACTIVE task list for the perf-domination push (~5 work-days).

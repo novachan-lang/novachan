@@ -18,7 +18,7 @@ One language you write once and never rewrite: simple like Python, safe like Rus
 
 **How the mission is measured.** Once Phases 1 to 4 land, a CI gate runs a fixed set of NOVA programs written with no annotations. The mission is met only when those same programs show 0 memory errors and 0 null errors under the sanitizers and the fuzzers, and run within 1.2 times of the equivalent C.
 
-**Being honest about it:** Mojo is pursuing a similar goal, and no language has yet proven the full combination of ease, safety and C speed at scale. So the gate decides whether NOVA has done it, not the claim.
+**Being honest about it:** Mojo is pursuing a similar goal, and no language has yet proven the full combination of ease, safety and C speed at scale. <!-- perf-target --> So the gate decides whether NOVA has done it, not the claim.
 
 ## The plan in brief
 
@@ -30,7 +30,7 @@ NOVA already ties C on typed integer and float code and beats every other langua
 2. **Phase 1, finish C-01:** exact runtime tags for every untyped value, so the runtime never guesses a type again.
 3. **Phase 2, one type system and monomorphization (C-23):** generic code compiled once per type, so a missing annotation no longer costs 468 times.
 4. **Phase 3, fail closed:** bad index, unmatched match, division by zero and overflow stop with an error instead of printing 0, and null safety arrives in three stages.
-5. **Phase 4, correct and lean memory:** no leaks, cycles collected, strings and structs near C speed, followed by an industry-level standard library.
+5. **Phase 4, correct and lean memory:** no leaks, cycles collected, strings and structs near C speed, followed by an industry-level standard library. <!-- perf-target -->
 6. **Phase 5, concurrency at Go's level:** work stealing, parking select, ownership-moving channels, race-free.
 7. **Phase 6, fast compiles:** self-compile under 10 seconds and 1 GB, with LTO into the runtime.
 8. **Phase 7, every platform and honest numbers:** Linux, macOS and Windows equal in CI, and docs that quote only measured results.
@@ -136,7 +136,7 @@ Every commit in every phase passes all ten checks below before it can merge, so 
 | 3 | Gate-on differential | Every program run with the flag on and off; each changed output is labelled fixed or broken | 0 broken; every fixed one listed |
 | 4 | Both memory modes | Regression run with FULLRC on and with `NOVA_NO_FULLRC=1` (the real switch, see Phase 0) | All pass in both |
 | 5 | Sanitizers | ASan and UBSan on touched paths and the goldens; LSan added in Phase 4, TSan in Phase 5 | 0 reports |
-| 6 | Speed and memory | Bench gate, best of 5 runs, against the last merged baseline | No benchmark over 3% slower or 10% more peak memory |
+| 6 | Speed and memory | Bench gate, best of 5 runs, against the last merged baseline | No benchmark over 3% slower or 10% more peak memory <!-- perf-target --> |
 | 7 | Frameworks | 794 stdlib KATs, Forge KATs and the 131 PRISM KATs | All pass; PRISM KATs move into CI in Phase 0 |
 | 8 | Proof of the change | A golden test that fails on the old compiler and passes on the new one | Old fails, new passes |
 | 9 | Independent review | An adversarial reviewer for every compiler, runtime or type-system change | Review passed and recorded |
@@ -342,8 +342,8 @@ NOVA manages memory in five layers, each cheaper than the one after it, so every
 
 | Layer | What it does | Where it is built | Gate |
 | --- | --- | --- | --- |
-| 1. Correct counts | Every write to a list, dict or struct field adds and drops a reference exactly once (today some writes count twice and `field_set` never drops the old value) | Items 4.1, 4.2 | LeakSanitizer 0 leaks on the full suite; structs 20M within 2x of C (918 MB today) |
-| 2. Compiler-placed counting (Perceus) | A value is freed at its last use, and a value with one owner is changed in place instead of copied | Items 4.3, A.2 | String append 50k within 2x of C (1.77 GB today); half the count operations of layer 1 removed on the Perceus benchmarks |
+| 1. Correct counts | Every write to a list, dict or struct field adds and drops a reference exactly once (today some writes count twice and `field_set` never drops the old value) | Items 4.1, 4.2 | LeakSanitizer 0 leaks on the full suite; structs 20M within 2x of C <!-- perf-target --> (918 MB today) |
+| 2. Compiler-placed counting (Perceus) | A value is freed at its last use, and a value with one owner is changed in place instead of copied | Items 4.3, A.2 | String append 50k within 2x of C <!-- perf-target --> (1.77 GB today); half the count operations of layer 1 removed on the Perceus benchmarks |
 | 3. Stack and arena allocation | A struct that never leaves its function lives on the stack with no counting | Item 4.4 | 0 heap allocations for non-escaping structs in the struct benchmark (counted by the runtime) |
 | 4. Automatic cycle collection | Only for types that can form cycles, run in small incremental steps | Item 4.5 | Cycle suite leaks 0 bytes with no `weak` written; acyclic benchmarks run 0 collector steps; each step at most 1 ms (target) |
 | 5. Ownership inferred, not written | Values move between tasks instead of being copied; a cheap run-time check catches use-after-free wherever the compiler cannot prove safety | Items A.1, A.4, A.6, 5.5 | Workstream A's memory-safety suite: 0 silent failures |
@@ -414,7 +414,7 @@ Phase 7 makes Linux, macOS and Windows equal in CI and makes every number in the
 | [ ] 7.2 Bootstrap scripts work on Linux and macOS; fresh seeds generated by CI | `bootstrap_linux.sh`, seeds in `compiler/` | Nothing |
 | [ ] 7.3 Release pipeline: add the missing `package_release.sh`, `site/install.sh` and `site/install.ps1` | `.github/workflows/release.yml` | 7.2 |
 | [ ] 7.4 ARM data layout, cache key that includes env flags, lockfile checked on build | `target_datalayout` (24,929), `nova_compile_file` (31,557) | Nothing |
-| [ ] 7.5 Docs audit: every performance claim either cites a CI run or is removed ("0.98x C", "same safety as Rust", "50 to 100x faster than Python") | README, `NOVA_DESIGN/` | Phase 0 item 0.2 |
+| [ ] 7.5 Docs audit: every performance claim either cites a CI run or is removed ("0.98x C", "same safety as Rust", "50 to 100x faster than Python") <!-- perf-quote --> | README, `NOVA_DESIGN/` | Phase 0 item 0.2 |
 
 **Gate:** bootstrap, `nova build` and `nova run` pass in CI on all three systems; a failed link exits non-zero; a script finds no performance claim in the docs without a CI source.
 
@@ -452,7 +452,7 @@ Workstream A is layer 5 of the memory model the owner settled on 13 December (se
 
 **Gate:** a memory-safety suite of at least 50 programs covering use-after-free, double free, dangling references, iterator invalidation, data races and out-of-bounds, where every bug is rejected at compile time or stopped with a clear error, and none runs silently. Zero lifetime annotations in std, Forge and PRISM, and at most 1 ownership annotation per 1,000 lines. On the Perceus paper's benchmarks (rbtree, deriv, nqueens, cfold), at least half the reference-count operations of Phase 4 removed and time within 1.5x of Rust. Generational checks cost at most 5% on the nine benchmarks; Vale's authors report low single-digit costs, which NOVA has not measured.
 
-**Risks:** Perceus was proven on a functional language with immutable data; NOVA has mutation and `any`, so reuse applies only where uniqueness is proven, and `any` must be rare first (Phases 1 and 2). Ownership inference cannot prove everything: that is why the fallback is a checked runtime layer, not a compile error or an unchecked pointer. Generational references add 8 bytes to every heap block; the Phase 4 memory gate (1.5x of Rust) still applies. Perceus does not collect cycles, so the Phase 4 cycle collector stays.
+**Risks:** Perceus was proven on a functional language with immutable data; NOVA has mutation and `any`, so reuse applies only where uniqueness is proven, and `any` must be rare first (Phases 1 and 2). Ownership inference cannot prove everything: that is why the fallback is a checked runtime layer, not a compile error or an unchecked pointer. Generational references add 8 bytes to every heap block; the Phase 4 memory gate (1.5x of Rust) still applies. <!-- perf-target --> Perceus does not collect cycles, so the Phase 4 cycle collector stays.
 
 **Sources:** Perceus (Reinking, Xie, de Moura and Leijen, PLDI 2021), Lean 4's "Counting Immutable Beans" (Ullrich and de Moura, IFL 2019), Hylo's mutable value semantics (Racordon et al., 2022), Vale's generational references (Ovadia), Pony's reference capabilities (Clebsch et al., 2015), Swift 6 strict concurrency, and Erlang's process isolation.
 
@@ -531,13 +531,13 @@ For every language, NOVA must match the strength people choose it for without in
 
 | Language | Strength to match | Drawback to avoid | How NOVA gets one without the other | Where |
 | --- | --- | --- | --- | --- |
-| C | Raw speed, tiny binaries, runs everywhere | No memory safety, undefined behaviour | Typed code already within 1.2x of C; fail-closed checks removed where range analysis proves them safe; raw pointers only in `unsafe` | Phases 2, 3; A.5 |
+| C | Raw speed, tiny binaries, runs everywhere | No memory safety, undefined behaviour | Typed code measured at 1.16x to 1.50x of the fastest of C, Rust and Go (fib, `list<float>` sum, dict; CI run 49476000924, 2026-12-15); fail-closed checks removed where range analysis proves them safe; raw pointers only in `unsafe` | Phases 2, 3; A.5 |
 | C++ | Zero-cost generics (templates), huge library base | Complexity, slow builds, unsafety | Monomorphization with simple syntax; C header import for its C-compatible libraries; query-based incremental builds | Phase 2; B.1; D.4 |
 | Rust | Memory and race safety with no garbage collector | Lifetimes and the borrow checker are hard to learn | Ownership inferred; Perceus counting and generational references where it cannot be proven; never asks for lifetimes | Workstream A |
 | Go | Simple language, fast builds, cheap goroutines, one tool | Weak abstractions, garbage-collector pauses, data races possible | Generics and monomorphization; no tracing collector (reference counting plus cycle collection); races rejected at compile time | Phases 2, 4, 5; A.6; D.2 |
-| Java | Mature runtime, profiling JIT, giant ecosystem | Start-up time, memory use, garbage-collector tuning | Native binaries with no VM start-up; lean memory gate (1.5x of Rust); profile-guided optimisation through clang as a later option | Phase 4; open item |
+| Java | Mature runtime, profiling JIT, giant ecosystem | Start-up time, memory use, garbage-collector tuning | Native binaries with no VM start-up; lean memory gate (1.5x of Rust) <!-- perf-target -->; profile-guided optimisation through clang as a later option | Phase 4; open item |
 | JavaScript | Runs everywhere, fast iteration | No real types, unpredictable speed | Inferred static types; same speed every run, no warm-up; wasm target already exists | Phases 2, 7 |
-| Python | Easiest to write, unmatched AI and data libraries | Slow, GIL, packaging pain | Python-like syntax at C speed; calls NumPy and PyTorch directly with zero-copy arrays; one tool with signed packages | Phase 2; B.3, B.4; D.2, E.1 |
+| Python | Easiest to write, unmatched AI and data libraries | Slow, GIL, packaging pain | Python-like syntax at C speed <!-- perf-target -->; calls NumPy and PyTorch directly with zero-copy arrays; one tool with signed packages | Phase 2; B.3, B.4; D.2, E.1 |
 | Mojo | Python-style syntax with SIMD and GPU speed | Young, ecosystem tied to one company | Same ideas (SIMD types, GPU kernels, Python interop) in an open compiler | Workstreams B, C |
 | Zig | `comptime`, direct C interop, explicit control | Manual memory management | NOVA has `@comptime`; C header import like `@cImport`; automatic memory safety on top | B.1; Workstream A |
 | Swift | Automatic reference counting, value types, data-race checks | Reference-count overhead, Apple-centred | Perceus removes most counting work; equal support on Linux, macOS and Windows | A.2; Phase 7 |
@@ -558,7 +558,7 @@ If every gate passes, NOVA ties C, Rust and Go on speed across all nine benchmar
 | Phase 5 | Not compared | Not compared | Spawn within 2x, channels within 1.5x, memory at or below | Ahead on tasks | Not compared | Ahead |
 | Phase 6 | Self-compile under 10 s; not yet compared with other compilers | Not measured | Go compiles very fast; not measured | Not measured | Not measured | Not measured |
 
-After Workstreams A to C (targets): Rust-level safety in safe code without lifetime annotations, Go's data races rejected at compile time, Python's NumPy and PyTorch called with zero copies, and numeric kernels on the GPU from the same source.
+After Workstreams A to C (targets) <!-- perf-target -->: Rust-level safety in safe code without lifetime annotations, Go's data races rejected at compile time, Python's NumPy and PyTorch called with zero copies, and numeric kernels on the GPU from the same source.
 
 ### What still costs something, and how it is kept small
 
@@ -566,7 +566,7 @@ After Workstreams A to C (targets): Rust-level safety in safe code without lifet
 - **C, on code tuned for one CPU.** SIMD types (C.1), `unsafe` blocks and the existing inline assembly support close most of it; the target is within 1.1x.
 - **Java and JavaScript, on run-time profiling.** Their JITs re-optimise long-running programs from live profiles. Profile-guided optimisation through clang could narrow this; it is not planned yet.
 - **Python and JavaScript, on community size.** NOVA calls Python's libraries directly (Workstream B), but people, tutorials and habits are not compiler work.
-- **Go, on spawn time.** The gate allows up to 2x of Go; matching Go exactly is not required.
+- **Go, on spawn time.** The gate allows up to 2x of Go <!-- perf-target -->; matching Go exactly is not required.
 - **An open research risk.** Perceus, inferred borrows and generational references have each worked in their own language, but no language has combined all three with mutation at NOVA's scale. Workstream A gates each layer separately, so a weak layer can be replaced without losing safety, because the checked fallback always remains.
 
 The goal of reaching 99% of each language's strength is a direction, not a gate. The gates above are what can be measured and held.

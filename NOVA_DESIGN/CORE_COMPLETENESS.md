@@ -1,3 +1,4 @@
+<!-- perf-claims: historical --><!-- Speed and safety comparisons in this file are its own estimates and targets from when it was written, not CI measurements. Measured numbers: CI job cross-language-bench (ROADMAP 0.2); rules: tools/check_perf_claims.py. -->
 # NOVA Core Completeness — Definition of Done
 
 **Status date:** 2026-06-01
@@ -461,7 +462,7 @@ The *only* true 0% is **Reflection/runtime**.
 
 | Feature | Seen in | Tier | NOVA status | How NOVA beats it |
 |---|---|---|---|---|
-| Single optimizing compiler + linker (LTO/PGO) | C, C++, Java | signature | ✅ HAVE | One canonical compiler; whole-program opt via merged IR; ~0.98× C on GATE-5 |
+| Single optimizing compiler + linker (LTO/PGO) | C, C++, Java | signature | ✅ HAVE | One canonical compiler; whole-program opt via merged IR; GATE-5 against C (local): primes 0.87×, sieve 1.07×, matmul 0.99× |
 | Built-in build system (incremental + parallel + cross-compile) | C++(ext), Java(ext), Elx | important | ✅ HAVE | `nova_build` (init/build/run/test/fmt/clean, hash cache, cross-compile, idempotent fmt) |
 | Rich diagnostics (codes, file:line:col, snippets, suggestions) | C++, Java, Elx | important | ✅ HAVE | rustc-class: error codes, snippets, `help:`, Levenshtein "did you mean?" |
 | Canonical formatter (idempotent, opinionated) | Py, JS, Elx | important | ✅ HAVE | gofmt-style single style; idempotence verified; AST/type-aware rewrites possible |

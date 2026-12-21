@@ -1,3 +1,4 @@
+<!-- perf-claims: historical --><!-- Speed and safety comparisons in this file are its own estimates and targets from when it was written, not CI measurements. Measured numbers: CI job cross-language-bench (ROADMAP 0.2); rules: tools/check_perf_claims.py. -->
 > ⚠️ **SUPERSEDED — 2026-06-25. Archived for history; do not plan from this file.** The canonical Forge docs are **[FORGE_STATUS.md](FORGE_STATUS.md)** (what/why) and **[FORGE_BUILD_PLAN.md](FORGE_BUILD_PLAN.md)** (how/when). Everything actionable here has been reconciled into those two against the real `forge.nova` source + all tests.
 
 ---
@@ -24,7 +25,7 @@ dependencies -- and gets Go-class M:N concurrency (10k concurrent connections, n
 per-request crash isolation (a panic returns 500 and the server lives), flat per-request
 arena memory (zero GC pauses, deterministic p99 latency), compile-time end-to-end type
 safety (a typo in a route, a JSON field, a DB column, or an HTML template is a compile
-error, not a 3 AM production crash), and 0.98x-C throughput -- all derived from your
+error, not a 3 AM production crash), and native-code throughput -- all derived from your
 types at compile time with zero annotations, zero reflection, zero startup cost. Spring
 Boot needs 1000+ JARs, 5s startup, 300MB RAM, and runtime proxies that silently bypass
 `@Transactional` on self-invocation. Django needs Python + pip + gunicorn + Celery +
@@ -150,7 +151,7 @@ supervisor process detects the crash via `monitor` and can restart worker proces
 - Node/Express: an unhandled promise rejection can kill the event loop.
 - Spring: an uncaught exception in a handler can corrupt shared mutable state.
 - Erlang/Phoenix: identical model, but BEAM is 2-3x slower than AOT for CPU-bound work.
-- Forge: Erlang's fault tolerance at 0.98x C speed.
+- Forge: Erlang's fault tolerance in native code.
 
 **Status:** PROVEN. `crash_isolation_test` + `exit_reason_test` + `supervisor_test`
 all pass. `recover()` middleware designed (FORGE_DESIGN.md s4.5).

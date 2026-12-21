@@ -1,3 +1,4 @@
+<!-- perf-claims: historical --><!-- Speed and safety comparisons in this file are its own estimates and targets from when it was written, not CI measurements. Measured numbers: CI job cross-language-bench (ROADMAP 0.2); rules: tools/check_perf_claims.py. -->
 # NOVA Core-Completion Backlog — "beat C/C++/Java/Python/Rust/Go/Elixir/Erlang/JS"
 
 > From an 11-agent workflow (2026-06-23): 9 per-competitor specialists + synthesis + adversarial critic.

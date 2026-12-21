@@ -1,3 +1,4 @@
+<!-- perf-claims: historical --><!-- Speed and safety comparisons in this file are its own estimates and targets from when it was written, not CI measurements. Measured numbers: CI job cross-language-bench (ROADMAP 0.2); rules: tools/check_perf_claims.py. -->
 # NOVA FRAMEWORK ECOSYSTEM: COMPLETE STRATEGIC ARCHITECTURE
 
 **Date:** 2026-05-30 (Updated)
@@ -1476,7 +1477,7 @@ Once NOVA's ecosystem is established, competitors CANNOT catch up. Here's why:
 The compiler advantage thesis gives NOVA a 30-50% performance lead on real workloads. This comes from architecture (single compilation unit across frameworks), not a specific trick. Python cannot add this. Java cannot add this. Go cannot add this. Rust could theoretically do it, but its ecosystem already fragmented into separate crates with separate compilation. NOVA's advantage is structural and permanent.
 
 **Moat 2: Process Model = Safety Without Complexity (PERMANENT)**
-Rust proved memory safety is possible. Rust also proved it's too complex for most developers. NOVA's process isolation provides the same safety guarantee with zero annotations. This is a permanent advantage because it's baked into the language model, not bolted on as a type system feature.
+Rust proved memory safety is possible. Rust also proved it's too complex for most developers. NOVA's process isolation aims to give those guarantees with zero annotations. This is a permanent advantage because it's baked into the language model, not bolted on as a type system feature.
 
 **Moat 3: Cross-Domain Unification (COMPOUNDING)**
 Every new framework shares the same model. A developer who learns Forge (web) already knows 80% of Reactor (games), Cortex (AI), Mesh (distributed). This creates a learning flywheel: more frameworks → each framework easier to learn → more developers → more frameworks. No other ecosystem has this because no other ecosystem shares a computation model across domains.

@@ -1,7 +1,8 @@
+<!-- perf-claims: historical --><!-- Speed and safety comparisons in this file are its own estimates and targets from when it was written, not CI measurements. Measured numbers: CI job cross-language-bench (ROADMAP 0.2); rules: tools/check_perf_claims.py. -->
 # NOVA Master Execution Plan
 
-> **AS-BUILT NOTE (2026-05-29):** This plan is largely executed. NOVA has a self-hosting compiler at
-> 0.98× C with Phases 0–14 substantially implemented. For the real implemented architecture and the
+> **AS-BUILT NOTE (2026-05-29):** This plan is largely executed. NOVA has a self-hosting compiler
+> with Phases 0–14 substantially implemented. For the real implemented architecture and the
 > per-feature status, see [AS_BUILT_ARCHITECTURE.md](AS_BUILT_ARCHITECTURE.md) and
 > [IMPLEMENTATION_AUDIT.md](IMPLEMENTATION_AUDIT.md). The plan below remains the canonical record of
 > *intent and sequencing*; the audit is the canonical record of *what is actually real*.

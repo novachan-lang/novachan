@@ -2,7 +2,7 @@
 
 > **IMPLEMENTATION STATUS (as-built, 2026-05-29):** NOVA is no longer at "Phase 0." There is a
 > **self-hosting NOVA compiler** (~11.4K lines) emitting LLVM IR + a C runtime, self-compiling to a
-> deterministic byte-identical fixpoint at **~0.98× C**, with **Phases 0–14 substantially implemented**
+> deterministic byte-identical fixpoint (its speed against C, Rust and Go: CI run 49476000924), with **Phases 0–14 substantially implemented**
 > and Phases 7–14 made genuinely real + oracle-verified (71/71 regression green). The plan docs below
 > describe the original design; for **what is actually built** and the key as-built decisions (notably the
 > value model) see **[AS_BUILT_ARCHITECTURE.md](AS_BUILT_ARCHITECTURE.md)**, and for **per-feature
@@ -13,8 +13,8 @@
 NOVA is built on ONE model that delivers ALL properties simultaneously:
 
 **Three Primitives:** Values (all data) + Processes (all execution) + Channels (all communication)
-**Genius Compiler:** Infers types, infers ownership, infers targets, erases abstractions, catches bugs, optimizes to C-level performance — all invisibly to the developer
-**Result:** A language simpler than Python, faster than C, safer than Rust, more fault-tolerant than Erlang, more portable than JavaScript — from ONE unified design
+**Genius Compiler:** Infers types, infers ownership, infers targets, erases abstractions, catches bugs, optimizes to C-level performance — all invisibly to the developer <!-- perf-target -->
+**Result (the goal):** A language simpler than Python, faster than C, safer than Rust, more fault-tolerant than Erlang, more portable than JavaScript — from ONE unified design <!-- perf-target -->
 
 ## How Everything Connects
 
@@ -62,7 +62,7 @@ These were originally "unsolved" problems. The unified model resolves them in pr
 - The core architecture is Values, Processes, Channels
 - All properties emerge from ONE model (not separate mechanisms)
 - The compiler absorbs all complexity (types, ownership, targeting, optimization)
-- The developer experience bar is: simpler than Python, safer than Rust
+- The developer experience bar is: simpler than Python, safer than Rust <!-- perf-target -->
 - NOVA beats every listed language through unified design, not feature accumulation
 
 ## Toolchain & Distribution Decisions
@@ -100,8 +100,8 @@ See [MASTER_EXECUTION_PLAN.md](MASTER_EXECUTION_PLAN.md) for the complete build 
 
 **The Rule:** Nothing moves forward until the step before it is validated. Every change is checked against everything else. Upstream mistakes are catastrophic.
 
-**Current Phase (as-built 2026-05-29):** Phases 0–14 substantially implemented; self-hosting compiler at
-0.98× C. Both compiler-soundness findings resolved (value model #1, shadowing #2). Remaining work = the
+**Current Phase (as-built 2026-05-29):** Phases 0–14 substantially implemented; self-hosting compiler
+(speed against C, Rust and Go: CI run 49476000924). Both compiler-soundness findings resolved (value model #1, shadowing #2). Remaining work = the
 honest STUB/PARTIAL rows in IMPLEMENTATION_AUDIT.md (TLS server, real-device GPU, distributed fault-
 tolerance, WASM control-flow, ONNX/GGUF model formats, archetype ECS, interactive debugger, deploy). The
 "Phase 0" plan below is historical. See AS_BUILT_ARCHITECTURE.md.
@@ -111,6 +111,6 @@ tolerance, WASM control-flow, ONNX/GGUF model formats, archetype ECS, interactiv
 2. Type inference: 95%+ zero annotations? (blocks compiler)
 3. Process ownership: works without annotations? (blocks safety promise)
 4. Abstraction erasure: C-equivalent code? (blocks performance promise)
-5. Code generation: matches C/Rust benchmarks? (blocks release)
+5. Code generation: matches C/Rust benchmarks? (blocks release) <!-- perf-target -->
 
 **Dependency chain:** Specification → Frontend → Semantic Analysis → IR → Codegen → Runtime → Stdlib → Toolchain. Each layer validated before the next begins.

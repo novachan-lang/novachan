@@ -8,7 +8,7 @@ verified**, and the key architectural decisions made during implementation. For 
 Not "Phase 0." NOVA has a **self-hosting compiler written in NOVA** (`nova-compiler/test_programs/
 nova_compiler.nova`, ~11.4K lines), compiled by `gen3_test.exe` (currently gen25), emitting LLVM IR,
 linked with a C runtime (`output/nova_runtime.c`). It self-compiles to a **byte-identical fixpoint**
-(deterministic) at **~0.98× C** performance. Phases 0–14 are substantially implemented; Phases 7–14 were
+(deterministic); its measured speed against C, Rust and Go is the CI table (CI run 49476000924). Phases 0–14 are substantially implemented; Phases 7–14 were
 made genuinely real and oracle-verified in the 2026-05-28/29 work (71/71 regression green).
 
 ## Compilation pipeline (as-built)
@@ -30,7 +30,7 @@ or another primitive (int 0 ≡ false ≡ null bits). The resolution (FINDING #1
 - **Box-ADDRESS-RANGE tagging** is the key trick: the runtime tracks the min/max address of allocated
   boxes (`g_box_lo`/`g_box_hi`). The box check is a cheap range compare — values outside the window are
   rejected in one compare with **no dereference**. Programs that never box pay nothing, so hot container
-  reads keep 0.98× C. This avoids the `IsBadReadPtr`-per-read perf cliff and avoids tag-bit/large-int
+  reads stay on the fast path. This avoids the `IsBadReadPtr`-per-read perf cliff and avoids tag-bit/large-int
   collisions (it never tags raw integers).
 - **The compiler boxes at statically-typed insertion points** (it knows the type there): `list.push(float)`
   → `list_append_fbox`; `d[k]=bool` → `index_set "bbox"` marker → `dict_set_bbox`. Accessors
