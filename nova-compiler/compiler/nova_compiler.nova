@@ -29120,7 +29120,28 @@ fn ire_emit_width_wrap(e: IrEmitter, dest: string, raw: string, w: string)
 // it is 0 or -1 (b + 1 <=u 1), so the sdiv/srem can never trap; x % 1 is already the 0 both edges
 // answer, and for the quotient those two edges are exactly the wrapping x * b (0 and -x).
 // Branch-free, and with a constant divisor LLVM folds the selects away.
-fn ire_emit_int_divmod(e: IrEmitter, dest: string, a: string, b: string, is_div: bool)
+//
+// Roadmap 3.3 (fail closed): a zero divisor no longer answers 0. It stops with "division by zero in
+// f, line N: a / 0" (or `%`) through nova_rt_div_zero_fail, on a branch marked unlikely, so the
+// divisor reaching the selects below is never 0.
+fn ire_emit_int_divmod(e: IrEmitter, dest: string, a: string, b: string, is_div: bool, line: int)
+    let zn = str(e.ire_tc)
+    e.ire_tc = e.ire_tc + 1
+    ire_indent(e, "%dznz" + zn + " = icmp ne i64 " + b + ", 0")
+    ire_indent(e, "br i1 %dznz" + zn + ", label %dzok" + zn + ", label %dzfail" + zn + ", !prof !90")
+    ire_line(e, "dzfail" + zn + ":")
+    let shown = e.ire_cur_fn_name
+    if shown == "nova_user_main"
+        shown = "main"
+    let fnm = ire_intern_string(e, shown)
+    ire_indent(e, "%dzsp" + zn + " = " + strlit_gep_name(fnm, len(shown) + 1))
+    ire_indent(e, "%dzs" + zn + " = ptrtoint ptr %dzsp" + zn + " to i64")
+    let dop = "1"
+    if is_div
+        dop = "0"
+    ire_indent(e, "call i64 @nova_rt_div_zero_fail(i64 " + dop + ", i64 " + a + ", i64 " + str(line) + ", i64 %dzs" + zn + ")")
+    ire_indent(e, "unreachable")
+    ire_line(e, "dzok" + zn + ":")
     let bp1 = dest + ".dbp"
     let ok = dest + ".dok"
     let bs = dest + ".dbs"
@@ -29394,7 +29415,7 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                             ire_mark_float(e, dest)   // Repr Inference: SSA temp, provably raw double bits
                         else if tk == "int"
                             // C-01 §8.81 (roadmap 2.5): inline, both modes (see ire_emit_int_divmod).
-                            ire_emit_int_divmod(e, dest, args[0], args[1], true)
+                            ire_emit_int_divmod(e, dest, args[0], args[1], true, line)
                         else
                             ire_indent(e, dest + " = call i64 @nova_rt_div(i64 " + args[0] + ", i64 " + args[1] + ")")
             else if op == "mod"
@@ -29421,7 +29442,7 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                             ire_mark_float(e, dest)   // Repr Inference: SSA temp, provably raw double bits
                         else if tk == "int"
                             // C-01 §8.81 (roadmap 2.5): inline, both modes (see ire_emit_int_divmod).
-                            ire_emit_int_divmod(e, dest, args[0], args[1], false)
+                            ire_emit_int_divmod(e, dest, args[0], args[1], false, line)
                         else
                             // CORE_GAP 0.2/0.3: guard int %0 + box-aware for `any` (never srem on box pointer bits)
                             ire_indent(e, dest + " = call i64 @nova_rt_mod(i64 " + args[0] + ", i64 " + args[1] + ")")
@@ -33227,6 +33248,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     ire_line(e, "declare i64 @nova_rt_ceil(i64) nounwind readonly")
     ire_line(e, "declare i64 @nova_rt_pow(i64, i64) nounwind readonly")
     ire_line(e, "declare i64 @nova_rt_pow_any(i64, i64) nounwind")
+    ire_line(e, "declare i64 @nova_rt_div_zero_fail(i64, i64, i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_uniform_to_float(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_round(i64) nounwind readonly")
     ire_line(e, "declare i64 @nova_rt_sin(i64) nounwind readonly")

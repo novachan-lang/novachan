@@ -2476,6 +2476,19 @@ int64_t nova_rt_mod_i64(int64_t a, int64_t b) {
     return a % b;
 }
 
+/* Roadmap 3.3: the rare side of a compiled int `/` or `%` whose divisor is 0 (op 0 is `/`, 1 is `%`).
+   Names the function, line and dividend, then stops like any panic. */
+int64_t nova_rt_div_zero_fail(int64_t op, int64_t a, int64_t line, int64_t fn_name) {
+    const char* fn = fn_name ? (const char*)(uintptr_t)fn_name : "?";
+    char msg[256];
+    snprintf(msg, sizeof msg, "division by zero in %s, line %lld: %lld %s 0",
+             fn, (long long)line, (long long)a, op == 0 ? "/" : "%");
+    fprintf(stderr, "NOVA panic: %s\n", msg);
+    fflush(stderr);
+    nova_panic(msg);
+    return 0;
+}
+
 NOVA_NOINLINE static int64_t nova_rt_unbox_slow(int64_t handle) {
     /* C-01-OVERFLOW: this `payload` is CORRECT for a NOVA_BOX_INT and must stay -- do not
        "fix" it to mirror nova_rt_unbox_elem_slow's keep-it-boxed rule. This is the SCALAR
