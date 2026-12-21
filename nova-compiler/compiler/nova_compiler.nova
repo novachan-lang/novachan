@@ -14248,28 +14248,16 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                 ir_emit_inst(b, "make_closure", dest, ir_type_any(), capture_regs, tramp_name, len(captures))
                 return dest
             else if tag == "null"
-                // 1.6 FIRST-CLASS NULL (experiment, default OFF).
-                //
-                // Historically `null` lowers to a raw 0, which is why `null` and integer 0
-                // are indistinguishable -- the last real soundness hole in the language.
-                // The runtime ALREADY has a distinct null: NOVA_BOX_NULL + a pinned
-                // singleton oddball cell, built for the JSON value model precisely "so
-                // bool/null survive as first-class values distinct from integer 0/1".
-                // nova_rt_null() returns it. So the language-level gap is this one lowering.
-                //
-                // Gated by NOVA_FIRSTCLASS_NULL=1 because flipping it CHANGES THE MEANING
-                // of `x == null` wherever x is integer 0 -- correct, and therefore breaking,
-                // across 510 existing call sites. Flag OFF emits the identical const_int 0,
-                // so the compiler still reconverges byte-identically and nothing moves until
-                // the flag is deliberately set. Turning it ON for a full regression run makes
-                // the suite REPORT the blast radius instead of us estimating it.
-                if env("NOVA_FIRSTCLASS_NULL") == "1"
-                    let _fcn = ir_fresh_reg(b)
-                    ir_emit_side(b, "call", _fcn, ir_type_any(), [], "nova_rt_null", 0)
-                    return _fcn
-                let dest = ir_fresh_reg(b)
-                ir_emit_inst(b, "const_int", dest, ir_type_any(), [], "0", 0)
-                return dest
+                // C-01 §8.83 (null safety stage 0): `null` is its own value, the runtime's pinned
+                // NOVA_BOX_NULL singleton (nova_rt_null), in both tag modes. It used to lower to a
+                // raw 0, the same word as the int 0 with tags off, so `0 == null` was true and a null
+                // in a list printed as 0. The singleton is falsy and 0 in arithmetic and orderings,
+                // and under == it equals only itself (and an Option none, the same optional). The
+                // compiler's own no-value placeholder (a bare `return`, `let x` with no value) is
+                // the same Expr and is absence too, so it lowers the same way.
+                let _fcn = ir_fresh_reg(b)
+                ir_emit_side(b, "call", _fcn, ir_type_any(), [], "nova_rt_null", 0)
+                return _fcn
             else if tag == "float"
                 let bits = float_bits(value)
                 let dest = ir_fresh_reg(b)
@@ -14690,10 +14678,7 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                     let _amb_dest = ir_fresh_reg(b)
                     // 3.6: `_strict` panics (naming field and type) when the receiver is a struct that
                     // lacks the field, where the plain lookup returned a silent 0.
-                    let _amb_sym = "nova_rt_field_get_strict"
-                    if env("NOVA_FIRSTCLASS_NULL") == "1"
-                        _amb_sym = "nova_rt_field_get_abs"
-                    ir_emit_side(b, "call", _amb_dest, ir_type_any(), [obj, _amb_name], _amb_sym, 0)
+                    ir_emit_side(b, "call", _amb_dest, ir_type_any(), [obj, _amb_name], "nova_rt_field_get_strict", 0)
                     return _amb_dest
                 // 3.6: the receiver's type is unknown here AND no struct or variant in the program
                 // declares a field with this name, so no value this read could ever see has it.
@@ -14880,8 +14865,7 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                     m_si = m_si + 1
                 let m_hash = ""
                 if m_need != 1
-                    m_hash = ir_fresh_reg(b)
-                    ir_emit_inst(b, "field_get", m_hash, ir_type_int(), [m_subject], "__type_hash", 0)
+                    m_hash = ir_emit_match_tag(b, m_subject, children, 1)
                 let m_arm_labels = []
                 let m_aidx = 0
                 while m_aidx < m_arm_count
@@ -15368,6 +15352,37 @@ fn ir_pattern_is_sum(b: IrBuilder, pat: Expr) -> bool
             if pt == "pat_ctor" and (pn == 1 or ir_is_builtin_sum_ctor(b, pv))
                 return true
     false
+
+// C-01 §8.83: emit the read of the tag a ctor match compares, for a match whose arms are `arms`
+// (match-expression arm Exprs from index `first`, or match-statement arm Stmts with first = 0). A
+// match with an unshadowed Some or None arm reads it through nova_rt_option_tag, which answers None
+// for null: a null in an optional slot is that optional's None (`T?`, `Option<T>` and null are one
+// concept). Every other match reads the type hash / sum tag in slot 0 inline, as before.
+fn ir_emit_match_tag(b: IrBuilder, subject: string, arms: list, first: int) -> string
+    let is_opt = false
+    let i = first
+    while i < len(arms)
+        let pat = null_expr()
+        if first == 1
+            match arms[i]
+                Expr(_at, _av, _an, _ac, _af, _aln) =>
+                    if len(_ac) >= 1
+                        pat = _ac[0]
+        else
+            match arms[i]
+                Stmt(_st, _sn, _sp, _sb, _sps, _se, _sa, _sln) =>
+                    pat = _sp
+        match ir_resolve_pattern(b, pat)
+            Expr(pt, pv, pn, pch, pf, pln) =>
+                if pt == "pat_ctor" and (pv == "Some" or pv == "None") and ir_pattern_is_sum(b, pat)
+                    is_opt = true
+        i = i + 1
+    let r = ir_fresh_reg(b)
+    if is_opt
+        ir_emit_inst(b, "call", r, ir_type_int(), [subject], "nova_rt_option_tag", 0)
+    else
+        ir_emit_inst(b, "field_get", r, ir_type_int(), [subject], "__type_hash", 0)
+    r
 
 // 2.1: the runtime tag a ctor pattern must match. `pn == 1` means inference marked this
 // a built-in sum match (compare the NovaResult TAG: Ok/Some = 0, Err/None = 1) -- it is
@@ -16423,8 +16438,7 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                             sm_sum = sm_sum or ir_pattern_is_sum(b, sm_pat)
                 let hash_reg = ""
                 if sm_need != 1
-                    hash_reg = ir_fresh_reg(b)
-                    ir_emit_inst(b, "field_get", hash_reg, ir_type_int(), [subject], "__type_hash", 0)
+                    hash_reg = ir_emit_match_tag(b, subject, body, 0)
                 let arm_count = len(body)
                 let arm_idx = 0
                 let arm_labels = []
@@ -16665,8 +16679,7 @@ fn ir_lower_last_stmt(b: IrBuilder, stmt: Stmt)
                 let fall_label = ir_fresh_label(b, "rmatch_fall")
                 let hash_reg = ""
                 if rm_need != 1
-                    hash_reg = ir_fresh_reg(b)
-                    ir_emit_inst(b, "field_get", hash_reg, ir_type_int(), [subject], "__type_hash", 0)
+                    hash_reg = ir_emit_match_tag(b, subject, body, 0)
                 let arm_idx = 0
                 for arm in body
                     match arm
@@ -17860,6 +17873,18 @@ fn nt_unit() -> NType
 fn nt_any() -> NType
     NType("any", "", [], 0)
 
+// C-01 §8.83 (null safety stage 0): the type of the `null` literal. Its own type, so later stages
+// (warnings, the fixer, the new edition) can find every null; in stage 0 it is still kind `any` and
+// so unifies with every type exactly as `any` does: no program gains or loses a type error.
+fn nt_null() -> NType
+    NType("any", "null", [], 0)
+
+fn nt_is_null(t: NType) -> bool
+    match t
+        NType(k, n, p, i) =>
+            return k == "any" and n == "null"
+    false
+
 fn nt_nothing() -> NType
     NType("nothing", "", [], 0)
 
@@ -18291,42 +18316,50 @@ fn ti_check_arith_operand(st: TiState, op: string, t: NType, line: int)
         ti_error(st, "operator '" + op + "' is not defined for " + ti_type_str(w) + "; it takes numbers", line)
 
 fn ti_type_str(t: NType) -> string
+    ti_type_str_k(t, true)
+
+// ti_type_str with the null type shown as `any` when show_null is false: stage 0 of null safety
+// (C-01 §8.83) gives null its own type, but it still behaves exactly as `any`, so a comparison of
+// types that decides behaviour (ti_export_ir_types) must not see the difference.
+fn ti_type_str_k(t: NType, show_null: bool) -> string
     match t
         NType(kind, name, params, id) =>
             if kind == "var"
                 return "?T" + str(id)
+            if show_null and nt_is_null(t)
+                return "null"
             if kind == "const"
                 return name
             if kind == "list" and len(params) > 0
-                return "List<" + ti_type_str(params[0]) + ">"
+                return "List<" + ti_type_str_k(params[0], show_null) + ">"
             if kind == "dict" and len(params) >= 2
-                return "Dict<" + ti_type_str(params[0]) + ", " + ti_type_str(params[1]) + ">"
+                return "Dict<" + ti_type_str_k(params[0], show_null) + ", " + ti_type_str_k(params[1], show_null) + ">"
             if kind == "fn" and len(params) > 0
                 let ret = params[len(params) - 1]
                 let ps = []
                 let i = 0
                 while i < len(params) - 1
-                    push(ps, ti_type_str(params[i]))
+                    push(ps, ti_type_str_k(params[i], show_null))
                     i = i + 1
-                return "(" + join(ps, ", ") + ") -> " + ti_type_str(ret)
+                return "(" + join(ps, ", ") + ") -> " + ti_type_str_k(ret, show_null)
             if kind == "channel" and len(params) > 0
-                return "Channel<" + ti_type_str(params[0]) + ">"
+                return "Channel<" + ti_type_str_k(params[0], show_null) + ">"
             if kind == "struct"
                 if len(params) == 0
                     return name
                 let sa = []
                 for p in params
-                    push(sa, ti_type_str(p))
+                    push(sa, ti_type_str_k(p, show_null))
                 return name + "<" + join(sa, ", ") + ">"
             if kind == "sum" and len(params) >= 2
-                return ti_type_str(params[0]) + " | " + ti_type_str(params[1])
+                return ti_type_str_k(params[0], show_null) + " | " + ti_type_str_k(params[1], show_null)
             if kind == "tuple"
                 let ps = []
                 for p in params
-                    push(ps, ti_type_str(p))
+                    push(ps, ti_type_str_k(p, show_null))
                 return "(" + join(ps, ", ") + ")"
             if kind == "process" and len(params) > 0
-                return "Process<" + ti_type_str(params[0]) + ">"
+                return "Process<" + ti_type_str_k(params[0], show_null) + ">"
             return kind
     "any"
 
@@ -20815,7 +20848,7 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
             if tag == "bool"
                 return nt_bool()
             if tag == "null"
-                return nt_any()
+                return nt_null()
             if tag == "named_arg"
                 if len(children) > 0
                     return ti_infer_expr(st, children[0])
@@ -23805,7 +23838,7 @@ fn ti_export_ir_types(st: TiState)
         let same = true
         let i = 1
         while i < len(ts) and same
-            same = ti_type_str(ti_zonk(st, ts[i])) == ti_type_str(first)
+            same = ti_type_str_k(ti_zonk(st, ts[i]), false) == ti_type_str_k(first, false)
             i = i + 1
         if same
             st.ti_local_ir[k] = ti_to_ir_type(first)
@@ -25288,18 +25321,16 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
     match inst
         IrInst(op, dest, typ, args, value, num, effect, line) =>
             ir_scan_list_taint(rt, st, op, args, value)
+            // C-01 §8.83 NULL EDGE: the null literal (nova_rt_null) is marked so the compare edge can
+            // answer `x == null` from x's kind: never for a typed int, bool or float, the runtime null
+            // test for a uniform value or a pointer kind.
+            if op == "call" and value == "nova_rt_null" and dest != ""
+                rt["@null@" + dest] = 1
             if op == "const_int"
                 if typ.kind == "bool"
                     rt[dest] = "bool"
                     rt["@nn@" + dest] = 1
                     return IrInst(op, dest, typ, args, value, num, effect, line)
-                // C-01 §8.21 NULL EDGE: `null` (and the no-value fallback) lowers to a const_int 0
-                // typed `any`. It stays typed int, so it is stored as a tagged 0, the int its
-                // gate-off meaning is (`d["k"] == 0`, `contains([0], null)`). The mark lets the
-                // compare edge send `x == null` to the runtime, which also matches the raw 0 the
-                // runtime stores for none, and keeps a `return null` from typing a function int.
-                if typ.kind == "any"
-                    rt["@null@" + dest] = 1
                 rt[dest] = "int"
                 if num >= 0
                     rt["@nn@" + dest] = 1
@@ -27675,6 +27706,33 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 let fs_untag = ir_untag_int_reg(rt, new_insts, args[1], line)
                                 push(new_insts, IrInst(op, dest, typ, [args[0], fs_untag], value, num, effect, line))
                                 handled = true
+                        else if (op == "eq" or op == "neq") and len(args) == 2 and (contains(rt, "@null@" + args[0]) or contains(rt, "@null@" + args[1]))
+                            // C-01 §8.83 NULL EDGE, both tag modes. `x == null` / `x != null` is decided
+                            // by x's kind: a typed int, bool or float is never null, so the answer is
+                            // a constant; a pointer kind (a string, list, dict or struct) is null when
+                            // it is the raw 0 an unset pointer slot holds or the null value; any other
+                            // (uniform) value asks nova_rt_eq_null, which matches the null value and
+                            // an Option none (the same optional), and with tags on the raw 0 a uniform
+                            // slot only holds for absence (an int 0 there is the tag pattern 1).
+                            // Orderings against null go the ordinary paths: null orders as 0.
+                            let null_at = 0
+                            if not contains(rt, "@null@" + args[0])
+                                null_at = 1
+                            let null_other = ir_reg_type(rt, args[1 - null_at])
+                            if null_other == "int" or null_other == "bool" or null_other == "float"
+                                let null_ans = "0"
+                                if op == "neq"
+                                    null_ans = "1"
+                                push(new_insts, IrInst("const_int", dest, ir_type_bool(), [], null_ans, parse_int(null_ans), "pure", line))
+                            else
+                                let null_fn = "nova_rt_eq_null"
+                                if null_other == "str" or null_other == "list" or null_other == "dict" or null_other == "intlist" or null_other == "floatlist" or contains(frt, "@sfkinds@" + null_other)
+                                    null_fn = "nova_rt_eq_null_ptr"
+                                if op == "neq"
+                                    null_fn = "nova_rt_neq" + slice(null_fn, 10, len(null_fn))
+                                push(new_insts, IrInst("call", dest, ir_type_bool(), [args[1 - null_at]], null_fn, 0, "pure", line))
+                            rt[dest] = "bool"
+                            handled = true
                         else if (op == "eq" or op == "neq" or op == "lt" or op == "le" or op == "gt" or op == "ge") and len(args) == 2 and nova_emit_tags_active()
                             // C-01 gap 2 §8.13, the DYNAMIC COMPARE edge: a compare whose operand
                             // type is "any" (one side is a uniform any/val value) goes to
@@ -27707,95 +27765,57 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                                 cmp_dyn = false
                                 c_typ = ir_type_int()
                                 c_val = ""
-                            // §8.21 NULL EDGE: null is a raw 0 under the gate and its gate-off meaning is
-                            // the int 0. `x == null` / `x != null`: a uniform x asks the runtime, which
-                            // matches none, a raw `false`, a tagged int 0, a float 0.0 and a bool box
-                            // `false`; so does a pointer-kind x. Against a raw int, bool or float x
-                            // (any compare, orderings too) null is the int 0, as with the gate off.
-                            // An ordering against a uniform x goes the dynamic path.
-                            let null_at = -1
-                            if contains(rt, "@null@" + args[0])
-                                null_at = 0
-                            else if contains(rt, "@null@" + args[1])
-                                null_at = 1
-                            let null_other = ""
-                            if null_at >= 0
-                                null_other = ir_reg_type(rt, args[1 - null_at])
-                            // A pointer kind (a string, a list, a dict, a struct) holds a pointer or a
-                            // raw 0 for null, never a raw int, so the runtime test is exact for it too
-                            // (`p != null` with p from a function returning a struct or null).
-                            let null_ptr_kind = null_other == "str" or null_other == "list" or null_other == "dict" or null_other == "intlist" or null_other == "floatlist" or contains(frt, "@sfkinds@" + null_other)
-                            let null_uniform = null_other == "any" or null_other == "val" or null_ptr_kind
-                            if null_at >= 0 and (op == "eq" or op == "neq") and null_uniform
-                                let null_fn = "nova_rt_eq_null"
+                            // §8.21: `x == n` with x uniform and n a raw int (not a bool) asks the
+                            // runtime with n still raw. Tagged, an int 0 no longer matched the raw 0
+                            // a missing key, none or a raw `false` is (`d["nope"] == n` with `let n =
+                            // null`); gate off they are all 0.
+                            let ei_at = -1
+                            if cmp_dyn and (op == "eq" or op == "neq")
+                                let ei_t0 = ir_reg_type(rt, args[0])
+                                let ei_t1 = ir_reg_type(rt, args[1])
+                                // §8.22: a bool is its int 0/1 here, as a bool in a uniform slot
+                                // now is (`xs[0] == t` with t = `len(s) > 1`).
+                                if (ei_t0 == "int" or ei_t0 == "bool") and (ei_t1 == "any" or ei_t1 == "val")
+                                    ei_at = 0
+                                else if (ei_t1 == "int" or ei_t1 == "bool") and (ei_t0 == "any" or ei_t0 == "val")
+                                    ei_at = 1
+                            if ei_at >= 0
+                                let ei_fn = "nova_rt_eq_int"
                                 if op == "neq"
-                                    null_fn = "nova_rt_neq_null"
-                                push(new_insts, IrInst("call", dest, ir_type_bool(), [args[1 - null_at]], null_fn, 0, "pure", line))
+                                    ei_fn = "nova_rt_neq_int"
+                                let ei_n = args[ei_at]
+                                if ir_reg_type(rt, ei_n) == "bool"
+                                    ei_n = ir_bool_raw_call(rt, new_insts, ei_n, line)
+                                push(new_insts, IrInst("call", dest, ir_type_bool(), [args[1 - ei_at], ei_n], ei_fn, 0, "pure", line))
                                 rt[dest] = "bool"
                                 handled = true
                             else
-                                if null_at >= 0 and (null_other == "int" or null_other == "bool")
-                                    cmp_dyn = false
-                                    c_typ = ir_type_int()
-                                    c_val = ""
-                                else if null_at >= 0 and null_other == "float"
-                                    // the raw 0 is promoted to 0.0, as an int operand is (`-0.0 == null`)
-                                    cmp_dyn = false
-                                    c_typ = ir_type_float()
-                                    c_val = "L"
-                                    if null_at == 1
-                                        c_val = "R"
-                                // §8.21: `x == n` with x uniform and n a raw int (not a bool) asks the
-                                // runtime with n still raw. Tagged, an int 0 no longer matched the raw 0
-                                // a missing key, none or a raw `false` is (`d["nope"] == n` with `let n =
-                                // null`); gate off they are all 0.
-                                let ei_at = -1
-                                if cmp_dyn and (op == "eq" or op == "neq")
-                                    let ei_t0 = ir_reg_type(rt, args[0])
-                                    let ei_t1 = ir_reg_type(rt, args[1])
-                                    // §8.22: a bool is its int 0/1 here, as a bool in a uniform slot
-                                    // now is (`xs[0] == t` with t = `len(s) > 1`).
-                                    if (ei_t0 == "int" or ei_t0 == "bool") and (ei_t1 == "any" or ei_t1 == "val")
-                                        ei_at = 0
-                                    else if (ei_t1 == "int" or ei_t1 == "bool") and (ei_t0 == "any" or ei_t0 == "val")
-                                        ei_at = 1
-                                if ei_at >= 0
-                                    let ei_fn = "nova_rt_eq_int"
-                                    if op == "neq"
-                                        ei_fn = "nova_rt_neq_int"
-                                    let ei_n = args[ei_at]
-                                    if ir_reg_type(rt, ei_n) == "bool"
-                                        ei_n = ir_bool_raw_call(rt, new_insts, ei_n, line)
-                                    push(new_insts, IrInst("call", dest, ir_type_bool(), [args[1 - ei_at], ei_n], ei_fn, 0, "pure", line))
-                                    rt[dest] = "bool"
-                                    handled = true
-                                else
-                                    let c_args = []
-                                    let ci = 0
-                                    for ca in args
-                                        let other = ir_reg_type(rt, args[1 - ci])
-                                        if cmp_dyn and ir_reg_type(rt, ca) == "int" and (other == "any" or other == "val")
-                                            push(c_args, ir_tag_int_call(rt, new_insts, ca, line))
-                                        else if cmp_dyn and ir_reg_type(rt, ca) == "float" and (other == "any" or other == "val")
-                                            // §8.28: a float register against a uniform value. The runtime
-                                            // compare reads an odd raw operand as a tagged int, and a
-                                            // computed double is odd about half the time
-                                            // (`got > want + 0.001` with `got` uniform). Boxed, it is
-                                            // read as the float it is; a register that already holds a
-                                            // float box is unchanged by nova_rt_box_float. Same rule as a
-                                            // float argument widening into an `any` parameter above.
-                                            push(c_args, ir_box_float_call(rt, new_insts, ca, line))
-                                        else if cmp_dyn and ir_reg_type(rt, ca) == "bool" and (other == "any" or other == "val") and nova_emit_tags_active()
-                                            // §8.22: a bool register is its raw 0/1 (`t = len(s) > 1`),
-                                            // or a bool box a `-> bool` function read dynamically
-                                            // (`field_get`). Made uniform the way its trampoline makes
-                                            // it (the 0/1 tagged, a box kept), then compared dynamically.
-                                            push(c_args, ir_bool_uniform_call(rt, new_insts, ca, line))
-                                        else
-                                            push(c_args, ca)
-                                        ci = ci + 1
-                                    push(new_insts, IrInst(op, dest, c_typ, c_args, c_val, num, effect, line))
-                                    handled = true
+                                let c_args = []
+                                let ci = 0
+                                for ca in args
+                                    let other = ir_reg_type(rt, args[1 - ci])
+                                    if cmp_dyn and ir_reg_type(rt, ca) == "int" and (other == "any" or other == "val")
+                                        push(c_args, ir_tag_int_call(rt, new_insts, ca, line))
+                                    else if cmp_dyn and ir_reg_type(rt, ca) == "float" and (other == "any" or other == "val")
+                                        // §8.28: a float register against a uniform value. The runtime
+                                        // compare reads an odd raw operand as a tagged int, and a
+                                        // computed double is odd about half the time
+                                        // (`got > want + 0.001` with `got` uniform). Boxed, it is
+                                        // read as the float it is; a register that already holds a
+                                        // float box is unchanged by nova_rt_box_float. Same rule as a
+                                        // float argument widening into an `any` parameter above.
+                                        push(c_args, ir_box_float_call(rt, new_insts, ca, line))
+                                    else if cmp_dyn and ir_reg_type(rt, ca) == "bool" and (other == "any" or other == "val") and nova_emit_tags_active()
+                                        // §8.22: a bool register is its raw 0/1 (`t = len(s) > 1`),
+                                        // or a bool box a `-> bool` function read dynamically
+                                        // (`field_get`). Made uniform the way its trampoline makes
+                                        // it (the 0/1 tagged, a box kept), then compared dynamically.
+                                        push(c_args, ir_bool_uniform_call(rt, new_insts, ca, line))
+                                    else
+                                        push(c_args, ca)
+                                    ci = ci + 1
+                                push(new_insts, IrInst(op, dest, c_typ, c_args, c_val, num, effect, line))
+                                handled = true
                         else if op == "not" or op == "and" or op == "or"
                             // C-01 Stage 2 producer row 9 (C01_COMPILER_PRODUCER_AUDIT.md §2):
                             // re-verified NOT a producer. This branch only READS an existing
@@ -28000,18 +28020,13 @@ fn ir_float_slots(blocks: list, frt: dict) -> dict
             out[_k] = 1
     out
 
-// 1.6 ABSENT-AS-NULL. Returns the runtime symbol to emit for a read that can MISS.
-//
-// The choice is made at COMPILE time and baked into the emitted symbol, not read from the
-// environment at run time. That matters: a shipped binary then has exactly one absent
-// convention, and no end user can change what a program means by setting a variable.
-//
-// `base` is the legacy symbol; the absent-as-null twin is always `base + "_abs"`, which
-// keeps the naming mechanical so a new read site cannot pick a mismatched pair.
+// C-01 §8.83: the runtime symbol for a read that can MISS (a dict key, a field read by name, an
+// index into a dict): the `_abs` twin, which answers null for a missing entry where `base` answers
+// 0. Null is its own value now (§8.83), so a missing entry is null in every build (it was behind the
+// NOVA_FIRSTCLASS_NULL experiment, and 0 by default, where `d["nope"] == null` only held because
+// null was 0).
 fn ir_absent_sym(base: str) -> str
-    if env("NOVA_FIRSTCLASS_NULL") == "1"
-        return base + "_abs"
-    base
+    base + "_abs"
 
 // True when `st` holds exactly the keys and values snapshotted before an inference round.
 // Inference only adds keys to `st` or rewrites their (scalar) values, never removes one, so
@@ -28212,8 +28227,8 @@ fn ir_analyze_return_type(func: IrFunction, frt: dict, fpt: dict, addr_taken: di
 // (4609434218613702656) in both modes; `return null` first and `return "s"` later typed it int with
 // tags off, and the caller printed the string's address. The rules, per kind of return value
 // (ir_ret_join):
-//   - a `return null` is the null of whatever the other returns are: int alone, the pointer kind's
-//     own null (a raw 0 in both modes) beside a string, list, dict or struct, 0.0 beside a float;
+//   - a `return null` is a dynamic value (C-01 §8.83: the null singleton, not the int 0), the
+//     rule just below;
 //   - an int with a float is float (the checker's ti_ret_join_bind agrees, and the return edge
 //     converts an int return of a float function, ir_float_dest_conv); a bool with an int or a float
 //     is uniform, so the bool leaves as its bool box and still prints true (§8.58), and the number
@@ -28232,7 +28247,6 @@ fn ir_analyze_return_type(func: IrFunction, frt: dict, fpt: dict, addr_taken: di
 // its own fixpoint (ir_infer_rounds), not a fixed 3 rounds.
 fn ir_return_type_of(blocks: list, rt: dict) -> string
     let k = ""
-    let has_null = false
     let has_dyn = false
     for block in blocks
         match block
@@ -28242,19 +28256,14 @@ fn ir_return_type_of(blocks: list, rt: dict) -> string
                         if top == "return" and len(targs) > 0
                             let rv = targs[0]
                             if rv != "0" and contains(rt, rv)
-                                if contains(rt, "@null@" + rv)
-                                    has_null = true
-                                else if rt[rv] == "any" or rt[rv] == "val"
+                                // C-01 §8.83: a `return null` is a dynamic value like any other (it
+                                // was the int 0 while null was 0), so beside an int it makes the
+                                // function uniform and the null reaches the caller.
+                                if rt[rv] == "any" or rt[rv] == "val" or contains(rt, "@null@" + rv)
                                     has_dyn = true
                                 else
                                     k = ir_ret_join(k, rt[rv])
     if k == ""
-        if has_dyn and has_null
-            return "@uniform@"
-        if has_dyn
-            return "any"
-        if has_null
-            return "int"
         return "any"
     if has_dyn and k != "float"
         return "@uniform@"
@@ -28303,6 +28312,9 @@ fn ir_builtin_kind_exception(name: string) -> string
     // Registered `T -> T` / `List<T> -> T`: ir_infer_one sends every operand that is not an int
     // (or an intlist) to a float or a dynamic variant before this point, so here the result is int.
     if name == "nova_rt_max" or name == "nova_rt_min" or name == "nova_rt_sum" or name == "nova_rt_list_min" or name == "nova_rt_list_max"
+        return "int"
+    // C-01 §8.83: the Some/None tag (ir_emit_match_tag) is a raw 0/1, as the inline slot-0 read is.
+    if name == "nova_rt_option_tag"
         return "int"
     // Raw 0/1 lowering targets: `k in d` (nova_rt_dict_has), the is_int / is_str
     // / ... family (nova_rt_type_pred), and is_null of a uniform value (§8.41c).
@@ -32994,9 +33006,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
         ire_line(e, "declare i64 @nova_rt_index_get_r(i64, i64) nounwind")
         ire_line(e, "declare i64 @nova_rt_index_get_r_abs(i64, i64) nounwind")
         ire_line(e, "declare i64 @nova_rt_index_set_r(i64, i64, i64) nounwind")
-        ire_line(e, "declare i64 @nova_rt_eq_null(i64) nounwind")
         ire_line(e, "declare i64 @nova_rt_is_null_u(i64) nounwind")
-        ire_line(e, "declare i64 @nova_rt_neq_null(i64) nounwind")
         ire_line(e, "declare i64 @nova_rt_eq_int(i64, i64) nounwind")
         ire_line(e, "declare i64 @nova_rt_neq_int(i64, i64) nounwind")
         ire_line(e, "declare i64 @nova_rt_assert_eq_k(i64, i64, i64) nounwind")
@@ -33013,6 +33023,12 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     ire_line(e, "declare i64 @nova_rt_dict_get_abs(i64, i64) nounwind")     // 1.6; NOT readonly -- mints the null singleton on first call
     ire_line(e, "declare i64 @nova_rt_index_get_abs(i64, i64) nounwind")    // 1.6; NOT readonly -- see above
     ire_line(e, "declare i64 @nova_rt_field_get_abs(i64, i64) nounwind")    // 1.6; NOT readonly -- see above
+    // C-01 §8.83: `x == null` / `x != null` for a uniform x and for a pointer-kind x, both tag modes.
+    ire_line(e, "declare i64 @nova_rt_eq_null(i64) nounwind")
+    ire_line(e, "declare i64 @nova_rt_neq_null(i64) nounwind")
+    ire_line(e, "declare i64 @nova_rt_eq_null_ptr(i64) nounwind")
+    ire_line(e, "declare i64 @nova_rt_neq_null_ptr(i64) nounwind")
+    ire_line(e, "declare i64 @nova_rt_option_tag(i64) nounwind readonly")
     ire_line(e, "declare i64 @nova_rt_str_concat(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_int_to_str(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_bool_to_str(i64) nounwind")
@@ -36861,7 +36877,7 @@ fn nova_compile_file(input_path: string, output_path: string, use_ir: int, targe
 // listed here, because it can change the emitted .ll, or listed in tools/check_cache_key.py as
 // only naming where files and tools are; that script fails CI when a new read is in neither.
 fn nova_cache_key(target: string) -> string
-    let keyed = ["NOVA_AUTO_ARENA", "NOVA_CHECK_IMPORTS", "NOVA_COV", "NOVA_DBG", "NOVA_DWARF_VARS", "NOVA_EMIT_TAGS", "NOVA_ESCAPE_STATS", "NOVA_EXPLAIN_ANY", "NOVA_EXPLAIN_BOXING", "NOVA_EXP_DBG", "NOVA_EXP_NOMARK", "NOVA_FIRSTCLASS_NULL", "NOVA_NO_FULLRC", "NOVA_NO_SROA", "NOVA_NO_TRACK8", "NOVA_S4_ESCAPE", "NOVA_S5_ABI", "NOVA_S5_HOF", "NOVA_STRUCT_RET", "NOVA_T8_NO_DROP", "NOVA_T8_W8", "NOVA_TI_STRICT", "NOVA_TRACK8"]
+    let keyed = ["NOVA_AUTO_ARENA", "NOVA_CHECK_IMPORTS", "NOVA_COV", "NOVA_DBG", "NOVA_DWARF_VARS", "NOVA_EMIT_TAGS", "NOVA_ESCAPE_STATS", "NOVA_EXPLAIN_ANY", "NOVA_EXPLAIN_BOXING", "NOVA_EXP_DBG", "NOVA_EXP_NOMARK", "NOVA_NO_FULLRC", "NOVA_NO_SROA", "NOVA_NO_TRACK8", "NOVA_S4_ESCAPE", "NOVA_S5_ABI", "NOVA_S5_HOF", "NOVA_STRUCT_RET", "NOVA_T8_NO_DROP", "NOVA_T8_W8", "NOVA_TI_STRICT", "NOVA_TRACK8"]
     let exe = self_exe_path()
     let key = "nova-ll-cache 1\ntarget=" + target + "\ncompiler=" + exe + " " + str(build_file_mtime(exe))
     for name in keyed
@@ -40559,7 +40575,7 @@ fn lsp_build_keyword_docs() -> dict
     d["as"] = "**as** - Type cast / alias\n\nUsed for type conversions or import aliases."
     d["true"] = "**true** - Boolean literal\n\nThe boolean value `true`."
     d["false"] = "**false** - Boolean literal\n\nThe boolean value `false`."
-    d["null"] = "**null** - Null value\n\nRepresents the absence of a value. Note: in NOVA, `null` is indistinguishable from integer `0`."
+    d["null"] = "**null** - Null value\n\nRepresents the absence of a value. `null` is its own value: `0 == null` is false, `null == null` is true, and `null` is the None of an optional (`T?`). It is falsy and counts as 0 in arithmetic."
     d["not"] = "**not** - Logical negation\n\nNegates a boolean expression."
     d["and"] = "**and** - Logical AND\n\nShort-circuiting logical AND operator."
     d["or"] = "**or** - Logical OR\n\nShort-circuiting logical OR operator."

@@ -2386,8 +2386,9 @@ int64_t nova_rt_tag_int(int64_t n) {
 NOVA_NOINLINE static int64_t nova_rt_untag_int_slow(int64_t v) {
     if (nova_is_box(v)) {
         const NovaBox* bx = (const NovaBox*)(uintptr_t)v;
-        /* C-01 §8.58: a bool box (every bool in a uniform slot) is the int 0/1. */
-        if (bx->kind == NOVA_BOX_INT || bx->kind == NOVA_BOX_BOOL) return bx->payload;
+        /* C-01 §8.58: a bool box (every bool in a uniform slot) is the int 0/1. C-01 §8.83: null
+           is the int 0 where an int is wanted (its payload is 0), not the cell's address. */
+        if (bx->kind == NOVA_BOX_INT || bx->kind == NOVA_BOX_BOOL || bx->kind == NOVA_BOX_NULL) return bx->payload;
     }
     return v;
 }
@@ -2579,8 +2580,9 @@ static void nova_rt_oddballs_init(void) {
 /* First-class null / bool values (Stage 0: dead from any NOVA program; reached from json_decode in Stage 1). */
 int64_t nova_rt_null(void) { nova_rt_oddballs_init(); return g_null_box; }
 
-/* ABSENT (missing dict key, unknown field) is first-class null under NOVA_FIRSTCLASS_NULL=1,
-   via nova_rt_dict_get_abs / nova_rt_field_get_abs. It stays raw 0 by DEFAULT.
+/* ABSENT (missing dict key, unknown field) is first-class null, via nova_rt_dict_get_abs /
+   nova_rt_field_get_abs (C-01 §8.83 made it the only behaviour; it was behind
+   NOVA_FIRSTCLASS_NULL=1, with raw 0 by default).
 
    The 2026-08-22 measurement (28 FAIL -> 32 FAIL when absent was routed through the
    singleton) is superseded, and its diagnosis was backwards: the regressions were not
@@ -2629,7 +2631,10 @@ NOVA_NOINLINE static int64_t nova_rt_unbox_elem_slow(int64_t handle) {
            as itself, so `str(xs[0])` prints `true` as `str(xs)` does. Before (§8.22 B3) it left as
            the int 0/1, and the same bool printed `1` once read out of a list or dict. */
         if (bx->kind == NOVA_BOX_BOOL) return handle;
-        return bx->payload;                              /* null -> raw 0 */
+        /* C-01 §8.83: null is its own value and leaves the container as itself (it left as the raw
+           0, so `[0, null][1] == null` was false and `type_of` said int). */
+        if (bx->kind == NOVA_BOX_NULL) return handle;
+        return bx->payload;
     }
     return handle;
 }
@@ -2801,6 +2806,11 @@ static double nova_elem_to_double(int64_t elem) {
    box. The producers were never the bug; the singleton's own arithmetic and
    truthiness were. Fix those FIRST and the producer change becomes safe.
    =========================================================================== */
+static int nova_is_none_cell(int64_t v);   /* C-01 §8.83; defined beside nova_result_probe */
+/* C-01 §8.83: null is the one NOVA_BOX_NULL cell (nova_rt_oddballs_init makes it outside any arena,
+   so deep_copy never copies it), so a pointer compare names it. Read-only, unlike the heap probe in
+   nova_is_null_box, so the Option predicates that use it stay readonly. */
+static inline int nova_is_null_value(int64_t v) { return v != 0 && v == g_null_box; }
 static inline int nova_is_null_box(int64_t v) {
     if (v == 0) return 0;                  /* raw 0 is the LEGACY null, deliberately not this */
     if (!nova_is_box(v)) return 0;
@@ -6969,18 +6979,10 @@ int64_t nova_rt_dict_get(int64_t handle, int64_t key) {
     return nova_dict_get_or(handle, key, 0);
 }
 
-/* 1.6 ABSENT-AS-NULL. Emitted for `d[k]` instead of nova_rt_dict_get when the program is
-   compiled with NOVA_FIRSTCLASS_NULL=1. This is the HALF of 1.6 that the 2026-08-22
-   attempt got right and then abandoned, because at the time the singleton was truthy and
-   arithmetic on it computed on a pointer -- see the NULL VALUE MODEL note. With those
-   fixed, absence now behaves as zero everywhere a number is wanted and as itself under
-   `==`, which is what makes `node.next == null` on an unset key finally TRUE while
-   `let z = 0; z == null` stays FALSE.
-
-   A compile-time choice, NOT a runtime env read: the emitted symbol differs, so a built
-   binary has ONE definite behaviour and the flag cannot change what a shipped program
-   does. Also keeps oddball minting lazy -- with the flag off this symbol is never
-   referenced, so nothing calls nova_rt_null() and the three cells are never allocated. */
+/* 1.6 / C-01 §8.83 ABSENT-AS-NULL. The read the compiler emits for `d[k]` (ir_absent_sym): a
+   missing key is null, the value that is its own (`d["nope"] == null` holds, `d["nope"] == 0` does
+   not), and it is still 0 in arithmetic and falsy (the NULL VALUE MODEL note). It was the 0
+   nova_rt_dict_get answers until null became its own value. */
 int64_t nova_rt_dict_get_abs(int64_t handle, int64_t key) {
     return nova_dict_get_or(handle, key, nova_rt_null());
 }
@@ -9838,8 +9840,9 @@ int64_t nova_rt_bool_to_uniform(int64_t v) { return (v == 0 || v == 1) ? nova_rt
    The register holds 0/1, or a bool box a `-> bool` function read dynamically (`field_get`), which
    gives its payload. C-01 §8.58: with tags off it is also the decode of a uniform value bound for a
    raw int place (a declared int param, an int field, a bitwise operand): there a uniform int is
-   raw already, and a uniform bool is a bool box, which gives its 0/1. Anything else is unchanged. */
-int64_t nova_rt_bool_raw(int64_t v) { return nova_bool_box_raw(v); }
+   raw already, and a uniform bool is a bool box, which gives its 0/1. C-01 §8.83: null gives the
+   int 0 (it gave the cell's address to an int parameter). Anything else is unchanged. */
+int64_t nova_rt_bool_raw(int64_t v) { return nova_is_null_value(v) ? 0 : nova_bool_box_raw(v); }
 
 int64_t nova_rt_print_float(int64_t bits) {
     int64_t s = nova_rt_float_to_str(bits);
@@ -9906,12 +9909,21 @@ static int nova_rt_cmp(int64_t a, int64_t b) {
     int64_t ua = a_tag ? va : nova_rt_unbox(va), ub = b_tag ? vb : nova_rt_unbox(vb);  /* bool->0/1, int passthrough */
     return (ua < ub) ? -1 : ((ua > ub) ? 1 : 0);
 }
-/* C01 §8.21 NULL EDGE: `x == null` for a uniform x under the gate. null is a raw 0, and the
-   gate-off meaning is `x == 0`: true for none, raw `false`, an int 0 (tagged), a float 0.0 and a
-   bool box `false`. nova_rt_eq covers every tagged-0 pairing; a raw 0 is checked first. Emitted
-   only with tags on (the default; not with NOVA_EMIT_TAGS=0). */
-int64_t nova_rt_eq_null(int64_t a) { return (a == 0 || nova_rt_eq(a, nova_int_to_uniform(0))) ? 1 : 0; }
+/* C-01 §8.83 NULL EDGE: `x == null`, both tag modes. null is its own value (the NOVA_BOX_NULL
+   singleton), equal to itself and to an Option none (one optional), never to the int 0, `false` or
+   0.0. A uniform x: with tags on a raw 0 is absence (an int 0 there is the tag pattern 1), so it is
+   null too; with tags off a raw 0 in a uniform slot is the int 0, so it is not (the one place the
+   two modes differ: a value that reaches a uniform slot as a raw 0 for "no value", such as the
+   result of a function that ends without returning one). A pointer-kind x (a string, list, dict or
+   struct, ..._ptr): a raw 0 is the unset pointer, null in both modes. */
+int64_t nova_rt_eq_null(int64_t a) {
+    return ((NOVA_TAGS_ACTIVE && a == 0) || nova_is_null_box(a) || nova_is_none_cell(a)) ? 1 : 0;
+}
 int64_t nova_rt_neq_null(int64_t a) { return nova_rt_eq_null(a) ? 0 : 1; }
+int64_t nova_rt_eq_null_ptr(int64_t a) {
+    return (a == 0 || nova_is_null_box(a) || nova_is_none_cell(a)) ? 1 : 0;
+}
+int64_t nova_rt_neq_null_ptr(int64_t a) { return nova_rt_eq_null_ptr(a) ? 0 : 1; }
 /* C01 §8.21: `u == n` for a uniform u and a RAW int n (a typed-int register, never a bool) under
    the gate. A tagged u decodes and compares exactly; a raw 0 u (none, a missing key, a raw `false`)
    is the int 0 gate off; anything else (a float or bool box, a pointer) goes through nova_rt_eq
@@ -9979,12 +9991,10 @@ int64_t nova_rt_eq(int64_t a, int64_t b) {
     /* 1.6 FIRST-CLASS NULL -- this test MUST come before the unbox below. The null
        cell's payload is 0 (`n->kind = NOVA_BOX_NULL; n->payload = 0`), so unboxing it
        first turns `null` into `0` and makes `null == 0` true, which is exactly the
-       soundness hole this exists to close. A null equals only another null.
-       Flag-independent and safe: under NOVA_FIRSTCLASS_NULL=off the language never
-       mints a NULL box, so the only values reaching here are JSON-decoded nulls --
-       where treating them as distinct from integer 0 is a fix, not a regression. */
+       soundness hole this exists to close. A null equals only another null. */
     int _an = nova_is_null_box(a), _bn = nova_is_null_box(b);
-    if (_an || _bn) return (_an && _bn) ? 1 : 0;
+    /* C-01 §8.83: ... or an Option none, the same optional (`T?` is `Option<T>`; null is its none). */
+    if (_an || _bn) return (_an && _bn) || nova_is_none_cell(_an ? b : a) ? 1 : 0;
     /* Unbox boxed scalars (NovaBox float/bool) so two equal floats compare equal
        regardless of how each was produced (literal=raw bits vs push/dict-set=boxed).
        For every non-box value nova_rt_unbox is a tag-checked no-op, so this only
@@ -23863,8 +23873,9 @@ int64_t nova_rt_str_char_at(int64_t str_val, int64_t index) {
 }
 
 /* The dynamic read, given the container's tag: nova_rt_index_get and its raw-key form below share
-   it, so each looks the tag up once. */
-static NOVA_ALWAYS_INLINE int64_t nova_index_get_at(int64_t obj, NovaMemTag tag, int64_t index) {
+   it, so each looks the tag up once. `absent` is the answer for a value that cannot be indexed at
+   all: 0 for the legacy reads, null for the _abs reads (C-01 §8.83), as a missing dict key is. */
+static NOVA_ALWAYS_INLINE int64_t nova_index_get_at(int64_t obj, NovaMemTag tag, int64_t index, int64_t absent) {
     void* ptr = (void*)(uintptr_t)obj;
     if (tag == NOVA_MEM_DICT) {
         return nova_rt_dict_get(obj, index);
@@ -23906,11 +23917,11 @@ static NOVA_ALWAYS_INLINE int64_t nova_index_get_at(int64_t obj, NovaMemTag tag,
     if (nova_is_readable_str(ptr)) {
         return nova_rt_str_char_at(obj, index);
     }
-    return 0;
+    return absent;
 }
 
 int64_t nova_rt_index_get(int64_t obj, int64_t index) {
-    return nova_index_get_at(obj, nova_mem_find_tag((void*)(uintptr_t)obj), index);
+    return nova_index_get_at(obj, nova_mem_find_tag((void*)(uintptr_t)obj), index, 0);
 }
 
 /* C-01 gap 2 consumer, INDEX EDGE (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.14). The compiler calls
@@ -23929,22 +23940,18 @@ int64_t nova_rt_index_key_u(int64_t obj, int64_t index) {
 }
 
 
-/* 1.6 ABSENT-AS-NULL for the DYNAMIC index path. Emitted for `x[k]` instead of
-   nova_rt_index_get when compiled with NOVA_FIRSTCLASS_NULL=1.
-
-   ONLY the dict case changes. Deliberately narrow, and each exclusion is a decision:
+/* 1.6 / C-01 §8.83 ABSENT-AS-NULL for the DYNAMIC index path: the read the compiler emits for
+   `x[k]` (ir_absent_sym). A missing dict key and a value that cannot be indexed at all (a bare int
+   or float, e.g. json_decode("5")["k"]) are null, as nova_rt_dict_get_abs answers for a non-dict.
+   The rest are decisions kept from 1.6:
      - a LIST index past the end stays 0 -- a dense list has no absent element, and an
-       out-of-range index is closer to a bug than to absence, so turning it into a null
-       that silently flows on would HIDE the error rather than report it;
+       out-of-range index is closer to a bug than to absence;
      - a STRUCT still panics (the L8 "type not statically known" diagnostic);
-     - a STRING char_at, BYTES and TARRAY reads are unchanged;
-     - a non-indexable value still returns 0.
-   Delegating to nova_rt_index_get for all of those means there is one implementation of
-   each, not two. */
+     - a STRING char_at, BYTES and TARRAY reads are unchanged. */
 int64_t nova_rt_index_get_abs(int64_t obj, int64_t index) {
-    if (nova_mem_find_tag((void*)(uintptr_t)obj) == NOVA_MEM_DICT)
-        return nova_rt_dict_get_abs(obj, index);
-    return nova_rt_index_get(obj, index);
+    NovaMemTag tag = nova_mem_find_tag((void*)(uintptr_t)obj);
+    if (tag == NOVA_MEM_DICT) return nova_rt_dict_get_abs(obj, index);
+    return nova_index_get_at(obj, tag, index, nova_rt_null());
 }
 
 /* C-01 gap 2, DICT KEY EDGE (C01_GAP2_UNTAG_PASS.md §8.20): the dynamic read and write for an
@@ -23956,14 +23963,14 @@ int64_t nova_rt_index_get_abs(int64_t obj, int64_t index) {
 int64_t nova_rt_index_get_r(int64_t obj, int64_t index) {
     NovaMemTag tag = nova_mem_find_tag((void*)(uintptr_t)obj);
     if (tag == NOVA_MEM_DICT) return nova_rt_dict_get(obj, nova_int_to_uniform(index));
-    return nova_index_get_at(obj, tag, index);
+    return nova_index_get_at(obj, tag, index, 0);
 }
 
-/* The same under NOVA_FIRSTCLASS_NULL, as nova_rt_index_get_abs is to nova_rt_index_get. */
+/* The same with absence as null (C-01 §8.83), as nova_rt_index_get_abs is to nova_rt_index_get. */
 int64_t nova_rt_index_get_r_abs(int64_t obj, int64_t index) {
     NovaMemTag tag = nova_mem_find_tag((void*)(uintptr_t)obj);
     if (tag == NOVA_MEM_DICT) return nova_rt_dict_get_abs(obj, nova_int_to_uniform(index));
-    return nova_index_get_at(obj, tag, index);
+    return nova_index_get_at(obj, tag, index, nova_rt_null());
 }
 
 int64_t nova_rt_slice_any(int64_t obj, int64_t start, int64_t end) {
@@ -24282,10 +24289,24 @@ static int64_t nova_result_tag_is(int64_t handle, int64_t tag) {
 
 int64_t nova_rt_is_ok(int64_t handle) { return nova_result_tag_is(handle, 0); }
 int64_t nova_rt_is_err(int64_t handle) { return nova_result_tag_is(handle, 1); }
-int64_t nova_rt_is_some(int64_t handle) { return nova_result_tag_is(handle, 0); }
-int64_t nova_rt_is_none(int64_t handle) { return nova_result_tag_is(handle, 1); }
+/* C-01 §8.83: null is the None of every optional (`T?` is `Option<T>`), so is_none(null) holds. */
+int64_t nova_rt_is_some(int64_t handle) { return !nova_is_null_value(handle) && nova_result_tag_is(handle, 0); }
+int64_t nova_rt_is_none(int64_t handle) { return nova_is_null_value(handle) || nova_result_tag_is(handle, 1); }
+
+/* C-01 §8.83: the tag a Some/None match compares (the compiler's ir_emit_match_tag). null and the
+   missing value (raw 0) are None; anything else reads slot 0 as the inline read does (a tagged int
+   reads as 0 there, as the inline read's low-bit test answers). */
+int64_t nova_rt_option_tag(int64_t v) {
+    if (v == 0 || nova_is_null_value(v)) return 1;
+    if (v & 1) return 0;
+    return ((const NovaResult*)(uintptr_t)v)->tag;
+}
 
 int64_t nova_rt_unwrap(int64_t handle) {
+    if (nova_is_null_value(handle)) {               /* C-01 §8.83: null is a None */
+        fprintf(stderr, "nova: unwrap called on None\n");
+        nova_panic("unwrap called on Err/None");
+    }
     NovaResult* r = nova_result_need(handle, "unwrap");
     if (r->tag != 0) {
         if (r->value != 0) {
@@ -24344,6 +24365,12 @@ static int nova_result_probe(int64_t handle, NovaResult** out) {
     return 1;
 }
 
+/* C-01 §8.83: is v an Option none cell? null and none are the same optional, so `none == null`. */
+static int nova_is_none_cell(int64_t v) {
+    NovaResult* r = NULL;
+    return nova_result_probe(v, &r) && nova_sum_is_option(r) && r->tag == 1;
+}
+
 /* C-01 §8.71: Ok(x), Err(e), Some(x) or None, the payload as a field value renders (as
    nova_struct_to_str renders one: a payload is a uniform value, so through nova_rt_elem_to_str). */
 /* C-01 §8.77: a Result / Option cell in JSON (json_stringify_value): Some(x) is x and None is null,
@@ -24378,6 +24405,7 @@ static int64_t nova_sum_to_str(const NovaResult* r) {
    without the caller having to know whether the callee returns a Result. */
 int64_t nova_rt_unwrap_or(int64_t handle, int64_t default_val) {
     NovaResult* r = NULL;
+    if (nova_is_null_value(handle)) return default_val;   /* C-01 §8.83: null is a None */
     if (!nova_result_probe(handle, &r)) return handle;
     if (r->tag == 0) return r->value;
     return default_val;
@@ -27310,11 +27338,10 @@ int64_t nova_rt_type_name(int64_t v) {
            treats every non-float box as a bool, so without this arm type_name(big) == "bool" --
            and since nova_rt_type_pred (is_int/is_float/is_numeric) is implemented by strcmp'ing
            nova_rt_type_of's answer while type_name is what user code SEES, the two RTTI surfaces
-           would have disagreed about the same value. (Pre-existing and NOT changed here: this
-           same ternary also reports "bool" for a NOVA_BOX_NULL, where type_of says "null". That
-           is a separate defect on the null value model, older than C-01; recorded, not folded
-           into this pass.) */
+           would have disagreed about the same value. C-01 §8.83: null reports "null", as type_of
+           does (it reported "bool" here). */
         if (NOVA_TAGS_ACTIVE && b->kind == NOVA_BOX_INT) return nova_platform_str("int");
+        if (b->kind == NOVA_BOX_NULL) return nova_platform_str("null");
         return nova_platform_str(b->kind == NOVA_BOX_FLOAT ? "float" : "bool");
     }
     switch (nova_mem_find_tag((void*)(uintptr_t)v)) {
@@ -29459,15 +29486,10 @@ int64_t nova_rt_cstr_of(int64_t str_handle) {
 int64_t nova_rt_null_ptr(void) { return 0; }
 
 /* nova_rt_is_null: Test if a pointer is null */
-/* 1.6: recognise BOTH nulls. Raw 0 is the historical language-level null; g_null_box is
-   the first-class singleton oddball the JSON value model already uses (NOVA_BOX_NULL),
-   and the one `null` lowers to under NOVA_FIRSTCLASS_NULL=1.
-
-   This is deliberately ADDITIVE and flag-INDEPENDENT: it only ever returns 1 for MORE
-   inputs than before, never fewer, so it is correct under both lowerings and needs no
-   coordination with the flag. g_null_box is 0 until the oddballs are minted, hence the
-   non-zero guard -- without it, an unminted g_null_box would make is_null(0) match twice
-   and, worse, would make the second test meaningless. */
+/* 1.6: recognise BOTH nulls. Raw 0 is the null POINTER (address 0: is_null is the pointer and
+   handle test, so is_null(0) holds although `0 == null` does not, C-01 §8.83); g_null_box is
+   the language's null value (NOVA_BOX_NULL), the one `null` lowers to. g_null_box is 0 until
+   the oddballs are minted, hence the non-zero guard. */
 int64_t nova_rt_is_null(int64_t ptr) {
     if (ptr == 0) return 1;
     if (g_null_box != 0 && ptr == g_null_box) return 1;
