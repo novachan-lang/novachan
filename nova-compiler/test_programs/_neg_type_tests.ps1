@@ -185,6 +185,15 @@ Test-ShouldReject "correctness\nullary_int_param.nova"      "expected int, found
 Test-ShouldReject "correctness\nullary_payload_value.nova"  "expected Box, found \(int\) -> Box"
 Test-ShouldReject "correctness\nullary_none_int.nova"       "expected int, found"
 
+# C-01 §8.77: a builtin named bare is the function its registration types, so a wrong use is the
+# ordinary E1001; the few builtins that cannot be values are E1019 with the reason; a variable cannot
+# take a constructor's name (E1020). The rows live in correctness/ with their .errre patterns.
+Test-ShouldReject "correctness\builtinval_fields_value.nova"  "builtin 'fields' cannot be used as a value"
+Test-ShouldReject "correctness\builtinval_unsafe_value.nova"  "builtin 'ptr_read_u64' cannot be used as a value"
+Test-ShouldReject "correctness\builtinval_wrong_arg.nova"     "expected string, found int"
+Test-ShouldReject "correctness\builtinval_hof_mismatch.nova"  "expected int, found string"
+Test-ShouldReject "correctness\ctor_local_name.nova"          "a variable cannot take its name"
+
 # 2.9: NESTED-pattern exhaustiveness. 2.1 made nested ctor patterns work at runtime, but the
 # exhaustiveness check remained OUTER-level only -- Wrap(IntVal(n)) + Empty() names both Outer
 # variants so it passed, while a Wrap(StrVal(...)) value matched no arm and fell through to "".

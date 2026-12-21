@@ -8348,6 +8348,11 @@ static const char* nova_struct_meta_ftype(int64_t hash, int idx);
 static const char* nova_struct_meta_name(int64_t hash);
 static int nova_struct_meta_is_variant(int64_t hash);           /* C-01 §8.71 */
 
+typedef struct NovaResult NovaResult;
+static int nova_result_probe(int64_t handle, NovaResult** out);   /* with the Result accessors */
+static int64_t nova_sum_to_str(const NovaResult* r);  /* C-01 §8.71, same place */
+static void json_stringify_sum(JsonBuf* b, const NovaResult* r, int depth);  /* C-01 §8.77, same place */
+
 static void json_stringify_value(JsonBuf* b, int64_t val, int depth);
 
 static void json_stringify_str(JsonBuf* b, const char* s) {
@@ -8522,8 +8527,24 @@ static void json_stringify_value(JsonBuf* b, int64_t val, int depth) {
            the compile-time <Type>__to_json path and never reach here. On a metadata miss
            (repr-C struct, closure, unregistered) fall through to the prior behavior --
            strictly an improvement, never a regression. */
+        /* C-01 §8.77: a Result / Option cell, a unit enum variant and a record with no fields fell
+           through to the integer tail and printed their ADDRESS (`{"k":70368744181464}` for
+           print({"k": Red}), json_stringify(none), a Color field's to_json). Now: an Option is its
+           payload or null, a Result is {"Ok":x} / {"Err":e}, a unit variant is its name as a string
+           (serde's default for unit variants), a record with no fields is {}. */
+        NovaResult* _sum = NULL;
+        if (!NOVA_STRUCT_HASHED(ptr) && nova_result_probe(val, &_sum)) {
+            json_stringify_sum(b, _sum, depth);
+            return;
+        }
         int64_t _shash = ((const int64_t*)ptr)[0];
         int _sfc = nova_struct_meta_fcount(_shash);
+        if (_sfc == 0) {
+            const char* _snm = nova_struct_meta_name(_shash);
+            if (_snm && nova_struct_meta_is_variant(_shash)) json_stringify_str(b, _snm);
+            else jbuf_append(b, "{}", 2);
+            return;
+        }
         if (_sfc > 0) {
             const int64_t* slots = (const int64_t*)ptr;
             jbuf_char(b, '{');
@@ -9090,9 +9111,6 @@ static int64_t nova_jbuf_to_string(JsonBuf* b) {
     return (int64_t)(uintptr_t)result;
 }
 
-typedef struct NovaResult NovaResult;
-static int nova_result_probe(int64_t handle, NovaResult** out);   /* with the Result accessors */
-static int64_t nova_sum_to_str(const NovaResult* r);  /* C-01 §8.71, same place */
 
 static int64_t nova_struct_to_str(int64_t val) {
     void* ptr = (void*)(uintptr_t)val;
@@ -23947,6 +23965,20 @@ static int nova_result_probe(int64_t handle, NovaResult** out) {
 
 /* C-01 §8.71: Ok(x), Err(e), Some(x) or None, the payload as a field value renders (as
    nova_struct_to_str renders one: a payload is a uniform value, so through nova_rt_elem_to_str). */
+/* C-01 §8.77: a Result / Option cell in JSON (json_stringify_value): Some(x) is x and None is null,
+   as an optional field is in most JSON APIs; Ok(x) is {"Ok":x} and Err(e) is {"Err":e}, so the two
+   stay distinguishable. */
+static void json_stringify_sum(JsonBuf* b, const NovaResult* r, int depth) {
+    if (nova_sum_is_option(r)) {
+        if (r->tag == 1) jbuf_append(b, "null", 4);
+        else json_stringify_value(b, r->value, depth + 1);
+        return;
+    }
+    jbuf_append(b, r->tag == 0 ? "{\"Ok\":" : "{\"Err\":", r->tag == 0 ? 6 : 7);
+    json_stringify_value(b, r->value, depth + 1);
+    jbuf_char(b, '}');
+}
+
 static int64_t nova_sum_to_str(const NovaResult* r) {
     int opt = nova_sum_is_option(r);
     if (opt && r->tag == 1) return NOVA_LIT("None");
