@@ -12604,6 +12604,25 @@ static inline void nova_flag_set(volatile int* p, int v) { InterlockedExchange((
 static inline int  nova_flag_get(volatile int* p)        { return __atomic_load_n(p, __ATOMIC_ACQUIRE); }
 static inline void nova_flag_set(volatile int* p, int v) { __atomic_store_n(p, v, __ATOMIC_RELEASE); }
 #endif
+/* Relaxed atomics for scheduler fields that one side reads WITHOUT the lock that guards their writes:
+   a carrier deque's `count` (the owner's lock-free empty check) and the heads of the io/sleep waiter
+   lists (the poller's and wake_sleepers' "anything to do?" peeks). The lock-free reader only uses the
+   value as a hint and re-checks under the lock, so no ordering is needed -- but the plain accesses were
+   data races (ThreadSanitizer reported them in green_scale/green_netpoll/rchanx/select_timeout at
+   NOVA_CARRIERS=2 and 4). Every write goes through these too; reads under the lock may stay plain.
+   On x86-64 and AArch64 each is the same single load/store as before. */
+#ifdef _WIN32
+static inline int64_t nova_i64_peek(volatile int64_t* p)             { return InterlockedCompareExchange64((volatile LONG64*)p, 0, 0); }
+static inline void    nova_i64_put(volatile int64_t* p, int64_t v)   { InterlockedExchange64((volatile LONG64*)p, (LONG64)v); }
+/* Windows builds have no ThreadSanitizer; an aligned pointer load/store is single-copy atomic there. */
+#define NOVA_PTR_PEEK(x)   (x)
+#define NOVA_PTR_PUT(x, v) ((x) = (v))
+#else
+static inline int64_t nova_i64_peek(volatile int64_t* p)             { return __atomic_load_n(p, __ATOMIC_RELAXED); }
+static inline void    nova_i64_put(volatile int64_t* p, int64_t v)   { __atomic_store_n(p, v, __ATOMIC_RELAXED); }
+#define NOVA_PTR_PEEK(x)   __atomic_load_n(&(x), __ATOMIC_RELAXED)
+#define NOVA_PTR_PUT(x, v) __atomic_store_n(&(x), (v), __ATOMIC_RELAXED)
+#endif
 static volatile int nova_sched_running = 0;
 /* Set (release) when the root task reaches status 3, cleared when a root task is installed. Idle
    carriers test this instead of reading nova_sched_root_task->status, which the carrier running the
@@ -12825,7 +12844,7 @@ static void nova_deque_init_all(int ncar) {
         if (!g_carriers[i].inited) {
             g_carriers[i].head = NULL;
             g_carriers[i].tail = NULL;
-            g_carriers[i].count = 0;
+            nova_i64_put(&g_carriers[i].count, 0);
 #ifdef _WIN32
             InitializeCriticalSection(&g_carriers[i].lock);
             InitializeConditionVariable(&g_carriers[i].cv);
@@ -12845,7 +12864,7 @@ static void nova_deque_init_all(int ncar) {
    false-EMPTY -> a 1ms idle retry next loop, never a false-NON-empty (the locked re-check below covers that). */
 static NovaSchedTask* nova_deque_pop_local(void) {
     NovaCarrierDeque* d = &g_carriers[nova_carrier_id & 63];
-    if (!d->inited || d->count <= 0) return NULL;
+    if (!d->inited || nova_i64_peek(&d->count) <= 0) return NULL;
     NovaSchedTask* t = NULL;
 #ifdef _WIN32
     EnterCriticalSection(&d->lock);
@@ -12858,7 +12877,7 @@ static NovaSchedTask* nova_deque_pop_local(void) {
         if (!d->head) d->tail = NULL;
         t->next = NULL;
         t->in_rq = 0;
-        d->count--;
+        nova_i64_put(&d->count, d->count - 1);   /* under d->lock; atomic store for the unlocked peek above */
     }
 #ifdef _WIN32
     LeaveCriticalSection(&d->lock);
@@ -12883,7 +12902,7 @@ static void nova_rq_push(NovaSchedTask* t) {
        A clean run of the suite + the N>1 stress with this guard PROVES no latent double-enqueue exists. */
     if (t->in_rq && (g_watchdog_on || g_carrier_count > 1)) {
         fprintf(stderr, "[FATAL] M:N double-enqueue: task=%p status=%d committed=%d -- aborting before double-process\n",
-                (void*)t, t->status, t->park_committed);
+                (void*)t, t->status, nova_flag_get(&t->park_committed));
         abort();
     }
     t->in_rq = 1;
@@ -12946,7 +12965,7 @@ static void nova_carrier_enqueue(int home_id, NovaSchedTask* t) {
     t->next = NULL;
     if (d->tail) d->tail->next = t; else d->head = t;
     d->tail = t;
-    d->count++;
+    nova_i64_put(&d->count, d->count + 1);   /* under d->lock; atomic store for the owner's unlocked peek */
     /* S-a: wake the owner carrier if it's parked in nova_carrier_idle_wait. Signalled UNDER the deque lock,
        so it is serialized with idle_wait's count re-check (which is also under this lock) -> no lost wakeup:
        if our count++ landed before idle_wait's check, it sees count>0 and won't block; if it blocked first,
@@ -13214,7 +13233,7 @@ int64_t nova_rt_kill_pending(void) {
 #define NOVA_F1_SPIN_LIMIT 1000
 static inline void nova_f1_wait_committed(NovaSchedTask* t) {
     int spins = 0;
-    while (!t->park_committed) {
+    while (!nova_flag_get(&t->park_committed)) {   /* acquire: pairs with the carrier's release in sched_run */
         NOVA_CPU_PAUSE();
         if (++spins >= NOVA_F1_SPIN_LIMIT) {
 #ifdef _WIN32
@@ -13291,11 +13310,11 @@ static void nova_sched_park_io_ex(int64_t fd, int events, int is_listener, int e
            win). The list is short under load (the N acceptors + transient recv parks), so the tail walk is
            cheap. Non-exclusive waiters keep the O(1) head-insert. */
         w->next = NULL;
-        if (!nova_io_waiters) nova_io_waiters = w;
+        if (!nova_io_waiters) NOVA_PTR_PUT(nova_io_waiters, w);
         else { NovaIOWaiter* p = nova_io_waiters; while (p->next) p = p->next; p->next = w; }
     } else {
         w->next = nova_io_waiters;
-        nova_io_waiters = w;
+        NOVA_PTR_PUT(nova_io_waiters, w);   /* head is peeked without the lock */
     }
 #ifdef __linux__
     nova_epoll_add_interest(fd, events);   /* R-21-EPOLL: keep the interest map in sync, still under the lock */
@@ -13343,7 +13362,7 @@ static void nova_sched_park_io_timeout(int64_t fd, int events, int64_t timeout_m
     nova_sched_lock();
     t->status = 2;   /* Stage 3a: PARKED inside the publish lock (see nova_sched_park_io). */
     w->next = nova_io_waiters;
-    nova_io_waiters = w;
+    NOVA_PTR_PUT(nova_io_waiters, w);   /* head is peeked without the lock */
 #ifdef __linux__
     nova_epoll_add_interest(fd, events);   /* R-21-EPOLL: keep the interest map in sync, still under the lock */
 #endif
@@ -13352,7 +13371,7 @@ static void nova_sched_park_io_timeout(int64_t fd, int events, int64_t timeout_m
 }
 
 static int nova_sched_wake_sleepers(void) {
-    if (!nova_sleep_waiters) return 0;   /* benign racy fast-path; re-checked under the lock */
+    if (!NOVA_PTR_PEEK(nova_sleep_waiters)) return 0;   /* lock-free hint; re-checked under the lock */
     nova_sched_lock();
     int64_t now = nova_sched_now_ms();
     int woken = 0;
@@ -13360,7 +13379,7 @@ static int nova_sched_wake_sleepers(void) {
     while (*pp) {
         NovaSleepWaiter* w = *pp;
         if (now >= w->wake_time_ms) {
-            *pp = w->next;
+            NOVA_PTR_PUT(*pp, w->next);   /* may be the list head: peeked without the lock */
             w->task->status = 0;
             if (g_carrier_count > 1) nova_f1_wait_committed(w->task);   /* R-16: bounded spin, then yield */
             nova_sched_enqueue_task(w->task);   /* PINNING: route to the task's HOME carrier */
@@ -13387,7 +13406,7 @@ static void nova_sched_park_sleep(int64_t ms) {
     nova_sched_lock();
     t->status = 2;   /* Stage 3a: PARKED inside the publish lock (see nova_sched_park_io). */
     w->next = nova_sleep_waiters;
-    nova_sleep_waiters = w;
+    NOVA_PTR_PUT(nova_sleep_waiters, w);   /* head is peeked without the lock */
     nova_sched_unlock();
     nova_rt_fiber_yield();
 }
@@ -13505,7 +13524,7 @@ static int nova_sched_poll_io_epoll(int timeout_ms) {
             else if (n_excl < 16) excl_woken[n_excl++] = w->fd;
         }
         if (ready) {
-            *pp = w->next;
+            NOVA_PTR_PUT(*pp, w->next);   /* may be the list head: peeked without the lock */
             nova_epoll_remove_interest(w->fd, w->events);   /* this waiter is leaving the list -- drop ITS interest;
                                                                  a sibling waiter on the same fd keeps it registered
                                                                  via its own refcount */
@@ -13530,7 +13549,7 @@ static int nova_sched_poll_io_epoll(int timeout_ms) {
    there, not a fixed bitmap). POSIX: poll() (R-21) -- no FD_SETSIZE ceiling at all, so no over-limit
    guard/degrade-hack is needed on this path; see the milestone-1 writeup for the full rationale. */
 static int nova_sched_poll_io(int timeout_ms) {
-    if (!nova_io_waiters) return 0;
+    if (!NOVA_PTR_PEEK(nova_io_waiters)) return 0;   /* lock-free hint (the poller thread) */
 #ifdef _WIN32
     fd_set rfds, wfds, efds;
     FD_ZERO(&rfds);
@@ -13644,7 +13663,7 @@ static int nova_sched_poll_io(int timeout_ms) {
             else if (n_excl < 16) excl_woken[n_excl++] = w->fd;
         }
         if (ready) {
-            *pp = w->next;
+            NOVA_PTR_PUT(*pp, w->next);   /* may be the list head: peeked without the lock */
             w->task->status = 0;
             if (g_carrier_count > 1) nova_f1_wait_committed(w->task);   /* R-16: bounded spin, then yield */
             nova_sched_enqueue_task(w->task);   /* PINNING: route to the task's HOME carrier */
@@ -13756,7 +13775,7 @@ static int nova_sched_poll_io(int timeout_ms) {
             else if (n_excl < 16) excl_woken[n_excl++] = w->fd;
         }
         if (ready) {
-            *pp = w->next;
+            NOVA_PTR_PUT(*pp, w->next);   /* may be the list head: peeked without the lock */
             w->task->status = 0;
             if (g_carrier_count > 1) nova_f1_wait_committed(w->task);   /* R-16: bounded spin, then yield */
             nova_sched_enqueue_task(w->task);   /* PINNING: route to the task's HOME carrier */
@@ -14159,7 +14178,7 @@ static int64_t nova_rt_sched_spawn_at(int64_t closure, int home) {
     t->exit_status = 0;
     t->exit_reason = 0;
     t->finished = 0;
-    t->park_committed = 0;
+    nova_flag_set(&t->park_committed, 0);
     t->home_carrier = home;   /* S-c: spawn_on pins to a carrier (home>=0); plain spawn = -1 (unbound) */
     /* Erlang frontier Stage-0: per-task inbound mailbox. It must OUTLIVE any per-request arena
        active at spawn (the task drains it at finish, possibly AFTER arena_scope_exit). channel_create
@@ -14522,7 +14541,7 @@ int64_t nova_rt_sched_run(void) {
         if (g_watchdog_on) { g_carrier_pc[_wcid] = 2; g_carrier_spin[_wcid] = t; }
         nova_sched_current = t;
         t->status = 1;
-        t->park_committed = 0;   /* M:N F1: clear before resume; set to 1 below once it parks */
+        nova_flag_set(&t->park_committed, 0);   /* M:N F1: clear before resume; set to 1 below once it parks */
         /* M:N migration cleanse: this carrier loop runs ON the carrier fiber, so nova_current_fiber
            MUST be this carrier when we resume. A task that previously ran here, parked, and migrated
            to another carrier can leave nova_current_fiber pointing at itself (a task fiber); without
@@ -14614,7 +14633,9 @@ int64_t nova_rt_sched_run(void) {
                park_committed (release) is published so a carrier spinning in the wake/poll_io/offload
                paths may now safely re-enqueue + resume it. */
             if (t->yield_runnable) { t->yield_runnable = 0; nova_sched_enqueue_task(t); }  /* PINNING: home queue (== this carrier) */
-            t->park_committed = 1;
+            nova_flag_set(&t->park_committed, 1);   /* release: a waker's acquire in nova_f1_wait_committed
+                                                       then sees the fiber's saved context and every store
+                                                       the task made before it switched back */
         }
     }
     if (g_carrier_count <= 1) nova_flag_set(&nova_sched_running, 0);  /* M:N: main_dispatch clears it after join */
@@ -14675,7 +14696,7 @@ static void* nova_poller_thread(void* arg) {
 #endif
     (void)arg;
     while (!nova_flag_get(&g_poller_stop)) {
-        if (nova_io_waiters) nova_sched_poll_io(1);   /* select the io fds, block up to 1ms (folds nearer deadlines) */
+        if (NOVA_PTR_PEEK(nova_io_waiters)) nova_sched_poll_io(1);   /* select the io fds, block up to 1ms (folds nearer deadlines) */
         else {
 #ifdef _WIN32
             Sleep(1);
@@ -14688,7 +14709,7 @@ static void* nova_poller_thread(void* arg) {
     }
     /* R6 final drain: reap anything that became ready as we stopped (carriers are still alive at this point —
        the poller is joined BEFORE the carriers), so a wake we owned is delivered rather than silently dropped. */
-    if (nova_io_waiters) nova_sched_poll_io(0);
+    if (NOVA_PTR_PEEK(nova_io_waiters)) nova_sched_poll_io(0);
     nova_sched_wake_sleepers();
     nova_sched_check_offload();
 #ifdef _WIN32
@@ -14725,7 +14746,7 @@ static void* nova_watchdog_thread(void* arg) {
                 NovaSchedTask* st = (NovaSchedTask*)g_carrier_spin[i];
                 NovaFiber* fb = (NovaFiber*)(uintptr_t)st->fiber;
                 fprintf(stderr, "(task=%p committed=%d tstatus=%d root=%d", (void*)st,
-                        st->park_committed, st->status, (st == nova_sched_root_task));
+                        nova_flag_get(&st->park_committed), st->status, (st == nova_sched_root_task));
                 if (fb) fprintf(stderr, " fiber=%p fstatus=%d factive=%d resumer=%p", (void*)fb, fb->status, fb->active, (void*)fb->resumer);
                 fprintf(stderr, ")");
             }
@@ -14796,9 +14817,17 @@ void nova_rt_main_dispatch(int64_t main_fn) {
                 if (ncar < 1) ncar = 1;
                 if (ncar > 64) ncar = 64;   /* hard cap (matches NOVA_WS_MAX_WORKERS, #defined later) */
             } else {
+#ifdef NOVA_DEFAULT_CARRIERS
+                /* A build-time default for when NOVA_CARRIERS is unset: the correctness suite's
+                   ThreadSanitizer row sched_mt_tsan builds its runtime with -DNOVA_DEFAULT_CARRIERS=4
+                   (its .runtime sidecar) so it runs four carriers on any machine. */
+                ncar = NOVA_DEFAULT_CARRIERS;
+                if (ncar > 64) ncar = 64;
+#else
                 int64_t detected = nova_rt_cpu_count();
                 ncar = (detected > 0) ? (int)detected : 1;
                 if (ncar > 16) ncar = 16;
+#endif
                 if (ncar < 1) ncar = 1;
             }
             if (ncar > 1) {
@@ -21155,7 +21184,7 @@ int64_t nova_rt_tcp_close(int64_t sock_val) {
     while (*pp) {
         NovaIOWaiter* w = *pp;
         if (w->fd == sock_val) {
-            *pp = w->next;
+            NOVA_PTR_PUT(*pp, w->next);   /* may be the list head: peeked without the lock */
 #ifdef __linux__
             /* R-21-EPOLL: drop this waiter's epoll interest BEFORE the real close() below (ORDER
                MATTERS: close() makes the fd number eligible for immediate reuse by any thread's

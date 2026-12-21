@@ -1,0 +1,82 @@
+// Spawn, channels, select and sleep on four carriers under ThreadSanitizer (the .runtime sidecar
+// builds the runtime with -DNOVA_DEFAULT_CARRIERS=4). The green scheduler's cross-carrier handshake
+// had plain accesses: park_committed (set by the carrier that parked a task, spun on by the carrier
+// that wakes it), a carrier deque's count (read without its lock by the owner), and the io/sleep
+// waiter-list heads (peeked without the scheduler lock by the poller and wake_sleepers). Any report
+// whose first frame is in the scheduler fails this row (the .sanitize regex), so a race elsewhere,
+// such as the int-to-string cache, does not decide it.
+
+fn worker(inbox, out)
+    let v = receive(inbox)
+    send(out, v * 2)
+
+fn sleeper(ms, out)
+    sleep(ms)
+    send(out, 1)
+
+fn main()
+    let n = 400
+    // fan-in: many tasks each send once
+    let hub = channel()
+    let i = 0
+    while i < n
+        spawn fn()
+            send(hub, 1)
+        i = i + 1
+    let total = 0
+    let got = 0
+    while got < n
+        total = total + receive(hub)
+        got = got + 1
+
+    // parked inboxes: every worker parks on its own channel, then is woken from main
+    let inboxes = []
+    let j = 0
+    while j < n
+        push(inboxes, channel())
+        j = j + 1
+    let results = channel()
+    let k = 0
+    while k < n
+        spawn worker(inboxes[k], results)
+        k = k + 1
+    let w = 0
+    while w < n
+        send(inboxes[w], w)
+        w = w + 1
+    let sum = 0
+    let c = 0
+    while c < n
+        sum = sum + receive(results)
+        c = c + 1
+
+    // sleepers: tasks parked on the sleep list, woken by the poller thread
+    let done = channel()
+    let s = 0
+    while s < 40
+        spawn sleeper(1 + s % 3, done)
+        s = s + 1
+    let woke = 0
+    while woke < 40
+        woke = woke + receive(done)
+
+    // select with a deadline over two channels fed by other carriers
+    let a = channel()
+    let b = channel()
+    spawn fn()
+        sleep(2)
+        send(a, 7)
+    spawn fn()
+        sleep(4)
+        send(b, 9)
+    let picked = 0
+    let r = 0
+    while r < 2
+        let got2 = select_timeout(a, b, 2000)
+        picked = picked + got2[1]
+        r = r + 1
+
+    if total == n and sum == n * (n - 1) and woke == 40 and picked == 16
+        print("ok")
+    else
+        print("mismatch")
