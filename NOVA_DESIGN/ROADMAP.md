@@ -397,7 +397,7 @@ Phase 6 cuts self-compile from 45.4 s and 9.6 GB to under 10 s and 1 GB, which a
 | [ ] 6.2 Remove the dead CodeGen backend (about 5,000 lines), keeping the two live tables | lines 6,141 to 11,129 | Nothing |
 | [x] 6.3 Fix quadratic string building in the lexer and string table (2026-12-21, worker 4: `slice` no longer scans the whole source and `env()` caches each name; self-compile 22.1 s to 13.8 s, output identical; function-name membership by set, 13.2 s; the string relocation table is joined once, 12.4 s and 4.82 GB) | `tokenize_file` (294) | Nothing |
 | [x] 6.4 Emit only the runtime declarations a module uses, not all 1,435 (2026-12-21, worker 4: unused `@nova_rt_*` declarations are dropped; on 1,476 test programs the IR is the old IR minus those lines, 97% fewer declarations) | declare table 28,221 to 29,863 | Nothing |
-| [ ] 6.5 LTO between NOVA code and the runtime, so clang can inline runtime calls | `nova_link` (31,862) | Phase 1 (attribute contracts) |
+| [ ] 6.5 LTO between NOVA code and the runtime, so clang can inline runtime calls (measured 2026-12-21, worker 4, ThinLTO with lld, instructions: dict_set_100k -1.4%, list_push_1m -2.6%, string_concat_10k -0.2%, fib 0%, matmul_64 +2.5%; small until typed paths stop going through the runtime's type checks, so not done yet) | `nova_link` (31,862) | Phase 1 (attribute contracts) |
 | [ ] 6.6 Per-module compilation (C-21) and an incremental LSP | `compile_module_ir` (31,192), `lsp_server_main` (35,301) | Phase 2 |
 
 **Gate:** self-compile under 10 s and 1 GB; the LSP answers a one-line edit in under 100 ms; the fixpoint holds.
