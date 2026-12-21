@@ -1,0 +1,123 @@
+// Golden for the object test without header probing (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.79,
+// roadmap 1.9). With tags on, the runtime decides "is this word a NOVA object, and which kind"
+// from the tag bit, the object space and the object's own header; the probe that also guarded
+// against an integer forging a header is gone from that path. Two things must still hold:
+//   - a foreign pointer (here a libc string behind an @opaque handle) crossing uniform slots, list
+//     element drops, dict keys and values, equality and type_of is never taken for an object, so
+//     nothing reads or counts C memory, and C gets its pointer back intact;
+//   - every kind of NOVA object is still found and counted: each is shared into holders that are
+//     dropped round after round, then read back; bytes and typed arrays (full 16-bit tags that
+//     read as RAW in the low bits) keep their own kind; a weak ref sees the object live.
+// A missed count runs a destructor early or frees a live object during the rounds (wrong values or
+// an ASAN report); a misread kind would print the wrong len, type_of or contents.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+@opaque
+type CStr
+
+extern fn strdup(s: string) -> CStr
+extern fn strlen(s: CStr) -> int
+extern fn free(p: CStr)
+
+type Pt
+    x: int
+    y: int
+
+let g_fail = [0]
+let g_total = [0]
+let g_drops = []
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 15
+let ROUNDS = 300
+
+// A destructor that logs: it runs when the count reaches zero, so an early entry is a missed count.
+type Res
+    r_name: string
+
+fn Res.drop(self)
+    push(g_drops, self.r_name)
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+// Untyped on purpose: the value reaches uniform slots (a parameter and two list elements).
+fn pair(v)
+    [v, v]
+
+fn first(v)
+    let h = pair(v)
+    h[0]
+
+// Shares v into a fresh holder every round; each holder is dropped when the next replaces it.
+fn churn(v)
+    let n = 0
+    let keep = pair(v)
+    while n < ROUNDS
+        keep = pair(v)
+        let d = {"k": v}
+        keep = [d["k"], first(v)]
+        n = n + 1
+    keep[1]
+
+fn main()
+    // A foreign pointer: never an object, whatever slot it passes through.
+    let s = unsafe strdup("hello world")
+    let back = churn(s)
+    check("foreign pointer through dropped holders", str(unsafe strlen(back)), "11")
+    let fd = {}
+    fd[s] = 7
+    check("foreign pointer as a dict key", str(fd[s]), "7")
+    check("foreign pointer equality", str(first(s) == s), "true")
+    check("foreign pointer type_of", type_of(first(s)), "int")
+    unsafe free(s)
+
+    // Every kind of NOVA object is still found and counted.
+    let l = churn([1, 2, 3])
+    check("list counted", str(l) + " " + str(len(l)), "[1, 2, 3] 3")
+    let d = churn({"a": 1, "b": 2})
+    check("dict counted", str(d["b"]) + " " + str(len(d)), "2 2")
+    let st = churn("na" + str(ROUNDS) + "me")
+    check("string counted", st + " " + str(len(st)), "na300me 7")
+    let p = churn(Pt { x: 3, y: 4 })
+    check("struct counted", str(p.x + p.y), "7")
+    let b = bytes(3)
+    bytes_set(b, 0, 65)
+    bytes_set(b, 2, 7)
+    let b2 = churn(b)
+    check("bytes kind and count", type_of(b2) + " " + str(len(b2)) + " " + str(bytes_get(b2, 2)), "bytes 3 7")
+    let ta = tarray_new(4, 3)
+    let ta2 = churn(ta)
+    check("typed array kind and count", str(tarray_len(ta2)) + " " + str(tarray_kind(ta2)), "3 4")
+    let f = churn(2.5)
+    check("float box counted", str(f * 2.0), "5.0")
+    let k = 10
+    let add = fn(x) x + k
+    let add2 = churn(add)
+    check("closure counted", str(add2(5)), "15")
+    let r = churn(ok("fine"))
+    check("result counted", unwrap(r), "fine")
+
+    // A weak ref takes a counted object for one (it records whether the count is NOVA's).
+    let holder = [[4, 5, 6]]
+    let w = weak_create(holder[0])
+    check("weak alive while held", str(weak_alive(w)) + " " + str(weak_upgrade(w)), "true [4, 5, 6]")
+
+    // Each list slot holds its own count of `x`'s object: rebinding x and clearing one slot must
+    // leave it alive, with no destructor run, until the last holder goes.
+    let x = Res("alpha")
+    let hold = [0, 0]
+    hold[0] = x
+    hold[1] = x
+    x = Res("beta")
+    hold[0] = 0
+    check("object counted per holder", join(g_drops, ",") + " " + hold[1].r_name + " " + x.r_name, " alpha beta")
+
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

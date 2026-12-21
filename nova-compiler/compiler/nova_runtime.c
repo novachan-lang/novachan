@@ -1705,7 +1705,18 @@ static void nova_findtag_ambiguity_dump(void) {
             (long long)g_findtag_ambiguous_count);
 }
 
-static NovaMemTag nova_mem_find_tag(void* ptr) {
+/* NOVA_TAGS_ACTIVE: see the C-01 tagged-int block below for the convention and its history. Its
+   default is set here because nova_mem_find_tag, just below, is its first user (C-01 §8.79). */
+#ifndef NOVA_TAGS_ACTIVE
+#define NOVA_TAGS_ACTIVE 1
+#endif
+
+/* The FULL PROBE (was nova_mem_find_tag until C-01 §8.79): classify an ARBITRARY word, where an
+   integer may sit unmarked in a uniform slot (tags off) and may equal a NOVA object's address.
+   Beyond the header test it rejects what an integer that merely fakes the header looks like
+   (structural bounds per kind, the envelope, the int-str cache). Used by nova_mem_find_tag in a
+   tags-off build and under NOVA_FREESTANDING, whose objects live outside the object space. */
+static NovaMemTag nova_mem_probe_tag(void* ptr) {
     if (!ptr) return (NovaMemTag)-1;
     uintptr_t addr = (uintptr_t)ptr;
     if (addr < 0x10000ULL) return (NovaMemTag)-1;
@@ -1734,7 +1745,10 @@ static NovaMemTag nova_mem_find_tag(void* ptr) {
        NATIVE IS A TEXTUAL NO-OP: without NOVA_FREESTANDING these are unconditionally
        nova_heap_base/nova_heap_top, so the guards compile to exactly what they were. On wasm they
        now actually RUN, correctly bounded, instead of being permanently disabled. */
-    uintptr_t nova_env_lo = nova_heap_base, nova_env_hi = nova_heap_top;
+    /* C-01 §8.79: relaxed loads -- at N>1 nova_track_heap_bounds widens these with atomic CAS, so
+       a plain read here was a data race (any stale value is WIDE, which the checks tolerate). */
+    uintptr_t nova_env_lo = __atomic_load_n(&nova_heap_base, __ATOMIC_RELAXED);
+    uintptr_t nova_env_hi = __atomic_load_n(&nova_heap_top, __ATOMIC_RELAXED);
 #ifdef NOVA_FREESTANDING
     if (nova_fs_heap_lo && addr >= nova_fs_heap_lo && addr < nova_fs_heap_hi) {
         nova_env_lo = nova_fs_heap_lo; nova_env_hi = nova_fs_heap_hi;
@@ -1761,7 +1775,7 @@ static NovaMemTag nova_mem_find_tag(void* ptr) {
        nova_fs_heap. Symptom: find_tag classified nothing, so nova_rt_len_any returned 0 and
        nova_rt_type_name returned "" for perfectly valid dicts and strings -- json_decode appeared
        to fail while actually returning a correct dict nobody could measure. Measured 2026-09-08. */
-    if (nova_heap_base && (addr < nova_heap_base || addr >= nova_heap_top)
+    if (nova_env_lo && (addr < nova_env_lo || addr >= nova_env_hi)
 #ifdef NOVA_FREESTANDING
         && !(nova_fs_heap_lo && addr >= nova_fs_heap_lo && addr < nova_fs_heap_hi)
         && !(nova_fs_oa_lo && addr >= nova_fs_oa_lo && addr < nova_fs_oa_hi)
@@ -1890,6 +1904,45 @@ static NovaMemTag nova_mem_find_tag(void* ptr) {
         }
         return kind;
     }
+}
+
+/* The kind of a NOVA object, or -1 for any word that is not one (C-01 §8.79, roadmap 1.9).
+   With tags on a uniform word is self-describing: low bit 1 is a tagged int, anything else is 0, a
+   pointer to a NOVA object, or (FFI, @opaque, ptr_* code) a foreign pointer. So the answer comes
+   from the tag bit, the object space and the object's own header, with none of the probe's
+   integer-fakes-an-object defences:
+     - misaligned (a tagged int is odd; every object is 8-aligned)          -> -1, nothing read;
+     - outside the object space (0, a foreign pointer, a raw int)            -> -1, nothing read:
+       the space is one NOVA-reserved interval, so this is exact for foreign memory and the test
+       the probe already relied on for every native object;
+     - under NOVA_OA_MIN_OFFSET into its arena                              -> -1, so the header
+       read below stays inside the arena (the probe's invariant, unchanged);
+     - header magic and a live count (NOVA_RC_LOAD: an atomic read, other threads move it) decide.
+   Dropped from the probe on this path, each because only an UNTAGGED integer could trip it: the
+   64 KiB floor and the envelope (both implied by the object space), the per-kind structural bounds
+   (a list/dict/bytes/typed-array/fat-string whose size fields an integer forged), and the int-str
+   cache range (its entries carry the literal magic, whose bytes 4..7 'S','T','R',0xCD fail the
+   0x4E56 header test). Every caller, typed or dynamic, reaches this one test; a tags-off runtime
+   (NOVA_TAGS_ACTIVE=0, kept until that mode is retired) and the freestanding build keep the probe.
+   Measured (dyn.nova, callgrind): a typed list read, nova_rt_list_get_i, went from 99 instructions
+   per call, 75 of them the probe, to 44. */
+static inline NovaMemTag nova_mem_find_tag(void* ptr) {
+#if NOVA_TAGS_ACTIVE && !defined(NOVA_FREESTANDING)
+    uintptr_t addr = (uintptr_t)ptr;
+    if (addr & 0x7ULL) return (NovaMemTag)-1;
+    if (!nova_oa_owns(addr)) return (NovaMemTag)-1;
+    if ((addr & (NOVA_OA_ARENA_SIZE - 1)) < (uintptr_t)NOVA_OA_MIN_OFFSET) return (NovaMemTag)-1;
+    uint32_t hw = ((const uint32_t*)ptr)[-1];
+    if ((hw & 0xFFFE0000u) != (uint32_t)NOVA_RC_MAGIC) return (NovaMemTag)-1;
+    if (NOVA_RC_LOAD(ptr) < 1) return (NovaMemTag)-1;
+    hw &= 0xFFFFu;
+    /* BYTES (8) and TARRAY (16) are full 16-bit tags whose low 3 bits read RAW: intercept them
+       before the kind mask, exactly as the probe does. */
+    if (hw == NOVA_MEM_BYTES || hw == NOVA_MEM_TARRAY) return (NovaMemTag)hw;
+    return (NovaMemTag)(hw & 0x7u);
+#else
+    return nova_mem_probe_tag(ptr);
+#endif
 }
 
 /* ── Boxed primitives (bool/float) for Any-typed values ───────────────────
@@ -2073,9 +2126,8 @@ static inline int nova_unbox_cannot_be_box(int64_t handle) {
    so the macro and helpers are declared before first use -- C has no forward
    references for object-like macros or non-prototyped inline functions used in
    an expression. */
-#ifndef NOVA_TAGS_ACTIVE
-#define NOVA_TAGS_ACTIVE 1
-#endif
+/* (The `#define NOVA_TAGS_ACTIVE 1` default lives ahead of nova_mem_find_tag, its first user,
+   since C-01 §8.79.) */
 
 /* Decode a tagged 63-bit int. `>>` on a negative int64_t is technically implementation-defined
    by the C standard, but ARITHMETIC (sign-extending) on every compiler this runtime ships with --
@@ -3179,6 +3231,13 @@ static int nova_is_readable_str(const void* ptr) {
     NovaMemTag t = nova_mem_find_tag((void*)a);
     if (t == NOVA_MEM_RAW || t == NOVA_MEM_FAT_STR) return 1;  /* headered runtime string */
     if (t != (NovaMemTag)-1) return 0;                         /* list/dict/box/etc. -> not a string */
+    /* C-01 §8.79: once every literal is in the object space (strict module, relocation done) the
+       header test above is the whole answer, so return before the module-range walk below (a
+       pthread_once and a loop over the loaded segments on Linux/Darwin, paid by every non-string
+       word). Same result as the `g_lit_relocated` test further down, which it reaches only when
+       strict. With tags on, an odd word (a tagged int) is never a string either. */
+    if (g_strlit_strict && g_lit_relocated) return 0;
+    if (NOVA_TAGS_ACTIVE && (a & 1)) return 0;
 #if defined(_WIN32) || defined(NOVA_FREESTANDING) || defined(__linux__) || defined(__APPLE__)
     /* Exact module ranges on every supported target: PE header (Windows), __heap_base (wasm),
        dl_iterate_phdr (Linux), dyld LC_SEGMENT_64 (Darwin). No scanning anywhere. */
@@ -17787,7 +17846,9 @@ static inline int nova_rc_is_managed(void* ptr) {
        which let a deterministically-computed large integer from untyped (`any`)
        arithmetic fake an object and get its "refcount" decremented — a hard crash.
        Routing through the hardened nova_mem_find_tag (8-alignment + rc>=1 +
-       structural validation) closes that hole everywhere at once.
+       structural validation) closes that hole everywhere at once. Since C-01 §8.79 a tags-on
+       runtime answers from the tag bit and the header alone: such an integer is tagged (odd)
+       there, so it is rejected before anything is read.
          find_tag -> -1        : not a managed object  -> 0
          otherwise             : real managed object   -> 1 */
     return nova_mem_find_tag(ptr) == (NovaMemTag)-1 ? 0 : 1;
@@ -17800,13 +17861,17 @@ static inline int nova_rc_is_managed(void* ptr) {
    move -- the int32-rc-overflow-UAF mitigation). C-01 §8.69: one test for rc_inc, rc_dec and
    weak_create (nova_rt_weak_upgrade counts exactly the referents rc_dec would release). The caller
    checks nova_arena_mode, which weak_create must not. */
-static inline int nova_rc_counted(int64_t val) {
-    if ((uint64_t)val < 0x10000ULL) return 0;
+/* The part of nova_rc_counted after nova_rc_is_managed accepted val (C-01 §8.79: nova_rc_dec
+   classifies once and asks only this). */
+static inline int nova_rc_counted_managed(int64_t val) {
     if ((uintptr_t)val >= g_oddball_lo && (uintptr_t)val <= g_oddball_hi &&
         (val == g_null_box || val == g_true_box || val == g_false_box)) return 0;
-    void* ptr = (void*)(uintptr_t)val;
-    if (!nova_rc_is_managed(ptr)) return 0;
-    return (NOVA_RC_LOAD(ptr) & NOVA_RC_ARENA_BIT) ? 0 : 1;   /* arena-owned: immortal, freed wholesale (5.1: racy-safe read) */
+    return (NOVA_RC_LOAD((void*)(uintptr_t)val) & NOVA_RC_ARENA_BIT) ? 0 : 1;   /* arena-owned: immortal, freed wholesale (5.1: racy-safe read) */
+}
+static inline int nova_rc_counted(int64_t val) {
+    if ((uint64_t)val < 0x10000ULL) return 0;
+    if (!nova_rc_is_managed((void*)(uintptr_t)val)) return 0;
+    return nova_rc_counted_managed(val);
 }
 
 void nova_rc_inc(int64_t val) {
@@ -17842,10 +17907,9 @@ static int nova_rc_retain_live(int64_t val) {
     return 0;
 }
 
-static void nova_rc_dec_internal(int64_t val) {
-    if (nova_arena_mode) return;
-    if (!nova_rc_counted(val)) return;
-    void* ptr = (void*)(uintptr_t)val;
+/* Release one count of ptr, a managed object nova_rc_counted accepted (nova_rc_dec_internal and
+   nova_rc_dec, which classifies once for its stat and the release; C-01 §8.79). */
+static void nova_rc_release_counted(void* ptr) {
     int32_t new_count;
     if (nova_is_multithreaded) {
 #ifdef _WIN32
@@ -17861,14 +17925,22 @@ static void nova_rc_dec_internal(int64_t val) {
     }
 }
 
+static void nova_rc_dec_internal(int64_t val) {
+    if (nova_arena_mode) return;
+    if (!nova_rc_counted(val)) return;
+    nova_rc_release_counted((void*)(uintptr_t)val);
+}
+
+/* C-01 §8.79: one classification serves the stat and the release (this used to classify the word
+   twice: nova_rc_is_managed for the stat, then nova_rc_counted inside nova_rc_dec_internal). The
+   stat still counts every managed object, arena-owned and immortal ones included, as before. */
 void nova_rc_dec(int64_t val) {
-    if (val && (uint64_t)val >= 0x10000ULL) {
-        void* ptr = (void*)(uintptr_t)val;
-        if (nova_rc_is_managed(ptr) > 0) {
-            if (g_carrier_count <= 1) nova_rc_dec_count++;   /* 0D: debug-only stat -> skip at N>1 */
-        }
-    }
-    nova_rc_dec_internal(val);
+    if ((uint64_t)val < 0x10000ULL) return;
+    void* ptr = (void*)(uintptr_t)val;
+    if (!nova_rc_is_managed(ptr)) return;
+    if (g_carrier_count <= 1) nova_rc_dec_count++;   /* 0D: debug-only stat -> skip at N>1 */
+    if (nova_arena_mode || !nova_rc_counted_managed(val)) return;
+    nova_rc_release_counted(ptr);
 }
 
 /* total-RC Stage 3 (NOVA_T8_FULLRC): drop the value a slot previously held when it is being
