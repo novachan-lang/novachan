@@ -523,15 +523,17 @@ fn tokenize_file(source: string, filename: string) -> list
             if ch == "0" and pos + 1 < length and (source[pos + 1] == "x" or source[pos + 1] == "X")
                 pos = pos + 2
                 col = col + 2
+                // Roadmap 3.4: a 64-bit hex or binary literal is a bit pattern (0xFFFFFFFFFFFFFFFF is -1),
+                // so the digits wrap on purpose.
                 let hval = 0
                 while pos < length
                     let hc = source[pos]
                     if is_digit(hc)
-                        hval = hval * 16 + (ord(hc) - ord("0"))
+                        hval = wrapping_add(wrapping_mul(hval, 16), ord(hc) - ord("0"))
                     else if hc == "a" or hc == "b" or hc == "c" or hc == "d" or hc == "e" or hc == "f"
-                        hval = hval * 16 + (ord(hc) - ord("a") + 10)
+                        hval = wrapping_add(wrapping_mul(hval, 16), ord(hc) - ord("a") + 10)
                     else if hc == "A" or hc == "B" or hc == "C" or hc == "D" or hc == "E" or hc == "F"
-                        hval = hval * 16 + (ord(hc) - ord("A") + 10)
+                        hval = wrapping_add(wrapping_mul(hval, 16), ord(hc) - ord("A") + 10)
                     else if hc == "_"
                         pos = pos + 1
                         col = col + 1
@@ -547,7 +549,7 @@ fn tokenize_file(source: string, filename: string) -> list
                 let bval = 0
                 while pos < length and (source[pos] == "0" or source[pos] == "1" or source[pos] == "_")
                     if source[pos] != "_"
-                        bval = bval * 2 + (ord(source[pos]) - ord("0"))
+                        bval = wrapping_add(wrapping_mul(bval, 2), ord(source[pos]) - ord("0"))
                     pos = pos + 1
                     col = col + 1
                 push(tokens, Token("INT", str(bval), line, start_col))
@@ -4590,6 +4592,9 @@ fn _desugar_trail_fns(stmts: list) -> list
 // <= 2^62: every sum of two results is then below 2^63. The subtractions p - c with p >= K' >= c
 // cannot overflow. So __ar_f gives the exact same value with the same calls in the same order, and
 // for p > T the original checked body still runs, so overflow stops at the same add and line.
+// The linear form `return f(p - c) + K` (K an int literal >= 0) gets the same treatment, with
+// T = (2^62 - M) / max(K, 1): it keeps deep recursion such as `deep(n - 1) + 1` a loop, where a
+// checked add would make it real recursion and overflow the stack at depth 100,000.
 fn _acc_rec_ident(e: Expr, name: string) -> bool
     match e
         Expr(t, v, n, c, f, l) =>
@@ -4664,20 +4669,50 @@ fn _acc_rec_rewrite(s: Stmt) -> list
                     sum = rexpr
             let c1 = 0 - 1
             let c2 = 0 - 1
+            // Linear form `f(p - c) + K` (or `K + f(p - c)`), K an int literal >= 0: lin_k is K and
+            // lin_left says the call is the left operand.
+            let lin_k = 0 - 1
+            let lin_left = true
             match sum
                 Expr(st, sv, sn, sc, sf, sl) =>
                     if st == "binop" and sv == "+" and len(sc) == 2
                         c1 = _acc_rec_call_step(sc[0], name, pname)
                         c2 = _acc_rec_call_step(sc[1], name, pname)
-            if c1 < 1 or c2 < 1 or c1 > kk or c2 > kk
-                return [s]
-            // M and T (see the proof above).
+                        if c1 >= 1 and c2 < 1 and _acc_rec_int(sc[1]) >= 0
+                            lin_k = _acc_rec_int(sc[1])
+                        else if c2 >= 1 and c1 < 1 and _acc_rec_int(sc[0]) >= 0
+                            lin_k = _acc_rec_int(sc[0])
+                            lin_left = false
+                            c1 = c2
+            // M (see the proof above).
             let mm = kk - 1
             let lit = _acc_rec_int(base)
             if lit > mm
                 mm = lit
             if mm < 1
                 mm = 1
+            let cname = "__ar_" + name
+            let e_p = Expr("ident", pname, 0, [], [], ln)
+            if lin_k >= 0
+                // Linear: for p >= 0, f(p) <= M + K * p (each step adds K and lowers p by c >= 1),
+                // so every add fits while M + K * T <= 2^62.
+                if c1 < 1 or c1 > kk or mm >= 4611686018427387904
+                    return [s]
+                let kq = lin_k
+                if kq < 1
+                    kq = 1
+                let t_lin = (4611686018427387904 - mm) / kq
+                let e_lc = Expr("call", cname, 0, [Expr("call", "wrapping_sub", 0, [e_p, Expr("int", str(c1), c1, [], [], ln)], [], ln)], [], ln)
+                let e_lk = Expr("int", str(lin_k), lin_k, [], [], ln)
+                let e_lsum = Expr("call", "wrapping_add", 0, [e_lc, e_lk], [], ln)
+                if not lin_left
+                    e_lsum = Expr("call", "wrapping_add", 0, [e_lk, e_lc], [], ln)
+                let lclone = Stmt(tag, cname, ret, [body[0], Stmt("return", "", e_lsum, [], [], [], [], ln)], params, else_body, anns, ln)
+                let lguard = Stmt("if", "", Expr("binop", "<=", 0, [e_p, Expr("int", str(t_lin), t_lin, [], [], ln)], [], ln), [Stmt("return", "", Expr("call", cname, 0, [e_p], [], ln), [], [], [], [], ln)], [], [], [], ln)
+                return [Stmt(tag, name, ret, [lguard, body[0], body[1]], params, else_body, anns, ln), lclone]
+            if c1 < 1 or c2 < 1 or c1 > kk or c2 > kk
+                return [s]
+            // T for the two-call form (see the proof above).
             let lg = 0
             let pw = 1
             while lg < 62 and pw < mm
@@ -4686,8 +4721,6 @@ fn _acc_rec_rewrite(s: Stmt) -> list
             if lg >= 62
                 return [s]
             let tt = kk - 1 + (62 - lg)
-            let cname = "__ar_" + name
-            let e_p = Expr("ident", pname, 0, [], [], ln)
             let e_c1 = Expr("call", "wrapping_sub", 0, [e_p, Expr("int", str(c1), c1, [], [], ln)], [], ln)
             let e_c2 = Expr("call", "wrapping_sub", 0, [e_p, Expr("int", str(c2), c2, [], [], ln)], [], ln)
             let e_sum = Expr("call", "wrapping_add", 0, [Expr("call", cname, 0, [e_c1], [], ln), Expr("call", cname, 0, [e_c2], [], ln)], [], ln)
@@ -6037,7 +6070,9 @@ fn _fold_module_scalar(e: Expr, cmap: dict) -> Expr
                 let _fm_u = _fold_module_scalar(ch[0], cmap)
                 match _fm_u
                     Expr(_ut, _uv, _un, _uch, _uf, _ul) =>
-                        if _ut == "int"
+                        // Roadmap 3.4: negating the smallest int does not fit, so it is left to run
+                        // (and stop) like any other overflow, never folded to a wrapped value.
+                        if _ut == "int" and not ir_sub_overflows(0, _un)
                             return Expr("int", str(0 - _un), 0 - _un, [], [], ln)
                 return e
             if t == "binop" and len(ch) == 2
@@ -6059,16 +6094,17 @@ fn _fold_module_scalar(e: Expr, cmap: dict) -> Expr
                 if _fm_ok == 2
                     let _fm_res = 0
                     let _fm_have = 0
-                    if v == "+"
+                    // Roadmap 3.4: a result that does not fit is not folded (it runs and stops).
+                    if v == "+" and not ir_add_overflows(_fm_lv, _fm_rv)
                         _fm_res = _fm_lv + _fm_rv
                         _fm_have = 1
-                    else if v == "-"
+                    else if v == "-" and not ir_sub_overflows(_fm_lv, _fm_rv)
                         _fm_res = _fm_lv - _fm_rv
                         _fm_have = 1
-                    else if v == "*"
+                    else if v == "*" and not ir_mul_overflows(_fm_lv, _fm_rv)
                         _fm_res = _fm_lv * _fm_rv
                         _fm_have = 1
-                    else if v == "/" and _fm_rv != 0
+                    else if v == "/" and _fm_rv != 0 and not (_fm_rv == 0 - 1 and ir_sub_overflows(0, _fm_lv))
                         _fm_res = _fm_lv / _fm_rv
                         _fm_have = 1
                     else if v == "%" and _fm_rv != 0
