@@ -14023,7 +14023,11 @@ typedef struct NovaOffloadJob {
 static NovaOffloadJob* nova_offload_qhead = NULL;
 static NovaOffloadJob* nova_offload_qtail = NULL;
 static NovaOffloadJob* nova_offload_waiters = NULL;   /* carrier-local: green tasks awaiting completion */
-static int nova_offload_started = 0;
+/* 0 = pool not started, 1 = one caller is starting it, 2 = started (lock/cv usable). Two green tasks
+   on different carriers can reach nova_offload_ensure at once; the plain test-and-set let both start
+   a pool (and on Windows initialise nova_offload_lock twice). ThreadSanitizer reported it in
+   green_netpoll_test at NOVA_CARRIERS=4. */
+static volatile int nova_offload_started = 0;
 #ifdef _WIN32
 static CRITICAL_SECTION   nova_offload_lock;
 static CONDITION_VARIABLE nova_offload_cv;
@@ -14061,8 +14065,23 @@ static void* nova_offload_worker(void* unused) {
 }
 
 static void nova_offload_ensure(void) {
-    if (nova_offload_started) return;
-    nova_offload_started = 1;
+    if (nova_flag_get(&nova_offload_started) == 2) return;
+#ifdef _WIN32
+    int won = (InterlockedCompareExchange((volatile LONG*)&nova_offload_started, 1, 0) == 0);
+#else
+    int expect = 0;
+    int won = __atomic_compare_exchange_n(&nova_offload_started, &expect, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+#endif
+    if (!won) {   /* another caller is starting the pool: wait until its lock and workers exist */
+        while (nova_flag_get(&nova_offload_started) != 2) {
+#ifdef _WIN32
+            SwitchToThread();
+#else
+            sched_yield();
+#endif
+        }
+        return;
+    }
 #ifdef _WIN32
     InitializeCriticalSection(&nova_offload_lock);
     InitializeConditionVariable(&nova_offload_cv);
@@ -14076,6 +14095,7 @@ static void nova_offload_ensure(void) {
         if (pthread_create(&th, NULL, nova_offload_worker, NULL) == 0) pthread_detach(th);
     }
 #endif
+    nova_flag_set(&nova_offload_started, 2);   /* release: the pool is usable */
 }
 
 /* Submit a blocking op + PARK the current green task until it completes. The
