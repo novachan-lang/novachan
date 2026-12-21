@@ -1,6 +1,6 @@
 # NOVA Documentation
 
-NOVA is a universal computing language: one syntax for systems code, web services, AI inference, distributed systems, embedded firmware, browser code, and everything in between. It compiles through LLVM to native code and runs at C-level speed.
+NOVA is a universal computing language: one syntax for systems code, web services, AI inference, distributed systems, embedded firmware, browser code, and everything in between. It compiles through LLVM to native code; its speed against C, Rust and Go is measured in CI ([CI run 49476000924](https://github.com/novachan-lang/novachan/actions/runs/49476000924): typed code at 1.16x to 1.50x of the fastest, untyped lists and string building still far slower).
 
 Read the docs in this order:
 

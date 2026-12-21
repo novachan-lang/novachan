@@ -1,3 +1,4 @@
+<!-- perf-claims: historical --><!-- Speed and safety comparisons in this file are its own estimates and targets from when it was written, not CI measurements. Measured numbers: CI job cross-language-bench (ROADMAP 0.2); rules: tools/check_perf_claims.py. -->
 # NOVA Core-Completion TASK BOARD — the shared brain (single source of truth)
 
 Canonical PRIORITY-ORDERED execution sequence (1→40, no jumping) for CORE_COMPLETION_BACKLOG.md, run under

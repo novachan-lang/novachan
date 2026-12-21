@@ -886,7 +886,7 @@ assert_eq(u == UserId(7), false)
 
 ## 4. Concurrency, channels & effects
 
-Process isolation IS memory safety: `spawn` deep-copies captured state into the child, but channel handles inside the copy stay shared so parent/child still communicate. If a program contains no `spawn` anywhere, the compiler erases ALL refcounting overhead (single-process code runs at C speed).
+Process isolation IS memory safety: `spawn` deep-copies captured state into the child, but channel handles inside the copy stay shared so parent/child still communicate. If a program contains no `spawn` anywhere, the compiler erases ALL refcounting overhead.
 
 ### spawn
 Syntax: `spawn EXPR` · `spawn fn(params) <body>` · `let pid = spawn fn() <body>`. Under the default green scheduler each spawn is a cheap cooperative fiber, not an OS thread. Returns an `any` process handle for `monitor()`.
@@ -3102,7 +3102,7 @@ These are NOT language features used in `.nova` source code. They are the **comp
 |---|---|
 | `nova new <name>` | Create project skeleton (options: `--api`, `--microservice`, `--frontend`, `--fullstack`, `--lib`; default: `--api`) |
 | `nova init` | Create `nova.toml` in current directory |
-| `nova setup` | Pre-compile runtime cache — run once after install, makes every build 38x faster (170ms vs 6500ms) |
+| `nova setup` | Pre-compile runtime cache — run once after install, makes later builds faster (they reuse the cached runtime) |
 | `nova clean` | Remove `.ll`, `.exe` build artifacts |
 
 ### Build & run

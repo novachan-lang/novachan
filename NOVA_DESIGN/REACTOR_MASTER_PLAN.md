@@ -1,3 +1,4 @@
+<!-- perf-claims: historical --><!-- Speed and safety comparisons in this file are its own estimates and targets from when it was written, not CI measurements. Measured numbers: CI job cross-language-bench (ROADMAP 0.2); rules: tools/check_perf_claims.py. -->
 # REACTOR — The Game Engine Master Plan
 
 > **What this is.** The canonical plan for **Reactor**, NOVA's game engine — designed not to *match* Unity, Unreal, Godot, and Bevy but to **structurally out-architect** them, and to keep winning on hardware that does not exist yet. Built from exhaustive research (every major engine + every subsystem + current and future silicon) cross-checked against NOVA's **actual** codebase (`nova_runtime.c`, `nova_compiler.nova`, the IMPLEMENTATION_AUDIT). Every claim here is marked **REAL today / plumbing / must-build**, with the hard risks named, not hidden.

@@ -274,7 +274,7 @@ Sum and fill loops over an int64 array, the shapes T and U would compile to once
 | raw write | 1.0x | 1.0x |
 | tagged write with overflow check (U) | 0.9-1.1x | 2.7-8x |
 
-Standard 1 asks for int-list loops within **1.2x of C**. U cannot meet that on compute-bound loops
+Standard 1 asks for int-list loops within **1.2x of C** <!-- perf-target -->. U cannot meet that on compute-bound loops
 unless ints are capped at 63 bits with no boxing (then reads are 1.5-3x and writes still need an
 overflow check). T meets it once the read is inlined, by the same loop-versioning the float path
 already uses (`nova_rt_list_is_kind2` + view).
@@ -543,7 +543,7 @@ the choice to this account with one test: the better long-term solution. **T sta
 
 1. **Measured speed (§8.2).** On compute-bound int-list loops, tagged reads cost 1.5x (AVX-512) to
    3.1x (baseline x86-64), and 10x once ints past 2^62 are boxed (the check stops vectorization);
-   tagged writes cost 2.7-8x. Standard 1 asks for 1.2x of C. T's raw read with a hoisted kind check
+   tagged writes cost 2.7-8x. Standard 1 asks for 1.2x of C <!-- perf-target -->. T's raw read with a hoisted kind check
    measured 1.0-1.2x. U can never meet the bar on those loops; T can once C-23 lands.
 2. **Where computing is going.** Packed raw element storage is what SIMD vectorization, GPU transfer
    and zero-copy FFI (C, numpy-style buffers, WASM linear memory) all need: a `list<int>` that is a

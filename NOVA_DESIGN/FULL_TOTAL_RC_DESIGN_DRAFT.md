@@ -1,3 +1,4 @@
+<!-- perf-claims: historical --><!-- Speed and safety comparisons in this file are its own estimates and targets from when it was written, not CI measurements. Measured numbers: CI job cross-language-bench (ROADMAP 0.2); rules: tools/check_perf_claims.py. -->
 Good. `nova_rt_str_concat` allocates via `nova_heap_alloc` with RC=1, returns the pointer. The caller gets an owned string. But there is NO `nova_rc_inc` on inputs `a` or `b` -- they are borrowed for the duration of the call and the result is a fresh allocation. This is important.
 
 Now I have everything I need. Let me write the complete design document.

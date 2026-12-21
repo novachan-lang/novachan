@@ -2,7 +2,7 @@
 
 ## What is NOVA?
 
-NOVA is a universal computing language. One language for systems, web, AI, distributed, and embedded — with C-level performance and Python-level simplicity.
+NOVA is a universal computing language. One language for systems, web, AI, distributed, and embedded — compiled to native code through LLVM, with Python-level simplicity.
 
 ## Installation
 
@@ -203,7 +203,7 @@ fn main()
 |---------|--------|-----|------|------|
 | Type annotations | Optional | Required | Required | Never needed (95%+) |
 | Memory safety | GC | GC | Ownership | Process isolation |
-| Performance | 50-100x slow | ~C speed | C speed | C speed |
+| Performance | Interpreted | Native | Native | Native (LLVM); measured against C, Rust and Go in CI run 49476000924 |
 | Concurrency | GIL-limited | Goroutines | async/Send+Sync | Processes + channels |
 | Error handling | Exceptions | if err != nil | Result + ? | Result + ? (simpler) |
 | Build system | pip/setup.py | go mod | cargo | nova build |

@@ -32,7 +32,7 @@ top-level `x`, a local needs `let`; unblocks item 1.6). Still open: overflow mod
 gen5 == gen6; 2 gate-off IR byte-identical on every test program; 3 gate-on differential, 0 broken;
 4 both memory modes, **FULLRC (default) and `NOVA_NO_FULLRC=1`** (the scripts' `NOVA_T8_FULLRC` is read
 by nothing, so earlier "both modes" runs were one mode twice; item 0.4); 5 ASan/UBSan 0 reports;
-6 no benchmark over 3% slower or 10% more peak memory (rerun once for noise); 7 stdlib, Forge and
+6 no benchmark over 3% slower or 10% more peak memory (rerun once for noise) <!-- perf-target -->; 7 stdlib, Forge and
 PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 independent review;
 10 docs in the same commit.
 
@@ -697,6 +697,38 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     output (one program flagged noise, its gate-on IR checked byte-identical by hand).
 - **Phase 7, every platform and honest numbers**: portable launch, bootstraps, release pipeline,
   ARM layout, docs audit. Gate: CI green on Linux, macOS and Windows; no uncited performance claim.
+  - [x] 7.1, 7.2, 7.4 (2026-12-21, worker 3, branch `claude/w3-platforms`): `watch`/`cov`/`debug`
+    re-run the compiler portably (`nova_self_cmd`, `nova_self_run_with_env`; they used `cmd /c`,
+    so all three failed on Linux and macOS with "cmd: not found"). `nova-compiler/bootstrap.sh`
+    for Linux and macOS (the old `bootstrap_linux.sh` calls it; it had been failing because a stale
+    `nova-compiler/nova/ir/LlvmCodegen.class` made `nova` a folder), `tools/regen_seeds.sh`, CI jobs
+    `fresh-seeds` + `bootstrap-fresh-seed`. `target_datalayout` gives aarch64 its own layout (the
+    linux-arm64 and macos-arm64 seeds carried x86-64's; both regenerated). `nova_lock_check_build`:
+    `nova build`/`run` stop when an installed package is missing or does not match nova.lock.
+    `tools/platform_smoke.sh` checks all of it; the master compiler fails 7 of its 11 checks.
+    Local (rebased on master 647c300a): fixpoint ed7553d8fdc11db5, bootstrap.sh --check reconverged,
+    quick sweep PASS vs master, correctness 95 pass / 10 xfail in both memory modes. Release dry run:
+    the Linux bundle builds and runs hello with no NOVA_* set (it links with the system ld: the
+    official lld needs libxml2.so.2, which ubuntu-latest lacks).
+  - [x] 7.3 release pipeline (2026-12-21, worker 3): `nova-compiler/scripts/package_release.sh`,
+    `site/install.sh`, `site/install.ps1`; release.yml dry run 50753088317 green on Linux, macOS and
+    Windows (each bundle runs hello with no NOVA_* set). Master 52777d06 CI green: cross-platform
+    50754932350, Windows from source 50754924495 (Windows platform smoke 11/11). Not done: a tagged
+    release (owner's call); site/download.html still describes the hand-built NOVA_HOME setup.
+  - [x] Windows target is GNU/mingw (2026-12-21, worker 3; decision windows_toolchain_abi.md of
+    2026-08-08, never implemented until now): native and `--target windows` emit
+    x86_64-pc-windows-gnu; `windows-msvc` stays MSVC by name, passed to clang as --target (same
+    machine, so not a cross link). A system clang whose default is MSVC still links plain builds:
+    the IR keys every Windows choice on "windows". Windows platform smoke is now blocking.
+  - [x] 7.5 docs audit (2026-12-21, branch `w3-docs-audit`): `tools/check_perf_claims.py` flags any
+    speed or safety comparison ("1.04x C", "150x slower", "faster than Go", "C-level", "same
+    safety as Rust", "| NOVA vs. C |") in README, NOVA_COMMANDS, `docs/`, `site/`, nova-compiler/docs
+    and `NOVA_DESIGN/*.md` that has no CI run in its paragraph; goals carry `<!-- perf-target -->`;
+    dated reports are exempt and 35 superseded plans carry `<!-- perf-claims: historical -->` (only
+    the three named claims checked there). Run in CI job `linux-selfhosted`. Claims now quote
+    cross-language-bench CI run 49476000924 (master f7e9bed6, 2026-12-15: fib 1.50x, list<float>
+    1.16x, dict 1.17x, untyped list 293x, strcat 1288x, structs 35.5x, chan 4.66x, spawn 8.21x of
+    the fastest of C, Rust, Go) or were reworded without a number. Effect on the compiler: none.
 - Workstreams beside the phases: A memory safety without lifetimes, B ecosystem (C headers,
   CPython 3.12+, Rust crates), C AI and performance (SIMD, GPU via LLVM backends, tensors, autodiff;
   waits on Phase 2), D developer experience, E supply-chain safety.
@@ -1306,7 +1338,7 @@ can WRITE, corrupts.
 
 ### 4.3 — why this is affordable, which is the only interesting part
 
-The runtime's own comment said NOVA does not instrument every loop because it would tax the C-level hot
+The runtime's own comment said NOVA does not instrument every loop because it would tax the native hot
 path. That is right, and it is why the compiler emits the check ONLY into functions reachable from a
 `spawn`. Code that cannot run in a green task cannot starve one. Same reasoning that keeps
 `nova_rt_stack_enter` out of native prologues, and the gate asserts the negative directly: a spawn-free
@@ -1637,7 +1669,7 @@ verified: the contained overflow message observed on Linux is the signal handler
 (`NOVA panic: stack overflow (depth > N)`).
 
 Auto-emitting the software depth guard would add a load/increment/compare/store to **every
-function prologue and epilogue**, which is a direct hit to the C-parity claim GATE 4/5 measures —
+function prologue and epilogue**, which is a direct hit to the speed GATE 4/5 measures —
 paying a permanent throughput cost for a hazard the hardware guard page already catches at zero
 cost. So zero call sites on native is the right answer, not a defect.
 
@@ -2636,7 +2668,7 @@ and the full ORM suite is green, but the authorship of those diffs is mixed.
 **Now**: handle is an `enum OrmDrv` (exhaustiveness-checked, E1009) inside an `OrmDb` struct; every
 dispatch is a `match`; `orm_rows` is the sound Result primitive; `orm_exec` returns `Result` so an
 **ignored write error is a compile error**; `orm_with_tx` gives driver-agnostic transactions.
-PostgreSQL read path is **2.21× faster** (measured A/B: 1383 ms → 626 ms).
+PostgreSQL read path went from 1383 ms to 626 ms (local A/B measurement, not CI).
 
 **Next on this thread**: prepared-statement caching (every query still sends an UNNAMED Parse, so
 the server re-parses and re-plans each time) — the largest remaining win. Then streaming cursors and
@@ -3089,7 +3121,7 @@ but not the strategic bottleneck.
 | lexer: numeric separators | 0-A | C | ✅ ALREADY DONE (decimal/hex/binary all strip `_`; audit stale) | |
 | lexer: `\u{}` escapes / labeled break | 0-A | C | ⏸ DEFERRED (low-value: `from_codepoint` covers `\u`; labeled-break is involved, not a quick win) | |
 | RC: push/closure/reassign leaks (MOVE-on-insert) | 0-B | A | ✅ **CLOSED 2026-08-01** — all 3 columns 2001->2 (`c6ca9ad7`+`23af36ca`+`f74454c1`+`c9659065`, certified `046943b4`); ASAN-clean; the gated test itself prints CONCAT/DICTSET INSERT LEAK CLOSED. (was: leak CONFIRMED 2001; gated `_move6_insert_leak_test` 83650843; design=MOVE owned-temps only, borrow-builtins stay rc-inc=the 0.10 UAF) | |
-| RC cycle collector | 0-B | A(XL) | ⬜ **MEASURED + DESIGN CORRECTED 2026-08-01.** Cycles DO leak and it is reproducible: two mutually-referencing structs over 1000 iterations leak 2000 objects (`_kat_rc_cycle_leak`, delta = 2000). **The plan's premise is only half-right:** it says the collector can reuse "the existing per-type child enumeration" — that part IS there (`nova_struct_bitmap_for_hash` gives a managed-slot bitmap and `rc_free` already walks only pointer slots). But trial deletion ALSO needs to enumerate EVERY LIVE OBJECT to form the candidate set, and **no such registry exists** — the runtime has only counters (`nova_mem_live`) and range bounds (`heap_base`/`heap_top`, `g_box_lo`/`g_box_hi`); `nova_mem_find_tag` is a pointer VALIDATOR (range/align/magic/structural), not an iterable index. Adding object tracking touches the hottest path in the runtime (every alloc AND free), which directly conflicts with the C-level perf promise. **Refined design:** make tracking OPT-IN (`NOVA_GC=1`) so the default path costs at most one predictable branch, and track only CYCLE-CAPABLE objects (structs with managed slots, lists, dicts — never strings/bytes/boxes, which cannot form cycles), which also shrinks the candidate set. Then: gc_refs = rc, subtract internal refs via the child enumeration, mark from the externally-reachable roots, free the unmarked set. **Do the DETECTION half first** (report the unreachable set, free nothing) — it is the bulk of the algorithm with ZERO risk of freeing a live object, which is the failure mode that matters here. Plan rates this XL + SUPERVISED; the free half should stay supervised. | |
+| RC cycle collector | 0-B | A(XL) | ⬜ **MEASURED + DESIGN CORRECTED 2026-08-01.** Cycles DO leak and it is reproducible: two mutually-referencing structs over 1000 iterations leak 2000 objects (`_kat_rc_cycle_leak`, delta = 2000). **The plan's premise is only half-right:** it says the collector can reuse "the existing per-type child enumeration" — that part IS there (`nova_struct_bitmap_for_hash` gives a managed-slot bitmap and `rc_free` already walks only pointer slots). But trial deletion ALSO needs to enumerate EVERY LIVE OBJECT to form the candidate set, and **no such registry exists** — the runtime has only counters (`nova_mem_live`) and range bounds (`heap_base`/`heap_top`, `g_box_lo`/`g_box_hi`); `nova_mem_find_tag` is a pointer VALIDATOR (range/align/magic/structural), not an iterable index. Adding object tracking touches the hottest path in the runtime (every alloc AND free), which directly conflicts with the speed promise. **Refined design:** make tracking OPT-IN (`NOVA_GC=1`) so the default path costs at most one predictable branch, and track only CYCLE-CAPABLE objects (structs with managed slots, lists, dicts — never strings/bytes/boxes, which cannot form cycles), which also shrinks the candidate set. Then: gc_refs = rc, subtract internal refs via the child enumeration, mark from the externally-reachable roots, free the unmarked set. **Do the DETECTION half first** (report the unreachable set, free nothing) — it is the bulk of the algorithm with ZERO risk of freeing a live object, which is the failure mode that matters here. Plan rates this XL + SUPERVISED; the free half should stay supervised. | |
 | ARM aarch64 fibers | 0-C | B | ✅ **DONE `50cbf9f1` — concurrency now WORKS on ARM.** aarch64 `nova_asm_switch` added (AAPCS64: x19-x28, x29/x30, d8-d15 in a 16-byte-aligned 160-byte frame; FILE-SCOPE asm because GCC lacks `naked` on aarch64). Only the switch + initial frame are arch-specific — stack/guard-page, trampoline and resume/yield were already shared, so the guard just widened to `#elif defined(__x86_64__) || defined(__aarch64__)`. VERIFIED on real (emulated) aarch64 via `docker run --platform linux/arm64`: create → run-to-yield → suspended-not-done → RESUMED past the yield → callee-saved state intact (10 ints + 3 doubles held across the switch) → completed. x86_64 control identical. Windows CI ALL GREEN 2841/0 both modes, reconverged. *(was: NO LONGER BLOCKED — DEVELOP AND VERIFY HERE (2026-08-02).** `docker run --platform linux/arm64 gcc:13` runs aarch64 under QEMU, and the runtime already BUILDS AND RUNS there (object-space suite 8/8 on aarch64). The gap is now MEASURED on real ARM, not inferred: the arch chain is `#ifdef _WIN32 / #elif defined(__x86_64__) / #else`, and the `#else` STUBS fibers — `fiber_create` prints "fibers not supported on this platform" and returns 0, `fiber_resume` returns 1 ("already done"), so a spawned body never executes and generators yield nothing. *(Note: the master plan's wording "no aarch64 branch and no `#else`" is STALE — the `#else` exists; it just stubs.)* REMAINING WORK: write the aarch64 `nova_asm_switch` (save/restore x19-x28, d8-d15, fp/lr, swap sp) and verify it in the arm64 container. | |
 | N>1 per-carrier I/O | 0-C | B | 🔄 **MEASURED 2026-08-02 — the "goal met" claim is CORRECT; the perf gate PASSES.** Correctness: an 8-worker spawn+channel workload gives an IDENTICAL total at N=1/2/4/8 and under FULLRC (deterministic, no races). Scaling (`_bench_mn_scaling`, best-of-5 — this is a 15W mobile i7-1165G7 with **4 PHYSICAL cores** / 8 logical, so single runs swing widely with turbo/thermal): N=1 52.12 ms → N=2 29.05 (1.79x) → **N=4 16.25 (3.21x)** → N=8 16.19 (3.22x). **3.21x on 4 physical cores is ~80% efficiency and clears the plan's >1.8x @ 4-worker gate comfortably.** N=8 adding nothing over N=4 is expected — hyperthreading does not help a purely CPU-bound loop. *(Correction: an earlier entry today reported ~37% efficiency and a gate miss. That was WRONG — it divided by LOGICAL cores and used single noisy runs on a throttling mobile part. Recorded here because the mistake is instructive: always check physical vs logical before judging parallel efficiency.)* **Stage B turned out to be DONE** — and the code comment that said otherwise was STALE and misled this very analysis. `nova_sched_enqueue_task()` routes a homed task to its carrier's deque and "REPLACES the bare nova_rq_push in every WAKE / yield_runnable site"; spawn does the same (S-c) for an already-pinned task. So the local deque IS the normal wake path and the global injector is reached only by a fresh, unclaimed spawn — exactly its purpose. Stale comment corrected in `nova_rq_pop`. **What genuinely REMAINS is WORK-STEALING** (Stage 2b, designed at the bottom of nova_runtime.c): an idle carrier cannot take from a busy carrier's deque, so an unlucky pinning distribution leaves a carrier idle while another has a backlog. **WORK-STEALING: FOUND ALREADY BUILT, AND FOUND BROKEN AT THE ENTRY POINT.** A complete Chase-Lev-style stealing pool already exists in `nova_runtime.c` (`NovaWSDeque`, `ws_deque_push/pop/steal`, `ws_worker_loop` with random-victim stealing) and was already exposed as `ws_spawn`/`ws_task_count`/`ws_shutdown`. But `ws_spawn` indexes with `g_ws_total_tasks % g_ws_worker_count`, so calling it WITHOUT a prior `ws_init` was **an integer DIVISION BY ZERO**. Verified: a one-line probe calling `ws_spawn` died before its next `print`. Nothing in the type system or docs forced the init call first, so the documented-looking usage crashed. FIXED: `nova_ws_ensure_started()` lazily starts a pool sized to `nova_rt_cpu_count()` on first spawn (idempotent; an explicit `ws_init(n)` before any spawn still wins); `ws_steal_count` added and wired in all 4 places (`924c705b`). *(Correction: I first recorded this as "`ws_init` had a name mapping but no type scheme, so the pool was unstartable". That was an unverified inference — `ws_init` DID already have a type scheme. The crash was real and the fix is right; the stated cause was not. Grep before asserting an absence.)* **THEN A SECOND, DEEPER BUG — and a correction to my own first verdict.** I initially recorded both KATs as PASS on SINGLE runs. Repeating them exposed the truth: the ws KAT passed only **3 of 8 runs**, silently exiting 0 with NO output the rest of the time. (Same mistake class as the N>1 efficiency error above: a single run is not evidence for anything concurrent. Re-run before believing a green.) Root cause: ws tasks live in the per-worker deques, which `nova_rq_pop()` cannot see, and outstanding ws work was not one of the carrier loop's 'work still pending' categories. So with the root task parked on `recv` and the run queue empty, the scheduler concluded USER DEADLOCK and bailed out — dropping every message the ws tasks were about to send. FIXED by adding `nova_ws_outstanding()` to the pending-work test on BOTH carrier paths (single-carrier bail-out and the N>1 `live<=0` exit), gated exactly like the existing sleep/offload/io waiters so Go-style root-exit semantics are untouched and non-ws programs see a constant 0. NOW PROVEN OVER REPEATED RUNS: `_kat_workstealing` **12/12** (was 3/8) and `_kat_ws_steal` **8/8** with 28-50 steals per run — the deque genuinely load-balances rather than round-robins. Remaining and deliberately NOT done: merging this pool into the main M:N carrier scheduler is scheduler-deep RED surgery with **nil measured benefit** — the gate already passes at 3.21x. | |
 | **Windows TLS server** (of "ALPN + Windows TLS server") | 0-C | B | ✅ DONE `3c1f746d` — SChannel server: PFX cert load (dyn crypt32) + INBOUND cred + AcceptSecurityContext handshake + encrypted I/O; `tls_connect_insecure` (curl -k). Verified encrypted round-trip (gate [CI 2e3]). FOLLOW-ON: netpoller integration for concurrent HTTPS (blocking I/O today = sequential). | 3c1f746d |

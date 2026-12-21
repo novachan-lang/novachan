@@ -166,7 +166,7 @@ Three stages, fails fast, non-zero exit on any failure:
 | Stage | What it proves |
 |---|---|
 | 1. Bootstrap reconverge | `gen5.ll == gen6.ll` — compiler self-consistency; **installs gen5** as `gen3_test.exe` |
-| 2. Perf-regression gate | scalar/float/struct stay C-level native (no re-boxing) |
+| 2. Perf-regression gate | scalar/float/struct stay native (no re-boxing) |
 | 3. Full regression | the whole test suite (see the FULLRC note below) |
 
 | Switch | Effect |
@@ -383,7 +383,7 @@ History is recorded in `bench/history.jsonl`.
 
 Performance tolerances the gate enforces (from the project's compiler-architecture rules):
 
-| Benchmark | Max overhead vs C `-O2` |
+| Benchmark | Max overhead vs C `-O2` <!-- perf-target --> |
 |---|---|
 | `fib(40)` | < 5 % |
 | `sum_to(1B)` | < 2 % |

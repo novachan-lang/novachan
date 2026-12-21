@@ -6,7 +6,7 @@ NOVA is a programming language designed to unify all computing domains — syste
 
 ## Why NOVA?
 
-- **C-class performance** — LLVM AOT compilation, zero-cost abstractions, within ~4% of C on scalar benchmarks
+- **Native performance** — LLVM AOT compilation. Measured in CI against C, Rust and Go ([CI run 49476000924](https://github.com/novachan-lang/novachan/actions/runs/49476000924), 2026-12-15, NOVA time / fastest of the three): typed code at 1.16x to 1.50x (fib 1.50x, `list<float>` sum 1.16x, dict 1.17x); untyped float lists (293x), string append (1288x) and struct-heavy calls (35.5x) are still far slower and are the roadmap's next work
 - **Memory-safe by design** — process-isolated model, no lifetime annotations, sound-by-default type checking (cross-module hardening in progress)
 - **Simpler than Python** — zero type annotations for the large majority of code, one-word error handling, reads like English
 - **Concurrent like Go** — lightweight green threads, typed channels, M:N scheduling, proven multi-core scaling for compute-bound workloads

@@ -1,3 +1,4 @@
+<!-- perf-claims: historical --><!-- Speed and safety comparisons in this file are its own estimates and targets from when it was written, not CI measurements. Measured numbers: CI job cross-language-bench (ROADMAP 0.2); rules: tools/check_perf_claims.py. -->
 # Beating C: Resolving the i64-ABI Performance Gap — Type-Driven Specialization
 
 **Status:** DESIGN / ROADMAP (2026-06-10). Grounded in real generated IR (evidence below).

@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# Phase 7 smoke test of the `nova` command on Linux and macOS (roadmap 7.1, 7.2, 7.4).
+#
+#   tools/platform_smoke.sh NOVA
+#
+# Checks, each in a fresh scratch folder:
+#   build, run   a program builds, runs, and its exit code reaches the shell
+#   link fail    a failed link exits non-zero (roadmap 0.7)
+#   cov, debug   both re-run the compiler with NOVA_COV / NOVA_DBG set (they used `cmd /c`)
+#   watch        reruns the program after an edit (it used `cmd /c`)
+#   lockfile     build and run refuse a package that does not match nova.lock (7.4)
+#   arm layout   aarch64 targets get the AArch64 data layout, not x86-64's (7.4)
+#   windows      --target windows is GNU/mingw (windows_toolchain_abi.md), windows-msvc is MSVC
+# Exits non-zero, naming every check that failed. No `timeout` needed (macOS has none).
+set -uo pipefail
+NOVA="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+[ -x "$NOVA" ] || { echo "usage: $0 path/to/nova"; exit 2; }
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+export NOVA_NO_CACHE=1
+fails=""
+# Git Bash on Windows: programs need .exe to start, and `kill` cannot stop a native process.
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) win=1; ext=.exe ;; *) win=0; ext=.bin ;; esac
+ok()   { echo "ok    $1"; }
+bad()  { echo "FAIL  $1: $2"; fails="$fails $1"; }
+fresh() { d="$work/$1"; mkdir -p "$d"; cd "$d" || exit 2; }
+hello() { printf 'fn main()\n    print("%s")\n' "$1" > "$2"; }
+
+# build + run, exit code
+fresh run
+printf 'fn main()\n    print("smoke run")\n    exit(3)\n' > p.nova
+out="$("$NOVA" run p.nova 2>&1)"; rc=$?
+if [ $rc -eq 3 ] && echo "$out" | grep -q "smoke run"; then ok "run"; else bad "run" "rc=$rc out=$out"; fi
+hello "smoke build" b.nova
+if "$NOVA" build -o "b$ext" b.nova > /dev/null 2>&1 && [ "$(./b$ext | tr -d '\r')" = "smoke build" ]; then ok "build"; else bad "build" "binary missing or wrong output"; fi
+
+# failed link exits non-zero: an extern that no library defines
+fresh linkfail
+printf 'extern fn nova_w3_no_such_symbol(x: int) -> int\nfn main()\n    print(nova_w3_no_such_symbol(1))\n' > l.nova
+"$NOVA" build l.nova > l.out 2>&1; rc=$?
+if [ $rc -ne 0 ]; then ok "link failure exits $rc"; else bad "link failure" "exit 0: $(tail -3 l.out)"; fi
+
+# cov
+fresh cov
+hello "smoke cov" c.nova
+out="$("$NOVA" cov c.nova 2>&1)"; rc=$?
+if [ $rc -eq 0 ] && echo "$out" | grep -q "smoke cov" && echo "$out" | grep -q "NOVA coverage"; then ok "cov"; else bad "cov" "rc=$rc out=$(echo "$out" | tail -3)"; fi
+
+# debug: `q` on stdin quits at the first stop
+fresh debug
+hello "smoke debug" d.nova
+out="$(echo q | "$NOVA" debug d.nova 2>&1)"; rc=$?
+if [ $rc -eq 0 ] && echo "$out" | grep -q "interactive debugger" && echo "$out" | grep -q "stopped at d.nova"; then ok "debug"; else bad "debug" "rc=$rc out=$(echo "$out" | tail -3)"; fi
+
+# watch: first run, then an edit triggers a second run
+fresh watch
+hello "smoke watch one" w.nova
+"$NOVA" watch w.nova > w.out 2>&1 &
+wpid=$!
+i=0; while [ $i -lt 120 ] && ! grep -q "smoke watch one" w.out; do sleep 0.5; i=$((i+1)); done
+sleep 1.2   # the watcher compares whole-second mtimes on some systems
+hello "smoke watch two" w.nova
+i=0; while [ $i -lt 120 ] && ! grep -q "smoke watch two" w.out; do sleep 0.5; i=$((i+1)); done
+# A NOVA program drains on the first SIGTERM and quits on the second; then make sure.
+if [ $win = 1 ] && [ -r "/proc/$wpid/winpid" ]; then taskkill //F //T //PID "$(cat "/proc/$wpid/winpid")" > /dev/null 2>&1; fi
+kill "$wpid" 2>/dev/null; sleep 0.5; kill "$wpid" 2>/dev/null; sleep 0.5; kill -9 "$wpid" 2>/dev/null
+wait "$wpid" 2>/dev/null
+if grep -q "smoke watch one" w.out && grep -q "change detected" w.out && grep -q "smoke watch two" w.out; then ok "watch"; else bad "watch" "$(tail -5 w.out)"; fi
+
+# lockfile checked on build and run
+fresh lock
+mkdir -p nova_packages/mypkg
+printf 'fn greet() -> string\n    return "pkg"\n' > nova_packages/mypkg/mypkg.nova
+if command -v sha256sum > /dev/null; then h="$(sha256sum nova_packages/mypkg/mypkg.nova | cut -d' ' -f1)"
+else h="$(shasum -a 256 nova_packages/mypkg/mypkg.nova | cut -d' ' -f1)"; fi
+printf '[mypkg]\nversion = "1.0.0"\nhash = "sha256:%s"\n' "$h" > nova.lock
+hello "smoke lock" m.nova
+if "$NOVA" run m.nova 2>&1 | grep -q "smoke lock"; then ok "lockfile match"; else bad "lockfile match" "a matching package was refused"; fi
+echo "// local edit" >> nova_packages/mypkg/mypkg.nova
+out="$("$NOVA" build m.nova 2>&1)"; rc=$?
+if [ $rc -ne 0 ] && echo "$out" | grep -q "does not match nova.lock"; then ok "lockfile mismatch refused"; else bad "lockfile mismatch" "rc=$rc"; fi
+rm -rf nova_packages
+out="$("$NOVA" run m.nova 2>&1)"; rc=$?
+if [ $rc -ne 0 ] && echo "$out" | grep -q "not installed"; then ok "lockfile missing package refused"; else bad "lockfile missing" "rc=$rc"; fi
+
+# AArch64 data layout
+fresh layout
+hello "x" a.nova
+for t in "linux-arm64 e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128" "macos-arm64 e-m:o-i64:64-i128:128-n32:64-S128"; do
+    tgt="${t%% *}"; dl="${t#* }"
+    "$NOVA" compile --target "$tgt" -o "a_$tgt.ll" a.nova > /dev/null 2>&1
+    if grep -q "^target datalayout = \"$dl\"" "a_$tgt.ll"; then ok "layout $tgt"; else bad "layout $tgt" "$(grep -m1 datalayout "a_$tgt.ll")"; fi
+done
+
+# Windows targets: the default is the GNU/mingw ABI the release bundle ships; MSVC only by name
+for t in "windows x86_64-pc-windows-gnu" "windows-msvc x86_64-pc-windows-msvc"; do
+    tgt="${t%% *}"; tr="${t#* }"
+    "$NOVA" compile --target "$tgt" -o "w_$tgt.ll" a.nova > /dev/null 2>&1
+    if grep -q "^target triple = \"$tr\"" "w_$tgt.ll"; then ok "triple $tgt"; else bad "triple $tgt" "$(grep -m1 'target triple' "w_$tgt.ll")"; fi
+done
+
+if [ -n "$fails" ]; then echo "platform smoke FAILED:$fails"; exit 1; fi
+echo "platform smoke passed"

@@ -1,3 +1,4 @@
+<!-- perf-claims: historical --><!-- Speed and safety comparisons in this file are its own estimates and targets from when it was written, not CI measurements. Measured numbers: CI job cross-language-bench (ROADMAP 0.2); rules: tools/check_perf_claims.py. -->
 # NOVA Interfaces / Constrained Generics — Design (backlog #8, XL)
 
 Synthesized 2026-06-23 from two adversarial passes over the REAL compiler (the multi-agent design workflow's
@@ -57,7 +58,7 @@ Rust traits / Go interfaces / Elixir behaviours.
 - **(later, #14)** monomorphization → static specialization for zero-cost generic-over-interface.
 
 ## Why this beats them
-- vs Rust: structural (no `impl` ceremony) + inferred bounds → far less annotation, same safety.
+- vs Rust: structural (no `impl` ceremony) + inferred bounds → far less annotation; Rust's safety is the goal.
 - vs Go: signature-checked + inferred bounds + (later) monomorphized zero-cost path Go can't do.
 - vs Elixir behaviours: compile-time checked, not runtime-only.
 

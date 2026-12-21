@@ -1,4 +1,5 @@
-﻿Now I have all the information needed. Let me compose the unified execution plan.
+﻿<!-- perf-claims: historical --><!-- Speed and safety comparisons in this file are its own estimates and targets from when it was written, not CI measurements. Measured numbers: CI job cross-language-bench (ROADMAP 0.2); rules: tools/check_perf_claims.py. -->
+Now I have all the information needed. Let me compose the unified execution plan.
 
 # NOVA EXECUTION PLAN -- Beat Every Language. Forge Beats Every Framework. The Loop Never Stops.
 
@@ -607,7 +608,7 @@ Most increments are NOT compiler changes. The gate tiers ensure the right level 
 | **Rust** | Safety w/o GC | WIN on DX (zero annotations, no borrow-checker fight). MATCH on safety (process isolation) | COW-on-send (perf, not safety). Scope-exit RC for total reclamation |
 | **Go** | M:N concurrency, fast compile | WIN (typed channels+select+spawn + supervisors/monitors Go lacks) | Multi-carrier (N>1) wiring. Faster incremental compile (low ROI) |
 | **Erlang** | Fault tolerance, millions of procs, distribution | WIN on cluster_spawn/cluster_pmap, supervisors, remote channels | True millions of procs (stackless). Hot code swap. Phi-accrual |
-| **Python** | Simplicity, REPL, reach | WIN (zero annotations, 50-100x faster, no GIL) | REPL (OrcJIT). Ecosystem breadth (time, not code) |
+| **Python** | Simplicity, REPL, reach | WIN (zero annotations, native code, no GIL) | REPL (OrcJIT). Ecosystem breadth (time, not code) |
 | **Java** | Reflection, no-warmup, ecosystem | WIN (AOT > JIT, no GC pauses, no NPE) | Ecosystem (time, not code) |
 | **JavaScript** | Browser reach, async | WIN (green scheduler = async w/o coloring, WASM m1-m6 proven) | m7 tagged runtime-to-wasm, DOM bindings |
 | **Swift/Kotlin** | Generics, null-safety, multiplatform | WIN (HM generics, sum types, exhaustive match) | -- |

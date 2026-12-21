@@ -26,7 +26,7 @@ fn main()
             div([
                 h("h2", "Features"),
                 ul([
-                    li("Fast — C-level performance"),
+                    li("Fast — native code"),
                     li("Safe — no data races"),
                     li("Simple — simpler than Python")
                 ])
@@ -1835,7 +1835,7 @@ fn coordinator()
 
 ### What is this?
 
-Performance means "how fast does my program run and how much memory does it use." NOVA's promise is C-level performance -- your NOVA program should run within a few percent of the equivalent C program, while being dramatically simpler to write and safer by default.
+Performance means "how fast does my program run and how much memory does it use." NOVA's goal is C-level performance -- your NOVA program should run within a few percent of the equivalent C program, while being dramatically simpler to write and safer by default. <!-- perf-target --> How close it is today is measured in CI; see "Measured performance against C, Rust and Go" below.
 
 This section explains how the NOVA compiler achieves high performance, what coding patterns help it, what patterns defeat it, how to measure performance accurately, and how to diagnose and fix performance problems.
 
@@ -1859,26 +1859,23 @@ Your .nova file
 
 **What this means for you:** Any NOVA code that compiles down to the same LLVM IR as equivalent C code will have identical performance. The NOVA compiler's job is to reach that IR. For most code, it succeeds. For some patterns, it does not -- and this section explains which patterns those are.
 
-### Measured performance against C (`clang -O2`)
+### Measured performance against C, Rust and Go
 
-These are real measurements from the NOVA test suite, not theoretical claims:
+The CI job `cross-language-bench` runs the same nine programs in NOVA, C (`clang -O2`), Rust (`rustc -O`) and Go, checks that they print the same answer, and records the best of 3 wall times and the peak memory. This is its newest green run on master, [CI run 49476000924](https://github.com/novachan-lang/novachan/actions/runs/49476000924) (2026-12-15). "NOVA / fastest" is NOVA's time divided by the fastest of C, Rust and Go; memory is shown where it is large.
 
-| Operation | NOVA vs. C | What this means |
-|-----------|-----------|-----------------|
-| Integer arithmetic (loops, counters) | ~1.00-1.02x | Identical to C. The compiled code is the same machine instructions. |
-| Struct field math (lowercase types) | ~1.02-1.04x | Within measurement noise. NOVA generates native `fmul`/`fadd` instructions, same as C. |
-| Float array operations | ~1.05x | Very close to C. Minor overhead from bounds checking. |
-| String operations (typical) | ~1.10-1.20x | Slightly slower due to NOVA's UTF-8 aware string handling vs. C's raw `char*`. |
-| Dict (hash map) lookup | ~1.5-3x | NOVA's open-addressing hash map is good but not as tuned as specialized C hash map libraries. |
+| Program | NOVA | C | Rust | Go | NOVA / fastest (CI run 49476000924) |
+|---|---|---|---|---|---|
+| fib(35), typed ints | 32 ms | 25 ms | 21 ms | 47 ms | 1.50x |
+| float sum 1M x 50, `list<float>` | 53 ms | 45 ms | 45 ms | 47 ms | 1.16x |
+| float sum 1M x 50, untyped `list` | 13229 ms (11456 MB) | 45 ms | 45 ms | 47 ms | 293.33x |
+| dict, 500k string inserts + lookups | 215 ms (54 MB) | 183 ms | 360 ms (66 MB) | 304 ms (52 MB) | 1.17x |
+| string append, 50k | 772 ms (1771 MB) | 1 ms | 1 ms | 2 ms | 1287.50x |
+| structs, 20M `add(P, P)` | 614 ms (919 MB) | 17 ms | 18 ms | 18 ms | 35.52x |
+| generic `add()` with ints and floats | wrong answer | 1 ms | 1 ms | 7 ms | |
+| channel, 1M messages | 155 ms | | 33 ms | 34 ms | 4.66x |
+| spawn 100k tasks | 1716 ms | | | 209 ms (262 MB) | 8.21x |
 
-For comparison, here are typical Python 3 measurements for the same operations:
-
-| Operation | Python 3 vs. C | NOVA vs. Python |
-|-----------|---------------|-----------------|
-| Integer loop | ~50x slower | NOVA is ~50x faster than Python |
-| Struct field math | ~150x slower | NOVA is ~150x faster than Python |
-| Float array (NumPy) | ~1x (NumPy calls C) | NOVA matches or beats pure Python; ties with NumPy |
-| String operations | ~5-10x slower | NOVA is ~5-10x faster than Python |
+Typed code (`fib`, the `list<float>` sum, the dict) is close to the other three. Untyped lists, string append in a loop and struct-heavy calls are still far slower, and the untyped generic `add()` prints a wrong answer; these are the roadmap's next work (Phase 1, no silent `any`; Phase 4, correct and lean memory). Python is not part of the CI comparison, so this section gives no Python numbers.
 
 ### What makes code fast
 
@@ -1943,7 +1940,7 @@ fn dot(a: Vec3, b: Vec3) -> float
 - `+ a.y * b.y` -- Another `fmul` and an `fadd`. The entire `dot` function compiles to 3 `fmul` + 2 `fadd` instructions, which is exactly what C compiles to.
 
 ```nova
-// SLOW: capital field types -> dynamic dispatch (100-150x slower!)
+// SLOW: capital field types -> dynamic dispatch (much slower!)
 type Vec3Slow
     x: Float    // capital F -- dynamic dispatch on every operation!
     y: Float
@@ -2163,17 +2160,7 @@ bench_sum_squares(10_000_000)
 
 ### Performance comparison matrix
 
-| Operation | NOVA time | C (`clang -O2`) | Python 3 | NOVA vs C | NOVA vs Python |
-|---|---|---|---|---|---|
-| Integer loop (10M iterations) | ~15ms | ~15ms | ~750ms | 1.00x (identical) | 50x faster |
-| Struct dot product (1M calls, lowercase) | ~3ms | ~3ms | ~450ms | 1.00-1.04x | 150x faster |
-| Struct dot product (Capital types) | ~450ms | ~3ms | ~450ms | 150x slower | same as Python |
-| Float array sum (1M elements) | ~2.1ms | ~2ms | ~200ms | 1.05x | 100x faster |
-| String concat in loop (10K items) | ~500ms | ~50ms | varies | 10x slower | varies |
-| String join (10K items) | ~1ms | ~0.8ms | ~5ms | 1.2x | 5x faster |
-| Dict lookup (1M lookups) | ~45ms | ~15ms | ~150ms | 3x slower | 3x faster |
-| Spawn green task | ~1us | N/A | ~10us (thread) | N/A | 10x faster |
-| HTTP round-trip (Forge) | <100us | N/A | ~1ms (Flask) | N/A | 10x faster |
+The measured numbers are the CI table under "Measured performance against C, Rust and Go" above ([CI run 49476000924](https://github.com/novachan-lang/novachan/actions/runs/49476000924)). Each row there is a program in `NOVA_DESIGN/nova_vs_languages_bench/`, so you can run the same comparison yourself with `ci_bench.py`.
 
 ### The compiler is the genius, not the developer
 
