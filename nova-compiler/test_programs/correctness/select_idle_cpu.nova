@@ -1,0 +1,44 @@
+// 5.4: a select with nothing ready PARKS. The selecting task waits about 1 s for a value that a
+// sleeping task sends; before 5.4 the select re-scanned and yielded in a loop, burning a whole
+// CPU for that second. Reads the process CPU time from /proc/self/stat (Linux; elsewhere the
+// check is skipped). Ticks are 1/100 s; 1 s of spinning is ~100.
+fn cpu_ticks()
+    let h = file_open("/proc/self/stat", "rb")
+    if h == 0
+        return -1
+    let s = file_read_line(h)
+    file_close(h)
+    if len(s) == 0
+        return -1
+    // fields after the ")" that ends the command name: state is field 3, utime 14, stime 15
+    let parts = split(s, ") ")
+    let rest = split(parts[len(parts) - 1], " ")
+    return int(rest[11]) + int(rest[12])
+
+fn late(ch, ms)
+    sleep(ms)
+    send(ch, 42)
+
+fn main()
+    let a = channel()
+    let b = channel()
+    let c = channel()
+    spawn late(c, 1000)
+    let t0 = cpu_ticks()
+    let r = select(a, b, c)
+    let t1 = cpu_ticks()
+    print("select got index " + str(r[0]) + " value " + str(r[1]))
+    let d = channel()
+    spawn late(d, 600)
+    let t2 = cpu_ticks()
+    let r2 = select_timeout(a, b, d, 5000)
+    let t3 = cpu_ticks()
+    print("select_timeout got index " + str(r2[0]) + " value " + str(r2[1]))
+    if t0 < 0
+        print("idle select cpu ok")
+    else
+        let used = (t1 - t0) + (t3 - t2)
+        if used < 40
+            print("idle select cpu ok")
+        else
+            print("idle select burned " + str(used) + " ticks in 1.6 s")
