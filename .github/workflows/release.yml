@@ -9,6 +9,10 @@ name: NOVA Release
 # This is intentionally a SEPARATE workflow from cross-platform.yml, which stays
 # exactly as today's push/PR regression gate -- this one only runs on a version tag.
 #
+# DRY RUN: a manual workflow_dispatch builds, packages and smoke-tests all three archives and
+# uploads them as workflow artifacts, but publish-release runs only for a pushed v* tag, so a
+# dispatch never creates a GitHub Release.
+#
 # Version pins verified via a live fetch of both projects' GitHub Releases APIs on
 # 2026-08-08 -- re-check before assuming these are still current on a future run
 # (https://github.com/llvm/llvm-project/releases, https://github.com/mstorsjo/llvm-mingw/releases).
@@ -25,6 +29,9 @@ on:
 env:
   LLVM_VERSION: '22.1.8'
   LLVM_MINGW_VERSION: '20260616'
+  # Written into each archive's VERSION file on a tag push (v1.2.3 -> 1.2.3); empty on a dry run,
+  # where the compiler reports its built-in default version.
+  NOVA_RELEASE_VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
 
 jobs:
   # ─── Linux: build nova from the proven bootstrap script, package the Linux
@@ -50,7 +57,10 @@ jobs:
         run: |
           cd nova-compiler
           ./nova compile --target macos-arm64 -o compiler/nova_compiler_macos_arm64.ll compiler/nova_compiler.nova
-          ./nova compile --target windows -o compiler/nova_compiler_windows_x64.ll compiler/nova_compiler.nova
+          # `--target windows` still resolves to x86_64-pc-windows-msvc in resolve_target(); the
+          # mingw ABI this bundle ships (windows_toolchain_abi.md) is requested as a raw triple,
+          # which resolve_target() passes through unchanged.
+          ./nova compile --target x86_64-pc-windows-gnu -o compiler/nova_compiler_windows_x64.ll compiler/nova_compiler.nova
           grep -q 'target triple = "aarch64-apple-darwin"' compiler/nova_compiler_macos_arm64.ll \
             || { echo "FAIL: macOS cross-IR did not target aarch64-apple-darwin"; exit 1; }
           grep -q 'target triple = "x86_64-pc-windows-gnu"' compiler/nova_compiler_windows_x64.ll \
@@ -68,6 +78,24 @@ jobs:
           mkdir -p dist
           nova-compiler/scripts/package_release.sh linux x64 \
             nova-compiler/nova llvm-linux.tar.xz dist/nova-linux-x64.tar.xz
+
+      # The bundle must work on its own: no NOVA_HOME, no NOVA_CLANG, and no system clang (or
+      # anything else) on PATH -- it has to find its runtime, stdlib and toolchain from bin/nova.
+      - name: Smoke-test the Linux archive
+        run: |
+          smoke="$(mktemp -d)"
+          tar -xJf dist/nova-linux-x64.tar.xz -C "$smoke"
+          nova="$smoke/nova-linux-x64/bin/nova"
+          printf 'fn main()\n    print("bundle smoke test ok")\n' > "$smoke/hello.nova"
+          cd "$smoke"
+          bare() { env -u NOVA_HOME -u NOVA_CLANG -u NOVA_RUNTIME PATH=/nonexistent "$@"; }
+          bare "$nova" --version
+          bare "$nova" toolchain status | tee status.txt
+          grep -q "$smoke/nova-linux-x64/toolchains/clang/bin/clang (bundled toolchain)" status.txt \
+            || { echo "FAIL: nova did not resolve the bundled clang"; exit 1; }
+          bare "$nova" run hello.nova | tee out.txt
+          grep -q "bundle smoke test ok" out.txt \
+            || { echo "FAIL: the bundled nova could not build and run hello.nova"; exit 1; }
 
       - uses: actions/upload-artifact@v4
         with:
@@ -125,6 +153,24 @@ jobs:
           nova-compiler/scripts/package_release.sh macos arm64 \
             nova-compiler/nova llvm-macos.tar.xz dist/nova-macos-arm64.tar.xz
 
+      # As on Linux, minus one thing: /usr/bin holds Apple's clang shim next to every basic
+      # tool, so PATH keeps /usr/bin:/bin and the check is that nova picks the bundled clang.
+      - name: Smoke-test the macOS archive
+        run: |
+          smoke="$(mktemp -d)"
+          tar -xJf dist/nova-macos-arm64.tar.xz -C "$smoke"
+          nova="$smoke/nova-macos-arm64/bin/nova"
+          printf 'fn main()\n    print("bundle smoke test ok")\n' > "$smoke/hello.nova"
+          cd "$smoke"
+          bare() { env -u NOVA_HOME -u NOVA_CLANG -u NOVA_RUNTIME -u SDKROOT PATH=/usr/bin:/bin "$@"; }
+          bare "$nova" --version
+          bare "$nova" toolchain status | tee status.txt
+          grep -q "nova-macos-arm64/toolchains/clang/bin/clang (bundled toolchain)" status.txt \
+            || { echo "FAIL: nova did not resolve the bundled clang"; exit 1; }
+          bare "$nova" run hello.nova | tee out.txt
+          grep -q "bundle smoke test ok" out.txt \
+            || { echo "FAIL: the bundled nova could not build and run hello.nova"; exit 1; }
+
       - uses: actions/upload-artifact@v4
         with:
           name: nova-macos-arm64
@@ -176,6 +222,26 @@ jobs:
           bash nova-compiler/scripts/package_release.sh windows x64 \
             nova-compiler/nova.exe llvm-mingw.zip dist/nova-windows-x64.zip
 
+      # PATH is cut down to Windows' own folders, so the runner's LLVM and mingw are out of reach.
+      - name: Smoke-test the Windows archive
+        shell: pwsh
+        run: |
+          $smoke = Join-Path $env:RUNNER_TEMP 'nova-smoke'
+          Expand-Archive -LiteralPath dist/nova-windows-x64.zip -DestinationPath $smoke -Force
+          $nova = Join-Path $smoke 'nova-windows-x64\bin\nova.exe'
+          foreach ($v in 'NOVA_HOME', 'NOVA_CLANG', 'NOVA_RUNTIME') { Remove-Item "Env:$v" -ErrorAction SilentlyContinue }
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
+          Set-Location $smoke
+          Set-Content -Path hello.nova -Value "fn main()`n    print(`"bundle smoke test ok`")"
+          & $nova --version
+          if ($LASTEXITCODE -ne 0) { Write-Error "FAIL: nova.exe --version"; exit 1 }
+          $status = & $nova toolchain status | Out-String
+          Write-Host $status
+          if ($status -notmatch 'nova-windows-x64.*toolchains.clang.bin.clang\.exe \(bundled toolchain\)') { Write-Error "FAIL: nova did not resolve the bundled clang"; exit 1 }
+          $out = & $nova run hello.nova | Out-String
+          Write-Host $out
+          if ($out -notmatch 'bundle smoke test ok') { Write-Error "FAIL: the bundled nova could not build and run hello.nova"; exit 1 }
+
       - uses: actions/upload-artifact@v4
         with:
           name: nova-windows-x64
@@ -185,8 +251,12 @@ jobs:
   # ─── Assemble checksums, publish the release with all platform archives + the
   #     thin installer scripts attached.
   publish-release:
+    # Tag pushes only: a workflow_dispatch dry run stops after the three build jobs.
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     needs: [build-linux, build-macos, build-windows]
+    permissions:
+      contents: write   # creating a release needs it; the default token may be read-only
     steps:
       - uses: actions/checkout@v4
 
