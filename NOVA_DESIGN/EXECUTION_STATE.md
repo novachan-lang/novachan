@@ -730,6 +730,13 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     nova-vscode passes the lldb printer to lldb-dap (initCommands); package_release.sh ships
     debug/. Checked by platform_smoke.sh (gdb on Linux CI) and a full-tier sweep comparing every
     program built with and without variable info. Open: `nova debug`'s runtime hooks as a DAP.
+  - [~] Workstream D.2 one tool (2026-12-21, worker 3): `nova new` then `nova build` failed on a
+    source build (Forge not installed beside the compiler; the scaffold's `type Health` clashed
+    with Forge's, giving a duplicate `Health__show` at link). bootstrap.sh installs forge/ and
+    prism/ into nova-compiler/lib as CI does; the api and fullstack scaffolds use `ApiStatus`.
+    platform_smoke.sh builds the api scaffold (self-check 200) and tests a --lib scaffold. The
+    type clash itself is a compiler bug handed to Account B (COORDINATION). Open: `add`,
+    `publish`, `doc` subcommands do not exist yet.
   - [x] 7.3 release pipeline (2026-12-21, worker 3): `nova-compiler/scripts/package_release.sh`,
     `site/install.sh`, `site/install.ps1`; release.yml dry run 50753088317 green on Linux, macOS and
     Windows (each bundle runs hello with no NOVA_* set). Master 52777d06 CI green: cross-platform

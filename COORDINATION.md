@@ -188,6 +188,19 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-21 18:10 IST — Worker 3 — B.1, D.3 and a `nova new` fix on `claude/w3-platforms`
+- **B.1** `import c "x.h" link "lib"` (new `tokenize_nova_file`, `cimport_*`); five call sites of
+  `tokenize_file` now go through it. **D.3** gdb/lldb printers, variable info by default at -O0
+  (a 2-line change in the run/build branch of `compiler_main`). **D.2** `nova new` scaffolds
+  renamed their `Health` type to `ApiStatus`; bootstrap.sh installs forge/prism into lib/.
+- **For Account B (compiler bug, not fixed):** a user `type Health` in a file that imports forge
+  (which has its own `type Health`) compiles to two `define @Health__show` and fails at link
+  ("invalid redefinition"). Module types share one namespace with no error. Repro: any file with
+  `import forge` and `type Health` that prints or shows a Health. Should be namespaced or a
+  clear compile error.
+- **Also fixed in FFI lowering (small):** a non-variable argument to an `out<T>` extern param
+  emitted `%slot.__bad_out` (undefined); it is now passed as the pointer value (`0` = NULL).
+
 ### 2026-12-21 15:40 IST — Worker 3 — Phase 7 batch 1 merged to master (52777d06)
 - Fast-forward after rebasing on worker 4's 647c300a. CI green on 52777d06: cross-platform 50754932350
   (incl. new fresh-seeds, bootstrap-fresh-seed on ARM and both Macs), Windows from source 50754924495,

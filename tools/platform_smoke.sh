@@ -12,6 +12,7 @@
 #   arm layout   aarch64 targets get the AArch64 data layout, not x86-64's (7.4)
 #   windows      --target windows is GNU/mingw (windows_toolchain_abi.md), windows-msvc is MSVC
 #   import c     C header import (B.1): math.h, and zlib.h where it is installed
+#   nova new     the API scaffold builds and self-checks; a --lib scaffold's test passes (D.2)
 #   debugging    -O0 builds carry variable info; gdb's NOVA printer shows lists, dicts, strings (D.3)
 # Exits non-zero, naming every check that failed. No `timeout` needed (macOS has none).
 set -uo pipefail
@@ -113,6 +114,22 @@ if echo '#include <zlib.h>' | cc -E -x c - > /dev/null 2>&1 || echo '#include <z
     if [ "$(echo "$out" | tail -2 | head -1)" = "2735737573" ] && [ "$(echo "$out" | tail -1)" = "9" ]; then ok "import c zlib.h"; else bad "import c zlib.h" "$(echo "$out" | tail -3)"; fi
 else
     echo "skip  import c zlib.h (no zlib.h on this machine)"
+fi
+
+# `nova new` (workstream D.2): the default API scaffold builds and answers its self-check, and a
+# library scaffold's test passes. Needs Forge installed beside the compiler (bootstrap.sh and the
+# release bundles do that); skipped where it is not.
+nd="$(dirname "$NOVA")"
+if [ -f "$nd/lib/forge.nova" ] || [ -f "$nd/../lib/forge.nova" ]; then
+    fresh scaffold
+    "$NOVA" new app > /dev/null 2>&1
+    out="$(cd app && "$NOVA" build 2>&1 && ./src/main.exe --check 2>&1)"
+    if echo "$out" | grep -q "selfcheck status=200"; then ok "nova new + build (api)"; else bad "nova new + build (api)" "$(echo "$out" | tail -4)"; fi
+    "$NOVA" new mylib --lib > /dev/null 2>&1
+    out="$(cd mylib && "$NOVA" test 2>&1)"
+    if echo "$out" | grep -q "1 passed, 0 failed"; then ok "nova new --lib + test"; else bad "nova new --lib + test" "$(echo "$out" | tail -4)"; fi
+else
+    echo "skip  nova new (Forge is not installed beside this compiler)"
 fi
 
 # Debugging (workstream D.3): an -O0 build carries variable info, and the gdb printer renders
