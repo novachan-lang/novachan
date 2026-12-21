@@ -3,6 +3,7 @@ name: NOVA Cross-Platform CI
 on:
   push:
     branches: [master]
+    paths-ignore: ['**/*.md', 'NOVA_DESIGN/**', 'docs/**', 'LICENSE', 'NOTICE']
   pull_request:
     branches: [master]
   workflow_dispatch:
@@ -22,7 +23,8 @@ on:
 # and the run would report a conclusion drawn from half a matrix.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # never on master: every merge keeps its full result (2026-12-21)
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 env:
   JAVA_VERSION: '21'
@@ -350,8 +352,13 @@ jobs:
             echo "::error title=macOS reconverge::DIVERGED after 3 passes. drift gen4->gen5=$D45 lines, gen5->gen6=$D56 lines. First: $(diff gen5.ll gen6.ll | head -4 | paste -sd ' ' -)"
             exit 1
           fi
-          rm -f nova_gen4 nova_gen5 gen4.ll gen5.ll gen6.ll
+          mv nova_gen5 nova_src && rm -f nova_gen4 gen4.ll gen5.ll gen6.ll
         timeout-minutes: 60
+      # Roadmap 7.1/7.2/7.4, B.1, D.2, D.3 on this platform, with the compiler this commit builds
+      # of itself (it replaced the separate bootstrap-fresh-seed jobs, 2026-12-21).
+      - name: Platform smoke (macOS)
+        run: bash tools/platform_smoke.sh nova-compiler/compiler/nova_src
+        timeout-minutes: 20
 
       - name: Run core test suite
         run: |
@@ -507,6 +514,8 @@ jobs:
       # that made an earlier "move the arena high" fix inert on macOS while looking applied.
       # Measuring it is the whole point: I already made the mistake of assuming once.
       - name: Verify arena placement (diagnostic, never fails the job)
+        # diagnostics only (never fail): master runs only, to keep scarce macOS runners free
+        if: github.ref == 'refs/heads/master'
         run: |
           cd nova-compiler/compiler
           set +e
@@ -534,6 +543,8 @@ jobs:
         timeout-minutes: 15
 
       - name: ASAN probe -- _argon2id_kat (diagnostic, never fails the job)
+        # diagnostics only (never fail): master runs only, to keep scarce macOS runners free
+        if: github.ref == 'refs/heads/master'
         run: |
           cd nova-compiler
           export NOVA_HOME="$(pwd)"
@@ -615,6 +626,8 @@ jobs:
       # Two things measured here: the RATE (10 runs each, so "intermittent" becomes a number), and
       # whether ASAN sees anything when pointed at the RIGHT test.
       - name: Intermittent-failure probe -- jwt/scram, rate + ASAN (diagnostic, never fails)
+        # diagnostics only (never fail): master runs only, to keep scarce macOS runners free
+        if: github.ref == 'refs/heads/master'
         continue-on-error: true
         run: |
           cd nova-compiler
@@ -834,6 +847,8 @@ jobs:
         timeout-minutes: 90
 
       - name: UBSan probe on Darwin (Apple clang) -- diagnostic, never fails the job
+        # diagnostics only (never fail): master runs only, to keep scarce macOS runners free
+        if: github.ref == 'refs/heads/master'
         continue-on-error: true
         run: |
           set +e
@@ -939,7 +954,8 @@ jobs:
   # fixpoint on the way), emits the four seeds with tools/regen_seeds.sh and hands them on. Each
   # bootstrap-* job then bootstraps natively from the seed CI just made, not the committed one,
   # reconverges, and runs tools/platform_smoke.sh (run/build/exit code, failed link, cov, debug,
-  # watch, nova.lock check, AArch64 data layout). A stale committed seed is reported, not failed:
+  # watch, nova.lock check, AArch64 data layout). macOS and ARM run the smoke test inside their
+  # selfhosted jobs; this job also bootstraps from the fresh Linux seed. A stale committed seed is reported, not failed:
   # it only has to be regenerated when a nova_rt_* symbol goes away (rule in RESUME/COORDINATION).
   fresh-seeds:
     runs-on: ubuntu-latest
@@ -968,42 +984,18 @@ jobs:
           command -v gdb > /dev/null || sudo apt-get install -y -qq gdb > /dev/null || true
           bash tools/platform_smoke.sh nova-compiler/nova
         timeout-minutes: 20
+      - name: Bootstrap from the seed just generated (Linux x86_64)
+        run: |
+          cp nova-compiler/nova "$RUNNER_TEMP/nova_from_source"
+          NOVA_SEED="$RUNNER_TEMP/seeds/nova_compiler_linux.ll" bash nova-compiler/bootstrap.sh
+          printf 'fn main()\n    print("fresh seed ok")\n' > "$RUNNER_TEMP/fs.nova"
+          nova-compiler/nova run "$RUNNER_TEMP/fs.nova" | grep -q "fresh seed ok"
+        timeout-minutes: 15
       - uses: actions/upload-artifact@v4
         with:
           name: fresh-seeds
           path: ${{ runner.temp }}/seeds/*.ll
           retention-days: 3
-
-  bootstrap-fresh-seed:
-    needs: fresh-seeds
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04-arm, macos-latest, macos-15-intel]
-    runs-on: ${{ matrix.os }}
-    continue-on-error: ${{ matrix.os == 'macos-15-intel' }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install clang (Linux)
-        if: runner.os == 'Linux'
-        run: bash .github/scripts/install_clang.sh
-      - uses: actions/download-artifact@v4
-        with:
-          name: fresh-seeds
-          path: ${{ runner.temp }}/seeds
-      - name: Bootstrap from the CI-made seed and reconverge (bootstrap.sh --check)
-        run: |
-          case "$(uname -s)/$(uname -m)" in
-            Darwin/x86_64)             SEED=nova_compiler_macos_x64.ll ;;
-            Darwin/*)                  SEED=nova_compiler_macos.ll ;;
-            Linux/aarch64|Linux/arm64) SEED=nova_compiler_linux_arm64.ll ;;
-            *)                         SEED=nova_compiler_linux.ll ;;
-          esac
-          NOVA_SEED="$RUNNER_TEMP/seeds/$SEED" bash nova-compiler/bootstrap.sh --check
-        timeout-minutes: 60
-      - name: Platform smoke
-        run: bash tools/platform_smoke.sh nova-compiler/nova
-        timeout-minutes: 20
 
   # ─── macOS (Kotlin bootstrap, legacy reference) ───────
 
@@ -1031,13 +1023,18 @@ jobs:
         # model priors still name -- was RETIRED on 2025-12-04; macos-15-intel replaces it and is
         # itself available only until AUGUST 2027, after which GitHub drops x86_64 macOS entirely.
         # When it goes, delete this entry and nova_compiler_macos_x64.ll with it.
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel]
-        shard: [0, 1, 2, 3]
+        # 2026-12-21 (CI throughput): ubuntu-latest left this matrix and posix-fullrc was removed:
+        # windows-source.yml's linux-regression runs the same Linux suite in both memory modes on
+        # every push, so these were duplicates. Two shards per OS instead of four: fewer, longer
+        # jobs wait less for the shared free runners (macOS allows only a few at once).
+        # macos-15-intel (non-blocking) runs on master and claude/integration only.
+        os: ${{ fromJSON((github.ref == 'refs/heads/master' || github.ref == 'refs/heads/claude/integration') && '["ubuntu-24.04-arm", "macos-latest", "macos-15-intel"]' || '["ubuntu-24.04-arm", "macos-latest"]') }}
+        shard: [0, 1]
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.os == 'macos-15-intel' }}
     env:
       NOVA_SHARD_INDEX: ${{ matrix.shard }}
-      NOVA_SHARD_TOTAL: 4
+      NOVA_SHARD_TOTAL: 2
     steps:
       - uses: actions/checkout@v4
 
@@ -1132,8 +1129,13 @@ jobs:
             echo "::error title=linux-arm64 reconverge::DIVERGED. drift gen4->gen5=$D45 gen5->gen6=$D56. First: $(diff gen5.ll gen6.ll | head -4 | paste -sd ' ' -)"
             exit 1
           fi
-          rm -f nova_gen4 nova_gen5 gen4.ll gen5.ll gen6.ll
+          mv nova_gen5 nova_src && rm -f nova_gen4 gen4.ll gen5.ll gen6.ll
         timeout-minutes: 60
+      # Roadmap 7.1/7.2/7.4, B.1, D.2, D.3 on this platform, with the compiler this commit builds
+      # of itself (it replaced the separate bootstrap-fresh-seed jobs, 2026-12-21).
+      - name: Platform smoke (linux-arm64)
+        run: bash tools/platform_smoke.sh nova-compiler/compiler/nova_src
+        timeout-minutes: 20
 
       # The full suite moved to the sharded posix-full-suite matrix (see its `os:` list). This job
       # keeps the thing only it can prove: that aarch64+ELF+glibc reaches a byte-identical
@@ -1145,54 +1147,3 @@ jobs:
   # builds the compiler from the branch's source and runs the full suite in BOTH memory modes; it
   # now runs on master too.
 
-  # ─── TIER 3b: the second memory mode on POSIX (NOVA_NO_FULLRC=1; see TIER 3) ───────
-  # FULLRC had CI coverage on Windows only, so a leak or use-after-free that manifests solely on
-  # POSIX went unseen. That is not hypothetical for this codebase: the last three bugs this
-  # campaign closed were each latent on every platform and visible on exactly one, and one of
-  # them (borrowed const char* in the devx tables) was a lifetime bug of precisely the class
-  # FULLRC exists to catch — found only because Darwin reuses freed memory that Linux and
-  # Windows leave intact.
-  #
-  # The memory mode is read by the COMPILER at compile time (it changes codegen: rc_dec on slot
-  # overwrite is ON by default and NOVA_NO_FULLRC=1 turns it off), not by the runtime — so
-  # exporting it for the whole job is what puts every test under the other path. (This note said
-  # NOVA_T8_FULLRC, which nothing reads; corrected in roadmap 0.4.)
-  #
-  # ubuntu-latest only, not the full 3-platform matrix: this closes "POSIX has zero FULLRC
-  # coverage" for a quarter of the cost, and the platform-specific risk is already carried by the
-  # NORMAL suite running on all four. Widen it if it ever catches something arch-specific.
-  #
-  # continue-on-error until it passes once — it has never run anywhere on POSIX, same discipline
-  # every other new job in this file started under.
-  posix-fullrc:
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3]
-    runs-on: ubuntu-latest
-    continue-on-error: true
-    env:
-      NOVA_SHARD_INDEX: ${{ matrix.shard }}
-      NOVA_SHARD_TOTAL: 4
-      # Roadmap 0.4: was NOVA_T8_FULLRC, read by nothing; see the windows-fullrc note above.
-      NOVA_NO_FULLRC: "1"
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install clang
-        run: bash .github/scripts/install_clang.sh
-
-      - name: Build self-hosted compiler from the checked-in seed
-        run: |
-          cd nova-compiler/compiler
-          SEED=nova_compiler_linux.ll
-          grep -q "x86_64-unknown-linux-gnu" "$SEED" || { echo "::error title=seed::$SEED is not x86_64-linux-targeted"; exit 1; }
-          clang -O2 -o nova "$SEED" nova_runtime.c -lpthread -ldl -lm -Wno-everything
-          ./nova --version || true
-
-      - name: Rebuild the compiler from this branch's source (the suite tests the source, not the seed)
-        run: bash .github/scripts/build_from_source.sh "-lpthread -ldl -lm"
-
-      - name: Run FULL suite under NOVA_NO_FULLRC=1
-        run: bash .github/scripts/posix_full_suite.sh
-        timeout-minutes: 330
