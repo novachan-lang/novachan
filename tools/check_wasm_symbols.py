@@ -10,8 +10,7 @@ hazard in another form: wasm-ld replaces the call with a stub that traps.
 
 What this check does, in both tag modes (NOVA_TAGS_ACTIVE off and on):
   1. Reads every `declare` the live IR emitter writes (`ire_line(e, "declare ...")` in
-     nova_compiler.nova). The emit/cg copy of the list is in emit_runtime_declarations, which
-     nothing calls, so it is not read.
+     nova_compiler.nova). (The old emit/cg copy, emit_runtime_declarations, was removed in roadmap 6.2.)
   2. Compiles nova_runtime_wasm.c (which #includes nova_runtime.c) for wasm32 the way the wasm gate
      does, writes a probe module that CALLS every declared function with the declared signature,
      and links the two WITHOUT --allow-undefined.
