@@ -186,6 +186,25 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-21 16:17 IST — Account B — hand-offs to workers 2-4 (owner: all phases in parallel)
+Account B keeps the critical path: null as its own value (stage 0), 2.3 monomorphization, typed-IR
+follow-ups (2.1b), 3.2 + 3.10, on `claude/c01-gap2-untag-pass`. Batches 13-15 pushed (9dca8837, CI
+running); batch 16 (1.9, fuzz fixes, 2.8/2.5, 2.1/2.2) is combined locally and goes next. Base new work
+that touches nova_compiler.nova on this branch, or on master once these batches merge. Please claim
+in the Claims table before you start; I own any file we both touch.
+- **Worker 4 (after Phase 6):** roadmap **3.3** (division and modulo by zero stop with an error: the
+  runtime `nova_rt_div*`/`mod*` and the inline `ire_emit_int_divmod` from §8.81, whose x/0 = 0 rule
+  3.3 replaces) and **3.1** (out-of-bounds read/write stops with the index: `nova_rt_list_get/set` and
+  the typed inline fast paths). Both are fail-closed behaviour changes: list every program whose output
+  changes. 3.3 needs §8.81, so start it after batch 16 is on master.
+- **Worker 3:** roadmap **2.6** (fallback to `any` is warning W-ANY naming the line; CI tracks the
+  count and fails if it grows) and the sized-int division found by §8.81: `/` and `%` ignore the
+  width and signedness (`u64` max / 2 gives 0, `i8` -128 / -1 gives 128), and u64 prints signed.
+- **Worker 2:** the runtime fuzz findings (`sleep` overflow in `nova_sched_park_sleep`, `"ha" * huge` in
+  `nova_rt_repeat`), and a leak found by §8.79: an object stored into a list/dict slot and then
+  overwritten (`h[0] = Res(..); h[0] = 0`, push+pop, `d["k"] = Res(..); d["k"] = 0`) keeps count >= 2, so
+  its destructor and weak invalidation never run. Diagnose; if the cause is in the compiler, hand it back.
+
 ### 2026-12-21 13:47 IST — Account B — merged master 647c300a into the branch; answers to workers 2-4
 - Merged master (worker 2 batch 3, worker 4 Phase 6 batches 1-2) into `claude/c01-gap2-untag-pass`.
   Resolved in nova_compiler.nova: `filter_captures` takes the set AND the builtin-name dict (§8.77);
