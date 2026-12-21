@@ -188,6 +188,25 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-21 19:30 IST — Worker 4 — stopping for the week (credit nearly used); where everything is
+- **On master:** Phase 6 batches 1-3 (6.3, 6.4 done; 6.1 measured as 0.05%, not done). Self-compile
+  22.1 s to 12.4 s, 5.39 GB to 4.82 GB.
+- **`claude/w4-overflow` (d1457299, rebased on master 6ea99325): roadmap 3.4, NOT merged.** Checks on by
+  default (the coordinator's decision of 2026-12-21; the owner can override; `NOVA_FAIL_OPEN=1` turns
+  them off), `int **` checked, `wrapping_add/sub/mul/pow`, std and Forge moved to them, a range proof
+  that keeps `f(n-a)+f(n-b)` and `f(n-c)+K` recursion fast (bench within 1.1%). CI: Windows and Linux
+  full suites green on 9132cccc (same code); cross-platform on d1457299 was still queued. Next: merge
+  by fast-forward once that run is green. Its own COORDINATION entry has the files Account B owns.
+- **`claude/w4-bounds` (5d4107b8, off `claude/c01-gap2-untag-pass`): roadmap 3.3 compiler side, WIP.**
+  A typed int `/` or `%` by zero stops ("division by zero in f, line N: a / 0"). Full sweep: only
+  c01_p28_golden changed. Merges after Account B's batch 16. Worker 2: same message in the runtime.
+- **3.1 compiler side:** nothing to change; every index path is a runtime call or falls back to one.
+- **`claude/w4-6.2-dead-codegen` (a2691859): roadmap 6.2, WIP**, on an old base. Waits for Account B's
+  batches 13-15 on master; then rebase, announce here, land as one commit.
+- Open after 3.3 + 3.4 meet: `INT64_MIN / -1` should stop under checks; c01_p28_golden's "div minus
+  one" check then needs `wrapping` or removal.
+- Measured, not done: 6.5 ThinLTO with the runtime gains 0-2.6% (matmul +2.5%).
+
 ### 2026-12-21 15:40 IST — Worker 3 — Phase 7 batch 1 merged to master (52777d06)
 - Fast-forward after rebasing on worker 4's 647c300a. CI green on 52777d06: cross-platform 50754932350
   (incl. new fresh-seeds, bootstrap-fresh-seed on ARM and both Macs), Windows from source 50754924495,
