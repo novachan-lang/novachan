@@ -157,6 +157,30 @@ def nova_env(env):
     return sorted((k, v) for k, v in env.items() if k.startswith("NOVA_"))
 
 
+def link_markers(ir):
+    """What `nova build` adds to the link for this IR (nova_link): `; LINK_LIB: x` is -lx,
+    `; LINK_SOURCE: f.c` and `; LINK_OBJECT: f.o` are files beside the program (the sweep runs in
+    test_programs). Without them a program using @link/@link_source or `import c ... link` could
+    not link here although `nova run` builds it."""
+    extra = []
+    try:
+        with open(ir, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.startswith("; LINK_"):
+                    continue
+                k, _, v = line[2:].partition(":")
+                v = v.strip()
+                if not v:
+                    continue
+                if k == "LINK_LIB":
+                    extra.append("-l" + v)
+                elif k in ("LINK_SOURCE", "LINK_OBJECT"):
+                    extra.append(os.path.join(TP, v))
+    except OSError:
+        pass
+    return extra
+
+
 class MemoryHog(Exception):
     pass
 
@@ -434,8 +458,8 @@ class Sweep:
             sys.exit(f"compiler output not deterministic for {prog} ({tag}): cache unusable")
         exe = c["ir"][:-3] + (".exe" if os.name == "nt" else "")
         self.wait_mem()
-        lc, _ = self.proc([self.a.cc, self.a.opt, "-o", exe, c["ir"], b["rt"][rk]] + self.a.ldflags,
-                          None, self.a.compile_timeout, exe + ".link")
+        lc, _ = self.proc([self.a.cc, self.a.opt, "-o", exe, c["ir"], b["rt"][rk]] + link_markers(c["ir"])
+                          + self.a.ldflags, None, self.a.compile_timeout, exe + ".link")
         if lc != 0:
             return {"code": "LINK"}
         self.wait_mem()

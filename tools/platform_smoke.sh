@@ -11,6 +11,7 @@
 #   lockfile     build and run refuse a package that does not match nova.lock (7.4)
 #   arm layout   aarch64 targets get the AArch64 data layout, not x86-64's (7.4)
 #   windows      --target windows is GNU/mingw (windows_toolchain_abi.md), windows-msvc is MSVC
+#   import c     C header import (B.1): math.h, and zlib.h where it is installed
 # Exits non-zero, naming every check that failed. No `timeout` needed (macOS has none).
 set -uo pipefail
 NOVA="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
@@ -98,6 +99,19 @@ for t in "windows x86_64-pc-windows-gnu" "windows-msvc x86_64-pc-windows-msvc"; 
     "$NOVA" compile --target "$tgt" -o "w_$tgt.ll" a.nova > /dev/null 2>&1
     if grep -q "^target triple = \"$tr\"" "w_$tgt.ll"; then ok "triple $tgt"; else bad "triple $tgt" "$(grep -m1 'target triple' "w_$tgt.ll")"; fi
 done
+
+# C header import (workstream B.1): libc's math.h always; zlib.h where its header is installed
+fresh cimport
+printf 'import c "math.h"\n\nfn main()\n    print(unsafe cbrt(27.0))\n' > m.nova
+out="$("$NOVA" run m.nova 2>&1)"
+if [ "$(echo "$out" | tr -d '\r' | tail -1)" = "3.0" ]; then ok "import c math.h"; else bad "import c math.h" "$(echo "$out" | tail -3)"; fi
+if echo '#include <zlib.h>' | cc -E -x c - > /dev/null 2>&1 || echo '#include <zlib.h>' | clang -E -x c - > /dev/null 2>&1; then
+    printf 'import c "zlib.h" link "z"\n\nfn main()\n    let s = "hello hello hello hello hello"\n    print(unsafe adler32(1, s, len(s)))\n    print(Z_BEST_COMPRESSION)\n' > z.nova
+    out="$("$NOVA" run z.nova 2>&1 | tr -d '\r')"
+    if [ "$(echo "$out" | tail -2 | head -1)" = "2735737573" ] && [ "$(echo "$out" | tail -1)" = "9" ]; then ok "import c zlib.h"; else bad "import c zlib.h" "$(echo "$out" | tail -3)"; fi
+else
+    echo "skip  import c zlib.h (no zlib.h on this machine)"
+fi
 
 if [ -n "$fails" ]; then echo "platform smoke FAILED:$fails"; exit 1; fi
 echo "platform smoke passed"
