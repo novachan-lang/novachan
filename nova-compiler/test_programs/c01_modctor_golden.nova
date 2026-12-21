@@ -1,0 +1,121 @@
+// Golden for module-qualified constructors, let-bound generic lambdas and nested matches with a
+// catch-all arm (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.78).
+// 1. `gm.McPt(1, 2)`, `gm.McEmpty`, `gm.McPt { x: 1, y: 2 }` and the patterns `gm.McRect(w, h)`
+//    / `gm.McEmpty` name a struct or variant through its module. They were "module has no
+//    exported function" / a parse error; they are now the bare constructor, typed alike.
+// 2. `let f = fn(v) Box(v)` is a value, so f is generalized: `f(1)` and `f("w")` both check
+//    (not when its body reads a field of, or indexes, a parameter: see _negty_modctor_lam_field).
+// 3. `Some(Ready(n)) => ...  _ => ...` was a false "non-exhaustive nested match".
+// (A same-named function in this file and a module is now a compile error, not a link error:
+// see the _negty_modctor_* tests.)
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+import _c01_modctor_mod as gm
+import _c01_modctor_mod
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 27
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+type Box<T>
+    v: T
+
+enum Job
+    Ready(int)
+    Wait
+
+// Untyped on purpose: the value goes through a uniform parameter and back.
+fn through(x)
+    x
+
+fn shape_name(s: McShape) -> string
+    match s
+        gm.McCircle(r) => "circle " + str(r * 2.0)
+        gm.McRect(w, h) => "rect " + str(w * h)
+        gm.McLabel(t) => "label " + t
+        gm.McEmpty => "empty"
+
+fn job_or(o: Option<Job>) -> int
+    match o
+        Some(Ready(n)) => n + 1
+        _ => 0
+
+fn main()
+    // 1. constructors through the module name
+    check("qual generic int", str(gm.McBox(41).v + 1), "42")
+    check("qual generic str", gm.McBox("s").v + "!", "s!")
+    let p = gm.McPt(3, 4)
+    check("qual struct", str(p.x * p.y), "12")
+    let q = gm.McPt { x: 5, y: 6 }
+    check("qual struct literal", str(q.x + q.y), "11")
+    check("full module name", str(_c01_modctor_mod.McPt(1, 2).y + 1), "3")
+    check("qual variant arg", str(gm.mc_area(gm.McRect(2, 3))), "6.0")
+    check("qual float payload", str(gm.mc_area(gm.McCircle(2.0))), "12.0")
+    check("qual unit variant", str(gm.mc_area(gm.McEmpty)), "0.0")
+    let shapes = [gm.McCircle(0.5), gm.McRect(2, 5), gm.McLabel("ab"), gm.McEmpty, McRect(1, 1)]
+    let names = []
+    for s in shapes
+        push(names, shape_name(through(s)))
+    check("qual patterns", join(names, ","), "circle 1.0,rect 10,label ab,empty,rect 1")
+    let t = gm.McNode(1, gm.McNode(2, gm.McLeaf, gm.McLeaf), gm.McLeaf)
+    check("qual generic enum", str(gm.mc_sum(t)), "3")
+    let nested = "no"
+    match t
+        gm.McNode(v, gm.McNode(w, _, _), gm.McLeaf) => nested = str(v * 10 + w)
+        _ => nested = "other"
+    check("qual nested pattern", nested, "12")
+    check("module's own qualified use", gm.mc_tok_kind(gm.mc_tok(4)) + gm.mc_tok_kind(gm.mc_tok(0)) + gm.mc_tok_kind(gm.mc_tok(-1)), "n5wzeroe")
+    let os = some(gm.McRect(3, 4))
+    let area = 0
+    match os
+        Some(gm.McRect(w, h)) => area = w * h
+        _ => area = -1
+    check("qual pattern in option", str(area), "12")
+    check("qual equals bare", str(gm.McPt(1, 2) == McPt(1, 2)) + str(gm.McPt(1, 2) == gm.McPt(2, 1)), "truefalse")
+    check("qual print", str(gm.McPt(1, 2)) + " " + str(gm.McLabel("z")), "McPt \{ x: 1, y: 2 \} McLabel \{ string: z \}")
+    let d = {"k": gm.McPt(7, 8)}
+    check("qual in dict", str(d["k"].y + 1), "9")
+    let bs = map([1, 2, 3], fn(n) gm.McBox(n * 2))
+    check("qual in lambda", str(bs[2].v + 1), "7")
+    // 2. let-bound lambdas are generalized
+    let f = fn(v) Box(v)
+    check("lambda generic int", str(f(1).v + 1), "2")
+    check("lambda generic str", f("w").v + "!", "w!")
+    let mk = fn(n) gm.McBox(n)
+    check("lambda qual generic", str(mk(20).v + 1) + mk("a").v, "21a")
+    let ident = fn(v) v
+    check("lambda identity", str(ident(40) + 2) + ident("x") + str(ident(1.5) * 2.0), "42x3.0")
+    let pair = fn(a, b) [b, a]
+    check("lambda two params", str(pair(1, "s")[1] + 1) + pair("t", 2.5)[1], "2t")
+    let base = 100
+    let add = fn(v) v + base
+    check("lambda capture", str(add(1) + add(2)), "203")
+    // A lambda reading a field of its parameter stays monomorphic (the read constrains nothing).
+    let px = fn(v) v.x
+    check("lambda field read", str(px(gm.McPt(5, 6)) + px(McPt(1, 0))), "6")
+    // 3. a nested match with a catch-all arm
+    let o: Option<Job> = some(Ready(9))
+    let got = 0
+    match o
+        Some(Ready(n)) => got = n
+        _ => got = -1
+    check("nested match catch-all", str(got), "9")
+    check("nested match binder arm", str(job_or(some(Ready(4))) + job_or(some(Wait)) + job_or(none())), "5")
+    let jn = "x"
+    match some(Wait)
+        Some(Ready(n)) => jn = "ready"
+        other => jn = "rest"
+    check("nested match binder", jn, "rest")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

@@ -1207,7 +1207,18 @@ fn parse_expr(tokens: list, pos: int, min_bp: int, pe: list) -> ParseResult
         else if tk(tokens, cur) == "DELIM" and tv(tokens, cur) == "\{"
             match left
                 Expr(ltag, lval, lnum, lchildren, lfields, lln) =>
+                    // C-01 §8.78: `gm.Point { x: 1 }` names a struct through its module; the name is
+                    // kept qualified for resolve_module_ctors, like a qualified pattern. Only an
+                    // upper-case member of a plain name qualifies, as type names are.
+                    let _si_name = ""
                     if ltag == "ident"
+                        _si_name = lval
+                    else if ltag == "member" and len(lchildren) == 1 and len(lval) > 0 and _lint_is_upper(lval[0])
+                        match lchildren[0]
+                            Expr(_sit, _siv, _sin, _sic, _sif, _sil) =>
+                                if _sit == "ident"
+                                    _si_name = _siv + "." + lval
+                    if _si_name != ""
                         let struct_fields = []
                         let sp = cur + 1
                         while sp < len(tokens) and tv(tokens, sp) != "\}" and tk(tokens, sp) != "EOF"
@@ -1228,7 +1239,7 @@ fn parse_expr(tokens: list, pos: int, min_bp: int, pe: list) -> ParseResult
                                 push(struct_fields, Expr("field_init", fname, 0, [fval_r.expr], [], ln))
                                 sp = fval_r.pos
                         sp = expect(tokens, sp, "\}", pe)
-                        left = Expr("struct_init", lval, 0, struct_fields, [], ln)
+                        left = Expr("struct_init", _si_name, 0, struct_fields, [], ln)
                         cur = sp
                     else
                         break
@@ -2176,10 +2187,20 @@ fn parse_pattern(tokens: list, pos: int, pe: list) -> ParseResult
             _tp = _tp + 1
         return ParseResult(Expr("pat_tuple", "", 0, _tsub, [], ln), _tp)
     if kind == "IDENT"
-        if pos + 1 < len(tokens) and tv(tokens, pos + 1) == "("
+        // C-01 §8.78: a module-qualified constructor pattern, `gm.Ctor(...)` or a bare unit variant
+        // `gm.Unit`. The name is kept qualified ("gm.Ctor"); resolve_module_ctors checks that the
+        // module declares it and rewrites it to the bare name before any later pass reads it.
+        let _qp_name = val
+        let _qp_next = pos + 1
+        let _qp_qual = false
+        if tk(tokens, pos + 1) == "DOT" and tk(tokens, pos + 2) == "IDENT" and tl(tokens, pos + 2) == ln
+            _qp_name = val + "." + tv(tokens, pos + 2)
+            _qp_next = pos + 3
+            _qp_qual = true
+        if _qp_next < len(tokens) and tv(tokens, _qp_next) == "("
             // Constructor pattern: Name(field1, field2, ...)
-            let name = val
-            let p = pos + 2
+            let name = _qp_name
+            let p = _qp_next + 1
             let fields = []
             while not (tk(tokens, p) == "DELIM" and tv(tokens, p) == ")") and tk(tokens, p) != "EOF"
                 let _fp_start = p
@@ -2203,6 +2224,8 @@ fn parse_pattern(tokens: list, pos: int, pe: list) -> ParseResult
                     break
             p = expect(tokens, p, ")", pe)
             ParseResult(Expr("pat_ctor", name, 0, fields, [], ln), p)
+        else if _qp_qual
+            ParseResult(Expr("pat_ctor", _qp_name, 0, [], [], ln), _qp_next)
         else if val == "_"
             ParseResult(Expr("pat_wild", "_", 0, [], [], ln), pos + 1)
         else if val == "None"
@@ -12369,9 +12392,12 @@ type IrBuilder
     // C-01 §8.59: module variable -> the annotation kind of its declaring `let` (ir_ann_bind_kind),
     // for the module being lowered (swapped with ir_mvars), so every write converts as the let does.
     ir_mvar_anns: dict
+    // C-01 §8.78: function name -> "file:line" of the definition that owns its (flat) symbol, so a
+    // second definition in another file stops the compile instead of failing at link.
+    ir_fn_origin: dict
 
 fn new_ir_builder() -> IrBuilder
-    IrBuilder([], 0, [], "entry", {}, [], {}, 0, [], {}, {}, {}, {}, "", "", [], 0, {}, {}, [], {}, {}, {}, {}, [], {}, {}, 0, {}, {}, {}, {}, {}, {}, [], {}, {}, "", "", {}, {}, {}, [], {}, {}, {}, {}, {}, {}, {}, {}, {}, 0, {}, {}, [], 0, {}, "", {}, [], {}, {})
+    IrBuilder([], 0, [], "entry", {}, [], {}, 0, [], {}, {}, {}, {}, "", "", [], 0, {}, {}, [], {}, {}, {}, {}, [], {}, {}, 0, {}, {}, {}, {}, {}, {}, [], {}, {}, "", "", {}, {}, {}, [], {}, {}, {}, {}, {}, {}, {}, {}, {}, 0, {}, {}, [], 0, {}, "", {}, [], {}, {}, {})
 
 // §8.45: is `name`, read or written here, the module variable's cell? Yes when it is
 // one and nothing in the current function has bound it yet: a parameter, a `let`, a `for` or match
@@ -16601,6 +16627,13 @@ type TiState
     ti_struct_decls: dict          // C-01 §8.59: struct or enum-variant name -> [generic names, field Params,
                                     // the type a literal of it has], so `S { f: e }` checks each field
                                     // against its declaration (ti_infer_struct_init)
+    ti_let_writes: dict            // C-01 §8.78: name -> how many times the function being inferred
+                                    // writes it (ti_count_writes); a `let f = <lambda>` written once is
+                                    // generalized, one written again stays monomorphic
+    ti_open_ops: int               // C-01 §8.78: field reads, indexing and ambiguous method calls whose
+                                    // operand was still an unresolved variable (typed `any`,
+                                    // constraining nothing); a lambda whose body has one is not
+                                    // generalized (see the let-lambda rule)
 
 // ── NType constructors ───────────────────────────────────────────────────────
 
@@ -16791,7 +16824,7 @@ fn ti_new_named(source_lines: list, filename: string) -> TiState
     let _ti_check_imports = len(_ti_check_imports_env) > 0 and _ti_check_imports_env[0] == "1"
     // C-22: trailing [{}], [] are ti_def_scope (starts with one empty frame, matching ti_scope's
     // initial [{}]) and ti_hover_log (starts empty, grows only via ti_define_at / the ident-use log).
-    TiState(1, {}, [], [], [], [{}], {}, {}, nt_unit(), "", stdlib, 0, false, _ti_strict, source_lines, {}, {}, {}, filename, {}, {}, {}, {}, {}, {}, [], {}, 0, 0, {}, {}, {}, {}, [], {}, {}, {}, {}, false, [], {}, {}, {}, {}, {}, {}, {}, _ti_explain_any, [{}], [], _ti_check_imports, {}, {})
+    TiState(1, {}, [], [], [], [{}], {}, {}, nt_unit(), "", stdlib, 0, false, _ti_strict, source_lines, {}, {}, {}, filename, {}, {}, {}, {}, {}, {}, [], {}, 0, 0, {}, {}, {}, {}, [], {}, {}, {}, {}, false, [], {}, {}, {}, {}, {}, {}, {}, _ti_explain_any, [{}], [], _ti_check_imports, {}, {}, {}, 0)
 
 fn ti_fresh(st: TiState) -> NType
     let vid = st.ti_next_id
@@ -16981,63 +17014,49 @@ fn ti_ret_join_bind(st: TiState, retvar: NType, seen: list, line: int) -> bool
             return false
     false
 
+// One diagnostic in the shared `kind[CODE]: msg / --> file:line / source line / help` shape.
+// ti_error_full, ti_warn_full and resolve_module_ctors (C-01 §8.78, which runs before inference
+// and so has no TiState) all format through it.
+fn fmt_diag(kind: string, code: string, msg: string, filename: string, source_lines: list, line: int, help: string) -> string
+    let out = kind + "[" + code + "]: " + msg + "\n"
+    let file_loc = filename
+    if file_loc == ""
+        file_loc = "<source>"
+    out = out + "  --> " + file_loc + ":" + str(line) + "\n"
+    if line > 0 and len(source_lines) >= line
+        let src = source_lines[line - 1]
+        let lnum = str(line)
+        let pad = ""
+        let pi = 0
+        while pi < len(lnum)
+            pad = pad + " "
+            pi = pi + 1
+        out = out + " " + pad + " |\n"
+        out = out + " " + lnum + " | " + src + "\n"
+        out = out + " " + pad + " |\n"
+    if help != ""
+        out = out + "  = help: " + help + "\n"
+    out
+
 fn ti_error_full(st: TiState, code: string, msg: string, line: int, help: string)
-    let out = ""
     let in_fn = ""
     if st.ti_in_fn != ""
         in_fn = " (in function '" + st.ti_in_fn + "')"
     let header_code = code
     if header_code == ""
         header_code = "E1000"
-    out = out + "error[" + header_code + "]: " + msg + in_fn + "\n"
-    let file_loc = st.ti_filename
-    if file_loc == ""
-        file_loc = "<source>"
-    out = out + "  --> " + file_loc + ":" + str(line) + "\n"
-    if line > 0 and len(st.ti_source_lines) >= line
-        let src = st.ti_source_lines[line - 1]
-        let lnum = str(line)
-        let pad = ""
-        let pi = 0
-        while pi < len(lnum)
-            pad = pad + " "
-            pi = pi + 1
-        out = out + " " + pad + " |\n"
-        out = out + " " + lnum + " | " + src + "\n"
-        out = out + " " + pad + " |\n"
-    if help != ""
-        out = out + "  = help: " + help + "\n"
-    push(st.ti_errors, out)
+    push(st.ti_errors, fmt_diag("error", header_code, msg + in_fn, st.ti_filename, st.ti_source_lines, line, help))
 
 // Same shape as ti_error_full, but non-fatal: pushed to ti_warnings, printed alongside the build
 // output, and NEVER counted toward "compilation failed" or the process exit code.
 fn ti_warn_full(st: TiState, code: string, msg: string, line: int, help: string)
-    let out = ""
     let in_fn = ""
     if st.ti_in_fn != ""
         in_fn = " (in function '" + st.ti_in_fn + "')"
     let header_code = code
     if header_code == ""
         header_code = "W1000"
-    out = out + "warning[" + header_code + "]: " + msg + in_fn + "\n"
-    let file_loc = st.ti_filename
-    if file_loc == ""
-        file_loc = "<source>"
-    out = out + "  --> " + file_loc + ":" + str(line) + "\n"
-    if line > 0 and len(st.ti_source_lines) >= line
-        let src = st.ti_source_lines[line - 1]
-        let lnum = str(line)
-        let pad = ""
-        let pi = 0
-        while pi < len(lnum)
-            pad = pad + " "
-            pi = pi + 1
-        out = out + " " + pad + " |\n"
-        out = out + " " + lnum + " | " + src + "\n"
-        out = out + " " + pad + " |\n"
-    if help != ""
-        out = out + "  = help: " + help + "\n"
-    push(st.ti_warnings, out)
+    push(st.ti_warnings, fmt_diag("warning", header_code, msg + in_fn, st.ti_filename, st.ti_source_lines, line, help))
 
 // C-12: opt-in diagnostic for NOVA_EXPLAIN_ANY=1. Reports a site where the type checker gave up
 // and widened to `any` -- i.e. where soundness checking STOPPED. Only instrumented at the handful
@@ -19945,7 +19964,11 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                 if _mc_multi == 1
                     let _mc_ai2 = 0
                     while _mc_ai2 < len(children)
-                        ti_infer_expr(st, children[_mc_ai2])
+                        let _mc_at2 = ti_infer_expr(st, children[_mc_ai2])
+                        // C-01 §8.78: on a receiver that is still a variable this call constrains
+                        // nothing (an "open" use, as a field read is); see ti_open_ops.
+                        if _mc_ai2 == 0 and nt_get_kind(ti_walk(st, _mc_at2)) == "var"
+                            st.ti_open_ops = st.ti_open_ops + 1
                         _mc_ai2 = _mc_ai2 + 1
                     // C-12: bare method name '<value>' matches methods on more than one type -- the
                     // checker cannot pick a receiver type, so the call's result type is `any`.
@@ -20075,6 +20098,8 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                 // a struct, ...) this stays `any` EXACTLY as before -- never invent a type.
                 let _idx_result = nt_any()
                 let _idx_concrete = false
+                if nt_get_kind(idx_w) == "var"
+                    st.ti_open_ops = st.ti_open_ops + 1
                 match idx_w
                     NType(iwk, iwn, iwp, iwi) =>
                         if iwk == "int" or iwk == "float" or iwk == "bool" or iwk == "range"
@@ -20143,6 +20168,8 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                     if nt_get_kind(walked) == "var"
                         ti_solve(st)
                         walked = ti_walk(st, obj_t)
+                        if nt_get_kind(walked) == "var"
+                            st.ti_open_ops = st.ti_open_ops + 1
                     match walked
                         NType(wk, wn, wp, wi) =>
                             if wk == "struct" and wn != "" and contains(st.ti_structs, wn)
@@ -20509,6 +20536,35 @@ fn _orm_dialect_lint(st: TiState, sql: string, line: int)
 
 // ── Statement inference ──────────────────────────────────────────────────────
 
+// C-01 §8.78: counts, per name, the writes a function body makes -- `let`/assignment (also a
+// tuple target), compound assignment, a `for` variable, a spawn handle -- in nested blocks and in
+// nested functions too, so a lambda reassigned anywhere in the function is seen.
+fn ti_count_writes(stmts: list, out: dict)
+    for s in stmts
+        match s
+            Stmt(tag, name, expr, body, params, eb, anns, sl) =>
+                let wnames = []
+                if (tag == "assign" or tag == "for" or tag == "spawn") and name != ""
+                    push(wnames, name)
+                else if (tag == "assign" or tag == "compound_assign") and len(anns) > 0
+                    match anns[0]
+                        Expr(et, ev, en, ec, ef, el) =>
+                            if et == "ident"
+                                push(wnames, ev)
+                            else if et == "tuple"
+                                for te in ec
+                                    match te
+                                        Expr(tet, tev, ten, tec, tef, tel) =>
+                                            if tet == "ident"
+                                                push(wnames, tev)
+                for wn in wnames
+                    if contains(out, wn)
+                        out[wn] = out[wn] + 1
+                    else
+                        out[wn] = 1
+                ti_count_writes(body, out)
+                ti_count_writes(eb, out)
+
 fn ti_infer_stmt(st: TiState, stmt: Stmt) -> NType
     ti_infer_stmt_inner(st, stmt)
 
@@ -20596,8 +20652,12 @@ fn ti_infer_stmt_inner(st: TiState, stmt: Stmt) -> NType
                             push(st.ti_hover_log, [sline, pname, param_types[pi], sline])
                             pi = pi + 1
                 let last_t = nt_unit()
+                let saved_let_writes = st.ti_let_writes
+                st.ti_let_writes = {}
+                ti_count_writes(body, st.ti_let_writes)
                 for s in body
                     last_t = ti_infer_stmt(st, s)
+                st.ti_let_writes = saved_let_writes
                 let is_nothing = false
                 match last_t
                     NType(lk, ln, lp, li) =>
@@ -20748,12 +20808,24 @@ fn ti_infer_stmt_inner(st: TiState, stmt: Stmt) -> NType
                                 ti_define_ctor(st, vname, ti_extract_generics(annotations), vparams, name)
                 return nt_unit()
             if tag == "assign"
+                let la_open0 = st.ti_open_ops
                 let rhs = ti_infer_expr(st, expr)
+                // C-01 §8.78: `let f = fn(v) ...` binds a lambda LITERAL, which is a value, so f is
+                // generalized like a nested `fn` (value restriction). Only when f is written exactly
+                // once in this function: NOVA variables can be reassigned, and a later
+                // `f = fn(v) v + 1` checked against a fresh instance of a polymorphic f would be
+                // unsound. Not when annotated: the annotation is the type. Not when the body reads
+                // a field of, indexes, or calls a method defined by several types on, a
+                // still-unresolved variable (ti_open_ops): that use constrains nothing, so
+                // quantifying would let `f(5)` through a body doing `v.x` (a crash at run time);
+                // kept monomorphic, the first call fixes v's type as before.
+                let la_annotated = false
                 // typed let: `let x: T = e` — check e against T and bind x at T
                 if len(params) > 0
                     match params[0]
                         Param(la_pn, la_pty, la_pd) =>
                             if la_pty != ""
+                                la_annotated = true
                                 let la_ann = ti_ann_to_type_g(st, la_pty, {})
                                 if expr != null_expr()
                                     // C-10: a numeric LITERAL against an explicit `bool` annotation is
@@ -20816,7 +20888,14 @@ fn ti_infer_stmt_inner(st: TiState, stmt: Stmt) -> NType
                         // C-22: `let name = ...` (or first assignment) -- a genuine new binding,
                         // and its own declaration line, so hovering directly on `name` here (not
                         // just later reads of it) resolves to the real inferred type too.
-                        ti_define_at(st, name, ti_mono(rhs), sline)
+                        let la_scheme = ti_mono(rhs)
+                        if expr.tag == "lambda" and not la_annotated and st.ti_open_ops == la_open0 and contains(st.ti_let_writes, name) and st.ti_let_writes[name] == 1
+                            // Solve first: the body's constraints are deferred, and one that ties a
+                            // parameter to a captured variable must be in place before quantifying,
+                            // so that variable (free in scope) keeps the parameter monomorphic.
+                            ti_solve(st)
+                            la_scheme = ti_generalize(st, ti_zonk(st, rhs))
+                        ti_define_at(st, name, la_scheme, sline)
                         push(st.ti_hover_log, [sline, name, rhs, sline])
                     else
                         let existing = ti_lookup(st, name, sline)
@@ -21252,6 +21331,16 @@ fn ti_infer_pattern(st: TiState, pat: Expr, expected: NType)
 //     a real matrix -- so multi-field payloads are skipped rather than guessed
 //   * inner ctors from different enums, or ones not in ti_variant_enum, are skipped
 fn ti_check_nested_exhaustive(st: TiState, patterns: list, guarded: list, line: int)
+    // C-01 §8.78: a wildcard or binder arm (`_ =>`, `other =>`) matches every value, so no
+    // payload can fall through and there is nothing to check. Without this an arm list such as
+    // `Some(Ready(n)) => ...  _ => ...` was a false "non-exhaustive nested match". A guarded
+    // catch-all counts too, as a guarded ctor arm does below (this check reports only what it can
+    // decide; the guard hole is the outer check's, noted above).
+    for cpat in patterns
+        match cpat
+            Expr(cpt, cpv, cpn, cpc, cpf, cpl) =>
+                if cpt == "pat_wild" or (cpt == "pat_var" and not contains(st.ti_variant_enum, cpv))
+                    return
     // outer ctor name -> the inner ctor names seen in its arms
     let nx_inner = {}
     // outer ctor name -> 1 when some arm covers that variant's payload wholesale
@@ -21933,7 +22022,9 @@ fn ti_infer_program_named(stmts: list, source_lines: list, filename: string, mod
                             // empty) -- that failure is already surfaced above, and walking a
                             // best-effort/partial AST from a broken parse would only add noise.
                             if st.ti_check_imports and len(mod_pe) == 0
-                                push(_ic_pending, [mod_alias, mod_path, mod_source, mod_stmts])
+                                // C-01 §8.78: body-check the module with its qualified constructors
+                                // in the bare form, as its compile lowers them.
+                                push(_ic_pending, [mod_alias, mod_path, mod_source, resolve_module_ctors(mod_stmts, path_dir(mod_path), {}, [])])
                 if tag == "fn"
                     if contains(seen_fns, name)
                         ti_error(st, "duplicate function definition: '" + name + "' was already defined on line " + str(seen_fns[name]), sline)
@@ -30629,6 +30720,23 @@ fn ir_extern_signature(params: list, expr: Expr) -> string
                 rt = ev
     "(" + join(pts, ", ") + ") -> " + rt
 
+// C-01 §8.78: every NOVA function of the program is one LLVM symbol named after it, whichever
+// file defines it (module functions are not mangled), so two files defining the same name -- a
+// main-file function and an imported module's, public or `_private`, or two modules' -- used to
+// compile and then fail at link ("invalid redefinition of function"). The type checker's duplicate
+// checks see the main file and its direct imports' public functions only. Every definition is
+// registered here, in compile order (imported modules first), and a second one stops the compile
+// naming both. A local definition does not shadow an imported one: with one flat symbol space it
+// could not, and `mod.f` would stop meaning the module's f.
+fn ir_register_fn_origin(b: IrBuilder, name: string, src: string, sline: int)
+    let where = src + ":" + str(sline)
+    if contains(b.ir_fn_origin, name)
+        print("error[E1012]: function '" + name + "' is defined twice: at " + b.ir_fn_origin[name] + " and at " + where)
+        print("  = help: functions of all modules share one namespace; rename one of them (e.g. prefix it with its module's name)")
+        print("compilation failed: 1 error(s)")
+        exit(1)
+    b.ir_fn_origin[name] = where
+
 // Registers one `extern fn` declaration in the builder: the name and arity, the declared return
 // type, which params are `out:T`, and whether the call needs a marshaling wrapper. Shared by the
 // main module and every imported module. C-01 §8.35b: the imported copy of this code had lost the
@@ -30740,6 +30848,15 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     // ever produced from an unmutated parse.
     let mod_parse_cache = {}
 
+    // C-01 §8.78: `mod.Ctor(...)` and the other qualified constructor forms become the bare form
+    // before any other pass reads the AST (resolve_module_ctors). It parses the imported modules
+    // into mod_parse_cache, which inference and the module compile then reuse.
+    let _mc_errs = []
+    stmts = resolve_module_ctors(stmts, base_dir, mod_parse_cache, _mc_errs)
+    if report_module_ctor_errors(_mc_errs, filename, source) > 0
+        print("compilation failed: " + str(len(_mc_errs)) + " error(s)")
+        exit(1)
+
     // AST-level type inference (Hindley-Milner)
     let ti_state = ti_infer_program_named(stmts, source_lines, filename, mod_parse_cache)
     // Non-fatal diagnostics (e.g. W2001 SQL portability lint) print regardless of error outcome,
@@ -30813,6 +30930,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
             Stmt(tag, name, expr, body, params, else_body, annotations, sline) =>
                 if tag == "fn"
                     push(functions, s)
+                    ir_register_fn_origin(b, name, filename, sline)
                     let fn_name = name
                     if fn_name == "main"
                         fn_name = "nova_user_main"
@@ -34242,6 +34360,200 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
 fn compile_ir(source: string) -> string
     compile_ir_core(source, "")
 
+// ── C-01 §8.78: module-qualified constructors ────────────────────────────────
+//
+// `gm.Box(1)`, a unit variant `gm.Empty`, a struct literal `gm.Point { x: 1 }`, and the patterns
+// `gm.Some(v)` / `gm.Empty` name a struct or enum variant through the module that declares it.
+// Every later pass (inference, the move check, IR lowering, capture and escape analysis) already
+// handles the BARE constructor of an imported type, so this pass rewrites each qualified form to
+// the bare one, once, right after a file is parsed. The qualified form is then typed and lowered
+// exactly like the bare form, with no second rule anywhere downstream.
+//
+// A name is rewritten only when the module itself declares it. Type names share ONE namespace
+// across a program (the bare `Box` is the same symbol whichever file declares it), so `gm.Box` is
+// an error, not a silent pick, when this file or a second imported module also declares `Box`:
+// the qualifier would claim a distinction the program cannot keep. A qualified PATTERN or struct
+// literal that names no constructor of an imported module is an error here (no later pass knows
+// the qualified name); a qualified CALL or member that names none stays a module call/member, so
+// an exported function keeps its existing path and an unknown name keeps its existing E1000.
+type McCtx
+    mods: dict
+    owners: dict
+    local: dict
+    errs: list
+    hits: list
+
+// Constructor names a file declares at top level: structs (`type`) and enum variants, name -> line.
+// A struct whose name starts with `_` is private to its module and is left out for an importer,
+// as the import scan leaves it out of inference.
+fn _mc_decl_ctors(stmts: list, public_only: bool) -> dict
+    let out = {}
+    for s in stmts
+        match s
+            Stmt(tag, name, expr, body, params, eb, anns, sl) =>
+                if tag == "type" and len(name) > 0 and (not public_only or name[0] != "_")
+                    out[name] = sl
+                else if tag == "enum"
+                    for v in body
+                        match v
+                            Stmt(vt, vn, ve, vb, vp, veb, va, vl) =>
+                                if vt == "type"
+                                    out[vn] = vl
+    out
+
+// An imported module's statements, from the per-compilation parse cache (C-21) or parsed now and
+// cached for the passes that need them next. A module that fails to parse yields no constructors;
+// its own compile reports the parse error.
+fn _mc_module_stmts(path: string, parse_cache: dict) -> list
+    if contains(parse_cache, path)
+        return parse_cache[path]
+    let src = read_file(path)
+    if len(src) == 0
+        return []
+    let pe = []
+    let ms = parse_program(tokenize_file(src, path), pe)
+    if len(pe) > 0
+        return []
+    parse_cache[path] = ms
+    ms
+
+fn _mc_err(cx: McCtx, line: int, msg: string)
+    push(cx.errs, [line, msg])
+
+// The bare name `alias.name` stands for, or "" when it is not a constructor of that module. With
+// `strict`, every way it can fail is reported (patterns and struct literals); otherwise only a
+// real constructor that cannot be told apart is (calls and members fall back to their own paths).
+fn _mc_resolve(cx: McCtx, alias: string, name: string, line: int, strict: bool) -> string
+    if not contains(cx.mods, alias)
+        if strict
+            _mc_err(cx, line, "'" + alias + "." + name + "': '" + alias + "' is not a module imported by this file")
+        return ""
+    let mc = cx.mods[alias]
+    if not contains(mc, name)
+        if strict
+            _mc_err(cx, line, "module '" + alias + "' declares no type or enum variant '" + name + "'")
+        return ""
+    if contains(cx.local, name)
+        _mc_err(cx, line, "'" + alias + "." + name + "' also names the '" + name + "' declared in this file (line " + str(cx.local[name]) + "); type names share one namespace across modules, so rename one of them")
+        return ""
+    if len(cx.owners[name]) > 1
+        _mc_err(cx, line, "'" + alias + "." + name + "' is ambiguous: modules " + join(cx.owners[name], " and ") + " both declare '" + name + "', and type names share one namespace across modules; rename one of them")
+        return ""
+    cx.hits[0] = cx.hits[0] + 1
+    name
+
+fn _mc_split_qual(q: string) -> list
+    let dot = find(q, ".")
+    if dot <= 0
+        return []
+    [slice(q, 0, dot), slice(q, dot + 1, len(q))]
+
+fn _mc_rw_list(xs: list, cx: McCtx) -> list
+    let before = cx.hits[0]
+    let out = []
+    for x in xs
+        push(out, _mc_rw_any(x, cx))
+    if cx.hits[0] == before
+        return xs
+    out
+
+// AST lists hold Exprs, Stmts, Params and (in some annotation slots) strings; a struct pattern
+// matches only its own type, so each element is rewritten by what it is and anything else kept.
+fn _mc_rw_any(x, cx: McCtx)
+    match x
+        Expr(et, ev, en, ec, ef, el) =>
+            return _mc_rw_e(x, cx)
+        Stmt(st, sn, se, sb, sp, seb, sa, sl) =>
+            return _mc_rw_s(x, cx)
+        Param(pn, pt, pd) =>
+            let before = cx.hits[0]
+            let nd = _mc_rw_e(pd, cx)
+            if cx.hits[0] == before
+                return x
+            return Param(pn, pt, nd)
+        _ => return x
+    x
+
+fn _mc_rw_e(e: Expr, cx: McCtx) -> Expr
+    match e
+        Expr(t, v, n, ch, f, ln) =>
+            let before = cx.hits[0]
+            let nch = _mc_rw_list(ch, cx)
+            let nf = _mc_rw_list(f, cx)
+            if (t == "method_call" or t == "member") and len(nch) > 0
+                match nch[0]
+                    Expr(rt, rv, rn, rch, rf, rl) =>
+                        if rt == "ident" and contains(cx.mods, rv)
+                            let bare = _mc_resolve(cx, rv, v, ln, false)
+                            if bare != ""
+                                if t == "member"
+                                    return Expr("ident", bare, 0, [], [], ln)
+                                let args = []
+                                let ai = 1
+                                while ai < len(nch)
+                                    push(args, nch[ai])
+                                    ai = ai + 1
+                                return Expr("call", bare, 0, args, nf, ln)
+            if (t == "pat_ctor" or t == "struct_init") and find(v, ".") > 0
+                let qp = _mc_split_qual(v)
+                let bare2 = _mc_resolve(cx, qp[0], qp[1], ln, true)
+                if bare2 != ""
+                    return Expr(t, bare2, n, nch, nf, ln)
+            if cx.hits[0] == before
+                return e
+            return Expr(t, v, n, nch, nf, ln)
+    e
+
+fn _mc_rw_s(s: Stmt, cx: McCtx) -> Stmt
+    match s
+        Stmt(tag, name, expr, body, params, eb, anns, sl) =>
+            let before = cx.hits[0]
+            let nexpr = _mc_rw_e(expr, cx)
+            let nbody = _mc_rw_list(body, cx)
+            let nparams = _mc_rw_list(params, cx)
+            let neb = _mc_rw_list(eb, cx)
+            let nanns = _mc_rw_list(anns, cx)
+            if cx.hits[0] == before
+                return s
+            return Stmt(tag, name, nexpr, nbody, nparams, neb, nanns, sl)
+    s
+
+// Rewrites the qualified constructors of one file (see the section comment). `base_dir` resolves
+// this file's imports as the module compile does; `errs` receives [line, message] pairs, which the
+// caller reports with fmt_diag and treats as fatal. A file that imports nothing and writes no
+// qualified pattern or struct literal comes back as the same list, untouched.
+fn resolve_module_ctors(stmts: list, base_dir: string, parse_cache: dict, errs: list) -> list
+    let mods = {}
+    let owners = {}
+    for s in stmts
+        match s
+            Stmt(tag, name, expr, body, params, eb, anns, sl) =>
+                if tag == "import"
+                    let alias = name
+                    if len(anns) > 0 and anns[0] != ""
+                        alias = anns[0]
+                    let path = resolve_module_file(name, base_dir)
+                    let mc = {}
+                    if path != ""
+                        mc = _mc_decl_ctors(_mc_module_stmts(path, parse_cache), true)
+                    mods[alias] = mc
+                    for cn in keys(mc)
+                        if not contains(owners, cn)
+                            owners[cn] = []
+                        if not list_contains(owners[cn], name)
+                            push(owners[cn], name)
+    let cx = McCtx(mods, owners, _mc_decl_ctors(stmts, false), errs, [0])
+    _mc_rw_list(stmts, cx)
+
+// Reports resolve_module_ctors' errors for one file in the usual diagnostic shape; returns how many.
+fn report_module_ctor_errors(errs: list, filename: string, source: string) -> int
+    if len(errs) == 0
+        return 0
+    let lines = split(source, "\n")
+    for er in errs
+        print(fmt_diag("error", "E1002", er[1], filename, lines, er[0], ""))
+    len(errs)
+
 // ── Entry Point ──────────────────────────────────────────────────────────────
 
 fn path_dir(path: string) -> string
@@ -34343,6 +34655,12 @@ fn compile_module_ir(b: IrBuilder, mod_source: string, mod_name: string, visited
             print("compilation failed: " + str(len(_mpe)) + " error(s) in module '" + mod_name + "'")
             exit(1)
         parse_cache[mod_path] = stmts
+    // C-01 §8.78: this module's own qualified constructors (`sub.Ctor(...)`), as for the main file.
+    let _mc_errs = []
+    stmts = resolve_module_ctors(stmts, mod_base_dir, parse_cache, _mc_errs)
+    if report_module_ctor_errors(_mc_errs, mod_path, mod_source) > 0
+        print("compilation failed: " + str(len(_mc_errs)) + " error(s) in module '" + mod_name + "'")
+        exit(1)
     let transitive_fns = []
     for s in stmts
         match s
@@ -34415,6 +34733,7 @@ fn compile_module_ir(b: IrBuilder, mod_source: string, mod_name: string, visited
                     // entry -- skip it on import (else it lowers to nova_user_main and collides with the
                     // importer's main). Lets every module be BOTH importable AND `nova run`-nable.
                     push(mod_fns, s)
+                    ir_register_fn_origin(b, name, mod_path, sline)
                     push(b.ir_fnames, name)
                     b.ir_fn_arity[name] = len(params)
                     b.ir_fn_defaults[name] = params
@@ -34742,8 +35061,14 @@ fn nova_check_file(path: string) -> int
         print(path + ": parse failed (" + str(len(parse_errors)) + " error(s))")
         return len(parse_errors)
     let source_lines = split(source, "\n")
+    // C-01 §8.78: qualified constructors, as in compile_ir_core_named.
+    let _mc_cache = {}
+    let _mc_errs = []
+    stmts = resolve_module_ctors(stmts, path_dir(path), _mc_cache, _mc_errs)
+    if report_module_ctor_errors(_mc_errs, path, source) > 0
+        return len(_mc_errs)
     // C-21: no codegen counterpart on this parse-and-check-only path, so a throwaway cache dict.
-    let ti_state = ti_infer_program_named(stmts, source_lines, path, {})
+    let ti_state = ti_infer_program_named(stmts, source_lines, path, _mc_cache)
     // Non-fatal diagnostics print regardless of error outcome and never affect the return code.
     if len(ti_state.ti_warnings) > 0
         for wterr in ti_state.ti_warnings
@@ -36964,6 +37289,9 @@ fn lsp_infer_for_request(docs: dict, uri: string) -> TiState
     let parse_errors = []
     let stmts = parse_program(tokens, parse_errors)
     let source_lines = split(source, "\n")
+    // C-01 §8.78: qualified constructors to the bare form, as the compile does (errors are
+    // reported by lsp_collect_diagnostics).
+    stmts = resolve_module_ctors(stmts, path_dir(filename), {}, [])
     // C-21: no codegen counterpart on this request-scoped inference-only path.
     ti_infer_program_named(stmts, source_lines, filename, {})
 
@@ -37013,6 +37341,11 @@ fn lsp_collect_diagnostics(source: string, filename: string) -> list
                     if pe_col < 0
                         pe_col = 0
         push(diags, [pe_line, pe_col, lsp_escape_json(pe), 1, pe_col + 1])
+    // C-01 §8.78: qualified constructors to the bare form, as the compile does.
+    let _mc_errs = []
+    stmts = resolve_module_ctors(stmts, path_dir(filename), {}, _mc_errs)
+    for _mc_e in _mc_errs
+        push(diags, [_mc_e[0] - 1, 0, lsp_escape_json(_mc_e[1]), 1, 1])
     let source_lines = split(source, "\n")
     // C-21: no codegen counterpart on this diagnostics-only path.
     let ti_state = ti_infer_program_named(stmts, source_lines, filename, {})

@@ -191,6 +191,24 @@ Test-ShouldReject "correctness\nullary_none_int.nova"       "expected int, found
 # Adding a feature had added a soundness hole; this is the check that closes it.
 Test-ShouldReject "_negty_nested_exhaustive.nova"  "non-exhaustive nested match"
 
+# C-01 §8.78: module-qualified constructors are typed like the bare ones and must name one real
+# type; every module's functions share one namespace (a clash is E1012, never a link error); a
+# let-bound lambda is generalized only when sound; a nested match without a catch-all still checks.
+Test-ShouldReject "_negty_modctor_arg.nova"                "expected int, found string"
+Test-ShouldReject "_negty_modctor_binder.nova"             "expected int, found string"
+Test-ShouldReject "_negty_modctor_field.nova"              "expected int, found string"
+Test-ShouldReject "_negty_modctor_ambiguous.nova"          "is ambiguous"
+Test-ShouldReject "_negty_modctor_type_clash.nova"         "also names the 'McPt' declared in this file"
+Test-ShouldReject "_negty_modctor_unknown_pat.nova"        "declares no type or enum variant 'McSquare'"
+Test-ShouldReject "_negty_modctor_fn_clash.nova"           "function 'mc_area' is defined twice"
+Test-ShouldReject "_negty_modctor_private_clash.nova"      "function '_mcb_quote' is defined twice"
+Test-ShouldReject "_negty_modctor_lam_capture.nova"        "expected int, found string"
+Test-ShouldReject "_negty_modctor_lam_generic_use.nova"    "expected int, found string"
+Test-ShouldReject "_negty_modctor_lam_reassign.nova"       "expected int, found string"
+Test-ShouldReject "_negty_modctor_lam_field.nova"          "expected P, found int"
+Test-ShouldReject "_negty_modctor_lam_method.nova"         "expected Sq, found int"
+Test-ShouldReject "_negty_modctor_nested_missing.nova"     "non-exhaustive nested match"
+
 # PARSE-STATE CASCADE (WEAPON_PARITY 5.6 follow-up). `match true` with comparison arms is NOT valid
 # NOVA -- a comparison is not a pattern -- and rejecting it is correct. The DEFECT was that the
 # statement form checked `if tk == FAT_ARROW` with NO else, so a missing `=>` fell through silently
