@@ -681,8 +681,10 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     linux-arm64 and macos-arm64 seeds carried x86-64's; both regenerated). `nova_lock_check_build`:
     `nova build`/`run` stop when an installed package is missing or does not match nova.lock.
     `tools/platform_smoke.sh` checks all of it; the master compiler fails 7 of its 11 checks.
-    Local: fixpoint ad67dd1f7a82cde9, bootstrap.sh --check reconverged, quick sweep PASS vs master,
-    correctness 94 pass / 10 xfail in both memory modes.
+    Local (rebased on master 647c300a): fixpoint ed7553d8fdc11db5, bootstrap.sh --check reconverged,
+    quick sweep PASS vs master, correctness 95 pass / 10 xfail in both memory modes. Release dry run:
+    the Linux bundle builds and runs hello with no NOVA_* set (it links with the system ld: the
+    official lld needs libxml2.so.2, which ubuntu-latest lacks).
   - [x] 7.5 docs audit (2026-12-21, branch `w3-docs-audit`): `tools/check_perf_claims.py` flags any
     speed or safety comparison ("1.04x C", "150x slower", "faster than Go", "C-level", "same
     safety as Rust", "| NOVA vs. C |") in README, NOVA_COMMANDS, `docs/`, `site/`, nova-compiler/docs
