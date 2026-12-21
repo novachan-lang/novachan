@@ -28607,6 +28607,27 @@ int64_t nova_rt_overflow_panic(void) {
     return 0;
 }
 
+/* Roadmap 3.4: the rare side of a compiled overflow check on a plain `int` +, - or *. Names the
+   function, the source line, the operation and both operands, so the message says what overflowed, then stops like any panic. */
+int64_t nova_rt_overflow_fail(int64_t op, int64_t a, int64_t b, int64_t line, int64_t fn_name) {
+    const char* sym = op == 0 ? "+" : op == 1 ? "-" : "*";
+    const char* fn = fn_name ? (const char*)(uintptr_t)fn_name : "?";
+    char msg[320];
+    snprintf(msg, sizeof msg, "integer overflow in %s, line %lld: %lld %s %lld does not fit in an int"
+             " (use wrapping_%s if it is meant to wrap)",
+             fn, (long long)line, (long long)a, sym, (long long)b, op == 0 ? "add" : op == 1 ? "sub" : "mul");
+    fprintf(stderr, "NOVA panic: %s\n", msg);
+    fflush(stderr);
+    nova_panic(msg);
+    return 0;
+}
+
+/* Roadmap 3.4: wrapping_add/sub/mul when called through a function value; a direct call compiles to
+   the bare instruction. Unsigned arithmetic, so the wrap is defined behaviour in C. */
+int64_t nova_rt_wrapping_add(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
+int64_t nova_rt_wrapping_sub(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }
+int64_t nova_rt_wrapping_mul(int64_t a, int64_t b) { return (int64_t)((uint64_t)a * (uint64_t)b); }
+
 int64_t nova_rt_checked_add(int64_t a, int64_t b) {
     int64_t result;
 #if defined(__GNUC__) || defined(__clang__)

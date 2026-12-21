@@ -9226,6 +9226,12 @@ fn resolve_runtime_fn(name: string) -> string
     // Track 8: Overflow / Weak Refs / Process Monitoring / Stack Guard
     else if name == "checked_add"
         "nova_rt_checked_add"
+    else if name == "wrapping_add"
+        "nova_rt_wrapping_add"
+    else if name == "wrapping_sub"
+        "nova_rt_wrapping_sub"
+    else if name == "wrapping_mul"
+        "nova_rt_wrapping_mul"
     else if name == "checked_sub"
         "nova_rt_checked_sub"
     else if name == "checked_mul"
@@ -11965,11 +11971,24 @@ fn ir_type_dict() -> IrType
 fn ir_type_float() -> IrType
     IrType("float", "", [], 0)
 
+// Roadmap 3.4 bootstrap fallbacks: the seeds in compiler/ were emitted before wrapping_add/mul were
+// builtins, so this file must also compile as a plain program there; under a seed these run (and wrap,
+// since the seed checks nothing). The current compiler intercepts the builtin names in ir_lower_expr
+// and never calls these. Remove them once every seed knows the builtins.
+fn wrapping_add(a: int, b: int) -> int
+    a + b
+
+fn wrapping_mul(a: int, b: int) -> int
+    a * b
+
+fn wrapping_sub(a: int, b: int) -> int
+    a - b
+
 fn type_name_hash(name: string) -> int
     let h = 5381
     let i = 0
     while i < len(name)
-        h = h * 33 + ord(name[i])
+        h = wrapping_add(wrapping_mul(h, 33), ord(name[i]))
         i = i + 1
     h
 
@@ -12666,6 +12685,24 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                 // no benefit whatsoever.
                 if fn_name == "move" and len(children) == 1
                     return ir_lower_expr(b, children[0])
+                // Roadmap 3.4: wrapping_add/sub/mul are the plain add/sub/mul instruction marked "w",
+                // which the emitter leaves unchecked (two's-complement wrap). Intercepted before any
+                // user function of the same name, so the fallback definitions below (kept while the
+                // bootstrap seeds predate these builtins) are never called by this compiler.
+                if (fn_name == "wrapping_add" or fn_name == "wrapping_sub" or fn_name == "wrapping_mul") and len(children) == 2
+                    let _wa = ir_lower_expr(b, children[0])
+                    let _wb = ir_lower_expr(b, children[1])
+                    let _wd = ir_fresh_reg(b)
+                    let _wop = "add"
+                    let _wv = "+w"
+                    if fn_name == "wrapping_sub"
+                        _wop = "sub"
+                        _wv = "-w"
+                    else if fn_name == "wrapping_mul"
+                        _wop = "mul"
+                        _wv = "*w"
+                    ir_emit_inst(b, _wop, _wd, ir_type_any(), [_wa, _wb], _wv, 0)
+                    return _wd
                 if fn_name == "static_assert"
                     // Compile-time only (checked during inference); emit no runtime
                     // code -> a const 0 value that the optimizer dead-strips.
@@ -18380,6 +18417,11 @@ fn ti_build_stdlib_ext(reg: dict)
     reg["arena_used"] = NTypeScheme([], nt_fn([nt_any()], nt_int()))
     // ── Track 8: Overflow / Weak Refs / Process Monitoring / Stack Guard ──────
     reg["checked_add"] = NTypeScheme([], nt_fn([nt_int(), nt_int()], nt_int()))
+    // Roadmap 3.4: `int` +, - and * stop on overflow; these three wrap around (two's complement), for
+    // hashes, checksums and random-number generators that mean to wrap.
+    reg["wrapping_add"] = NTypeScheme([], nt_fn([nt_int(), nt_int()], nt_int()))
+    reg["wrapping_sub"] = NTypeScheme([], nt_fn([nt_int(), nt_int()], nt_int()))
+    reg["wrapping_mul"] = NTypeScheme([], nt_fn([nt_int(), nt_int()], nt_int()))
     reg["checked_sub"] = NTypeScheme([], nt_fn([nt_int(), nt_int()], nt_int()))
     reg["checked_mul"] = NTypeScheme([], nt_fn([nt_int(), nt_int()], nt_int()))
     reg["overflow_panic"] = NTypeScheme([], nt_fn([], nt_unit()))
@@ -22867,8 +22909,12 @@ fn ir_const_fold(func: IrFunction) -> IrFunction
                                         else if contains(const_vals, args[0]) and contains(const_vals, args[1])
                                             match typ
                                                 IrType(tk, _, _, _) =>
-                                                    if tk == "int" or tk == "any"
-                                                        let result = const_vals[args[0]] + const_vals[args[1]]
+                                                    if (tk == "int" or tk == "any") and nova_overflow_checks_on() and find(value, "w") < 0 and ir_add_overflows(const_vals[args[0]], const_vals[args[1]])
+                                                        // Roadmap 3.4: a constant expression that overflows is left to run, so it
+                                                        // stops with the overflow error instead of folding to a wrapped constant.
+                                                        push(new_insts, inst)
+                                                    else if tk == "int" or tk == "any"
+                                                        let result = wrapping_add(const_vals[args[0]], const_vals[args[1]])
                                                         const_vals[dest] = result
                                                         push(new_insts, IrInst("const_int", dest, ir_type_int(), [], str(result), result, "pure", line))
                                                     else
@@ -22881,8 +22927,12 @@ fn ir_const_fold(func: IrFunction) -> IrFunction
                                         else if contains(const_vals, args[0]) and contains(const_vals, args[1])
                                             match typ
                                                 IrType(tk, _, _, _) =>
-                                                    if tk == "int" or tk == "any"
-                                                        let result = const_vals[args[0]] - const_vals[args[1]]
+                                                    if (tk == "int" or tk == "any") and nova_overflow_checks_on() and find(value, "w") < 0 and ir_sub_overflows(const_vals[args[0]], const_vals[args[1]])
+                                                        // Roadmap 3.4: a constant expression that overflows is left to run, so it
+                                                        // stops with the overflow error instead of folding to a wrapped constant.
+                                                        push(new_insts, inst)
+                                                    else if tk == "int" or tk == "any"
+                                                        let result = wrapping_sub(const_vals[args[0]], const_vals[args[1]])
                                                         const_vals[dest] = result
                                                         push(new_insts, IrInst("const_int", dest, ir_type_int(), [], str(result), result, "pure", line))
                                                     else
@@ -22895,8 +22945,12 @@ fn ir_const_fold(func: IrFunction) -> IrFunction
                                         else if contains(const_vals, args[0]) and contains(const_vals, args[1])
                                             match typ
                                                 IrType(tk, _, _, _) =>
-                                                    if tk == "int" or tk == "any"
-                                                        let result = const_vals[args[0]] * const_vals[args[1]]
+                                                    if (tk == "int" or tk == "any") and nova_overflow_checks_on() and find(value, "w") < 0 and ir_mul_overflows(const_vals[args[0]], const_vals[args[1]])
+                                                        // Roadmap 3.4: a constant expression that overflows is left to run, so it
+                                                        // stops with the overflow error instead of folding to a wrapped constant.
+                                                        push(new_insts, inst)
+                                                    else if tk == "int" or tk == "any"
+                                                        let result = wrapping_mul(const_vals[args[0]], const_vals[args[1]])
                                                         const_vals[dest] = result
                                                         push(new_insts, IrInst("const_int", dest, ir_type_int(), [], str(result), result, "pure", line))
                                                     else
@@ -23077,8 +23131,10 @@ fn ir_const_fold(func: IrFunction) -> IrFunction
                                         if contains(const_vals, args[0])
                                             match typ
                                                 IrType(tk, _, _, _) =>
-                                                    if tk == "int" or tk == "any"
-                                                        let result = 0 - const_vals[args[0]]
+                                                    if (tk == "int" or tk == "any") and nova_overflow_checks_on() and ir_sub_overflows(0, const_vals[args[0]])
+                                                        push(new_insts, inst)
+                                                    else if tk == "int" or tk == "any"
+                                                        let result = wrapping_sub(0, const_vals[args[0]])
                                                         const_vals[dest] = result
                                                         push(new_insts, IrInst("const_int", dest, ir_type_int(), [], str(result), result, "pure", line))
                                                     else
@@ -27563,6 +27619,60 @@ fn ire_emit_f32_round(e: IrEmitter, dest: string, src: string, w: string) -> str
     ire_indent(e, d + " = fpext float " + t + " to double")
     return d
 
+// Roadmap 3.4: a plain `int` (i64) +, - or * that overflows stops with an error instead of wrapping.
+// The check is LLVM's s{add,sub,mul}.with.overflow: the result and an overflow bit in one instruction,
+// a branch that is marked unlikely, and a call that never returns on the rare side, so the hot path
+// is one extra compare-and-branch that LLVM removes where it can prove the result fits.
+// Sized ints (i8..u64) keep their own wrap rule (ire_emit_width_wrap); wrapping_add/sub/mul opt out.
+fn nova_overflow_checks_on() -> bool
+    env("NOVA_CHECK_OVERFLOW") == "1"
+
+fn ire_overflow_checked(e: IrEmitter) -> bool
+    nova_overflow_checks_on()
+
+// Exact overflow tests for the constant folder, written so that they never overflow themselves.
+fn ir_add_overflows(x: int, y: int) -> bool
+    let r = wrapping_add(x, y)
+    (x >= 0) == (y >= 0) and (r >= 0) != (x >= 0)
+
+fn ir_sub_overflows(x: int, y: int) -> bool
+    let r = wrapping_sub(x, y)
+    (x >= 0) != (y >= 0) and (r >= 0) != (x >= 0)
+
+fn ir_mul_overflows(x: int, y: int) -> bool
+    if x == 0 or y == 0
+        return false
+    if x == 0 - 1
+        return y == wrapping_sub(0 - 9223372036854775807, 1)
+    wrapping_mul(x, y) / x != y
+
+fn ire_emit_checked_int(e: IrEmitter, dest: string, op: string, a: string, b: string, line: int)
+    let n = str(e.ire_tc)
+    e.ire_tc = e.ire_tc + 1
+    let pr = "%ovp" + n
+    let fl = "%ovf" + n
+    let nf = "%ovn" + n
+    ire_indent(e, pr + " = call \{ i64, i1 \} @llvm.s" + op + ".with.overflow.i64(i64 " + a + ", i64 " + b + ")")
+    ire_indent(e, dest + " = extractvalue \{ i64, i1 \} " + pr + ", 0")
+    ire_indent(e, fl + " = extractvalue \{ i64, i1 \} " + pr + ", 1")
+    ire_indent(e, nf + " = xor i1 " + fl + ", true")
+    ire_indent(e, "br i1 " + nf + ", label %ovok" + n + ", label %ovfail" + n + ", !prof !90")
+    ire_line(e, "ovfail" + n + ":")
+    let opc = "0"
+    if op == "sub"
+        opc = "1"
+    else if op == "mul"
+        opc = "2"
+    let shown = e.ire_cur_fn_name
+    if shown == "nova_user_main"
+        shown = "main"
+    let fnm = ire_intern_string(e, shown)
+    ire_indent(e, "%ovsp" + n + " = " + strlit_gep_name(fnm, len(shown) + 1))
+    ire_indent(e, "%ovs" + n + " = ptrtoint ptr %ovsp" + n + " to i64")
+    ire_indent(e, "call i64 @nova_rt_overflow_fail(i64 " + opc + ", i64 " + a + ", i64 " + b + ", i64 " + str(line) + ", i64 %ovs" + n + ")")
+    ire_indent(e, "unreachable")
+    ire_line(e, "ovok" + n + ":")
+
 fn ire_emit_width_wrap(e: IrEmitter, dest: string, raw: string, w: string)
     let bits = _width_bits(w)
     if bits >= 64
@@ -27733,7 +27843,9 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                             ire_indent(e, dest + " = bitcast double " + rf + " to i64")
                             ire_mark_float(e, dest)   // Repr Inference: SSA temp, provably raw double bits
                         else if tk == "int"
-                            if tn == ""
+                            if tn == "" and ire_overflow_checked(e) and find(value, "w") < 0
+                                ire_emit_checked_int(e, dest, "add", args[0], args[1], line)
+                            else if tn == ""
                                 ire_indent(e, dest + " = add i64 " + args[0] + ", " + args[1])
                             else
                                 let _wraw = ire_fresh_tmp(e, "wadd")
@@ -27772,7 +27884,9 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                             ire_indent(e, dest + " = bitcast double " + rf + " to i64")
                             ire_mark_float(e, dest)   // Repr Inference: SSA temp, provably raw double bits
                         else if tk == "int"
-                            if tn == ""
+                            if tn == "" and ire_overflow_checked(e) and find(value, "w") < 0
+                                ire_emit_checked_int(e, dest, "sub", args[0], args[1], line)
+                            else if tn == ""
                                 ire_indent(e, dest + " = sub i64 " + args[0] + ", " + args[1])
                             else
                                 let _wraw = ire_fresh_tmp(e, "wsub")
@@ -27803,7 +27917,9 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                             ire_indent(e, dest + " = bitcast double " + rf + " to i64")
                             ire_mark_float(e, dest)   // Repr Inference: SSA temp, provably raw double bits
                         else if tk == "int"
-                            if tn == ""
+                            if tn == "" and ire_overflow_checked(e) and find(value, "w") < 0
+                                ire_emit_checked_int(e, dest, "mul", args[0], args[1], line)
+                            else if tn == ""
                                 ire_indent(e, dest + " = mul i64 " + args[0] + ", " + args[1])
                             else
                                 let _wraw = ire_fresh_tmp(e, "wmul")
@@ -27887,6 +28003,8 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                             rf = ire_emit_f32_round(e, dest, rf, tn)
                             ire_indent(e, dest + " = bitcast double " + rf + " to i64")
                             ire_mark_float(e, dest)   // Repr Inference: SSA temp, provably raw double bits
+                        else if tk == "int" and tn == "" and ire_overflow_checked(e)
+                            ire_emit_checked_int(e, dest, "sub", "0", args[0], line)
                         else if tk == "int"
                             ire_indent(e, dest + " = sub i64 0, " + args[0])
                         else
@@ -30890,6 +31008,10 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     // BEAT C: LLVM hardware math intrinsics (sqrtsd / native libm, no errno branch) used to
     // inline the float math builtins when the arg is a PROVEN raw double (ire_proven_float).
     ire_line(e, "declare double @llvm.sqrt.f64(double)")
+    if ire_overflow_checked(e)
+        ire_line(e, "declare \{ i64, i1 \} @llvm.sadd.with.overflow.i64(i64, i64)")
+        ire_line(e, "declare \{ i64, i1 \} @llvm.ssub.with.overflow.i64(i64, i64)")
+        ire_line(e, "declare \{ i64, i1 \} @llvm.smul.with.overflow.i64(i64, i64)")
     ire_line(e, "declare double @llvm.sin.f64(double)")
     ire_line(e, "declare double @llvm.cos.f64(double)")
     ire_line(e, "declare double @llvm.exp.f64(double)")
@@ -32045,9 +32167,13 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     ire_line(e, "declare i64 @nova_rt_arena_used(i64) nounwind")
     // Track 8: Overflow / Weak Refs / Process Monitoring / Stack Guard
     ire_line(e, "declare i64 @nova_rt_checked_add(i64, i64) nounwind")
+    ire_line(e, "declare i64 @nova_rt_wrapping_add(i64, i64) nounwind readnone")
+    ire_line(e, "declare i64 @nova_rt_wrapping_sub(i64, i64) nounwind readnone")
+    ire_line(e, "declare i64 @nova_rt_wrapping_mul(i64, i64) nounwind readnone")
     ire_line(e, "declare i64 @nova_rt_checked_sub(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_checked_mul(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_overflow_panic() nounwind")
+    ire_line(e, "declare i64 @nova_rt_overflow_fail(i64, i64, i64, i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_weak_create(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_weak_upgrade(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_weak_alive(i64) nounwind")
@@ -34371,7 +34497,7 @@ fn nova_compile_file(input_path: string, output_path: string, use_ir: int, targe
 // listed here, because it can change the emitted .ll, or listed in tools/check_cache_key.py as
 // only naming where files and tools are; that script fails CI when a new read is in neither.
 fn nova_cache_key(target: string) -> string
-    let keyed = ["NOVA_AUTO_ARENA", "NOVA_CHECK_IMPORTS", "NOVA_COV", "NOVA_DBG", "NOVA_DWARF_VARS", "NOVA_EMIT_TAGS", "NOVA_ESCAPE_STATS", "NOVA_EXPLAIN_ANY", "NOVA_EXPLAIN_BOXING", "NOVA_EXP_DBG", "NOVA_EXP_NOMARK", "NOVA_FIRSTCLASS_NULL", "NOVA_NO_FULLRC", "NOVA_NO_SROA", "NOVA_NO_TRACK8", "NOVA_S4_ESCAPE", "NOVA_S5_ABI", "NOVA_S5_HOF", "NOVA_STRUCT_RET", "NOVA_T8_NO_DROP", "NOVA_T8_W8", "NOVA_TI_STRICT", "NOVA_TRACK8"]
+    let keyed = ["NOVA_AUTO_ARENA", "NOVA_CHECK_IMPORTS", "NOVA_CHECK_OVERFLOW", "NOVA_COV", "NOVA_DBG", "NOVA_DWARF_VARS", "NOVA_EMIT_TAGS", "NOVA_ESCAPE_STATS", "NOVA_EXPLAIN_ANY", "NOVA_EXPLAIN_BOXING", "NOVA_EXP_DBG", "NOVA_EXP_NOMARK", "NOVA_FIRSTCLASS_NULL", "NOVA_NO_FULLRC", "NOVA_NO_SROA", "NOVA_NO_TRACK8", "NOVA_S4_ESCAPE", "NOVA_S5_ABI", "NOVA_S5_HOF", "NOVA_STRUCT_RET", "NOVA_T8_NO_DROP", "NOVA_T8_W8", "NOVA_TI_STRICT", "NOVA_TRACK8"]
     let exe = self_exe_path()
     let key = "nova-ll-cache 1\ntarget=" + target + "\ncompiler=" + exe + " " + str(build_file_mtime(exe))
     for name in keyed

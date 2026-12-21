@@ -591,6 +591,32 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     NO_FULLRC and gate-on, new row `try_from_variable` fails on the old runtime; `_branch_merge_test`
     now passes; instruction gate 1.000x; a 5M-iteration `?` loop runs in the same time. Open finding
     for Phase 4: that loop holds 0.23 GB, so each `step(i)?` Result wrapper appears to be kept.
+  - [~] 3.4 integer overflow (worker 4, 2026-12-21, branch `claude/w4-overflow`). Built, behind
+    `NOVA_CHECK_OVERFLOW=1` (keyed in the .ll cache) until the owner decides the default:
+    - A typed `int` (i64) +, - or * compiles to LLVM's `s{add,sub,mul}.with.overflow`, a branch marked
+      unlikely and `nova_rt_overflow_fail`, which stops with "integer overflow in grow, line 4: 10000 +
+      9223372036854775000 does not fit in an int (use wrapping_add if it is meant to wrap)". Sized ints
+      keep their own wrap rule; untyped (`any`) arithmetic goes through the runtime and waits on Phase 1's
+      63-bit tags. The constant folder no longer folds an overflowing constant expression when checks
+      are on (it runs and stops); its own arithmetic uses the exact `ir_*_overflows` tests.
+    - `wrapping_add`, `wrapping_sub`, `wrapping_mul` builtins: the plain instruction, marked so the
+      emitter leaves it unchecked. The compiler's own `type_name_hash` uses them, with fallback
+      definitions while the seeds predate the builtins.
+    - Cost: the compiler built with checks (2,607 checks) self-compiles in the same time and gives the
+      same output. Bench, instructions under valgrind: 5 of 6 within 1.1%; fib_recursive +51%, because
+      a checked `fib(n-1) + fib(n-2)` stops LLVM's accumulator-recursion rewrite. That passes the
+      roadmap's 3% limit on one benchmark, which is the owner's decision point (Rust's model, checked
+      in debug and wrapping in release, or checks always on).
+    - Full sweep with checks on (4,557 programs): 45 programs overflowed. 44 were hashes, random-number
+      generators and 64-bit shift helpers that mean to wrap; about 40 functions in 33 std files (and
+      their nova-compiler/std copies) and 3 Forge files now use `wrapping_*`, with identical results.
+      One is a real wrong answer: `std/math/egyptian.nova` greedy denominators pass 2^63 for some a/b
+      with b <= 40 (1127619917796295 * 1127619917796295), so `forge_egyptian_test` printed "all
+      passed" on garbage denominators that its own check summed with the same wrap. With checks on it
+      stops; the module needs big ints or an error result (open).
+    - Not yet: range analysis beyond what LLVM already proves (it removed the `n - 1`, `n - 2` checks in
+      fib), and `**` and shifts (unary minus of the smallest int is checked too). Found on the way: a builtin passed as a
+      function value (`apply(max, 1, 2)`) segfaults; not filed to a phase yet.
 - **Phase 4, correct and lean memory**: refcount fixes, `field_set` release, string append reuse,
   escape analysis, cycle collection, arena fixes. Gate: 0 LSan/ASan reports; peak memory within 1.5x of Rust.
 - **Phase 5, concurrency at Go's level**: work stealing, per-carrier locks, parking `select`,
