@@ -28968,6 +28968,80 @@ int64_t nova_rt_checked_mul(int64_t a, int64_t b) {
     return result;
 }
 
+/* C-01 §8.89 (roadmap 3.4): integer overflow is checked by default. A typed-int +, -, *, unary -
+   or ** the program wrote that overflows an i64 reaches here from the compiler's inline check
+   (ire_emit_int_arith; nova_rt_int_pow_ck for **). `where_slot` is the address of the slot of the
+   "file:line" string literal (read only here, so the hot path has no load), `a` and `b` the
+   operands, `op` the operator: '+', '-', '*', '^' for ** (b the exponent), 'n' for unary minus
+   (a is 0, b the operand).
+
+     default             -> panic, naming the location and the operands (contained if spawned).
+     NOVA_FAIL_OPEN=1    -> warn on stderr and return 0; the caller keeps the wrapped result
+                            (roadmap Phase 3's one-phase migration flag, as nova_rt_match_fail).
+
+   Under wasm getenv() is the freestanding shim's stub (NULL), so wasm always panics. THREAD
+   SAFETY: the fail_open cache is the same benign idempotent race as nova_rt_match_fail's; the
+   message buffer is on the stack. */
+int64_t nova_rt_int_overflow(int64_t where_slot, int64_t a, int64_t b, int64_t op) {
+    const char* const* slot = (const char* const*)(uintptr_t)where_slot;
+    const char* where = (slot && *slot) ? *slot : "?";
+    static int fail_open = -1;
+    if (fail_open < 0) {
+        const char* e = getenv("NOVA_FAIL_OPEN");
+        fail_open = (e && e[0] == '1' && e[1] == 0) ? 1 : 0;
+    }
+    char msg[320];
+    if (op == 'n')
+        snprintf(msg, sizeof(msg), "%.200s: integer overflow: -(%lld)", where, (long long)b);
+    else
+        snprintf(msg, sizeof(msg), "%.200s: integer overflow: %lld %s %lld", where, (long long)a,
+                 op == '^' ? "**" : op == '*' ? "*" : op == '-' ? "-" : "+", (long long)b);
+    if (!fail_open) {
+        fprintf(stderr, "nova: panic: %s\n", msg);
+        nova_panic(msg);
+        return 0;                             /* unreachable */
+    }
+    fprintf(stderr, "nova: warning: %s (NOVA_FAIL_OPEN=1)\n", msg);
+    return 0;
+}
+
+/* The checked `**` of two ints (C-01 §8.89): exponentiation by squaring with every multiply checked.
+   The base is squared only while exponent bits remain, and an overflowing square with bits remaining
+   is an overflowing result (|base| >= 2 then, and the result keeps a factor base^2). A negative
+   exponent is 0, as nova_rt_int_pow. Fail-open answers the wrapped power. */
+static int nova_mul_ovf(int64_t a, int64_t b, int64_t* r) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_mul_overflow(a, b, r);
+#else
+    if (a != 0 && b != 0 &&
+        ((a > 0 && b > 0 && a > INT64_MAX / b) || (a < 0 && b < 0 && a < INT64_MAX / b) ||
+         (a > 0 && b < 0 && b < INT64_MIN / a) || (a < 0 && b > 0 && a < INT64_MIN / b))) return 1;
+    *r = (int64_t)((uint64_t)a * (uint64_t)b);
+    return 0;
+#endif
+}
+
+int64_t nova_rt_int_pow_ck(int64_t base, int64_t exp, int64_t where_slot) {
+    if (exp < 0) return 0;
+    int64_t result = 1, b = base, e = exp;
+    while (e > 0) {
+        if ((e & 1) && nova_mul_ovf(result, b, &result)) break;
+        e >>= 1;
+        if (e > 0 && nova_mul_ovf(b, b, &b)) break;
+    }
+    if (e == 0) return result;
+    nova_rt_int_overflow(where_slot, base, exp, '^');
+    return nova_rt_int_pow(base, exp);
+}
+
+/* The opt-out (C-01 §8.89): two's-complement results modulo 2^64, through uint64_t so no signed
+   overflow (UB) happens. The compiler lowers wrapping_* calls inline; these are reached only when
+   the builtin is used as a value or called by name. */
+int64_t nova_rt_wrapping_add(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
+int64_t nova_rt_wrapping_sub(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }
+int64_t nova_rt_wrapping_mul(int64_t a, int64_t b) { return (int64_t)((uint64_t)a * (uint64_t)b); }
+int64_t nova_rt_wrapping_neg(int64_t a) { return (int64_t)(0u - (uint64_t)a); }
+
 /* ── Track 8: F026 Weak References ───────────────────────────────────────── */
 
 typedef struct {

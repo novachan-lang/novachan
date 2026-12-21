@@ -523,15 +523,15 @@ fn tokenize_file(source: string, filename: string) -> list
             if ch == "0" and pos + 1 < length and (source[pos + 1] == "x" or source[pos + 1] == "X")
                 pos = pos + 2
                 col = col + 2
-                let hval = 0
+                let hval = 0   // §8.89: built with `<<` and `|`, which wrap, so a 64-bit literal parses
                 while pos < length
                     let hc = source[pos]
                     if is_digit(hc)
-                        hval = hval * 16 + (ord(hc) - ord("0"))
+                        hval = (hval << 4) | (ord(hc) - ord("0"))
                     else if hc == "a" or hc == "b" or hc == "c" or hc == "d" or hc == "e" or hc == "f"
-                        hval = hval * 16 + (ord(hc) - ord("a") + 10)
+                        hval = (hval << 4) | (ord(hc) - ord("a") + 10)
                     else if hc == "A" or hc == "B" or hc == "C" or hc == "D" or hc == "E" or hc == "F"
-                        hval = hval * 16 + (ord(hc) - ord("A") + 10)
+                        hval = (hval << 4) | (ord(hc) - ord("A") + 10)
                     else if hc == "_"
                         pos = pos + 1
                         col = col + 1
@@ -547,7 +547,7 @@ fn tokenize_file(source: string, filename: string) -> list
                 let bval = 0
                 while pos < length and (source[pos] == "0" or source[pos] == "1" or source[pos] == "_")
                     if source[pos] != "_"
-                        bval = bval * 2 + (ord(source[pos]) - ord("0"))
+                        bval = (bval << 1) | (ord(source[pos]) - ord("0"))   // §8.89: `<<` wraps, so 64-bit literals parse
                     pos = pos + 1
                     col = col + 1
                 push(tokens, Token("INT", str(bval), line, start_col))
@@ -13090,13 +13090,25 @@ fn ir_type_dict() -> IrType
 fn ir_type_float() -> IrType
     IrType("float", "", [], 0)
 
+// DJB2 (h * 33 + c), modulo 2^64. Written with `<<` and _i64_wrap_add because `*` and `+` on ints
+// are checked (C-01 §8.89) and the wrapping_* builtins are newer than the compilers that bootstrap
+// this source; the values are the ones the plain wrapping form gave.
 fn type_name_hash(name: string) -> int
     let h = 5381
     let i = 0
     while i < len(name)
-        h = h * 33 + ord(name[i])
+        h = _i64_wrap_add(_i64_wrap_add(h << 5, h), ord(name[i]))
         i = i + 1
     h
+
+// a + b modulo 2^64 with no overflowing step: operands of opposite signs cannot overflow; for equal
+// signs, flipping a's sign bit moves it to the other half, the sum then fits, and flipping the sum's
+// sign bit back is the wrapped sum.
+fn _i64_wrap_add(a: int, b: int) -> int
+    if (a < 0) != (b < 0)
+        return a + b
+    let m = 1 << 63
+    ((a ^ m) + b) ^ m
 
 // CORE_GAP 0.8: is a struct/enum field's declared type a MANAGED heap value the struct must own
 // (rc_inc on construct, bitmap dec on free)? SCALARS are non-managed. CRITICAL: field type strings
@@ -13266,9 +13278,20 @@ type IrBuilder
     ir_hm_locals: dict
     ir_hm_params: dict
     ir_hm_file: string
+    // C-01 §8.89 (roadmap 3.4): the "file:line" of every checked integer +, -, *, unary - and **
+    // lowered so far (ir_ovf_locs, in first-use order) and each one's position (ir_ovf_loc_idx).
+    // A checked op carries position + 1 in its IrInst num (0 = unchecked: wrapping_*, the
+    // compiler's own loop counters); the emitter names the location when the op overflows.
+    // ir_ovf_on is 0 under NOVA_FAIL_OPEN=1, which lowers every op unchecked.
+    ir_ovf_locs: list
+    ir_ovf_loc_idx: dict
+    ir_ovf_on: int
 
 fn new_ir_builder() -> IrBuilder
-    IrBuilder([], 0, [], "entry", {}, [], {}, 0, [], {}, {}, {}, {}, "", "", [], 0, {}, {}, [], {}, {}, {}, {}, [], {}, {}, 0, {}, {}, {}, {}, {}, {}, [], {}, {}, "", "", {}, {}, {}, [], {}, {}, {}, {}, {}, {}, {}, {}, {}, 0, {}, {}, [], 0, {}, "", {}, [], {}, {}, {}, {}, {}, {}, "")
+    let b = IrBuilder([], 0, [], "entry", {}, [], {}, 0, [], {}, {}, {}, {}, "", "", [], 0, {}, {}, [], {}, {}, {}, {}, [], {}, {}, 0, {}, {}, {}, {}, {}, {}, [], {}, {}, "", "", {}, {}, {}, [], {}, {}, {}, {}, {}, {}, {}, {}, {}, 0, {}, {}, [], 0, {}, "", {}, [], {}, {}, {}, {}, {}, {}, "", [], {}, 1)
+    if nova_fail_open()
+        b.ir_ovf_on = 0
+    b
 
 // Roadmap 6.3: register a function name (ir_fnames keeps the order; ir_fname_set answers membership).
 fn ir_add_fname(b: IrBuilder, name: string)
@@ -13435,6 +13458,39 @@ fn ir_emit_inst(b: IrBuilder, op: string, dest: string, typ: IrType, args: list,
 
 fn ir_emit_side(b: IrBuilder, op: string, dest: string, typ: IrType, args: list, value: string, num: int)
     push(b.ir_insts, IrInst(op, dest, typ, args, value, num, "side_effect", b.ir_cur_line))
+
+// C-01 §8.89 (roadmap 3.4): the location of a CHECKED integer op being lowered, as its position + 1
+// in ir_ovf_locs (the IrInst num of the op); 0 (unchecked) under NOVA_FAIL_OPEN=1. Only the
+// program's own +, -, *, unary - and ** take one (ir_emit_checked and the `**` calls); the
+// compiler's own arithmetic (loop counters, counts) and wrapping_* keep num 0. `line` is the
+// operator's own source line, taken before its operands are lowered: lowering an operand moves
+// ir_cur_line (to a module variable's declaration, for one).
+fn ir_ovf_loc(b: IrBuilder, line: int) -> int
+    if b.ir_ovf_on == 0
+        return 0
+    let ln = line
+    if ln <= 0
+        ln = b.ir_cur_line
+    let where = b.ir_filename + ":" + str(ln)
+    if not contains(b.ir_ovf_loc_idx, where)
+        b.ir_ovf_loc_idx[where] = len(b.ir_ovf_locs)
+        push(b.ir_ovf_locs, where)
+    b.ir_ovf_loc_idx[where] + 1
+
+fn ir_emit_checked(b: IrBuilder, op: string, dest: string, typ: IrType, args: list, value: string, line: int)
+    ir_emit_inst(b, op, dest, typ, args, value, ir_ovf_loc(b, line))
+
+// C-01 §8.89: the IR op of a wrapping_* builtin, "" for any other name.
+fn ir_wrapping_op(name: string) -> string
+    if name == "wrapping_add"
+        return "add"
+    if name == "wrapping_sub"
+        return "sub"
+    if name == "wrapping_mul"
+        return "mul"
+    if name == "wrapping_neg"
+        return "neg"
+    ""
 
 fn ir_finish_block(b: IrBuilder, terminator: IrInst)
     if b.ir_clabel == ""
@@ -13740,17 +13796,20 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                     let ovl = ir_lower_expr(b, children[0])
                     let ovr = ir_lower_expr(b, children[1])
                     let ovd = ir_fresh_reg(b)
-                    ir_emit_side(b, "call", ovd, ir_type_any(), [ovl, ovr], overloaded, 0)
+                    let _ovloc = 0
+                    if overloaded == "nova_rt_pow_any"
+                        _ovloc = ir_ovf_loc(b, eline)   // §8.89: `**` of two ints is checked
+                    ir_emit_side(b, "call", ovd, ir_type_any(), [ovl, ovr], overloaded, _ovloc)
                     return ovd
                 let left = ir_lower_expr(b, children[0])
                 let right = ir_lower_expr(b, children[1])
                 let dest = ir_fresh_reg(b)
                 if value == "+"
-                    ir_emit_inst(b, "add", dest, ir_type_any(), [left, right], "+", 0)
+                    ir_emit_checked(b, "add", dest, ir_type_any(), [left, right], "+", eline)
                 else if value == "-"
-                    ir_emit_inst(b, "sub", dest, ir_type_any(), [left, right], "-", 0)
+                    ir_emit_checked(b, "sub", dest, ir_type_any(), [left, right], "-", eline)
                 else if value == "*"
-                    ir_emit_inst(b, "mul", dest, ir_type_any(), [left, right], "*", 0)
+                    ir_emit_checked(b, "mul", dest, ir_type_any(), [left, right], "*", eline)
                 else if value == "/"
                     ir_emit_inst(b, "div", dest, ir_type_any(), [left, right], "/", 0)
                 else if value == "%"
@@ -13794,7 +13853,7 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                 let operand = ir_lower_expr(b, children[0])
                 let dest = ir_fresh_reg(b)
                 if value == "-"
-                    ir_emit_inst(b, "neg", dest, ir_type_any(), [operand], "-", 0)
+                    ir_emit_checked(b, "neg", dest, ir_type_any(), [operand], "-", eline)
                 else if value == "not"
                     ir_emit_inst(b, "not", dest, ir_type_any(), [operand], "not", 0)
                 else if value == "~"
@@ -13822,6 +13881,17 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                 // no benefit whatsoever.
                 if _bspec == "move" and len(children) == 1
                     return ir_lower_expr(b, children[0])
+                // C-01 §8.89 (roadmap 3.4): wrapping_add/sub/mul(a, b) and wrapping_neg(a), the opt-out
+                // from the overflow check, are the IR op `+ - * -x` lower to with no location: a typed
+                // int wraps at 2^64 (one LLVM add) and a uniform one takes the runtime path `+` takes.
+                let _wrap_op = ir_wrapping_op(_bspec)
+                if _wrap_op != ""
+                    let _wregs = []
+                    for _wc in children
+                        push(_wregs, ir_lower_expr(b, _wc))
+                    let _wdest = ir_fresh_reg(b)
+                    ir_emit_inst(b, _wrap_op, _wdest, ir_type_any(), _wregs, "w", 0)
+                    return _wdest
                 if _bspec == "static_assert"
                     // Compile-time only (checked during inference); emit no runtime
                     // code -> a const 0 value that the optimizer dead-strips.
@@ -16099,15 +16169,15 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                         let lhs_val = ir_load_name(b, lhs_name)
                         let result = ir_fresh_reg(b)
                         if name == "+="
-                            ir_emit_inst(b, "add", result, ir_type_any(), [lhs_val, rhs_val], "+", 0)
+                            ir_emit_checked(b, "add", result, ir_type_any(), [lhs_val, rhs_val], "+", sline)
                         else if name == "-="
-                            ir_emit_inst(b, "sub", result, ir_type_int(), [lhs_val, rhs_val], "-", 0)
+                            ir_emit_checked(b, "sub", result, ir_type_int(), [lhs_val, rhs_val], "-", sline)
                         else if name == "*="
-                            ir_emit_inst(b, "mul", result, ir_type_int(), [lhs_val, rhs_val], "*", 0)
+                            ir_emit_checked(b, "mul", result, ir_type_int(), [lhs_val, rhs_val], "*", sline)
                         else if name == "%="
                             ir_emit_inst(b, "mod", result, ir_type_int(), [lhs_val, rhs_val], "%", 0)
                         else if name == "**="
-                            ir_emit_side(b, "call", result, ir_type_any(), [lhs_val, rhs_val], "nova_rt_pow_any", 0)   // §8.52, as `**`
+                            ir_emit_side(b, "call", result, ir_type_any(), [lhs_val, rhs_val], "nova_rt_pow_any", ir_ovf_loc(b, sline))   // §8.52, as `**`
                         else
                             ir_emit_inst(b, "div", result, ir_type_int(), [lhs_val, rhs_val], "/", 0)
                         if lhs_mv
@@ -16118,15 +16188,15 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                         let lhs_val = ir_lower_expr(b, lhs_expr)
                         let result = ir_fresh_reg(b)
                         if name == "+="
-                            ir_emit_inst(b, "add", result, ir_type_any(), [lhs_val, rhs_val], "+", 0)
+                            ir_emit_checked(b, "add", result, ir_type_any(), [lhs_val, rhs_val], "+", sline)
                         else if name == "-="
-                            ir_emit_inst(b, "sub", result, ir_type_int(), [lhs_val, rhs_val], "-", 0)
+                            ir_emit_checked(b, "sub", result, ir_type_int(), [lhs_val, rhs_val], "-", sline)
                         else if name == "*="
-                            ir_emit_inst(b, "mul", result, ir_type_int(), [lhs_val, rhs_val], "*", 0)
+                            ir_emit_checked(b, "mul", result, ir_type_int(), [lhs_val, rhs_val], "*", sline)
                         else if name == "%="
                             ir_emit_inst(b, "mod", result, ir_type_int(), [lhs_val, rhs_val], "%", 0)
                         else if name == "**="
-                            ir_emit_side(b, "call", result, ir_type_any(), [lhs_val, rhs_val], "nova_rt_pow_any", 0)   // §8.52, as `**`
+                            ir_emit_side(b, "call", result, ir_type_any(), [lhs_val, rhs_val], "nova_rt_pow_any", ir_ovf_loc(b, sline))   // §8.52, as `**`
                         else
                             ir_emit_inst(b, "div", result, ir_type_int(), [lhs_val, rhs_val], "/", 0)
                         ir_lower_assign_target(b, lhs_expr, result)
@@ -19880,6 +19950,12 @@ fn ti_build_stdlib_ext(reg: dict)
     reg["checked_add"] = NTypeScheme([], nt_fn([nt_int(), nt_int()], nt_int()))
     reg["checked_sub"] = NTypeScheme([], nt_fn([nt_int(), nt_int()], nt_int()))
     reg["checked_mul"] = NTypeScheme([], nt_fn([nt_int(), nt_int()], nt_int()))
+    // C-01 §8.89 (roadmap 3.4): the opt-out from the default overflow check (lowered inline,
+    // ir_wrapping_op): two's-complement results modulo 2^64.
+    reg["wrapping_add"] = NTypeScheme([], nt_fn([nt_int(), nt_int()], nt_int()))
+    reg["wrapping_sub"] = NTypeScheme([], nt_fn([nt_int(), nt_int()], nt_int()))
+    reg["wrapping_mul"] = NTypeScheme([], nt_fn([nt_int(), nt_int()], nt_int()))
+    reg["wrapping_neg"] = NTypeScheme([], nt_fn([nt_int()], nt_int()))
     reg["overflow_panic"] = NTypeScheme([], nt_fn([], nt_unit()))
     reg["weak_create"] = NTypeScheme([], nt_fn([nt_any()], nt_any()))
     reg["weak_upgrade"] = NTypeScheme([], nt_fn([nt_any()], nt_any()))
@@ -24904,7 +24980,7 @@ fn ir_const_fold(func: IrFunction) -> IrFunction
                                         else if contains(const_vals, args[0]) and contains(const_vals, args[1])
                                             match typ
                                                 IrType(tk, _, _, _) =>
-                                                    if tk == "int" or tk == "any"
+                                                    if (tk == "int" or tk == "any") and _i64_op_fits("add", const_vals[args[0]], const_vals[args[1]])
                                                         let result = const_vals[args[0]] + const_vals[args[1]]
                                                         const_vals[dest] = result
                                                         push(new_insts, IrInst("const_int", dest, ir_type_int(), [], str(result), result, "pure", line))
@@ -24918,7 +24994,7 @@ fn ir_const_fold(func: IrFunction) -> IrFunction
                                         else if contains(const_vals, args[0]) and contains(const_vals, args[1])
                                             match typ
                                                 IrType(tk, _, _, _) =>
-                                                    if tk == "int" or tk == "any"
+                                                    if (tk == "int" or tk == "any") and _i64_op_fits("sub", const_vals[args[0]], const_vals[args[1]])
                                                         let result = const_vals[args[0]] - const_vals[args[1]]
                                                         const_vals[dest] = result
                                                         push(new_insts, IrInst("const_int", dest, ir_type_int(), [], str(result), result, "pure", line))
@@ -24932,7 +25008,7 @@ fn ir_const_fold(func: IrFunction) -> IrFunction
                                         else if contains(const_vals, args[0]) and contains(const_vals, args[1])
                                             match typ
                                                 IrType(tk, _, _, _) =>
-                                                    if tk == "int" or tk == "any"
+                                                    if (tk == "int" or tk == "any") and _i64_op_fits("mul", const_vals[args[0]], const_vals[args[1]])
                                                         let result = const_vals[args[0]] * const_vals[args[1]]
                                                         const_vals[dest] = result
                                                         push(new_insts, IrInst("const_int", dest, ir_type_int(), [], str(result), result, "pure", line))
@@ -25114,7 +25190,7 @@ fn ir_const_fold(func: IrFunction) -> IrFunction
                                         if contains(const_vals, args[0])
                                             match typ
                                                 IrType(tk, _, _, _) =>
-                                                    if tk == "int" or tk == "any"
+                                                    if (tk == "int" or tk == "any") and _i64_op_fits("sub", 0, const_vals[args[0]])
                                                         let result = 0 - const_vals[args[0]]
                                                         const_vals[dest] = result
                                                         push(new_insts, IrInst("const_int", dest, ir_type_int(), [], str(result), result, "pure", line))
@@ -25214,6 +25290,30 @@ fn ir_const_fold(func: IrFunction) -> IrFunction
 //   LICM (list_len hoisting), GVN (redundant call elimination), and CSE
 // - TBAA metadata on inlined list/dict ops gives LLVM aliasing info
 // - Arena mode (Option E2) eliminates all RC overhead for single-process code
+// C-01 §8.89 (roadmap 3.4): does a op b (op "add", "sub" or "mul") fit in an i64? The constant
+// folder computes in the compiler's own ints, which are checked, so it folds only a result that
+// fits and leaves any other op to the backend: a checked op then stops at run time naming its line
+// (LLVM folds the overflow test to true), an unchecked one wraps there as LLVM folds it. The bounds
+// are compared, never computed past (CERT INT32-C).
+fn _i64_op_fits(op: string, a: int, b: int) -> bool
+    let mx = 9223372036854775807
+    let mn = 0 - mx - 1
+    if op == "add"
+        if b > 0
+            return a <= mx - b
+        return a >= mn - b
+    if op == "sub"
+        if b > 0
+            return a >= mn + b
+        return a <= mx + b
+    if a > 0
+        if b > 0
+            return a <= mx / b
+        return b >= mn / a
+    if b > 0
+        return a >= mn / b
+    return a == 0 or b >= mx / a
+
 fn ir_optimize(func: IrFunction) -> IrFunction
     let f = ir_tco(func)
     f = ir_const_fold(f)
@@ -26005,6 +26105,10 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                     if _plt == "int" and _prt == "int"
                         _pk = "int"
                         _pfn = "nova_rt_int_pow"
+                        // C-01 §8.89 (roadmap 3.4): a `**` the program wrote (num = its location) is
+                        // the checked power; the emitter passes it the location (ire_emit_pow_ck).
+                        if num > 0
+                            _pfn = "nova_rt_int_pow_ck"
                         _pty = ir_type_int()
                     else if (_plt == "int" or _plt == "float") and (_prt == "int" or _prt == "float")
                         _pk = "float"
@@ -29411,9 +29515,11 @@ type IrEmitter
                                 // ire_const_float which is also filled unconditionally), but every
                                 // SITE that reads it to change codegen is itself gated on
                                 // nova_emit_tags_active(), so gate-off output is unaffected.
+    ire_ovf_locs: list          // C-01 §8.89: the builder's ir_ovf_locs ("file:line" of each checked op)
+    ire_ovf_used: int           // C-01 §8.89: 1 once a checked op was emitted (the helpers are then defined)
 
 fn new_ir_emitter(filename: string, target: string) -> IrEmitter
-    let e = IrEmitter([], [], {}, 0, {}, 0, filename, {}, 200, [], 0, target, {}, [], 0, {}, {}, {}, 0, 0, -1, {}, 0, 0, {}, {}, {}, {}, {}, 0, "", {}, {}, {}, 0, {}, {}, {}, {}, {}, {}, 0, [], 0, {}, {}, {}, {}, {}, {})
+    let e = IrEmitter([], [], {}, 0, {}, 0, filename, {}, 200, [], 0, target, {}, [], 0, {}, {}, {}, 0, 0, -1, {}, 0, 0, {}, {}, {}, {}, {}, 0, "", {}, {}, {}, 0, {}, {}, {}, {}, {}, {}, 0, [], 0, {}, {}, {}, {}, {}, {}, [], 0)
     // #33: enable DWARF variable emission when requested (NOVA_DWARF_VARS or `nova debug`).
     if env("NOVA_DWARF_VARS") != ""
         e.ire_dwarf_vars = 1
@@ -29678,6 +29784,51 @@ fn ire_emit_int_divmod(e: IrEmitter, dest: string, a: string, b: string, is_div:
     ire_indent(e, m + " = mul i64 " + a + ", " + b)
     ire_indent(e, dest + " = select i1 " + ok + ", i64 " + q + ", i64 " + m)
 
+// C-01 §8.89 (roadmap 3.4): integer overflow is checked by default. A typed (raw i64) `+`, `-`, `*`
+// or unary `-` the program wrote carries num > 0, the position + 1 of its "file:line" in
+// ire_ovf_locs (ir_ovf_loc). It calls the module's alwaysinline helper @nova.ovf.<op>
+// (ire_emit_ovf_defs): LLVM's s<op>.with.overflow and ONE branch to a cold call of
+// nova_rt_int_overflow, which names the location and both operands and panics (NOVA_FAIL_OPEN=1 at
+// run time warns and keeps the wrapped result). The location goes in as the address of its literal's
+// slot, a constant, so the hot path holds no load. num 0 (wrapping_*, the compiler's own loop
+// counters, everything under NOVA_FAIL_OPEN=1 at compile time) is the plain wrapping op. The range
+// analysis that removes provably safe checks is LLVM's: instcombine folds a with.overflow of
+// constants, and correlated value propagation turns one whose operand ranges cannot overflow
+// (`i + 1` under `i < n`, a counter bounded by a range or len) into a plain `add nsw`.
+// `opc` names the operator for the message: '+', '-', '*', or 'n' for unary minus (a is then 0).
+fn ire_emit_int_arith(e: IrEmitter, dest: string, op: string, a: string, b: string, num: int, opc: int)
+    if num <= 0 or num > len(e.ire_ovf_locs)
+        ire_indent(e, dest + " = " + op + " i64 " + a + ", " + b)
+        return
+    e.ire_ovf_used = 1
+    ire_indent(e, dest + " = call i64 @nova.ovf." + op + "(i64 " + a + ", i64 " + b + ", " + ire_ovf_where(e, num) + ", i64 " + str(opc) + ")")
+
+// The location argument of a checked op: its "file:line" literal's slot (strlit_decl), which the
+// runtime reads only on the overflow path.
+fn ire_ovf_where(e: IrEmitter, num: int) -> string
+    "i64 ptrtoint (ptr " + strlit_slot(ire_intern_string(e, e.ire_ovf_locs[num - 1])) + " to i64)"
+
+// The helpers ire_emit_int_arith calls, defined once per module that has a checked op.
+fn ire_emit_ovf_defs(e: IrEmitter)
+    ire_line(e, "declare i64 @nova_rt_int_overflow(i64, i64, i64, i64) cold nounwind")
+    ire_line(e, "declare i64 @nova_rt_int_pow_ck(i64, i64, i64) nounwind")
+    for op in ["add", "sub", "mul"]
+        let intr = "@llvm.s" + op + ".with.overflow.i64"
+        ire_line(e, "declare \{ i64, i1 } " + intr + "(i64, i64)")
+        ire_line(e, "define internal i64 @nova.ovf." + op + "(i64 %a, i64 %b, i64 %w, i64 %op) alwaysinline nounwind \{")
+        ire_line(e, "entry:")
+        ire_line(e, "  %r = call \{ i64, i1 } " + intr + "(i64 %a, i64 %b)")
+        ire_line(e, "  %v = extractvalue \{ i64, i1 } %r, 0")
+        ire_line(e, "  %o = extractvalue \{ i64, i1 } %r, 1")
+        ire_line(e, "  br i1 %o, label %ovf, label %ok")
+        ire_line(e, "ovf:")
+        ire_line(e, "  %f = call i64 @nova_rt_int_overflow(i64 %w, i64 %a, i64 %b, i64 %op) cold")
+        ire_line(e, "  br label %ok")
+        ire_line(e, "ok:")
+        ire_line(e, "  ret i64 %v")
+        ire_line(e, "}")
+    ire_line(e, "")
+
 fn ire_line(e: IrEmitter, line: string)
     push(e.ire_out, line)
 
@@ -29835,7 +29986,7 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                             ire_mark_float(e, dest)   // Repr Inference: SSA temp, provably raw double bits
                         else if tk == "int"
                             if tn == ""
-                                ire_indent(e, dest + " = add i64 " + args[0] + ", " + args[1])
+                                ire_emit_int_arith(e, dest, "add", args[0], args[1], num, 43)   // §8.89 `+`
                             else
                                 let _wraw = ire_fresh_tmp(e, "wadd")
                                 ire_indent(e, _wraw + " = add i64 " + args[0] + ", " + args[1])
@@ -29874,7 +30025,7 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                             ire_mark_float(e, dest)   // Repr Inference: SSA temp, provably raw double bits
                         else if tk == "int"
                             if tn == ""
-                                ire_indent(e, dest + " = sub i64 " + args[0] + ", " + args[1])
+                                ire_emit_int_arith(e, dest, "sub", args[0], args[1], num, 45)   // §8.89 `-`
                             else
                                 let _wraw = ire_fresh_tmp(e, "wsub")
                                 ire_indent(e, _wraw + " = sub i64 " + args[0] + ", " + args[1])
@@ -29905,7 +30056,7 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                             ire_mark_float(e, dest)   // Repr Inference: SSA temp, provably raw double bits
                         else if tk == "int"
                             if tn == ""
-                                ire_indent(e, dest + " = mul i64 " + args[0] + ", " + args[1])
+                                ire_emit_int_arith(e, dest, "mul", args[0], args[1], num, 42)   // §8.89 `*`
                             else
                                 let _wraw = ire_fresh_tmp(e, "wmul")
                                 ire_indent(e, _wraw + " = mul i64 " + args[0] + ", " + args[1])
@@ -29982,7 +30133,10 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                             ire_indent(e, dest + " = bitcast double " + rf + " to i64")
                             ire_mark_float(e, dest)   // Repr Inference: SSA temp, provably raw double bits
                         else if tk == "int"
-                            ire_indent(e, dest + " = sub i64 0, " + args[0])
+                            if tn == ""
+                                ire_emit_int_arith(e, dest, "sub", "0", args[0], num, 110)   // §8.89 unary `-` ('n')
+                            else
+                                ire_indent(e, dest + " = sub i64 0, " + args[0])
                         else
                             // CORE_GAP 0.3: box-aware negate for an `any` operand (a boxed float negates
                             // as a float; a raw int negates as an int) -- never `sub i64 0` on box pointer bits.
@@ -30450,6 +30604,11 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                 // every list that arrives through a slot_load, which is nearly all of them.
                 if value == "nova_rt_list_get_f" and len(args) == 2 and dest != ""
                     ire_emit_farray_read(e, dest, args[0], args[1])
+                    call_inlined = true
+                // C-01 §8.89: the checked `**` of two ints takes its location as a third argument.
+                if value == "nova_rt_int_pow_ck" and len(args) == 2 and dest != "" and num > 0 and num <= len(e.ire_ovf_locs)
+                    e.ire_ovf_used = 1
+                    ire_indent(e, dest + " = call i64 @nova_rt_int_pow_ck(i64 " + args[0] + ", i64 " + args[1] + ", " + ire_ovf_where(e, num) + ")")
                     call_inlined = true
                 // P4 distributed: a program that calls call_by_name / remote_spawn needs
                 // its functions registered by name at @main init — flag it so the prologue
@@ -34312,6 +34471,10 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     ire_line(e, "declare i64 @nova_rt_checked_sub(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_checked_mul(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_overflow_panic() nounwind")
+    ire_line(e, "declare i64 @nova_rt_wrapping_add(i64, i64) nounwind")   // C-01 §8.89: reached only as a value / by name
+    ire_line(e, "declare i64 @nova_rt_wrapping_sub(i64, i64) nounwind")
+    ire_line(e, "declare i64 @nova_rt_wrapping_mul(i64, i64) nounwind")
+    ire_line(e, "declare i64 @nova_rt_wrapping_neg(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_weak_create(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_weak_upgrade(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_weak_alive(i64) nounwind")
@@ -35541,6 +35704,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
         _eh_refs["@dyn@" + _eh_at] = 1
     _eh_mark_borrow_params(e, _eh_sums, _eh_refs)
 
+    e.ire_ovf_locs = b.ir_ovf_locs   // C-01 §8.89: every function, main and lambda is lowered by now
     for ir_fn in ir_fns
         let typed_fn = ir_infer_types(ir_fn, frt, fpt)
         if want_escape
@@ -36108,6 +36272,8 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     ire_line(e, "}")
     ire_line(e, "")
 
+    if e.ire_ovf_used == 1
+        ire_emit_ovf_defs(e)   // C-01 §8.89
     // Emit string constants
     if len(e.ire_strs) > 0
         ire_line(e, "; String constants")

@@ -1,0 +1,116 @@
+// Golden for roadmap 3.4, integer overflow checked by default (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md
+// §8.89). A typed int `+`, `-`, `*`, unary `-` or `**` whose result does not fit in 64 bits stops
+// the program naming the file:line and the operands; it used to wrap silently. wrapping_add,
+// wrapping_sub, wrapping_mul and wrapping_neg are the opt-out (hashes, PRNGs, checksums). Results
+// that fit, near both ends of the range, are unchanged, and a 64-bit hex literal still parses.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 22
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+fn add(a: int, b: int) -> int
+    a + b
+
+fn sub(a: int, b: int) -> int
+    a - b
+
+fn mul(a: int, b: int) -> int
+    a * b
+
+fn neg(a: int) -> int
+    -a
+
+fn power(a: int, b: int) -> int
+    a ** b
+
+fn add_in_place(a: int, b: int) -> int
+    let x = a
+    x += b
+    x
+
+fn djb2(s: string) -> int
+    let h = 5381
+    for c in s
+        h = wrapping_add(wrapping_mul(h, 33), ord(c))
+    h
+
+fn fnv1a(s: string) -> int
+    let h = 0xcbf29ce484222325
+    for c in s
+        h = wrapping_mul(h ^ ord(c), 0x100000001b3)
+    h
+
+fn sum_to(n: int) -> int
+    let s = 0
+    for i in 0..n
+        s = s + i
+    s
+
+// Each of these runs in its own process: an overflow stops that process, and the reason names
+// the line and the operands.
+fn over_add()
+    print(add(9223372036854775807, 1))
+
+fn over_sub()
+    print(sub(-9223372036854775807, 2))
+
+fn over_mul()
+    print(mul(4611686018427387904, 2))
+
+fn over_neg()
+    print(neg(-9223372036854775807 - 1))
+
+fn over_pow()
+    print(power(3, 40))
+
+fn over_compound()
+    print(add_in_place(9223372036854775800, 100))
+
+fn stops_with(p, want: string) -> string
+    let m = monitor(p)
+    let code = receive(m)
+    let why = exit_reason(p)
+    if str(code) == "1" and contains(why, "c01_ovf34_golden.nova:") and contains(why, "integer overflow") and contains(why, want)
+        return "stopped"
+    "code=" + str(code) + " why=" + why
+
+fn main()
+    let mx = 9223372036854775807
+    let mn = -9223372036854775807 - 1
+    check("max - 1 + 1 fits", str(add(sub(mx, 1), 1)), "9223372036854775807")
+    check("min + 1 - 1 fits", str(sub(add(mn, 1), 1)), "-9223372036854775808")
+    check("product at the edge fits", str(mul(3037000499, 3037000499)), "9223372030926249001")
+    check("negative product fits", str(mul(-4611686018427387904, 2)), "-9223372036854775808")
+    check("neg of max fits", str(neg(mx)), "-9223372036854775807")
+    check("3 ** 39 is exact", str(power(3, 39)), "4052555153018976267")
+    check("2 ** 62 is exact", str(power(2, 62)), "4611686018427387904")
+    check("wrapping_add wraps", str(wrapping_add(mx, 1)), "-9223372036854775808")
+    check("wrapping_sub wraps", str(wrapping_sub(mn, 1)), "9223372036854775807")
+    check("wrapping_mul wraps", str(wrapping_mul(4611686018427387904, 4)), "0")
+    check("wrapping_neg of min", str(wrapping_neg(mn)), "-9223372036854775808")
+    check("djb2 with wrapping ops", str(djb2("overflow-checked-by-default")), "5554523262163671303")
+    check("fnv1a with wrapping ops", str(fnv1a("hello")), "-6615550055289275125")
+    check("64-bit hex literal", str(0xcbf29ce484222325), "-3750763034362895579")
+    check("counted loop sum", str(sum_to(100000)), "4999950000")
+    check("compound add fits", str(add_in_place(mx - 10, 10)), "9223372036854775807")
+    check("+ overflow stops", stops_with(spawn over_add(), "9223372036854775807 + 1"), "stopped")
+    check("- overflow stops", stops_with(spawn over_sub(), "-9223372036854775807 - 2"), "stopped")
+    check("* overflow stops", stops_with(spawn over_mul(), "4611686018427387904 * 2"), "stopped")
+    check("unary - overflow stops", stops_with(spawn over_neg(), "-(-9223372036854775808)"), "stopped")
+    check("** overflow stops", stops_with(spawn over_pow(), "3 ** 40"), "stopped")
+    check("+= overflow stops", stops_with(spawn over_compound(), "9223372036854775800 + 100"), "stopped")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)
