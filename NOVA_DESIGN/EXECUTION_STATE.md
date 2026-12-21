@@ -3268,6 +3268,11 @@ alone was sufficient.
 
 ## Worker 2 log (second worker, branch `claude/w2-runtime-tooling`; Claims row in COORDINATION.md)
 
+### 2026-12-21 evening — paused for the week
+- Added on the branch: 5.3 (g_sched_lock split into injector/io/per-carrier timer/offload locks; contended acquisitions 635 -> 10), 5.4 (select parks; idle select CPU 150 -> 5 ticks; fixed a lost wake of a sender parked on a full bounded channel), stack overflow inside libc now exits with a message. Rows select_park_wake, select_idle_cpu, select_park_tsan, fiber_ovf_libc. Local: fixpoint OK, correctness 134 in three modes, Prism both modes, 2560 stress runs.
+- CI red on 5451fc96 (see COORDINATION 2026-12-21 20:55): udiv/urem fixed in WIP; div_i64/mod_i64 readnone needs the compiler.
+- Open: mailbox `receive ... after` still polls; >32k live tasks at N>1 hang (mmap limit) on master too; stealing off on macOS/Windows.
+
 ### 2026-12-21 — fourth batch (runtime side of Phases 3, 4, 5)
 - 3.1 `[]` out of range stops; 3.3 integer `/` `%` by zero stops (runtime halves; worker 4 does the compiler's inline paths, same message prefix).
 - 3.9 ticked: 78 closure builtins audited, all call closures properly; `format` and the TOML reader no longer cut long output.
