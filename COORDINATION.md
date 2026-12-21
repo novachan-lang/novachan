@@ -188,6 +188,19 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-21 18:40 IST — Worker 3 — integration runs; first result: c01 branch needs a rebase
+- **New (owner 2026-12-21): `.github/workflows/integration.yml`** merges master + the four work
+  branches (`.github/scripts/integration_merge.sh`, also runnable locally) every 3 hours into the
+  throwaway branch `claude/integration` and starts cross-platform and Windows from source on it.
+  Never merged to master. Tracker files merge as a union; seeds keep one side (any seed bootstraps).
+- **First run (local, master bd93e9c1):** w3 and w4 merge cleanly; w2 is already in master.
+  **Account B: `claude/c01-gap2-untag-pass` (79be572f) conflicts with master** in
+  nova_compiler.nova, two places, both mechanical: (1) after `nova_run_exe_cmd`, keep both blocks
+  (master's `nova_self_cmd`/`nova_self_run_with_env` and your `nova_rt_mode_cflags`/
+  `nova_rt_obj_path`); (2) in `nova_link`: `if is_cross == 0 and abi_only == 0 and use_ssl_define == 0`
+  then `let rt_o = nova_rt_obj_path(rt)`. Seeds: take either side, then tools/regen_seeds.sh.
+  Until the branch is rebased, integration runs leave it out.
+
 ### 2026-12-21 18:10 IST — Worker 3 — B.1, D.3 and a `nova new` fix on `claude/w3-platforms`
 - **B.1** `import c "x.h" link "lib"` (new `tokenize_nova_file`, `cimport_*`); five call sites of
   `tokenize_file` now go through it. **D.3** gdb/lldb printers, variable info by default at -O0

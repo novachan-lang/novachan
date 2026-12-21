@@ -1,0 +1,64 @@
+name: NOVA Integration
+
+# Every work branch merged together on top of master, then the full gates on the result
+# (owner, 2026-12-21: the phases must be tested combined, not only one branch at a time).
+# Builds the throwaway branch claude/integration with .github/scripts/integration_merge.sh and
+# starts the two full workflows on it: cross-platform (Linux, ARM, macOS, fixpoint, sharded full
+# suite in both memory modes, fresh seeds) and Windows from source (fixpoint, both memory modes,
+# correctness suite, sub-gates). claude/integration is never merged to master. A run whose merge
+# result equals the last one (nothing new on any branch) starts nothing.
+
+on:
+  schedule:
+    - cron: '17 */3 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Run the gates even if nothing changed since the last integration'
+        type: boolean
+        default: false
+
+concurrency:
+  group: nova-integration
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  integrate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Merge master and every work branch
+        id: merge
+        run: |
+          set +e
+          bash .github/scripts/integration_merge.sh
+          echo "conflict=$?" >> "$GITHUB_OUTPUT"
+          echo "tree=$(git rev-parse HEAD^{tree})" >> "$GITHUB_OUTPUT"
+      - name: Push claude/integration and start the full gates
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          old=$(git ls-remote origin refs/heads/claude/integration | cut -f1)
+          if [ -n "$old" ] && [ "${{ inputs.force }}" != "true" ]; then
+            git fetch -q origin "$old"
+            if [ "$(git rev-parse "$old^{tree}")" = "${{ steps.merge.outputs.tree }}" ]; then
+              echo "Nothing changed since the last integration ($old); no gates started." | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          git push -f origin HEAD:refs/heads/claude/integration
+          # A push made with this token starts no workflow; a dispatch does.
+          gh workflow run cross-platform.yml --ref claude/integration
+          gh workflow run windows-source.yml --ref claude/integration
+          echo "Started cross-platform and Windows from source on claude/integration $(git rev-parse --short HEAD)." | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Fail when a branch did not merge
+        if: steps.merge.outputs.conflict != '0'
+        run: |
+          echo "::error title=integration::a work branch conflicts; see the summary for the pair and the files"
+          exit 1
