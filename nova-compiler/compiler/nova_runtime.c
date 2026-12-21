@@ -201,6 +201,9 @@ typedef struct {
     int64_t mvar_token;
     int64_t mvar_init_top;
 } NovaTaskState;
+/* W2 rt-bugs: fail the module-variable cells a task was setting up when its fiber ended in a
+   HARDWARE stack overflow (defined with the module-variable cells). */
+static void nova_mvar_abandon(NovaTaskState* t);
 
 /* Recursion-depth limit for the software stack guard.
    ⛔ MUST be target-dependent. 100000 is calibrated for a NATIVE thread stack (megabytes, backed by
@@ -11676,6 +11679,7 @@ static void CALLBACK nova_fiber_entry(LPVOID param) {
            from a successful one. */
         int _rso = _resetstkoflw();
         f->task.crashed = 1;
+        nova_mvar_abandon(&f->task);   /* W2 rt-bugs: cells it was setting up -> FAILED, not RUNNING */
         nova_set_error("stack overflow");
         if (!_rso) {
             fprintf(stderr, "level=ERROR event=fault detail=\"stack overflow\" guard_restored=0"
@@ -12083,6 +12087,7 @@ static void nova_posix_fiber_trampoline(void) {
         }
     } else {
         f->task.crashed = 1;
+        nova_mvar_abandon(&f->task);   /* W2 rt-bugs: cells it was setting up -> FAILED, not RUNNING */
         nova_set_error("stack overflow");
         fprintf(stderr, "level=ERROR event=fault detail=\"stack overflow\"\n");
         fflush(stderr);
@@ -26825,9 +26830,12 @@ int64_t nova_rt_const_get(int64_t id) {
      the main thread, contained in a spawned process), never a hang or a garbage read.
    - A fault inside an initializer (a panic, a failed assert, a kill) passes through a fault
      boundary that marks the cell FAILED before the fault goes on, so a waiter or a later reader
-     stops with "its initializer failed" instead of waiting forever. (A HARDWARE stack overflow on
-     a fiber is caught by the fiber entry, not here: such a cell stays RUNNING, and a later user
-     waits. Known limit.)
+     stops with "its initializer failed" instead of waiting forever. A HARDWARE stack overflow on
+     a fiber (the guard page: an initializer is called from the runtime, so the compiler's
+     spawn-reachable stack checks need not cover it) jumps straight to the fiber entry, past that
+     boundary; the entry then calls nova_mvar_abandon, which marks the cells on the task's chain
+     FAILED the same way. Before (W2 rt-bugs) such a cell stayed RUNNING and a later user waited
+     forever.
    Fast path, the cost single-process code pays: a read is one acquire load of the state, a
    compare and one acquire load of the value; a write adds one exchange. No lock is taken unless a
    cell is being set up.
@@ -27030,6 +27038,40 @@ static void nova_mvar_run_init(NovaMvar* c, int64_t id, NovaTaskState* t, int64_
     __atomic_store_n(&c->owner, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&c->state, code ? NOVA_MVAR_FAILED : NOVA_MVAR_READY, __ATOMIC_RELEASE);
     if (code) longjmp(t->fault_buf, code);
+}
+
+/* W2 rt-bugs: task t's fiber ended in a hardware stack overflow, which lands at the fiber entry
+   without passing nova_mvar_run_init's boundary. Every cell on t's chain (mvar_init_top, then each
+   cell's parent) that t still owns goes RUNNING -> FAILED, so waiters and later readers stop with
+   "its initializer failed" instead of waiting forever for a task that is gone. Takes no lock and
+   allocates nothing: the fault may have hit anywhere. t's own wait record, if it overflowed while
+   waiting, is dropped only if the wait lock is free within a bounded spin; a stale record is
+   harmless, since no cell is owned by t's token any more, so no cycle walk can pass through it. */
+static void nova_mvar_abandon(NovaTaskState* t) {
+    int64_t me = t->mvar_token;
+    if (!me) return;                                 /* never ran or waited for an initializer */
+    int64_t cur = t->mvar_init_top;
+    for (int64_t hop = 0; cur > 0 && cur <= g_mvar_cap && hop <= g_mvar_cap; hop++) {
+        NovaMvar* c = &g_mvars[cur - 1];
+        int64_t next = c->parent;
+        if (__atomic_load_n(&c->owner, __ATOMIC_ACQUIRE) == me &&
+            __atomic_load_n(&c->state, __ATOMIC_ACQUIRE) == NOVA_MVAR_RUNNING) {
+            __atomic_store_n(&c->owner, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&c->state, NOVA_MVAR_FAILED, __ATOMIC_RELEASE);
+        }
+        cur = next;
+    }
+    t->mvar_init_top = 0;
+    if (__atomic_load_n(&g_mvar_nwait, __ATOMIC_RELAXED) == 0) return;
+    for (int spin = 0; spin < 4096; spin++) {
+        if (!__atomic_exchange_n(&g_mvar_wait_lock, 1, __ATOMIC_ACQUIRE)) {
+            for (int64_t k = 0; k < g_mvar_nwait; k++)
+                if (g_mvar_waits[k].token == me) { g_mvar_waits[k] = g_mvar_waits[--g_mvar_nwait]; break; }
+            nova_mvar_wait_unlock();
+            return;
+        }
+        NOVA_CPU_PAUSE();
+    }
 }
 
 /* Slow path: cell `id` (an imported module's) is not READY. Set it up, or wait for the task that is. */
