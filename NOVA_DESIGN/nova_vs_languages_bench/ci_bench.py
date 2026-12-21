@@ -31,8 +31,7 @@ ROWS = [
     ("dict, 500k string inserts+lookups",   "dict.nova",      "dict",     None),
     ("string append, 50k",                  "strcat2.nova",   "strcat 50000", None),
     ("structs, 20M add(P, P)",              "structs.nova",   "structs",  None),
-    ("generic add() with ints and floats",  "generic.nova",   "generic",
-        "C-23: an untyped add(a, b) called with both ints and floats collapses to one wrong type"),
+    ("generic add() with ints and floats",  "generic.nova",   "generic",  None),
     ("channel, 1M messages",                "chan.nova",      "chan",     None),
     ("spawn 100k tasks",                    "spawn.nova",     "spawn",    None),
 ]

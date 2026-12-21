@@ -13266,9 +13266,12 @@ type IrBuilder
     ir_hm_locals: dict
     ir_hm_params: dict
     ir_hm_file: string
+    // C-01 §8.84: "<emit fn>#<index>" for every parameter written without a type or with one of
+    // the function's own type variables (`fn <T> f(x: T)`): the parameters a clone may be keyed on.
+    ir_mono_params: dict
 
 fn new_ir_builder() -> IrBuilder
-    IrBuilder([], 0, [], "entry", {}, [], {}, 0, [], {}, {}, {}, {}, "", "", [], 0, {}, {}, [], {}, {}, {}, {}, [], {}, {}, 0, {}, {}, {}, {}, {}, {}, [], {}, {}, "", "", {}, {}, {}, [], {}, {}, {}, {}, {}, {}, {}, {}, {}, 0, {}, {}, [], 0, {}, "", {}, [], {}, {}, {}, {}, {}, {}, "")
+    IrBuilder([], 0, [], "entry", {}, [], {}, 0, [], {}, {}, {}, {}, "", "", [], 0, {}, {}, [], {}, {}, {}, {}, [], {}, {}, 0, {}, {}, {}, {}, {}, {}, [], {}, {}, "", "", {}, {}, {}, [], {}, {}, {}, {}, {}, {}, {}, {}, {}, 0, {}, {}, [], 0, {}, "", {}, [], {}, {}, {}, {}, {}, {}, "", {})
 
 // Roadmap 6.3: register a function name (ir_fnames keeps the order; ir_fname_set answers membership).
 fn ir_add_fname(b: IrBuilder, name: string)
@@ -17556,10 +17559,13 @@ fn _ir_lower_function_body(b: IrBuilder, stmt: Stmt) -> IrFunction
                 _inf_pst = b.ir_fn_param_stypes[_fnkey]
             let _pidx = 0
             let _s4_pnames = []
+            let _mono_tvs = ti_extract_generics(annotations)
             for p in params
                 match p
                     Param(pname, ptype, pdefault) =>
                         push(ir_params, IrParam(pname, source_type_to_ir(ptype)))
+                        if ptype == "" or contains(_mono_tvs, ptype)
+                            b.ir_mono_params[_fnkey + "#" + str(len(ir_params) - 1)] = 1
                         push(_s4_pnames, pname)
                         // A written-out `any` and an omitted annotation both lower to IrType("any"),
                         // so the distinction has to be captured HERE, while the source text is still
@@ -26291,6 +26297,15 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
                 if dest != ""
                     if value == "__type_hash"
                         rt[dest] = "int"
+                        // C-01 §8.84: a receiver typed as a raw scalar (int, float, bool) is no
+                        // struct, so its type hash is 0 (no constructor matches, a field read stops
+                        // with nova_rt_field_missing), as for a tagged int. The emitter's guard
+                        // assumes a uniform receiver: `fn describe(v)` matching constructors, called
+                        // only with 4 (or now a clone keyed int or float), loaded from address 4.
+                        if len(args) > 0
+                            let _th_k = ir_reg_type(rt, args[0])
+                            if _th_k == "int" or _th_k == "float" or _th_k == "bool"
+                                return IrInst("const_int", dest, ir_type_int(), [], "0", 0, "pure", line)
                     else
                         let _fg_resolved = false
                         if len(args) > 0
@@ -28211,13 +28226,14 @@ fn ir_analyze_return_type(func: IrFunction, frt: dict, fpt: dict, addr_taken: di
                     IrParam(pname, ptype) =>
                         st[pname] = ir_param_seed_kind(frt, fpt, name, pidx, ptype.kind, not contains(addr_taken, name))
                 pidx = pidx + 1
-            // Same inputs as the last time this function was analysed (ir_fn_sig): same answer.
+            // Same inputs as an earlier analysis of this function (ir_fn_sig): same answer.
             let _rs_sig = ir_fn_sig(params, st, ir_fn_frt_deps(icache, name, blocks), frt)
-            if ir_cache_hit(icache["rsig"], name, _rs_sig)
-                return icache["rres"][name]
+            let _rs_i = ir_cache_find(icache["rsig"], name, _rs_sig)
+            if _rs_i >= 0
+                return icache["rres"][name][_rs_i]
             let res = ir_return_type_of(blocks, ir_infer_rounds_cached(icache, name, _rs_sig, st, frt, blocks))
-            icache["rsig"][name] = _rs_sig
-            icache["rres"][name] = res
+            ir_cache_put(icache["rsig"], icache["rres"], name, _rs_sig)
+            push(icache["rres"][name], res)
             res
 
 // ir_analyze_return_type's verdict from the function's register types.
@@ -28240,7 +28256,11 @@ fn ir_analyze_return_type(func: IrFunction, frt: dict, fpt: dict, addr_taken: di
 //     a string, list, dict or struct kind would be a claim about a value the IR cannot see (C-01
 //     §8.85: `return d[k]` beside `return ""` typed the result str, so `get(d, "n") == "5"` compared
 //     a tagged int with strcmp and crashed, and an indexed read took the string's reader); the
-//     checker agrees (ti_ret_join_bind: an `any` return is dominant);
+//     checker agrees (ti_ret_join_bind: an `any` return is dominant). §8.84's case is the same
+//     rule: `fn pick(x, d) -> int` returning x behind `type_of(x) == "int"` and d["k"] otherwise
+//     was typed list from its only caller's list, and `pick(...) + 1` failed "'+' with a list".
+//     "@uniform@", not "any": "any" leaves frt alone, so a kind an earlier pass concluded while
+//     the dynamic return was still typed would survive (§8.21);
 //   - any other mix (an int with a string, two different structs) is uniform, "@uniform@".
 // A dynamic value with no concrete return is "any", which the driver reads as "no information" and
 // leaves frt alone; "@uniform@" forces frt to "any". The register types come from inference run to
@@ -28469,32 +28489,75 @@ fn ir_fn_sig(params: list, st: dict, deps: list, frt: dict) -> list
 // last inference is kept with its sig, and an identical sig replays it: the return analysis of a
 // pass often sees exactly the seeds the harvest of the same pass saw, and the harvest of the next
 // pass those of the return analysis. Neither consumer writes to the register types it is given.
+// One entry per function (a function's register types are large); the consumers' own results are
+// kept several deep (ir_cache_find, C-01 §8.84), so a repeated sequence of inputs replays without
+// them.
 fn ir_infer_rounds_cached(icache: dict, name: string, sig: list, st: dict, frt: dict, blocks: list) -> dict
-    if ir_cache_hit(icache["isig"], name, sig)
-        return icache["irt"][name]
+    if contains(icache["isig"], name)
+        if ir_sig_same(icache["isig"][name], sig)
+            return icache["irt"][name]
     let rt = ir_infer_rounds(st, frt, blocks, name)
     icache["isig"][name] = sig
     icache["irt"][name] = rt
     rt
 
-// True when sigs[key] exists and holds exactly sig (same length, same strings in order).
-fn ir_cache_hit(sigs: dict, key: string, sig: list) -> bool
-    if not contains(sigs, key)
-        return false
-    let old = sigs[key]
-    if len(old) != len(sig)
+// True when two signatures hold the same strings in order.
+fn ir_sig_same(a: list, b: list) -> bool
+    if len(a) != len(b)
         return false
     let i = 0
-    while i < len(sig)
-        if old[i] != sig[i]
+    while i < len(b)
+        if a[i] != b[i]
             return false
         i = i + 1
     true
 
+// The cache keeps up to ir_cache_depth() (signature, result) pairs per function, newest last: the
+// position in sigs[key] (and vals[key]) of an entry with exactly `sig`, or -1. C-01 §8.84: one
+// entry was enough while the fixpoint ran once; each monomorphization round restarts it from the
+// seeded frt, so a function whose inputs repeat the last round's sequence replays every pass.
+fn ir_cache_find(sigs: dict, key: string, sig: list) -> int
+    if not contains(sigs, key)
+        return -1
+    let ents = sigs[key]
+    let i = len(ents) - 1
+    while i >= 0
+        if ir_sig_same(ents[i], sig)
+            return i
+        i = i - 1
+    -1
+
+fn ir_cache_depth() -> int
+    16
+
+// Adds `sig` to the entries of `key`, dropping the oldest entry (and its result) beyond
+// ir_cache_depth(); the caller then pushes its result onto vals[key].
+fn ir_cache_put(sigs: dict, vals: dict, key: string, sig: list)
+    if not contains(sigs, key)
+        sigs[key] = []
+        vals[key] = []
+    let ss = sigs[key]
+    let vs = vals[key]
+    if len(ss) >= ir_cache_depth()
+        let ns = []
+        let nv = []
+        let i = 1
+        while i < len(ss)
+            push(ns, ss[i])
+            push(nv, vs[i])
+            i = i + 1
+        ss = ns
+        vs = nv
+    push(ss, sig)
+    sigs[key] = ss
+    vals[key] = vs
+
 // The shared cache of the parameter/return-type fixpoint. fns: the names being analysed; deps: each
-// function's frt dependencies; psig/pev: ir_collect_param_types' signature and observations per
-// function; rsig/rres: the same for ir_analyze_return_type; isig/irt: the last register types each
-// function was inferred to and their inputs (ir_infer_rounds_cached).
+// function's frt dependencies; psig/pev: ir_collect_param_types' signatures and observations per
+// function, rsig/rres the same for ir_analyze_return_type, each up to ir_cache_depth() entries
+// (ir_cache_find/ir_cache_put); isig/irt: the last register types each function was inferred to
+// and their inputs, one entry, shared by both (ir_infer_rounds_cached). Monomorphization rounds
+// carry it over (ir_mono_icache); the driver drops irt after the last round.
 fn ir_infer_cache_new(all_fns: list) -> dict
     let fns = {}
     for f in all_fns
@@ -28580,16 +28643,56 @@ fn ir_blocks_call(blocks: list, callee: string) -> bool
                         return true
     false
 
-fn ir_pt_harvest(rt: dict, blocks: list, frt: dict, tramp_map: dict) -> list
+// C-01 §8.84: a guess for the kind of `reg`, an argument the IR cannot type at a monomorphization
+// site, for ir_mono_step to try (it checks the result): when `reg` is a load of a slot, the one
+// kind that slot's typed stores and, for a parameter, its entry kind (pseed) agree on. The slot's
+// other stores are typically the results of calls whose clone is not chosen yet: `s = 0` then
+// `s = add(s, i)`, or a tail call's `acc` slot fed `add(acc, n)`. "" when there is none.
+fn ir_mono_guess(reg: string, rt: dict, blocks: list, pseed: dict, gs: dict) -> string
+    if len(keys(gs)) == 0
+        // reg -> slot of every slot_load; slot -> "kind" or "" (disagree) over typed stores.
+        gs["@built@"] = 1
+        for block in blocks
+            match block
+                IrBlock(label, insts, terminator) =>
+                    for inst in insts
+                        match inst
+                            IrInst(iop, idest, ityp, iargs, ival, inum, ieff, iline) =>
+                                if iop == "slot_load"
+                                    gs["r:" + idest] = ival
+                                else if iop == "slot_store" and len(iargs) == 1 and contains(rt, iargs[0])
+                                    ir_mono_guess_join(gs, ival, rt[iargs[0]])
+        for pn in keys(pseed)
+            ir_mono_guess_join(gs, pn, pseed[pn])
+    if not contains(gs, "r:" + reg)
+        return ""
+    let sk = "s:" + gs["r:" + reg]
+    if contains(gs, sk)
+        return gs[sk]
+    ""
+
+fn ir_mono_guess_join(gs: dict, slot: string, k: string)
+    if not ir_mono_kind_ok(k)
+        return
+    let sk = "s:" + slot
+    if not contains(gs, sk)
+        gs[sk] = k
+    else if gs[sk] != k
+        gs[sk] = ""
+
+fn ir_pt_harvest(rt: dict, blocks: list, frt: dict, tramp_map: dict, pseed: dict) -> list
+    let gs = {}
     let ev = []
     // #14 (S5 HOF mono): closure_reg -> trampoline name, so a map/filter call site can route the
     // list's element type to the lambda body. Empty tramp_map (NOVA_S5_HOF off) => no HOF harvest.
     let mc_def = {}
     let fnv = ir_pt_fn_values(blocks)
     let s4g = ir_s4_guarded_regs(rt, blocks)
+    let bi = 0
     for block in blocks
         match block
             IrBlock(label, insts, terminator) =>
+                let ii = 0
                 for inst in insts
                     match inst
                         IrInst(iop, idest, ityp, iargs, ival, inum, ieff, iline) =>
@@ -28598,6 +28701,12 @@ fn ir_pt_harvest(rt: dict, blocks: list, frt: dict, tramp_map: dict) -> list
                             if iop == "call"
                                 let callee = ival
                                 push(ev, ["call", callee])
+                                // C-01 §8.84 (roadmap 2.3): a call to a monomorphization candidate
+                                // or clone (ir_mono_new) records every argument's kind at this
+                                // site, unknown ones as "any", for ir_mono_step.
+                                let site = []
+                                if contains(frt, "@monoc@" + callee)
+                                    site = ["site", callee, str(bi) + ":" + str(ii), str(iline)]
                                 let ai = 0
                                 while ai < len(iargs)
                                     let atype = "any"
@@ -28639,7 +28748,16 @@ fn ir_pt_harvest(rt: dict, blocks: list, frt: dict, tramp_map: dict) -> list
                                     let _p_is_any = contains(frt, "@anyp@" + callee + "#" + akey)
                                     if atype != "any" and not _p_is_any and not contains(s4g, iargs[ai])
                                         push(ev, ["arg", callee, akey, atype, str(iline)])
+                                    if len(site) > 0
+                                        if contains(s4g, iargs[ai])
+                                            push(site, "any")
+                                        else if atype == "any"
+                                            push(site, "any~" + ir_mono_guess(iargs[ai], rt, blocks, pseed, gs))
+                                        else
+                                            push(site, atype)
                                     ai = ai + 1
+                                if len(site) > 0
+                                    push(ev, site)
                                 // #14 (S5 HOF mono, gated): an INLINE lambda passed to
                                 // map/filter over a statically int/float-typed list gets its
                                 // single user param specialized to that element kind. Sound
@@ -28665,6 +28783,8 @@ fn ir_pt_harvest(rt: dict, blocks: list, frt: dict, tramp_map: dict) -> list
                                             _ek = "float"
                                         if _ek != ""
                                             push(ev, ["lambda", _spec[0], str(_spec[1]), _ek, str(iline)])
+                    ii = ii + 1
+        bi = bi + 1
     ev
 
 // Applies one ir_pt_harvest observation to fpt. Two call sites that disagree collapse the parameter
@@ -28675,6 +28795,8 @@ fn ir_pt_merge(fpt: dict, fpt_decl: dict, cs_hist: dict, seq: dict, fname: strin
     if e[0] == "call"
         if not contains(fpt, callee)
             fpt[callee] = {}
+        return
+    if e[0] == "site"
         return
     let akey = e[2]
     let atype = e[3]
@@ -28740,6 +28862,373 @@ fn ir_pt_merge(fpt: dict, fpt_decl: dict, cs_hist: dict, seq: dict, fname: strin
             write_raw("[boxing] map/filter lambda at line " + iline + ": element kind '" + atype + "' conflicts with '" + fpt[callee][akey] + "' from another call site -- lambda body forced to `any` (boxed elements) for ALL call sites (NOVA_EXPLAIN_BOXING=1 diagnostic; does not affect compilation) -- " + ir_pt_kinds_seen(cs_hist[callee][akey], "element kind(s)") + "\n")
     fpt[callee][akey] = "any"
 
+// The driver's return/parameter type fixpoint over `all_fns`: fills frt with return kinds and
+// returns the parameter kinds (fpt). chg OUT: "sites", the last collection pass's call sites of
+// monomorphization candidates and clones (C-01 §8.84, ir_mono_step). Moved out of the driver
+// unchanged so each monomorphization round can re-run it on the function set with clones.
+fn ir_type_fixpoint(all_fns: list, frt: dict, tramp_map: dict, at_esc: dict, decl_float: dict, decl_bool: dict, hetero: dict, filename: string, chg: dict, _icache: dict) -> dict
+    let fpt = {}
+    let changed = true
+    let pass_count = 0
+    let _pfpt_in = {}
+    // Each pass re-runs inference only for the functions whose inputs moved (ir_fn_sig); the rest
+    // replay their cached result (_icache, ir_infer_cache_new). Measured on the compiler itself:
+    // each pass cost 1.35 s, all six run.
+    // C-01 §8.82 (roadmap 2.2): the loop runs until nothing moves. It was capped at 6 passes, which
+    // stopped a program whose types were still propagating with whatever the sixth pass held. The
+    // bound below only stops one that does not settle, and says so.
+    while changed and pass_count < ir_fix_pass_cap()
+        changed = false
+        pass_count = pass_count + 1
+        _pfpt_in = fpt
+        fpt = ir_collect_param_types(all_fns, frt, tramp_map, fpt, chg, _icache)
+        if contains(chg, "n")
+            if chg["n"] > 0
+                changed = true
+        for ir_fn in all_fns
+            match ir_fn
+                IrFunction(fname, fp, fret, fblocks, ftp, fex) =>
+                    let old_type = "any"
+                    if contains(frt, fname)
+                        old_type = frt[fname]
+                    let new_type = ir_analyze_return_type(ir_fn, frt, fpt, at_esc, _icache)
+                    if contains(decl_float, fname) and (new_type == "int" or new_type == "any" or new_type == "val" or new_type == "@uniform@")
+                        new_type = "float"
+                    // C-01 §8.21: "@uniform@" (null first, a pointer or uniform return later) is
+                    // `any`, and it may replace a narrower kind an earlier pass concluded while the
+                    // later return was still untyped. Gate on only (ir_analyze_return_type).
+                    if new_type == "@uniform@"
+                        new_type = "any"
+                        // §8.33: also when frt has no entry yet (old_type defaults to "any"): the
+                        // return edge tags an int return only for an explicit "any".
+                        if (old_type != "any" or not contains(frt, fname)) and not contains(decl_bool, fname)
+                            frt[fname] = "any"
+                            changed = true
+                    // TIER 1: a GENUINELY heterogeneous fn (ti_ widened its return to `any` on a real
+                    // conflict) must STAY `any` — do not refine it to a first-return concrete type, or
+                    // callers mis-dispatch print/box on the non-primary-type returns. (Incomplete-`any`
+                    // fns are NOT in ti_fn_hetero, so the IR may still refine those for perf.)
+                    // A DECLARED `-> bool` or `-> any` is not up for re-derivation.
+                    // ir_analyze_return_type reads the IR, where every NOVA value is an i64, so it
+                    // concludes "int" and clobbers the declaration -- which is why seeding frt alone
+                    // changed nothing and the emitted IR still showed nova_rt_int_to_str. Same shape
+                    // as fpt_decl protecting declared floats from call-site narrowing: an annotation
+                    // the author wrote outranks a type the compiler re-inferred from a
+                    // representation that cannot distinguish the two. (decl_bool holds both cases.)
+                    if new_type != old_type and new_type != "any" and not contains(hetero, fname) and not contains(decl_bool, fname)
+                        frt[fname] = new_type
+                        changed = true
+    if changed
+        write_raw("warning: " + filename + ": return and parameter types still changed after " + str(pass_count) + " passes; the last pass's types are used (C-01 §8.82)\n")
+    // The closing collection pass sees the final return types. It is skipped only when it would
+    // repeat the last pass exactly: the loop stopped because nothing moved (so frt is as that pass
+    // saw it) and that pass's parameter map came back identical to the one it was given (so its
+    // inputs are identical, and its output with them). Measured: a third of the param-type work
+    // when the loop converges. NOVA_EXPLAIN_BOXING prints per pass, so it keeps the extra pass.
+    if changed or pass_count == 0 or env("NOVA_EXPLAIN_BOXING") == "1" or not ir_fpt_same(fpt, _pfpt_in)
+        fpt = ir_collect_param_types(all_fns, frt, tramp_map, fpt, chg, _icache)
+    fpt
+
+// ── C-01 §8.84 (roadmap 2.3): monomorphization ─────────────────────────────────────────────────
+// A function whose direct call sites pass different argument kinds used to collapse each
+// disagreeing parameter to `any` for EVERY caller (ir_pt_merge): `add(1.5, 2.5)` beside
+// `add(s, i)` boxed every int and dispatched `a + b` at run time. Now each call site is sent to a
+// clone keyed by the kinds it passes (its "type set"), and each clone is typed as if all its
+// callers agreed. The machinery is the one that already types a function whose callers agree:
+//   1. ir_type_fixpoint types the program and reports, per call site of a candidate (or clone),
+//      the kind of every argument (ir_pt_harvest "site" events; unknown is "any").
+//   2. ir_mono_step sends each candidate site to the clone of its type set (kinds the IR knows; a
+//      parameter the IR cannot see yet takes the kind of the checker's type variable it shares
+//      with a known one, ir_mono_fill: in `s = add(s, i)` the accumulator s is typed only once
+//      add's clone returns int). A clone's keyed parameters are pinned ("@mpin@"): fpt holds the
+//      key whatever its sites pass, like a declared float.
+//   3. The fixpoint is re-run from the seeded frt on the function set with clones, and every site
+//      of a clone is CHECKED: it must pass exactly the pinned kinds. A site that does not goes
+//      back to the uniform original and never to that clone again. The rounds stop when a round
+//      changes nothing, so every emitted call to a clone passes its key: the same guarantee as a
+//      function whose callers all agree, which is what makes a guess (step 2) safe.
+// Not cloned: externs, the entry functions, lambdas, functions that build closures or take a
+// function's address (their lambdas would see two capture kinds), and a function used as a value
+// keeps its uniform original for those uses (only direct `call` sites move). Clones are named
+// `<fn>$m$<kind or _ per parameter>` ('$' is not a NOVA identifier character, so no user name can
+// collide), inserted after their original, and limited to ir_mono_limit() per function: further
+// type sets stay on the uniform original with a warning.
+
+fn ir_mono_limit() -> int
+    8
+
+// Rounds that may propose clones (each lets one more level of generic call chain specialise:
+// twice(x) = add(x, x) needs two); after them rounds only check, then give up (ir_mono_round_cap).
+fn ir_mono_propose_rounds() -> int
+    4
+
+fn ir_mono_round_cap() -> int
+    12
+
+// Does any instruction of `blocks` build a closure or take a function's address?
+fn ir_mono_makes_fn_values(blocks: list) -> bool
+    for block in blocks
+        match block
+            IrBlock(label, insts, terminator) =>
+                for inst in insts
+                    if inst.op == "make_closure" or inst.op == "fn_ptr_of"
+                        return true
+    false
+
+// The monomorphization state: cands (fn -> per-parameter "may be keyed" flags), clones (clone ->
+// [original, pins: kind or "" per parameter]), order (original -> its clones in creation order),
+// assign (caller|block:inst -> clone, "" when sent back), banned (site>clone pairs that failed).
+// Marks every candidate "@monoc@" in frt so ir_pt_harvest reports its call sites.
+fn ir_mono_new(all_fns: list, lambdas: list, frt: dict, mono_params: dict) -> dict
+    let lam = {}
+    for lf in lambdas
+        lam[lf.name] = 1
+    let cands = {}
+    for f in all_fns
+        match f
+            IrFunction(fname, fp, fret, fblocks, ftp, fex) =>
+                if fex == 0 and fname != "nova_main" and fname != "nova_user_main" and fname != "nova_const_init" and not contains(lam, fname) and not ir_mono_makes_fn_values(fblocks)
+                    let flags = []
+                    let any_key = false
+                    let pi = 0
+                    for p in fp
+                        // Keyed only where the author wrote no type or a type variable
+                        // (IrBuilder.ir_mono_params): a declared kind is already the clone's.
+                        let k = contains(mono_params, fname + "#" + str(pi))
+                        push(flags, k)
+                        if k
+                            any_key = true
+                        pi = pi + 1
+                    if any_key and not contains(cands, fname)
+                        cands[fname] = flags
+                        frt["@monoc@" + fname] = 1
+    {"cands": cands, "clones": {}, "order": {}, "assign": {}, "banned": {}, "warned": {}, "touched": {}}
+
+// A kind a clone may be keyed on: known (not any, val or the uniform marker) and usable in a
+// symbol name.
+fn ir_mono_kind_ok(k: string) -> bool
+    if k == "" or k == "any" or k == "val" or k == "@uniform@"
+        return false
+    let i = 0
+    while i < len(k)
+        if not is_alnum(k[i])
+            return false
+        i = i + 1
+    true
+
+// A site's argument kinds with the unknown ones filled from the checker's signature of `orig`
+// (TiState.ti_fn_sig_ir, main file only): an unknown argument whose parameter has the same type
+// variable as a known one takes that one's kind. Only a guess: ir_mono_step checks the result.
+fn ir_mono_fill(sigs: dict, orig: string, kinds: list) -> list
+    let out = []
+    for k in kinds
+        push(out, k)
+    if not contains(sigs, orig)
+        return out
+    let sps = sigs[orig].params
+    if sigs[orig].kind != "fn" or len(sps) != len(kinds) + 1
+        return out
+    let bound = {}
+    let i = 0
+    while i < len(kinds)
+        if sps[i].kind == "var" and ir_mono_kind_ok(kinds[i]) and not contains(bound, str(sps[i].id))
+            bound[str(sps[i].id)] = kinds[i]
+        i = i + 1
+    i = 0
+    while i < len(kinds)
+        if not ir_mono_kind_ok(out[i]) and sps[i].kind == "var" and contains(bound, str(sps[i].id))
+            out[i] = bound[str(sps[i].id)]
+        i = i + 1
+    out
+
+fn ir_mono_name(orig: string, pins: list) -> string
+    let n = orig + "$m"
+    for k in pins
+        if k == ""
+            n = n + "$_"
+        else
+            n = n + "$" + k
+    n
+
+// One round's decisions from its call sites (ir_type_fixpoint's chg["sites"]): checks every site
+// of a clone and, while `propose`, sends candidate sites whose type set narrows a parameter the
+// original leaves wider (fpt) to that set's clone. True when anything moved.
+fn ir_mono_step(m: dict, sites: list, fpt: dict, sigs: dict, propose: bool) -> bool
+    let moved = false
+    let clones = m["clones"]
+    let assign = m["assign"]
+    for rec in sites
+        let ev = rec[1]
+        let callee = ev[1]
+        let gsid = rec[0] + "|" + ev[2]
+        let kinds = []
+        let ai = 4
+        while ai < len(ev)
+            push(kinds, ev[ai])
+            ai = ai + 1
+        if contains(clones, callee)
+            let pins = clones[callee][1]
+            let ok = len(kinds) == len(pins)
+            let pi = 0
+            while ok and pi < len(pins)
+                if pins[pi] != "" and kinds[pi] != pins[pi]
+                    ok = false
+                pi = pi + 1
+            if not ok and contains(assign, gsid) and assign[gsid] == callee
+                assign[gsid] = ""
+                m["banned"][gsid + ">" + callee] = 1
+                m["touched"][rec[0]] = 1
+                moved = true
+                if env("NOVA_EXPLAIN_MONO") == "1"
+                    write_raw("[mono] " + gsid + " line " + ev[3] + ": back to " + clones[callee][0] + " (passes " + join(kinds, ",") + ")\n")
+        else if propose and contains(m["cands"], callee)
+            let flags = m["cands"][callee]
+            if len(kinds) == len(flags)
+                let guessed = []
+                for k in kinds
+                    if starts_with(k, "any~")
+                        push(guessed, k[4:len(k)])
+                    else
+                        push(guessed, k)
+                let full = ir_mono_fill(sigs, callee, guessed)
+                let pins = []
+                let gain = false
+                let pi = 0
+                while pi < len(flags)
+                    let k = ""
+                    if flags[pi] and ir_mono_kind_ok(full[pi])
+                        k = full[pi]
+                        let was = ""
+                        if contains(fpt, callee) and contains(fpt[callee], str(pi))
+                            was = str(fpt[callee][str(pi)])
+                        if was != k
+                            gain = true
+                    push(pins, k)
+                    pi = pi + 1
+                let cname = ir_mono_name(callee, pins)
+                if gain and not contains(m["banned"], gsid + ">" + cname)
+                    if not contains(m["order"], callee)
+                        m["order"][callee] = []
+                    if not contains(clones, cname) and len(m["order"][callee]) >= ir_mono_limit()
+                        if not contains(m["warned"], callee)
+                            m["warned"][callee] = 1
+                            write_raw("warning: " + callee + "() is called with more than " + str(ir_mono_limit()) + " argument type sets; the rest use its uniform version (C-01 §8.84)\n")
+                    else
+                        if not contains(clones, cname)
+                            clones[cname] = [callee, pins]
+                            push(m["order"][callee], cname)
+                        assign[gsid] = cname
+                        m["touched"][rec[0]] = 1
+                        moved = true
+                        if env("NOVA_EXPLAIN_MONO") == "1"
+                            write_raw("[mono] " + gsid + " line " + ev[3] + ": " + callee + " -> " + cname + " (passes " + join(kinds, ",") + ")\n")
+    moved
+
+// Gives up on monomorphization (the round cap was reached without the checks settling): every
+// site goes back to its original.
+fn ir_mono_reset(m: dict)
+    for k in keys(m["assign"])
+        if m["assign"][k] != ""
+            m["assign"][k] = ""
+            m["touched"][ir_mono_caller(k)] = 1
+
+// The caller part of a site key (caller|block:inst).
+fn ir_mono_caller(gsid: string) -> string
+    gsid[0:find(gsid, "|")]
+
+// `f` renamed to `nm` with every call whose site (nm|block:inst) is assigned sent to its clone.
+fn ir_mono_retarget(f: IrFunction, nm: string, m: dict) -> IrFunction
+    let assign = m["assign"]
+    let nb = []
+    let bi = 0
+    for block in f.blocks
+        match block
+            IrBlock(label, insts, terminator) =>
+                let ni = []
+                let ii = 0
+                for inst in insts
+                    let gsid = nm + "|" + str(bi) + ":" + str(ii)
+                    match inst
+                        IrInst(iop, idest, ityp, iargs, ival, inum, ieff, iline) =>
+                            if iop == "call" and contains(assign, gsid) and assign[gsid] != ""
+                                push(ni, IrInst(iop, idest, ityp, iargs, assign[gsid], inum, ieff, iline))
+                            else
+                                push(ni, inst)
+                    ii = ii + 1
+                push(nb, IrBlock(label, ni, terminator))
+        bi = bi + 1
+    IrFunction(nm, f.params, f.ret_type, nb, f.type_params, f.is_extern)
+
+// The clones some site is sent to ("@live@" -> 1 per clone) and the functions holding such a site
+// ("@caller@" + name).
+fn ir_mono_live(m: dict) -> dict
+    let live = {}
+    for k in keys(m["assign"])
+        if m["assign"][k] != ""
+            live[m["assign"][k]] = 1
+            live["@caller@" + ir_mono_caller(k)] = 1
+    live
+
+// `fns` with every assigned call retargeted (a function without one is kept as it is) and each
+// live clone inserted after its original.
+fn ir_mono_rebuild(fns: list, m: dict) -> list
+    let live = ir_mono_live(m)
+    let out = []
+    for f in fns
+        if contains(live, "@caller@" + f.name)
+            push(out, ir_mono_retarget(f, f.name, m))
+        else
+            push(out, f)
+        if contains(m["order"], f.name)
+            for cn in m["order"][f.name]
+                if contains(live, cn)
+                    push(out, ir_mono_retarget(f, cn, m))
+    out
+
+// The inference cache for the next round: kept for every function whose body is unchanged, so a
+// round re-infers only the functions whose call targets moved (m["touched"], then cleared) and the
+// ones whose inputs moved (ir_fn_sig). Its function set is the new one, clones included.
+fn ir_mono_icache(old: dict, all_fns: list, m: dict) -> dict
+    let nc = ir_infer_cache_new(all_fns)
+    let stale = m["touched"]
+    for part in ["deps", "psig", "pev", "rsig", "rres", "isig", "irt"]
+        for k in keys(old[part])
+            if not contains(stale, k)
+                nc[part][k] = old[part][k]
+    m["touched"] = {}
+    nc
+
+// Seeds frt (a fresh copy of the pre-fixpoint frt) and the declaration sets for every clone: the
+// original's facts (checker return kind, declared parameter kinds, declared returns, hetero) and
+// the clone's pins.
+fn ir_mono_seed(frt: dict, m: dict, decl_float: dict, decl_bool: dict, hetero: dict)
+    for cn in keys(m["clones"])
+        let orig = m["clones"][cn][0]
+        let pins = m["clones"][cn][1]
+        if contains(frt, orig)
+            frt[cn] = frt[orig]
+        frt["@monoc@" + cn] = 1
+        let pi = 0
+        while pi < len(pins)
+            for pre in ["@hmp@", "@pdecl@", "@pbool@", "@anyp@"]
+                if contains(frt, pre + orig + "#" + str(pi))
+                    frt[pre + cn + "#" + str(pi)] = frt[pre + orig + "#" + str(pi)]
+            if pins[pi] != ""
+                frt["@mpin@" + cn + "#" + str(pi)] = pins[pi]
+            pi = pi + 1
+        if contains(decl_float, orig)
+            decl_float[cn] = decl_float[orig]
+        if contains(decl_bool, orig)
+            decl_bool[cn] = decl_bool[orig]
+        if contains(hetero, orig)
+            hetero[cn] = hetero[orig]
+
+fn ir_dict_copy(d: dict) -> dict
+    let out = {}
+    for k in keys(d)
+        out[k] = d[k]
+    out
+
 // prev_fpt  IN  : the previous round's result. Seeding `st` from it is what lets an inferred param
 //                 type CHAIN through a second function -- see the st seeding below. {} = cold start.
 // chg       OUT : chg["n"] = how many entries differ from prev_fpt, so the driver's fixpoint keeps
@@ -28783,6 +29272,9 @@ fn ir_collect_param_types(all_fns: list, frt: dict, tramp_map: dict, prev_fpt: d
     // number of qualifying call sites in the program, independent of pass_count).
     let cs_hist = {}
     let cs_seq = {"n": 0}
+    // C-01 §8.84: this round's call sites of monomorphization candidates and clones, as
+    // [caller, site event], handed out through chg["sites"].
+    let sites = []
     // 3.1: SEED FROM THE DECLARATION FIRST, and treat a declared `float` as AUTHORITATIVE.
     // Everything below derives param types from CALL SITES and collapses any disagreement to
     // "any". That let a single caller passing a boxed/`val` argument degrade the parameter for
@@ -28809,6 +29301,17 @@ fn ir_collect_param_types(all_fns: list, frt: dict, tramp_map: dict, prev_fpt: d
                                             fpt[_dname][str(_dpi)] = "float"
                                             fpt_decl[_dname][str(_dpi)] = 1
                                             fpt[_dname]["d" + str(_dpi)] = 1
+                                        // C-01 §8.84: a clone's pinned parameter (ir_mono_step) is
+                                        // authoritative like a declared float: its key is the kind
+                                        // its call sites must pass, checked after every round.
+                                        let _mpk = "@mpin@" + _dname + "#" + str(_dpi)
+                                        if contains(frt, _mpk)
+                                            if not contains(fpt, _dname)
+                                                fpt[_dname] = {}
+                                            if not contains(fpt_decl, _dname)
+                                                fpt_decl[_dname] = {}
+                                            fpt[_dname][str(_dpi)] = frt[_mpk]
+                                            fpt_decl[_dname][str(_dpi)] = 1
                         _dpi = _dpi + 1
     // C-01 §8.68b: a parameter the last round left out of fpt is `any` at codegen (ir_infer_types
     // seeds it "any"), so at run time it holds a uniform value: a lambda's param (the runtime calls
@@ -28912,15 +29415,19 @@ fn ir_collect_param_types(all_fns: list, frt: dict, tramp_map: dict, prev_fpt: d
                     let _ps_deps = ir_fn_frt_deps(icache, fname, fblocks)
                     let _ps_sig = ir_fn_sig(fp, st, _ps_deps, frt)
                     let ev = []
-                    if ir_cache_hit(icache["psig"], fname, _ps_sig)
-                        ev = icache["pev"][fname]
+                    let _ps_i = ir_cache_find(icache["psig"], fname, _ps_sig)
+                    if _ps_i >= 0
+                        ev = icache["pev"][fname][_ps_i]
                     else
+                        let _pseed = ir_dict_copy(st)
                         rt = ir_infer_rounds_cached(icache, fname, _ps_sig, st, frt, fblocks)
-                        ev = ir_pt_harvest(rt, fblocks, frt, tramp_map)
-                        icache["psig"][fname] = _ps_sig
-                        icache["pev"][fname] = ev
+                        ev = ir_pt_harvest(rt, fblocks, frt, tramp_map, _pseed)
+                        ir_cache_put(icache["psig"], icache["pev"], fname, _ps_sig)
+                        push(icache["pev"][fname], ev)
                     for e in ev
                         ir_pt_merge(fpt, fpt_decl, cs_hist, cs_seq, fname, e)
+                        if e[0] == "site"
+                            push(sites, [fname, e])
     // Report movement so the driver keeps iterating while param types are still propagating.
     // Counting fpt-vs-prev_fpt DIFFERENCES (not "did we write") keeps this monotone: a round that
     // re-derives the same answer reports zero and the loop stops.
@@ -28934,6 +29441,7 @@ fn ir_collect_param_types(all_fns: list, frt: dict, tramp_map: dict, prev_fpt: d
             if str(fpt[_cc][_ck]) != _old
                 _n = _n + 1
     chg["n"] = _n
+    chg["sites"] = sites
     fpt
 
 // ── IR → LLVM Emission ───────────────────────────────────────────────────────
@@ -30619,7 +31127,15 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                         ire_float_load(e, _fr_d, args[1])
                         let _fr_b = ire_fresh_tmp(e, "_fraw.b")
                         ire_indent(e, _fr_b + " = bitcast double " + _fr_d + " to i64")
-                        args[1] = _fr_b
+                        // C-01 §8.84: a new list, never a write into `args`: the instruction's list is
+                        // shared with every monomorphization clone of this function, so writing the
+                        // register into it made the next clone emitted read an undefined %_fraw.b.
+                        let _fr_args = [args[0], _fr_b]
+                        let _fr_ai = 2
+                        while _fr_ai < len(args)
+                            push(_fr_args, args[_fr_ai])
+                            _fr_ai = _fr_ai + 1
+                        args = _fr_args
                     let call_str = "call i64 @" + call_name + "("
                     let i = 0
                     let _s5c_first = 1
@@ -35074,7 +35590,6 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                     else
                         _sfkinds = _sfkinds + "."
         frt["@sfkinds@" + _sdn] = _sfkinds
-    let fpt = {}
     // #14 (S5 HOF mono, gated NOVA_S5_HOF): map trampoline name -> [lambda_body, ncap]
     // so ir_collect_param_types can specialize an inline map/filter lambda's param to the
     // list's element kind. Flag OFF => empty map => no HOF harvest => byte-identical codegen.
@@ -35083,8 +35598,6 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     if len(_s5_hof_flag) > 0 and _s5_hof_flag[0] == "1"
         for _s5_sp in b.ir_tramps
             _s5_tramp_map[_s5_sp[0]] = [_s5_sp[1], _s5_sp[2]]
-    let changed = true
-    let pass_count = 0
     // Param types now CHAIN: each round seeds from the last one's result, so a type learned at a
     // call site in main reaches a callee two hops down. This loop already existed for RETURN types;
     // _pfpt_chg is what keeps it running while PARAM types are still moving, because return types
@@ -35170,66 +35683,49 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                                 Expr(_g2at, _g2av, _g2an, _g2ac, _g2af, _g2al) =>
                                     if _g2at == "ann" and (_g2av == "export" or _g2av == "cdecl")
                                         frt["@cabi@" + _g2n] = 1
+    // C-01 §8.84 (roadmap 2.3): monomorphization (see ir_mono_new). Every round re-runs the
+    // fixpoint from the frt seeded above (frt0), on the original functions with their calls sent
+    // to clones, until a round neither proposes nor withdraws a clone.
+    let _mono = ir_mono_new(all_fns, b.ir_lambdas, frt, b.ir_mono_params)
+    let _frt0 = ir_dict_copy(frt)
+    let _mono_fns0 = ir_fns
+    let _mono_main0 = main_fn
+    let _mono_lams0 = []
+    for _ml in b.ir_lambdas
+        push(_mono_lams0, _ml)
     let _pfpt_chg = {}
-    let _pfpt_in = {}
-    // Each pass re-runs inference only for the functions whose inputs moved (ir_fn_sig); the rest
-    // replay their cached result. Measured on the compiler itself: each pass cost 1.35 s, all six run.
     let _icache = ir_infer_cache_new(all_fns)
-    // C-01 §8.82 (roadmap 2.2): the loop runs until nothing moves. It was capped at 6 passes, which
-    // stopped a program whose types were still propagating with whatever the sixth pass held. The
-    // bound below only stops one that does not settle, and says so.
-    while changed and pass_count < ir_fix_pass_cap()
-        changed = false
-        pass_count = pass_count + 1
-        _pfpt_in = fpt
-        fpt = ir_collect_param_types(all_fns, frt, _s5_tramp_map, fpt, _pfpt_chg, _icache)
-        if contains(_pfpt_chg, "n")
-            if _pfpt_chg["n"] > 0
-                changed = true
-        for ir_fn in all_fns
-            match ir_fn
-                IrFunction(fname, fp, fret, fblocks, ftp, fex) =>
-                    let old_type = "any"
-                    if contains(frt, fname)
-                        old_type = frt[fname]
-                    let new_type = ir_analyze_return_type(ir_fn, frt, fpt, _at_esc, _icache)
-                    if contains(_decl_float, fname) and (new_type == "int" or new_type == "any" or new_type == "val" or new_type == "@uniform@")
-                        new_type = "float"
-                    // C-01 §8.21: "@uniform@" (null first, a pointer or uniform return later) is
-                    // `any`, and it may replace a narrower kind an earlier pass concluded while the
-                    // later return was still untyped. Gate on only (ir_analyze_return_type).
-                    if new_type == "@uniform@"
-                        new_type = "any"
-                        // §8.33: also when frt has no entry yet (old_type defaults to "any"): the
-                        // return edge tags an int return only for an explicit "any".
-                        if (old_type != "any" or not contains(frt, fname)) and not contains(_decl_bool, fname)
-                            frt[fname] = "any"
-                            changed = true
-                    // TIER 1: a GENUINELY heterogeneous fn (ti_ widened its return to `any` on a real
-                    // conflict) must STAY `any` — do not refine it to a first-return concrete type, or
-                    // callers mis-dispatch print/box on the non-primary-type returns. (Incomplete-`any`
-                    // fns are NOT in ti_fn_hetero, so the IR may still refine those for perf.)
-                    // A DECLARED `-> bool` or `-> any` is not up for re-derivation.
-                    // ir_analyze_return_type reads the IR, where every NOVA value is an i64, so it
-                    // concludes "int" and clobbers the declaration -- which is why seeding frt alone
-                    // changed nothing and the emitted IR still showed nova_rt_int_to_str. Same shape
-                    // as fpt_decl protecting declared floats from call-site narrowing: an annotation
-                    // the author wrote outranks a type the compiler re-inferred from a
-                    // representation that cannot distinguish the two. (_decl_bool holds both cases.)
-                    if new_type != old_type and new_type != "any" and not contains(ti_state.ti_fn_hetero, fname) and not contains(_decl_bool, fname)
-                        frt[fname] = new_type
-                        changed = true
-    if changed
-        write_raw("warning: " + filename + ": return and parameter types still changed after " + str(pass_count) + " passes; the last pass's types are used (C-01 §8.82)\n")
-    // The closing collection pass sees the final return types. It is skipped only when it would
-    // repeat the last pass exactly: the loop stopped because nothing moved (so frt is as that pass
-    // saw it) and that pass's parameter map came back identical to the one it was given (so its
-    // inputs are identical, and its output with them). Measured: a third of the param-type work
-    // when the loop converges. NOVA_EXPLAIN_BOXING prints per pass, so it keeps the extra pass.
-    if changed or pass_count == 0 or env("NOVA_EXPLAIN_BOXING") == "1" or not ir_fpt_same(fpt, _pfpt_in)
-        fpt = ir_collect_param_types(all_fns, frt, _s5_tramp_map, fpt, _pfpt_chg, _icache)
-    // The fixpoint is done: its register types are not needed past here (§8.85).
+    let fpt = ir_type_fixpoint(all_fns, frt, _s5_tramp_map, _at_esc, _decl_float, _decl_bool, ti_state.ti_fn_hetero, filename, _pfpt_chg, _icache)
+    let _mround = 0
+    while ir_mono_step(_mono, _pfpt_chg["sites"], fpt, ti_state.ti_fn_sig_ir, _mround < ir_mono_propose_rounds())
+        _mround = _mround + 1
+        if _mround >= ir_mono_round_cap()
+            write_raw("warning: " + filename + ": monomorphization did not settle after " + str(_mround) + " rounds; every call uses the uniform version (C-01 §8.84)\n")
+            ir_mono_reset(_mono)
+        ir_fns = ir_mono_rebuild(_mono_fns0, _mono)
+        main_fn = ir_mono_retarget(_mono_main0, "nova_main", _mono)
+        all_fns = []
+        for _mf in ir_fns
+            push(all_fns, _mf)
+        push(all_fns, main_fn)
+        let _mli = lambdas_before_main
+        while _mli < len(_mono_lams0)
+            b.ir_lambdas[_mli] = ir_mono_retarget(_mono_lams0[_mli], _mono_lams0[_mli].name, _mono)
+            push(all_fns, b.ir_lambdas[_mli])
+            _mli = _mli + 1
+        frt = ir_dict_copy(_frt0)
+        ir_mono_seed(frt, _mono, _decl_float, _decl_bool, ti_state.ti_fn_hetero)
+        _icache = ir_mono_icache(_icache, all_fns, _mono)
+        _pfpt_chg = {}
+        fpt = ir_type_fixpoint(all_fns, frt, _s5_tramp_map, _at_esc, _decl_float, _decl_bool, ti_state.ti_fn_hetero, filename, _pfpt_chg, _icache)
+        if _mround >= ir_mono_round_cap()
+            break
+    // The fixpoints are done: their register types are not needed past here (§8.85).
     _icache["irt"] = {}
+    for _mcn in keys(_mono["clones"])
+        let _mco = _mono["clones"][_mcn][0]
+        if contains(e.ire_fn_lines, _mco)
+            e.ire_fn_lines[_mcn] = e.ire_fn_lines[_mco]
 
     // PERF P1 (beat-C struct math): mark every float-returning user fn that PROVABLY
     // returns raw double bits as "@raw@<fn>" in frt. ir_infer_one then types calls to
