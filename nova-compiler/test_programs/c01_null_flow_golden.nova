@@ -1,0 +1,247 @@
+// Golden for null safety stage 1 (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.88): the compiler's null flow
+// analysis WARNS (W1005) where a value that can be null reaches a use that needs a value, narrows
+// after the usual checks, and changes nothing at run time.
+//
+// Two halves. At run time, the functions below compute the same values as before stage 1 (a warning
+// never changes code). At compile time, this program runs the compiler's `check` on its own source
+// and compares the W1005 lines it prints with the lines marked with the comment `// W1005` at the
+// end: every marked line must warn and no other line may (each narrowing below is a no-warn case).
+// The compiler is NOVA_REGRESSION_COMPILER (relative to this directory, as the Windows regression
+// sets it), else $NOVA_HOME/compiler/nova (as the POSIX suite builds it).
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any failure
+// or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+@opaque
+type FileHandle
+
+extern fn fopen(path: string, mode: string) -> FileHandle
+extern fn fclose(fp: FileHandle) -> int
+
+type Pt
+    x: int
+    y: int
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 24
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+fn find_pt(xs: list, k: int) -> Pt?
+    for p in xs
+        if p.x == k
+            return some(p)
+    none
+
+fn need(p: Pt) -> int
+    p.x + p.y
+
+// ── sources and uses: each marked line warns ──
+fn src_literal() -> int
+    let a = null
+    let b = a + 1 // W1005
+    b + a
+
+fn src_dict_read(d: dict<string, int>, k: string) -> int
+    d[k] + 1 // W1005
+
+fn src_optional(xs: list) -> int
+    let r = find_pt(xs, 1)
+    r.x // W1005
+
+fn src_param(p: Pt?) -> int
+    p.y // W1005
+
+fn src_nonnull_arg() -> int
+    need(null) // W1005
+
+fn src_loop(n: int) -> int
+    let m = null
+    let s = 0
+    for i in range(n)
+        if i > 0
+            s = s + m.x // W1005
+        m = Pt { x: i, y: i }
+    s
+
+fn src_index() -> int
+    let xs = null
+    xs[0] // W1005
+
+fn src_method(xs: list) -> string
+    let r = find_pt(xs, 2)
+    r.show() // W1005
+
+fn src_ffi() -> int
+    let fp = unsafe fopen("c01_null_flow_golden.nova", "r")
+    unsafe fclose(fp) // W1005
+
+fn src_compound(d: dict<string, int>) -> int
+    d["hits"] += 1 // W1005
+    d["hits"]
+
+// ── narrowing: no line here warns ──
+// (Only the cases on plain values run in main: a `T?` value is an Option cell until stage 3, so the
+// field reads after `r != null` on one are compile-time cases here.)
+fn ok_ne_literal(flag: bool) -> int
+    let a = null
+    if flag
+        a = Pt { x: 2, y: 3 }
+    if a != null
+        return a.x
+    0
+
+fn ok_in(d: dict<string, int>, k: string) -> int
+    if k in d
+        return d[k] + 1
+    if contains(d, k)
+        return d[k] + 2
+    for key in keys(d)
+        if d[key] > 100
+            return 100
+    d[k] = 5
+    d[k] + 3
+
+fn ok_ne(xs: list, k: int) -> int
+    let r = find_pt(xs, k)
+    if r != null
+        return r.x
+    0
+
+fn ok_early(xs: list, k: int) -> int
+    let r = find_pt(xs, k)
+    if r == null
+        return 0 - 1
+    r.x + r.y
+
+fn ok_match(xs: list, k: int) -> int
+    match find_pt(xs, k)
+        Some(p) => p.x * 10
+        None => 0
+
+fn ok_fallback(xs: list, k: int) -> int
+    let p = find_pt(xs, k) ?? Pt { x: 7, y: 8 }
+    p.x + p.y
+
+fn ok_short_circuit(xs: list, k: int) -> int
+    let r = find_pt(xs, k)
+    if r != null and r.x > 0
+        return 1
+    if r == null or r.y > 0
+        return 2
+    3
+
+fn ok_is_some(xs: list, k: int) -> int
+    let r = find_pt(xs, k)
+    if not is_some(r)
+        return 0
+    r.y
+
+fn ok_assert(xs: list) -> int
+    let r = find_pt(xs, 1)
+    assert(r != null, "present")
+    r.x
+
+fn ok_while(xs: list) -> int
+    let r = find_pt(xs, 1)
+    let n = 0
+    while r != null
+        n = n + r.x
+        r = null
+    n
+
+fn ok_chain(xs: list, k: int) -> int
+    find_pt(xs, k)?.x ?? 0
+
+fn ok_reassign() -> int
+    let t = null
+    t = Pt { x: 4, y: 5 }
+    t.x + t.y
+
+fn ok_lambda_param(xs: list) -> list
+    let v = null
+    map(xs, v => v + 1)
+
+fn ok_ffi() -> int
+    let fp = unsafe fopen("c01_null_flow_golden.nova", "r")
+    if fp == 0
+        return 0 - 1
+    unsafe fclose(fp)
+
+fn ok_warn_once() -> int
+    let a = null
+    let b = a * 2 // W1005
+    a + b
+
+// ── the compile-time half: this file's own W1005 lines against its markers ──
+fn compiler_cmd() -> string
+    let rc = env("NOVA_REGRESSION_COMPILER")
+    if rc != ""
+        return rc
+    env("NOVA_HOME") + "/compiler/nova"
+
+fn check_warnings()
+    let me = "c01_null_flow_golden.nova"
+    let marker = "// W" + "1005"
+    let src = split(read_file(me), "\n")
+    let want = []
+    let i = 0
+    while i < len(src)
+        if ends_with(trim(src[i]), marker)
+            push(want, i + 1)
+        i = i + 1
+    let out = split(shell(compiler_cmd() + " check " + me), "\n")
+    let got = {}
+    let order = []
+    let j = 0
+    while j + 1 < len(out)
+        if starts_with(out[j], "warning[W1005]")
+            let loc = trim(out[j + 1])
+            let at = find(loc, me + ":")
+            if at >= 0
+                let ln = slice(loc, at + len(me) + 1, len(loc))
+                got[ln] = 1
+                push(order, ln)
+        j = j + 1
+    for w in want
+        check("warns at line " + str(w), str(contains(got, str(w))), "true")
+    let extra = []
+    for g in order
+        if not list_has(want, int(g))
+            push(extra, g)
+    check("no other line warns", str(extra), "[]")
+
+fn list_has(xs: list, v: int) -> bool
+    for x in xs
+        if x == v
+            return true
+    false
+
+fn main()
+    let pts = [Pt { x: 1, y: 2 }, Pt { x: 3, y: 4 }]
+    let d = {"a": 1}
+    // Run-time half: the same values as without the analysis (a null reads as 0 in arithmetic).
+    check("literal arithmetic", str(src_literal()), "1")
+    check("missing key arithmetic", str(src_dict_read(d, "zz")), "1")
+    check("narrowed key", str(ok_in(d, "a")), "2")
+    check("set key", str(ok_in({"q": 500}, "a")), "100")
+    check("ne literal", str(ok_ne_literal(true) + ok_ne_literal(false)), "2")
+    check("match", str(ok_match(pts, 1)), "10")
+    check("fallback", str(ok_fallback(pts, 9)), "15")
+    check("chain", str(ok_chain(pts, 3) + ok_chain(pts, 9)), "3")
+    check("reassign", str(ok_reassign()), "9")
+    check("lambda param", str(ok_lambda_param([1, 2])), "[2, 3]")
+    check("ffi", str(ok_ffi()), "0")
+    check("warn once", str(ok_warn_once()), "0")
+    check_warnings()
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)
