@@ -670,6 +670,29 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     fixpoint 5c2abe9e4f059d31; old and new compiler give byte-identical IR on 575 programs (quick
     tier plus every program with closures, `spawn` or `extern`) in both memory modes; gate on same
     output (one program flagged noise, its gate-on IR checked byte-identical by hand).
+  - [x] 6.4 and the last 6.3 piece (worker 4, same day). 6.4: `ir_drop_unused_rt_declares` keeps a
+    one-line `declare` of a `@nova_rt_*` function only when another line of the module names it;
+    every other line is kept in order, so the module is the old one minus declarations nothing uses
+    (a name inside a string constant counts as a use, which can only keep one). The self-compile
+    keeps all 1,444 because its own string constants hold the declaration table. 6.3: the string
+    relocation table (`@.nova_strtab`, 8,023 entries for the self-compile) was built by appending
+    to one growing string; now pieces are joined once. Self-compile 13.2 s to 12.4 s and peak
+    memory 5.40 GB to 4.82 GB (the copies of the growing table were kept). Proof: fixpoint
+    0d42ae2ae10231f8; on every top-level test program that compiles standalone (1,476; 3,081 fail
+    standalone on both builds, mostly imports that need the library install), the new compiler's
+    IR equals the old compiler's IR with unused runtime declarations removed, byte for byte
+    (`declare` lines 2,131,742 to 58,345); the sweep with the library install runs the programs
+    whose IR changed, in both memory modes (see the commit). 6.4 matters most for 6.6, where
+    every module would otherwise carry the whole table.
+  - 6.1 measured, not done (worker 4, same day): on the self-compile `resolve_runtime_fn` costs 70 M
+    instructions and `ti_build_stdlib` 25 M, together 0.05% of 119 G. A hash table would save
+    about 6 ms on a 2,666-line rewrite that every open branch touches; left as is unless a later
+    profile shows it.
+  - Where the self-compile stands after worker 4's batches (master 9218081 to this branch): 22.1 s
+    to 12.4 s, 5.39 GB to 4.82 GB, on a 4-core Linux box. What is left is mostly
+    `nova_mem_find_tag` (44% of instructions, from untyped `==`, `list_get`, `index_get` and string
+    checks), which item 1.9 removes from typed paths; memory is objects never freed (38.6 M of 43.4
+    M allocations still live at exit, `NOVA_HEAP_PROFILE=1`), Phase 4.
 - **Phase 7, every platform and honest numbers**: portable launch, bootstraps, release pipeline,
   ARM layout, docs audit. Gate: CI green on Linux, macOS and Windows; no uncited performance claim.
   - [x] 7.1, 7.2, 7.4 (2026-12-21, worker 3, branch `claude/w3-platforms`): `watch`/`cov`/`debug`
