@@ -6476,6 +6476,89 @@ int64_t nova_rt_list_reverse(int64_t handle) {
     return new_list;
 }
 
+/* W2 rt-bugs: the runtime's one stable sort of an int64 array. C qsort promises no order for equal
+   elements (glibc's is a merge sort today, MSVCRT's and some other libcs' are not), so sort() and
+   sorted() of a list with equal-comparing but distinct elements (1 and 1.0, a bool box and its int)
+   could come out in another order on another platform. Equal elements keep their input order here.
+   cmp is the qsort-style comparator the callers already had, so the ordering itself is unchanged.
+   Small runs use insertion sort, then a bottom-up merge through one n-element buffer; when that
+   buffer cannot be had, an in-place merge by rotations (O(n log^2 n), no allocation) still sorts
+   stably, so out of memory never changes the result. */
+typedef int (*nova_qcmp)(const void*, const void*);
+static void nova_isort_i64(int64_t* a, int64_t lo, int64_t hi, nova_qcmp cmp) {
+    for (int64_t i = lo + 1; i < hi; i++) {
+        int64_t x = a[i];
+        if (cmp(&x, &a[i - 1]) >= 0) continue;              /* already in place (ties stay) */
+        int64_t l = lo, h = i - 1;                           /* binary insertion: first slot whose */
+        while (l < h) {                                      /* element is strictly above x (stable) */
+            int64_t m = l + (h - l) / 2;
+            if (cmp(&x, &a[m]) < 0) h = m; else l = m + 1;
+        }
+        memmove(&a[l + 1], &a[l], (size_t)(i - l) * sizeof(int64_t));
+        a[l] = x;
+    }
+}
+static void nova_reverse_i64(int64_t* a, int64_t lo, int64_t hi) {
+    for (hi--; lo < hi; lo++, hi--) { int64_t t = a[lo]; a[lo] = a[hi]; a[hi] = t; }
+}
+/* Merge sorted a[lo,mid) and a[mid,hi) in place (no buffer), stably. */
+static void nova_inplace_merge_i64(int64_t* a, int64_t lo, int64_t mid, int64_t hi, nova_qcmp cmp) {
+    while (lo < mid && mid < hi) {
+        if (mid - lo + hi - mid == 2) {
+            if (cmp(&a[mid], &a[lo]) < 0) { int64_t t = a[lo]; a[lo] = a[mid]; a[mid] = t; }
+            return;
+        }
+        int64_t cut1, cut2;
+        if (mid - lo > hi - mid) {
+            cut1 = lo + (mid - lo) / 2;          /* first element of the right run not below a[cut1] */
+            int64_t l2 = mid, h2 = hi;
+            while (l2 < h2) { int64_t m = l2 + (h2 - l2) / 2; if (cmp(&a[m], &a[cut1]) < 0) l2 = m + 1; else h2 = m; }
+            cut2 = l2;
+        } else {
+            cut2 = mid + (hi - mid) / 2;         /* first element of the left run above a[cut2] */
+            int64_t l1 = lo, h1 = mid;
+            while (l1 < h1) { int64_t m = l1 + (h1 - l1) / 2; if (cmp(&a[cut2], &a[m]) < 0) h1 = m; else l1 = m + 1; }
+            cut1 = l1;
+        }
+        /* rotate [cut1, mid) and [mid, cut2) */
+        nova_reverse_i64(a, cut1, mid); nova_reverse_i64(a, mid, cut2); nova_reverse_i64(a, cut1, cut2);
+        int64_t nmid = cut1 + (cut2 - mid);
+        nova_inplace_merge_i64(a, lo, cut1, nmid, cmp);   /* recurse on the left part, loop on the right */
+        lo = nmid; mid = cut2;
+    }
+}
+static void nova_inplace_msort_i64(int64_t* a, int64_t lo, int64_t hi, nova_qcmp cmp) {
+    if (hi - lo <= 16) { nova_isort_i64(a, lo, hi, cmp); return; }
+    int64_t mid = lo + (hi - lo) / 2;
+    nova_inplace_msort_i64(a, lo, mid, cmp);
+    nova_inplace_msort_i64(a, mid, hi, cmp);
+    nova_inplace_merge_i64(a, lo, mid, hi, cmp);
+}
+/* Top-down merge sort, the shape of glibc's own merge-sort qsort so it runs as fast: depth-first keeps
+   the elements a compare dereferences (strings) in cache, and every merge writes to the START of tmp. */
+static void nova_msort_rec_i64(int64_t* b, int64_t n, int64_t* tmp, nova_qcmp cmp) {
+    if (n <= 1) return;
+    int64_t n1 = n / 2, n2 = n - n1;
+    int64_t* b1 = b;
+    int64_t* b2 = b + n1;
+    nova_msort_rec_i64(b1, n1, tmp, cmp);
+    nova_msort_rec_i64(b2, n2, tmp, cmp);
+    int64_t* t = tmp;
+    while (n1 > 0 && n2 > 0) {
+        if (cmp(b1, b2) <= 0) { *t++ = *b1++; --n1; }   /* tie -> left run: STABLE */
+        else                  { *t++ = *b2++; --n2; }
+    }
+    if (n1 > 0) memcpy(t, b1, (size_t)n1 * sizeof(int64_t));
+    memcpy(b, tmp, (size_t)(n - n2) * sizeof(int64_t));  /* what is left of the right run is in place */
+}
+static void nova_stable_sort_i64(int64_t* a, int64_t n, nova_qcmp cmp) {
+    if (n < 2) return;
+    int64_t* tmp = (int64_t*)malloc((size_t)n * sizeof(int64_t));
+    if (!tmp) { nova_inplace_msort_i64(a, 0, n, cmp); return; }
+    nova_msort_rec_i64(a, n, tmp, cmp);
+    free(tmp);
+}
+
 static int cmp_int64(const void* a, const void* b) {
     int64_t va = *(const int64_t*)a;
     int64_t vb = *(const int64_t*)b;
@@ -6542,7 +6625,7 @@ int64_t nova_rt_list_sort(int64_t handle) {
     }
     int (*cmp)(const void*, const void*) =
         all_str ? cmp_elem_str : (has_float ? cmp_elem_double : (has_box ? cmp_elem_key : cmp_int64));
-    qsort(l->data, (size_t)l->size, sizeof(int64_t), cmp);
+    nova_stable_sort_i64(l->data, l->size, cmp);   /* W2 rt-bugs: was qsort, which is not stable */
     return handle;
 }
 
@@ -21948,14 +22031,14 @@ int64_t nova_rt_sort_by(int64_t handle, int64_t closure) {
     int64_t* keys = (int64_t*)malloc((size_t)n * sizeof(int64_t));
     int64_t* tmpv = (int64_t*)malloc((size_t)n * sizeof(int64_t));
     int64_t* tmpk = (int64_t*)malloc((size_t)n * sizeof(int64_t));
-    if (!keys || !tmpv || !tmpk) {           /* OOM fallback: unstable qsort still sorts */
+    if (!keys || !tmpv || !tmpk) {           /* OOM fallback: keys recomputed per compare, still STABLE */
         free(keys); free(tmpv); free(tmpk);
         nova_sort_by_closure = closure;
         /* kind from the first element's key (the keyfn is homogeneous) so the fallback also
            compares string/float keys correctly, not as raw i64. */
         int64_t k0 = nova_cb_key(fn(closure, result->data[0]));
         nova_sort_by_kind_g = nova_elem_is_str(k0) ? 2 : (nova_elem_is_float(k0) ? 1 : 0);
-        qsort(result->data, (size_t)n, sizeof(int64_t), nova_sort_by_cmp);
+        nova_stable_sort_i64(result->data, n, nova_sort_by_cmp);   /* W2 rt-bugs: was qsort (unstable) */
         return new_list;
     }
     for (int64_t i = 0; i < n; i++) keys[i] = nova_cb_key(fn(closure, result->data[i]));
@@ -36375,27 +36458,35 @@ int64_t nova_rt_list_flatten_n(int64_t handle, int64_t depth) {
     return out;
 }
 
+/* W2 rt-bugs: dict keys ordered by their values, ties in the dict's insertion order. This was an
+   exchange sort on the RAW value words: not stable ({"a": 3, "b": 1, "c": 3} put "c" before "a"),
+   and string and float values ordered by address / bits. It is now sort_by's stable key sort with the
+   value as the key (the same nova_cb_key / key-kind comparison), so dict_sorted_by_value(d) equals
+   sort_by(keys(d), fn(k) d[k]). */
 int64_t nova_rt_dict_sorted_by_value(int64_t handle) {
     NovaDict* d = nova_as_dict(handle);
     int64_t out = nova_rt_list_create();
     if (!d || d->size == 0) return out;
-    int64_t* indices = (int64_t*)malloc(d->size * sizeof(int64_t));
-    if (!indices) return out;
-    int64_t count = 0;
-    for (int64_t i = 0; i < d->size; i++) {
-        indices[count++] = i;
+    int64_t n = d->size;
+    int64_t* ks = (int64_t*)malloc((size_t)n * sizeof(int64_t));
+    int64_t* vs = (int64_t*)malloc((size_t)n * sizeof(int64_t));
+    int64_t* tk = (int64_t*)malloc((size_t)n * sizeof(int64_t));
+    int64_t* tv = (int64_t*)malloc((size_t)n * sizeof(int64_t));
+    if (!ks || !vs || !tk || !tv) {
+        free(ks); free(vs); free(tk); free(tv);
+        nova_set_error("dict_sorted_by_value: out of memory");
+        return out;
     }
-    for (int64_t i = 0; i < count - 1; i++) {
-        for (int64_t j = i + 1; j < count; j++) {
-            if (d->vals[indices[j]] < d->vals[indices[i]]) {
-                int64_t tmp = indices[i]; indices[i] = indices[j]; indices[j] = tmp;
-            }
-        }
+    int all_str = 1, any_float = 0;
+    for (int64_t i = 0; i < n; i++) {
+        ks[i] = d->keys[i];
+        vs[i] = nova_cb_key(d->vals[i]);
+        if (nova_elem_is_float(vs[i])) any_float = 1;
+        if (!nova_elem_is_str(vs[i])) all_str = 0;
     }
-    for (int64_t i = 0; i < count; i++) {
-        nova_rt_list_append(out, d->keys[indices[i]]);
-    }
-    free(indices);
+    nova_stable_msort_kv(ks, vs, tk, tv, 0, n, all_str ? 2 : (any_float ? 1 : 0));
+    for (int64_t i = 0; i < n; i++) nova_rt_list_append(out, ks[i]);
+    free(ks); free(vs); free(tk); free(tv);
     return out;
 }
 
