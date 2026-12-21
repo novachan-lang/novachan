@@ -388,6 +388,30 @@ int64_t nova_rt_panic(int64_t msg_ptr) {
     return 0;                                 /* unreachable */
 }
 
+/* Roadmap 3.3: integer division and modulo by zero STOP, like every other runtime fault. They
+   used to return 0 (CORE_GAP 0.2 made x/0 defined to avoid sdiv UB), which silently turned a bug
+   into a wrong number. Every integer `/`, `%`, `/=`, `%=` reaches one of nova_rt_div, nova_rt_mod,
+   nova_rt_div_i64, nova_rt_mod_i64 (the compiler emits no inline sdiv/srem), and the udiv/urem
+   builtins come here too. A FLOAT division by zero is not an error: it keeps IEEE inf/nan, and
+   so does a mixed int/float one (decided before the int path is reached). The fault goes through
+   nova_panic, so inside a spawned Process it is contained like any other panic.
+   `what` names the operation: "division by zero" or "modulo by zero". Not inlined and cold, so
+   the guard in the hot paths stays one compare-and-branch. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline, cold, noreturn))
+#elif defined(_MSC_VER)
+__declspec(noinline) __declspec(noreturn)
+#endif
+static void nova_rt_divzero_panic(const char* what) {
+    fprintf(stderr, "nova: panic: %s\n", what);
+    nova_panic(what);     /* exits, or longjmps out of a contained Process: never returns */
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_unreachable();
+#else
+    abort();
+#endif
+}
+
 /* UNMATCHED-MATCH handler (C-04). A match whose subject matched NO arm used to yield a
    silent 0/"" -- precisely the silent-wrong-result class this codebase exists to remove.
    Panicking UNCONDITIONALLY, however, breaks code written against the old fall-through:
@@ -2417,19 +2441,19 @@ static inline int64_t nova_clo2(int64_t clo, int64_t a, int64_t b) {
    NOVA_TAGS_ACTIVE is on, both functions decode an odd operand as a tagged int -- correct for the
    first caller, silently wrong for the second, whose operands are RAW (`17 % 5` printed 1, and a
    `while` loop over `%` never ended). These two take and return raw int64 only, with the exact
-   integer semantics of the int path of nova_rt_div / nova_rt_mod: x/0 == 0, x%0 == 0,
-   INT64_MIN/-1 wraps, x%-1 == 0. No null, box, float or tag handling, because a statically-typed
+   integer semantics of the int path of nova_rt_div / nova_rt_mod: x/0 and x%0 stop the program
+   (roadmap 3.3, nova_rt_divzero_panic), INT64_MIN/-1 wraps, x%-1 == 0. No null, box, float or tag handling, because a statically-typed
    int has none of those.
 
    The compiler emits them only behind NOVA_EMIT_TAGS, so the gate-off build is unchanged. */
 int64_t nova_rt_div_i64(int64_t a, int64_t b) {
-    if (b == 0) return 0;
+    if (b == 0) nova_rt_divzero_panic("division by zero");
     if (b == -1) return (int64_t)(0ULL - (uint64_t)a);
     return a / b;
 }
 
 int64_t nova_rt_mod_i64(int64_t a, int64_t b) {
-    if (b == 0) return 0;
+    if (b == 0) nova_rt_divzero_panic("modulo by zero");
     if (b == -1) return 0;
     return a % b;
 }
@@ -7511,10 +7535,10 @@ int64_t nova_rt_chr(int64_t n) {
 /* Unsigned / logical-shift operations. NOVA's `>>` operator lowers to LLVM `ashr` (arithmetic,
    sign-extending); these treat the i64 as a raw u64 so high-bit shifts/compares/divides are
    correct for crypto/hash/PRNG and address arithmetic. All total (no UB): ushr masks the shift
-   count (&63); udiv/urem guard division by zero (return 0). */
+   count (&63); udiv/urem by zero stop the program like `/` and `%` (roadmap 3.3; they returned 0). */
 int64_t nova_rt_ushr(int64_t a, int64_t b) { return (int64_t)((uint64_t)a >> (uint64_t)(b & 63)); }
-int64_t nova_rt_udiv(int64_t a, int64_t b) { if (b == 0) return 0; return (int64_t)((uint64_t)a / (uint64_t)b); }
-int64_t nova_rt_urem(int64_t a, int64_t b) { if (b == 0) return 0; return (int64_t)((uint64_t)a % (uint64_t)b); }
+int64_t nova_rt_udiv(int64_t a, int64_t b) { if (b == 0) nova_rt_divzero_panic("udiv: division by zero"); return (int64_t)((uint64_t)a / (uint64_t)b); }
+int64_t nova_rt_urem(int64_t a, int64_t b) { if (b == 0) nova_rt_divzero_panic("urem: modulo by zero"); return (int64_t)((uint64_t)a % (uint64_t)b); }
 int64_t nova_rt_ult(int64_t a, int64_t b) { return ((uint64_t)a <  (uint64_t)b) ? 1 : 0; }
 int64_t nova_rt_ugt(int64_t a, int64_t b) { return ((uint64_t)a >  (uint64_t)b) ? 1 : 0; }
 int64_t nova_rt_ule(int64_t a, int64_t b) { return ((uint64_t)a <= (uint64_t)b) ? 1 : 0; }
@@ -9526,11 +9550,13 @@ int64_t nova_rt_div(int64_t a, int64_t b) {
     if (nova_is_likely_float(a) || nova_is_likely_float(b))
         return nova_rt_box_float(nova_from_double(nova_to_double_dec(a) / nova_to_double_dec(b)));
     {
-        /* CORE_GAP 0.2: x/0 is defined 0, never UB; INT64_MIN/-1 wraps (no sdiv overflow UB).
+        /* CORE_GAP 0.2: never UB -- x/0 stops (roadmap 3.3; it was defined 0 before), INT64_MIN/-1
+           wraps (no sdiv overflow UB).
            C-01 §8.41d: both edge answers go through the same re-tag as the quotient. Returned
            raw, `x / -1` gave back -x untagged, which a uniform slot read as the tag of a different
            int (forge_intmatrix's Bareiss step divides by a pivot of -1: -5 / -1 read back as 2). */
-        int64_t q = b == 0 ? 0 : b == -1 ? (int64_t)(0ULL - (uint64_t)a) : a / b;
+        if (b == 0) nova_rt_divzero_panic("division by zero");   /* roadmap 3.3: stops */
+        int64_t q = b == -1 ? (int64_t)(0ULL - (uint64_t)a) : a / b;
         /* C-01-S2-RT: same shape as nova_rt_add's tail above -- re-tag/box the pure-int
            result (gated dead code while NOVA_TAGS_ACTIVE==0). */
         if (NOVA_TAGS_ACTIVE) return nova_tag_or_box(q);
@@ -9539,8 +9565,8 @@ int64_t nova_rt_div(int64_t a, int64_t b) {
 }
 
 /* CORE_GAP 0.2/0.3: integer/float modulo. Box-aware (a boxed float operand -> fmod, matching nova_rt_div's
-   float division) so `%` on an `any`/boxed value is never a srem on pointer bits; and x%0 / INT64_MIN%-1 are
-   defined (0) rather than UB. For raw ints this returns exactly a%b -- identical to the old inline srem. */
+   float division) so `%` on an `any`/boxed value is never a srem on pointer bits; INT64_MIN%-1 is
+   defined (0) rather than UB, and x%0 stops the program (roadmap 3.3; it returned 0 before). For raw ints this returns exactly a%b -- identical to the old inline srem. */
 int64_t nova_rt_mod(int64_t a, int64_t b) {
     /* 1.6: absence coerces to the number zero (see the NULL VALUE MODEL note).
        Without this, `d["missing"] + 1` computes on a heap POINTER. */
@@ -9552,9 +9578,10 @@ int64_t nova_rt_mod(int64_t a, int64_t b) {
     if (nova_is_likely_float(a) || nova_is_likely_float(b))
         return nova_rt_box_float(nova_from_double(fmod(nova_to_double_dec(a), nova_to_double_dec(b))));
     {
-        /* x % 0 is 0, and a % -1 == 0 for all a (avoids INT64_MIN%-1 UB). C-01 §8.41d: both are
-           re-tagged below like any remainder; a raw 0 in a uniform slot is none, not the int 0. */
-        int64_t r = (b == 0 || b == -1) ? 0 : a % b;
+        /* x % 0 stops (roadmap 3.3), and a % -1 == 0 for all a (avoids INT64_MIN%-1 UB). C-01
+           §8.41d: the remainder is re-tagged below like any other; a raw 0 in a uniform slot is none, not the int 0. */
+        if (b == 0) nova_rt_divzero_panic("modulo by zero");   /* roadmap 3.3: stops */
+        int64_t r = b == -1 ? 0 : a % b;
         /* C-01-S2-RT: same shape as nova_rt_add's tail above -- re-tag/box the pure-int
            result (gated dead code while NOVA_TAGS_ACTIVE==0). */
         if (NOVA_TAGS_ACTIVE) return nova_tag_or_box(r);
