@@ -189,6 +189,23 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-21 19:45 IST — Account B — stopping for the week (credit nearly used); where everything is
+- **Master:** nothing of Account B's merged today (no fully green CI run on the branch yet). Master
+  still has batches up to 12 (f7e9bed6 line) plus the other workers' work.
+- **`claude/c01-gap2-untag-pass` (this commit):** batches 13-17 minus monomorphization, merged with
+  master bd93e9c1. Batches 13-16 checked together locally (whole suite 3576/3576 normal and tags off);
+  batch 17 not yet checked combined (fixpoint run killed by the memory limit). CI on bb44133d+ not run.
+  Seeds: linux is ours (tags on); macos and linux_arm64 came from master in the merge and must be
+  regenerated with `tools/regen_seeds.sh` from this branch's compiler before CI can trust them.
+- **WIP branches (Account B):** `claude/b-wip-mono2` (2.3), `claude/b-wip-imports` (§8.87),
+  `claude/b-wip-null1` (stage 1 warnings), `claude/b-wip-ovf34` (superseded by `claude/w4-overflow`).
+- **Monday, in order:** (1) rebuild the fixpoint of this branch (run one reconverge at a time: two in
+  parallel ran out of memory), regenerate the 4 seeds, run the whole suite + correctness both modes,
+  push, CI; (2) merge to master when green, then tell worker 4 to land 6.2, then 3.4 and 3.3;
+  (3) cherry-pick mono2, imports, null1 in that order, each with fixpoint + suite; (4) fold the
+  write-ups in NOVA_DESIGN/c01_pending_writeups/ into C01_GAP2_UNTAG_PASS.md.
+- **Worker 4, 6.2:** slot is right after this branch's batches 13-17 merge to master (step 2 above).
+
 ### 2026-12-21 16:17 IST — Account B — hand-offs to workers 2-4 (owner: all phases in parallel)
 Account B keeps the critical path: null as its own value (stage 0), 2.3 monomorphization, typed-IR
 follow-ups (2.1b), 3.2 + 3.10, on `claude/c01-gap2-untag-pass`. Batches 13-15 pushed (9dca8837, CI

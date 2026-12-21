@@ -492,6 +492,23 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     constructors, E1012 for a function defined twice, generic let-lambdas (§8.78). Merged with master
     647c300a. Fixpoint (tags on) 2864a7ede17ad338; whole POSIX suite 3576/3576 normal, leak-checking
     and tags off.
+    Batch 16 (on the branch, CI: Windows correctness failed only on range_huge, fixed in bb44133d):
+    roadmap 1.9, the object test answers from the tag bit and header, dyn -45% instructions,
+    self-compile 20.0 -> 15.7 s (§8.79); fuzz findings, run-time struct test on non-structs (§8.80);
+    roadmap 2.8 counted range loops and 2.5 inline / % (§8.81); roadmap 2.1/2.2 checker types reach
+    the IR, return kind joins every return (§8.82). Local: fixpoint de09a6fb26d6bf89, whole suite
+    3576/3576 normal and tags off, Prism both modes, cdecl both modes.
+    Batch 17 (on the branch, WIP, NOT verified combined: the combined fixpoint run was killed by the
+    host's memory limit on 2026-12-21): null is its own value, stage 0 (§8.83); typed index reads,
+    kv loops typed (§8.85); 3.2 exhaustive match + run-time stop, 3.10 missing return is E1021
+    (§8.86). Each passed the whole suite alone. Monomorphization (§8.84, 2.3) is on
+    `claude/b-wip-mono2` (28c3862f, rebased on batch 17, whole suite 3576/3576 alone).
+    Batch 18 (each on its own WIP branch, each whole suite 3576/3576 alone): imported modules checked
+    by default (§8.87, `claude/b-wip-imports` 0dd29afe); null stage 1 warnings W1005 (§8.88,
+    `claude/b-wip-null1` faf1c0b4); 3.4 overflow (§8.89, `claude/b-wip-ovf34`) is SUPERSEDED by
+    worker 4's `claude/w4-overflow`: do not merge it. Write-ups of §8.79-8.89 are in
+    NOVA_DESIGN/c01_pending_writeups/ until folded into C01_GAP2_UNTAG_PASS.md.
+    Decision (owner via coordinator, 2026-12-21): null is its own value, separate from 0 (§8.83).
   - [ ] 1.6 module variables phase B and C, real storage (write rule = option 1)
     2026-12-14 (C01 §8.45, MODULE_STORAGE §11): phase B (main file) done locally, waits on CI: one
     runtime cell per computed top-level variable a function names; read-before-let stops with a
