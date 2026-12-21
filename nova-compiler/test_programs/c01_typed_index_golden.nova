@@ -1,0 +1,160 @@
+// Golden for index reads and loops the type checker types (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md
+// §8.85). A read whose container the IR proves a list, dict or string now calls that container's
+// own read (nova_rt_list_get, nova_rt_dict_get, nova_rt_str_char_at) instead of the dynamic
+// nova_rt_index_get; the checker types `for k, v in d` as (key, value) pairs and (position,
+// element) pairs over a list, and accepts `for x in b` over a struct with an `iter` method once b's
+// type is known (the base build rejected `fn total(b: Bag)` ... `for x in b` with E1008).
+// `for i, c in s` over a string and `for i, v in ch` over a channel read the value as a list header
+// in the runtime's nova_rt_for_kv_init (segfault in the base build). A function returning a
+// dynamic value beside `return ""` was typed string by the IR's return join, so `get(d, "n") == "5"`
+// compared a tagged int with strcmp (segfault in the base build) and its indexed read would have
+// taken the string reader.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 20
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+type Bag
+    items: list
+
+fn Bag.iter(self) -> list
+    self.items
+
+type Countdown
+    n: int
+
+fn Countdown.iter(self) -> list
+    let out = []
+    let k = self.n
+    while k > 0
+        push(out, k)
+        k = k - 1
+    out
+
+// A typed receiver: the checker knows b is a Bag at the loop.
+fn bag_total(b: Bag) -> int
+    let s = 0
+    for x in b
+        s = s + x
+    s
+
+// Unannotated: the checker types text a string, so lines and parts are lists of strings.
+fn second_fields(text)
+    let lines = split(text, "\n")
+    let out = ""
+    let i = 0
+    while i < len(lines)
+        let parts = split(lines[i], ",")
+        out = out + parts[1] + ";"
+        i = i + 1
+    out
+
+fn char_pair(s)
+    s[0] + s[-1]
+
+fn lookup(d, k)
+    d[k]
+
+fn kv_sum()
+    let s = 0
+    for k, v in {"ab": 1, "c": 2}
+        s = s + v * 10 + len(k)
+    s
+
+fn tup_sum()
+    let s = 0
+    for (k, v) in {"x": 5, "yy": 7}
+        s = s + v + len(k)
+    s
+
+fn enum_str()
+    let out = ""
+    for i, w in ["p", "q", "r"]
+        out = out + str(i) + w
+    out
+
+fn int_keys()
+    let out = ""
+    for k, v in {1: "a", 2: "b"}
+        out = out + str(k + 1) + v
+    out
+
+fn dyn_get(d: dict, k: string)
+    if contains(d, k)
+        return d[k]
+    return ""
+
+fn kv_chars(s)
+    let out = ""
+    for i, c in s
+        out = out + str(i) + c
+    out
+
+fn producer(ch)
+    send(ch, 7)
+    send(ch, 8)
+    close(ch)
+
+fn kv_channel()
+    let ch = channel()
+    spawn producer(ch)
+    let t = 0
+    for j, v in ch
+        t = t + (j + 1) * v
+    t
+
+fn chars(s)
+    let out = ""
+    for c in s
+        out = c + out
+    out
+
+fn main()
+    check("struct iter typed receiver", str(bag_total(Bag([1, 2, 3, 4]))), "10")
+    let acc = 0
+    for v in Countdown(4)
+        acc = acc + v
+    check("struct iter constructed", str(acc), "10")
+    check("split lists", second_fields("a,b\nc,d\ne,f"), "b;d;f;")
+    check("string index", char_pair("nova"), "na")
+    check("dict index", str(lookup({"k": 41}, "k") + 1), "42")
+    check("dict index missing", str(lookup({"k": 41}, "z")), "0")
+    check("for k, v over dict", str(kv_sum()), "33")
+    check("for (k, v) over dict", str(tup_sum()), "15")
+    check("for i, w over list", enum_str(), "0p1q2r")
+    check("for k, v int keys", int_keys(), "2a3b")
+    check("for c over string", chars("abc"), "cba")
+    check("for i, c over string", kv_chars("abc"), "0a1b2c")
+    check("for i, v over channel", str(kv_channel()), "23")
+    let xs = [10, 20, 30]
+    check("list negative index", str(xs[-1] + xs[0]), "40")
+    let m = [[1, 2], [3, 4]]
+    check("nested list", str(m[1][0] * m[0][1]), "6")
+    let pos = [0, 2]
+    let w = "xyz"
+    check("string uniform position", w[pos[1]] + w[pos[0]], "zx")
+    let names = ["ann", "bo"]
+    let total = 0
+    for nm in names
+        total = total + len(nm)
+    check("list of strings loop", str(total), "5")
+    let dd = {"n": 5, "l": [7, 8]}
+    check("dynamic return compared", str(dyn_get(dd, "n") == "5"), "false")
+    check("dynamic return indexed", str(dyn_get(dd, "l")[1]), "8")
+    let d = {"a": [1, 2], "b": [3]}
+    check("dict of lists", str(len(d["a"]) + d["b"][0]), "5")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

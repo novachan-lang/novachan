@@ -7489,6 +7489,7 @@ int64_t nova_rt_for_destr_init(int64_t obj) {
     return nova_rt_for_iter_init(obj);
 }
 
+int64_t nova_rt_str_char_at(int64_t str_val, int64_t index);  /* fwd decl */
 int64_t nova_rt_for_kv_init(int64_t obj) {
     if (obj == 0) return nova_rt_list_create();
     nova_list_deopt(obj);  /* S4 Stage-0: for k,v over a list yields data[i] as the value; deopt so kind=2 raw doubles box first (no-op for dict/bytes/kind0/1 via find_tag guard) */
@@ -7526,6 +7527,28 @@ int64_t nova_rt_for_kv_init(int64_t obj) {
            `size` and overread `data[i]` up to it (a wild heap read). A struct reaches here only when
            `for k,v in obj` did not statically dispatch to <Struct>__iter. Panic loudly. */
         nova_panic("for k,v over a struct whose type is not statically known, or which has no `iter(self) -> list` method: define iter and make the receiver's type resolvable (annotate the parameter if needed)");
+    }
+    if (tag != NOVA_MEM_LIST) {
+        /* C-01 §8.85: everything else was cast to NovaList, so `for i, c in "abc"` read the string's
+           bytes as a list header (segfault). A string gives (position, character) pairs, read as
+           `for c in s` reads them (nova_rt_len_any positions, nova_rt_str_char_at); anything
+           for_iter_init turns into a list (a channel's values) gives (position, value) pairs of that
+           list; any other value iterates nothing. */
+        if (tag == NOVA_MEM_RAW || tag == NOVA_MEM_FAT_STR || nova_is_readable_str(ptr)) {
+            int64_t n = nova_rt_len_any(obj);
+            int64_t sresult = nova_rt_list_create();
+            for (int64_t i = 0; i < n; i++) {
+                int64_t pair = nova_rt_list_create();
+                nova_rt_list_append(pair, nova_int_to_uniform(i));
+                nova_rt_list_append(pair, nova_rt_str_char_at(obj, i));
+                nova_rt_list_append(sresult, pair);
+            }
+            return sresult;
+        }
+        int64_t it = nova_rt_for_iter_init(obj);
+        if (it != obj && nova_mem_find_tag((void*)(uintptr_t)it) == NOVA_MEM_LIST)
+            return nova_rt_for_kv_init(it);
+        return nova_rt_list_create();
     }
     NovaList* l = (NovaList*)ptr;
     int64_t result = nova_rt_list_create();
