@@ -2180,8 +2180,12 @@ fn parse_match_expr(tokens: list, pos: int, pe: list) -> ParseResult
     let p2 = skip_nl(tokens, subject_r.pos)
     let arms = []
     let arm_col = tok_col(tokens, p2)
+    // C-01 §8.80: arms must be indented past the line that holds `match`, as in the statement form
+    // (arms_end). Without the column test a value `match` with no arms took the next ordinary line
+    // of the function as its arm, or stopped with none and was lowered anyway (invalid IR).
+    let head_col = line_start_col(tokens, pos)
     while tk(tokens, p2) != "EOF"
-        if len(arms) > 0 and tok_col(tokens, p2) < arm_col
+        if arms_end(tokens, p2, arm_col, head_col)
             break
         let cur_kind = tk(tokens, p2)
         let _neg_start = cur_kind == "OP" and tv(tokens, p2) == "-" and p2 + 1 < len(tokens) and tk(tokens, p2 + 1) == "INT"
@@ -2210,6 +2214,8 @@ fn parse_match_expr(tokens: list, pos: int, pe: list) -> ParseResult
         let body_r = parse_expr(tokens, p2, 0, pe)
         push(arms, Expr("arm", "", 0, [_final_pat, body_r.expr, guard_expr], [], ln))
         p2 = skip_nl(tokens, body_r.pos)
+    if len(arms) == 0
+        syntax_error(tokens, pos, "match has no arms; provide at least one pattern arm", pe)
     ParseResult(Expr("match", "", 0, [subject_r.expr] + arms, [], ln), p2)
 
 fn parse_pattern(tokens: list, pos: int, pe: list) -> ParseResult
@@ -13917,6 +13923,13 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                         return dest
                     ir_emit_side(b, "call", dest, ir_type_any(), arg_regs, ir_absent_sym("nova_rt_field_get"), 0)
                     return dest
+                if _bspec == "from_json" or _bspec == "from_json_safe" or _bspec == "form_as"
+                    // C-01 §8.80: the typed-let rewrite turns these into <T>__from_json & co. One
+                    // still here had no declared type to decode into (no annotation, or one naming
+                    // no type). The sole-method rule below then called the one struct's derived
+                    // `__from_json` on it (the wrong type, silently), and with no struct it became
+                    // a call through a never-assigned slot.
+                    ir_stop_unlowered_builtin(b, fn_name)
                 if contains(b.ir_methods, fn_name) and not contains(b.ir_method_dispatch, fn_name) and not ir_has_fname(b, _ukey) and not contains(b.ir_sdefs, _ukey) and resolve_runtime_fn(fn_name) == fn_name
                     // ⛔ `b.ir_methods[fn_name]` is the SOLE method of that name in the unit, and
                     // it used to be emitted with NO REGARD FOR THE ARGUMENT'S TYPE. So a bare
@@ -14833,11 +14846,14 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                 // keeps code written against the old fall-through working.
                 let m_fp_msg = ir_fresh_reg(b)
                 ir_emit_inst(b, "const_str", m_fp_msg, ir_type_str(), [], "unmatched match: no arm matched the subject value", 0)
+                // C-01 §8.80: the value stored is the call's raw 0 typed `any`, the absent value the
+                // statement form's `return 0` gives, not an int 0: an int constant is tagged to 1
+                // in the uniform slot with tags on, and a string-typed match (`return match n` with
+                // string arms) handed address 1 to print (a fuzz finding). Raw 0 reads as "" for a
+                // string consumer and as 0 for an int one, in both modes.
                 let m_fp_r = ir_fresh_reg(b)
-                ir_emit_side(b, "call", m_fp_r, ir_type_int(), [m_fp_msg], "nova_rt_match_fail", 0)
-                let m_zero = ir_fresh_reg(b)
-                ir_emit_inst(b, "const_int", m_zero, ir_type_int(), [], "0", 0)
-                ir_emit_inst(b, "slot_store", "", ir_type_void(), [m_zero], m_slot, 0)
+                ir_emit_side(b, "call", m_fp_r, ir_type_any(), [m_fp_msg], "nova_rt_match_fail", 0)
+                ir_emit_inst(b, "slot_store", "", ir_type_void(), [m_fp_r], m_slot, 0)
                 ir_finish_block(b, IrInst("goto", "", ir_type_void(), [], m_exit, 0, "pure", b.ir_cur_line))
                 ir_start_block(b, m_exit)
                 // C-01 §8.75: as the match statement does, release a Result/Option subject here.
@@ -16566,6 +16582,16 @@ fn ir_lower_assign_target(b: IrBuilder, target: Expr, val_reg: string)
                 // -1 is unambiguous as a sentinel: real slots are >= 0 (@repr(C) starts at 0).
                 if mstype == "" and contains(b.ir_fmap_collision, value) and not contains(b.ir_fmap_reprc, value)
                     fi = 0 - 1
+                // C-01 §8.80: a write to the one slot every declaring type gives `value`, through a
+                // receiver of unknown type, was not checked: `fn setx(v)  v.x = 9` then `setx(7)`
+                // stored at address 15, and given a string or a struct of another type it wrote into
+                // that object. The receiver is checked as the read checks it (3.6 owner guard).
+                if fi >= 0 and not contains(b.ir_fmap_reprc, value)
+                    let _fs_gst = mstype
+                    if _fs_gst == ""
+                        _fs_gst = ir_expr_struct_type(b, children[0])
+                    if not contains(b.ir_sdefs, _fs_gst)
+                        ir_guard_field_owner(b, target_r, value)
                 let ptr_reg = ir_fresh_reg(b)
                 // CORE_GAP 0.8: thread the field's declared type (kind slot of typ) so the emitter can
                 // keep scalar writes inline and route managed/unknown writes through nova_rt_field_set.
@@ -17898,6 +17924,16 @@ fn ti_error(st: TiState, msg: string, line: int)
     ti_error_full(st, code, msg, line, help)
 
 // ── Type display ─────────────────────────────────────────────────────────────
+
+// C-01 §8.80: `-` (both forms), `/`, `%` and `**` are arithmetic (or a struct's operator method): no runtime
+// operation takes a string, list, dict or tuple there, so `"area=" - str(n)` type-checked as a
+// string and subtracted two addresses (a fuzz finding; printing the result crashed). `+`
+// concatenates and `*` repeats, so they are not checked here.
+fn ti_check_arith_operand(st: TiState, op: string, t: NType, line: int)
+    let w = ti_walk(st, t)
+    let k = nt_get_kind(w)
+    if k == "string" or k == "list" or k == "dict" or k == "tuple"
+        ti_error(st, "operator '" + op + "' is not defined for " + ti_type_str(w) + "; it takes numbers", line)
 
 fn ti_type_str(t: NType) -> string
     match t
@@ -19828,7 +19864,7 @@ fn builtin_value_refusal(name: string) -> string
     if name == "cfg" or name == "fn_ptr"
         return "its arguments must be string literals written at the call"
     if name == "from_json" or name == "from_json_safe" or name == "form_as"
-        return "its result type is taken from the annotation where it is called (`let p: Point = from_json(s)`)"
+        return "its result type is taken from the annotation where it is called, which must name a declared type (`let p: Point = from_json(s)`)"
     if name == "fields" or name == "field_get"
         return "it is resolved from the struct type of its argument where it is called"
     if name == "select_timeout"
@@ -20822,13 +20858,19 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                 let right = ti_infer_expr(st, children[1])
                 if value == "+" or value == "-" or value == "/" or value == "%" or value == "**"
                     ti_constrain(st, left, right, eline)
+                    if value != "+"
+                        ti_check_arith_operand(st, value, left, eline)
+                        ti_check_arith_operand(st, value, right, eline)
                     return left
                 if value == "*"
                     let _mlk = nt_get_kind(ti_walk(st, left))
                     let _mrk = nt_get_kind(ti_walk(st, right))
+                    // C-01 §8.80: a string or list repeated takes an int count.
                     if _mlk == "string" or _mlk == "list"
+                        ti_constrain(st, right, nt_int(), eline)
                         return left
                     else if _mrk == "string" or _mrk == "list"
+                        ti_constrain(st, left, nt_int(), eline)
                         return right
                     else
                         ti_constrain(st, left, right, eline)
@@ -20858,6 +20900,8 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                 if value == "not"
                     ti_constrain(st, operand, nt_bool(), eline)
                     return nt_bool()
+                if value == "-"
+                    ti_check_arith_operand(st, value, operand, eline)
                 return operand
             if tag == "list"
                 // NOVA list literals may be heterogeneous (the compiler itself
@@ -30063,7 +30107,22 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                 let fg_nz = dest + ".nz"
                 let fg_v = dest + ".v"
                 let ptr_name = dest + ".ptr"
-                ire_indent(e, fg_nz + " = icmp ne i64 " + args[0] + ", 0")
+                if value == "__type_hash"
+                    // C-01 §8.80: the type-hash read is the test that a receiver of unresolved type
+                    // (an untyped parameter's `v.x`, a match on ADT constructors) is a struct at all,
+                    // so it must not dereference a value that is not one. An odd value is a tagged
+                    // int (a struct is at least 2-byte aligned) and reads as hash 0, like null: no
+                    // owner and no constructor matches it, and the field guard stops with
+                    // nova_rt_field_missing. Before, `fn g(v) v.x` then `g(5)` loaded from address 11.
+                    let fg_lo = dest + ".lo"
+                    let fg_ev = dest + ".ev"
+                    let fg_nn = dest + ".nn"
+                    ire_indent(e, fg_lo + " = and i64 " + args[0] + ", 1")
+                    ire_indent(e, fg_ev + " = icmp eq i64 " + fg_lo + ", 0")
+                    ire_indent(e, fg_nn + " = icmp ne i64 " + args[0] + ", 0")
+                    ire_indent(e, fg_nz + " = and i1 " + fg_ev + ", " + fg_nn)
+                else
+                    ire_indent(e, fg_nz + " = icmp ne i64 " + args[0] + ", 0")
                 ire_indent(e, "br i1 " + fg_nz + ", label %" + fg_fast + ", label %" + fg_null)
                 ire_line(e, fg_fast + ":")
                 ire_indent(e, ptr_name + " = inttoptr i64 " + args[0] + " to ptr")

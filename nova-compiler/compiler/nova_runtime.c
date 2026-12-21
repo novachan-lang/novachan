@@ -9376,9 +9376,13 @@ int64_t nova_rt_field_missing(int64_t val, int64_t name) {
     if (val == 0) return 0;   /* null: the field read that follows yields 0 (C-13c, null is absence) */
     const char* want = ((uint64_t)name > 0x10000ULL) ? (const char*)(uintptr_t)name : "?";
     const char* tn = NULL;
-    if (nova_rt_is_struct_value(val)) tn = nova_struct_meta_name(((const int64_t*)(uintptr_t)val)[0]);
+    /* C-01 §8.80: an odd value is a tagged int (the compiled guard reads its type hash as 0); it
+       is named as one and never looked up as an address. */
+    int is_int = NOVA_TAGS_ACTIVE && (val & 1);
+    if (!is_int && nova_rt_is_struct_value(val)) tn = nova_struct_meta_name(((const int64_t*)(uintptr_t)val)[0]);
     char msg[256];
     if (tn) snprintf(msg, sizeof msg, "field '%s' does not exist on a value of type '%s'", want, tn);
+    else if (is_int) snprintf(msg, sizeof msg, "field '%s' used on an int, which has no fields", want);
     else snprintf(msg, sizeof msg, "field '%s' read from a value that is not a struct (a dict is read with x[\"%s\"])", want, want);
     fprintf(stderr, "nova: panic: %s\n", msg);
     nova_panic(msg);
@@ -9391,7 +9395,13 @@ int64_t nova_rt_field_missing(int64_t val, int64_t name) {
 int64_t nova_rt_field_get_strict(int64_t val, int64_t name) {
     int found;
     int64_t v = nova_field_lookup(val, name, 0, &found);
-    if (!found && nova_rt_is_struct_value(val)) nova_rt_field_missing(val, name);
+    /* C-01 §8.80: a value known not to be a struct (a tagged int, or a heap string, list, dict or
+       box) stops too, as the single-owner guard's read does; a value the heap does not know (a
+       stack struct) keeps the lookup's answer. */
+    if (!found && val != 0) {
+        int is_int = NOVA_TAGS_ACTIVE && (val & 1);
+        if (is_int || nova_mem_find_tag((void*)(uintptr_t)val) != (NovaMemTag)-1) nova_rt_field_missing(val, name);
+    }
     return v;
 }
 
