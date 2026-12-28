@@ -21054,6 +21054,31 @@ fn _is_unsafe_builtin(name)
     let _ub = ["ptr_read", "ptr_write", "ptr_read_u8", "ptr_read_i8", "ptr_read_u16", "ptr_read_i16", "ptr_read_u32", "ptr_read_i32", "ptr_read_u64", "ptr_read_f32", "ptr_read_f64", "ptr_write_u8", "ptr_write_u16", "ptr_write_u32", "ptr_write_u64", "ptr_write_f32", "ptr_write_f64", "ptr_add", "ptr_diff", "memcpy_unsafe", "memset_unsafe", "alloc_raw", "free_raw", "asm"]
     return contains(_ub, name)
 
+// C-01 §8.91 (owner decision, 2026-12-28): `x == 0`, `x != 0`, `x == null` and `x != null` (either
+// side) on a value whose type is still unresolved -- still a variable at this point of inference -- is
+// a null/presence test, not evidence about x's type, so it adds no constraint. It bound x to int (0)
+// or `any` (null): clusterx's `let msg = remote_recv(conn)` then `if msg != 0` made msg an int, and
+// its later `msg["type"]` reads failed once indexing resolved pending constraints; a value the IR is
+// told is an int must hold one. Against a resolved type it constrains as before. Pending constraints
+// are not solved for the test: a value they make an int loses nothing by the skip, and solving early
+// changes what later order-sensitive checks see (forge_orm's `len(rows) == 0` before `for r in rows`).
+fn ti_null_test_unresolved(st: TiState, children: list, left: NType, right: NType) -> bool
+    if len(children) != 2
+        return false
+    let other = left
+    if not ti_is_null_test_lit(children[1])
+        if not ti_is_null_test_lit(children[0])
+            return false
+        other = right
+    nt_get_kind(ti_walk(st, other)) == "var"
+
+// The literal side of a null/presence test: `0` or `null`.
+fn ti_is_null_test_lit(e: Expr) -> bool
+    match e
+        Expr(t, v, n, c, f, l) =>
+            return t == "null" or (t == "int" and n == 0 and v == "0")
+    false
+
 fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
     match expr
         Expr(tag, value, num, children, fields, eline) =>
@@ -21516,6 +21541,8 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                         ti_constrain(st, left, right, eline)
                         return left
                 if value == "==" or value == "!=" or value == "<" or value == ">" or value == "<=" or value == ">="
+                    if (value == "==" or value == "!=") and ti_null_test_unresolved(st, children, left, right)
+                        return nt_bool()
                     ti_constrain(st, left, right, eline)
                     return nt_bool()
                 if value == "and" or value == "or"
@@ -21592,6 +21619,20 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                 let idx_subj = ti_infer_expr(st, children[0])
                 let idx_key = ti_infer_expr(st, children[1])
                 let idx_w = ti_walk(st, idx_subj)
+                // C-01 §8.91: a container whose type is still a variable here is usually bound by a
+                // deferred constraint (`let lines = split(...)`), so resolve them first, as a field
+                // read does (§8.67) -- the read then has the element type instead of `any`. §8.85 left
+                // this out because the `!= 0` null idiom had bound such a value to int
+                // (ti_null_test_unresolved now keeps it a variable). A type learned this way only
+                // TYPES the read; it never makes it an error (_idx_quiet): the read was checked against
+                // a variable before, and an error now would depend on when constraints are solved, not
+                // on the program -- forge_orm's `return acq` passes on a Result<int> error, so its
+                // `-> Result` functions are Result<int> and `rows[0]` would be "int is not indexable".
+                let _idx_quiet = false
+                if nt_get_kind(idx_w) == "var"
+                    ti_solve(st)
+                    idx_w = ti_walk(st, idx_subj)
+                    _idx_quiet = nt_get_kind(idx_w) != "var"
                 // C-07: `x[i]` used to be `any` unconditionally -- the walked container type
                 // (iwk/iwp below) was computed only to VALIDATE the key and then thrown away.
                 // Track whether we can confidently name the element/value type; if the container
@@ -21604,23 +21645,27 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                 match idx_w
                     NType(iwk, iwn, iwp, iwi) =>
                         if iwk == "int" or iwk == "float" or iwk == "bool" or iwk == "range"
-                            ti_error(st, "type " + ti_type_str(idx_w) + " is not indexable; only list, dict, and string support [] access", eline)
+                            if not _idx_quiet
+                                ti_error(st, "type " + ti_type_str(idx_w) + " is not indexable; only list, dict, and string support [] access", eline)
                         else if iwk == "list" or iwk == "string"
                             // list and string both require integer indices.
                             let kw = ti_walk(st, idx_key)
+                            let _idx_badkey = false
                             match kw
                                 NType(kwk, kwn, kwp, kwi) =>
                                     if kwk == "string" or kwk == "list" or kwk == "dict" or kwk == "struct" or kwk == "range"
-                                        ti_error(st, "type " + ti_type_str(idx_w) + " requires an integer index, but found " + ti_type_str(kw), eline)
+                                        _idx_badkey = true
+                                        if not _idx_quiet
+                                            ti_error(st, "type " + ti_type_str(idx_w) + " requires an integer index, but found " + ti_type_str(kw), eline)
                             // C-07: a string indexes to a string (mirrors str_char_at's own
                             // declared stdlib scheme, reg["str_char_at"] ~16926, which returns
                             // nt_string()); a list indexes to its element-type parameter, which
                             // nt_list(elem) always carries as params[0]. If a list type somehow
                             // reaches here with no element param, fall back to `any` (below).
-                            if iwk == "string"
+                            if iwk == "string" and not _idx_badkey
                                 _idx_result = nt_string()
                                 _idx_concrete = true
-                            else if iwk == "list" and len(iwp) > 0
+                            else if iwk == "list" and len(iwp) > 0 and not _idx_badkey
                                 _idx_result = iwp[0]
                                 _idx_concrete = true
                         else if iwk == "dict" and len(iwp) > 0
@@ -21640,14 +21685,17 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                                     k_kind = kk
                             let dk_concrete = dk_kind == "int" or dk_kind == "string" or dk_kind == "float" or dk_kind == "bool"
                             let k_concrete = k_kind == "int" or k_kind == "string" or k_kind == "float" or k_kind == "bool"
+                            let _idx_dkbad = false
                             if dk_concrete and k_concrete and dk_kind != k_kind
                                 let dk_num = dk_kind == "int" or dk_kind == "float" or dk_kind == "bool"
                                 let k_num = k_kind == "int" or k_kind == "float" or k_kind == "bool"
                                 if not (dk_num and k_num)
-                                    ti_error(st, "dict has key type " + ti_type_str(dkw) + ", but index is of type " + ti_type_str(kw), eline)
+                                    _idx_dkbad = true
+                                    if not _idx_quiet
+                                        ti_error(st, "dict has key type " + ti_type_str(dkw) + ", but index is of type " + ti_type_str(kw), eline)
                             // C-07: propagate the dict's value-type parameter (nt_dict(k, v)
                             // always carries it as params[1]) through indexing.
-                            if len(iwp) > 1
+                            if len(iwp) > 1 and not _idx_dkbad
                                 _idx_result = iwp[1]
                                 _idx_concrete = true
                         else if iwk == "tuple"
