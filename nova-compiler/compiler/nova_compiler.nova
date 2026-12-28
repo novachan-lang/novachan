@@ -2153,11 +2153,12 @@ fn parse_index(tokens: list, pos: int, target: Expr, pe: list) -> ParseResult
     ParseResult(Expr("index", "", 0, [target, idx_r.expr], [], ln), p)
 
 // `match subject { Some(tmp) => on_some, None => on_none }` -- the one-evaluation form that
-// `?.` and `??` desugar to (3.7).
+// `?.` and `??` desugar to (3.7). C-01 §8.93: marked "??" (the match's value), so the checker
+// takes a subject that is no Option (`d[k]` of a `dict<string, int>`, a plain value) as present.
 fn opt_match(subject: Expr, tmp: string, on_some: Expr, on_none: Expr, ln: int) -> Expr
     let _om_some = Expr("arm", "", 0, [Expr("pat_ctor", "Some", 0, [Expr("pat_var", tmp, 0, [], [], ln)], [], ln), on_some, null_expr()], [], ln)
     let _om_none = Expr("arm", "", 0, [Expr("pat_ctor", "None", 0, [], [], ln), on_none, null_expr()], [], ln)
-    Expr("match", "", 0, [subject, _om_some, _om_none], [], ln)
+    Expr("match", "??", 0, [subject, _om_some, _om_none], [], ln)
 
 fn parse_if_expr(tokens: list, pos: int, pe: list) -> ParseResult
     let ln = tl(tokens, pos)
@@ -12012,11 +12013,16 @@ fn ire_mark_result_box_drops(e: IrEmitter, blocks: list)
                                     rcall[r] = 1
                                 else if op == "copy" or (op == "slot_store" and ai == 0)
                                     copied[r] = 1
-                                else if not (ai == 0 and (_rb_is_reader_op(op) or (op == "call" and value == "nova_rt_any_to_str")))
+                                else if not (ai == 0 and (_rb_is_reader_op(op) or (op == "call" and (value == "nova_rt_any_to_str" or value == "nova_rt_option_tag" or value == "nova_rt_option_value"))))
                                     // C-01 §8.86: any_to_str renders a box into a new string and keeps
                                     // nothing of it; every match's no-arm exit passes it the subject,
                                     // and counting that as a non-read kept a matched-on box alive. It
                                     // is no reader call either: the match exit's release still frees.
+                                    // C-01 §8.93: nor a Some/None match's tag and payload reads
+                                    // (nova_rt_option_tag, nova_rt_option_value: the slot-0 and slot-1
+                                    // field_gets of an Ok/Err match, as calls). The tag read was a
+                                    // non-read since §8.83, so `match f()` on an Option kept every box
+                                    // (3M iterations: 145 MB, against 11 MB for the same Ok/Err match).
                                     nonread[r] = 1
                                 ai = ai + 1
                 match term
@@ -13272,9 +13278,11 @@ type IrBuilder
     // C-01 §8.90 (roadmap 2.4): a generic struct whose fields may be specialised: its name -> the
     // list of its type parameter names (ir_note_generic_struct).
     ir_sgen: dict
+    // C-01 §8.93: every generic struct's name -> its type parameter names (ir_field_is_tparam).
+    ir_stparams: dict
 
 fn new_ir_builder() -> IrBuilder
-    IrBuilder([], 0, [], "entry", {}, [], {}, 0, [], {}, {}, {}, {}, "", "", [], 0, {}, {}, [], {}, {}, {}, {}, [], {}, {}, 0, {}, {}, {}, {}, {}, {}, [], {}, {}, "", "", {}, {}, {}, [], {}, {}, {}, {}, {}, {}, {}, {}, {}, 0, {}, {}, [], 0, {}, "", {}, [], {}, {}, {}, {}, {}, {}, "", {}, {})
+    IrBuilder([], 0, [], "entry", {}, [], {}, 0, [], {}, {}, {}, {}, "", "", [], 0, {}, {}, [], {}, {}, {}, {}, [], {}, {}, 0, {}, {}, {}, {}, {}, {}, [], {}, {}, "", "", {}, {}, {}, [], {}, {}, {}, {}, {}, {}, {}, {}, {}, 0, {}, {}, [], 0, {}, "", {}, [], {}, {}, {}, {}, {}, {}, "", {}, {}, {})
 
 // Roadmap 6.3: register a function name (ir_fnames keeps the order; ir_fname_set answers membership).
 fn ir_add_fname(b: IrBuilder, name: string)
@@ -15093,6 +15101,8 @@ fn ir_ann_base_name(t: string) -> string
 // struct with 1 to 3 type parameters, at least one field declared as exactly one of them, and no
 // C layout; at most 3 so the instance set (3^k - 1, ir_ginst_names) stays small.
 fn ir_note_generic_struct(b: IrBuilder, name: string, gnames: list, params: list)
+    if len(gnames) > 0
+        b.ir_stparams[name] = gnames
     if len(gnames) == 0 or len(gnames) > 3 or contains(b.ir_repr_c_types, name)
         return
     for p in params
@@ -15101,6 +15111,15 @@ fn ir_note_generic_struct(b: IrBuilder, name: string, gnames: list, params: list
                 if contains(gnames, pt)
                     b.ir_sgen[name] = gnames
                     return
+
+// C-01 §8.93: is `ft`, the declared type of a field of struct `sname`, one of the struct's type
+// parameters? An instance's field kept uniform (`_`) still names its generic's parameter. A C
+// layout is not asked: its slots are what C reads.
+fn ir_field_is_tparam(b: IrBuilder, frt: dict, sname: string, ft: string) -> bool
+    let g = sname
+    if contains(frt, "@ginst@" + sname)
+        g = frt["@ginst@" + sname]
+    contains(b.ir_stparams, g) and contains(b.ir_stparams[g], ft) and not contains(b.ir_repr_c_types, g)
 
 // C-01 §8.90: the instance names of generic struct `name` with `k` type parameters: every
 // combination of int, float or `_` (kept uniform) per parameter but the all-`_` one, which is
@@ -15637,6 +15656,21 @@ fn ir_emit_lit_test(b: IrBuilder, val: string, pat: Expr, fail_label: string)
 //
 // A wildcard field is ignored; an int, string or range literal is a test too (C-01 §8.86,
 // ir_emit_lit_test; it used to bind a variable named after the literal).
+// C-01 §8.93: the payload a pattern's field `fi` binds. An unshadowed `Some` reads it through
+// nova_rt_option_value: its match tag came from nova_rt_option_tag (ir_emit_match_tag), which
+// answers Some for a present plain value too (`d[k] ?? D`, `x?.f` on a value that is no Option
+// cell), and that value is its own payload. Every other pattern reads the slot.
+fn ir_emit_payload_read(b: IrBuilder, fld_type: IrType, subj: string, pv: string, name: string, fi: int) -> string
+    if pv != "Some" or fi != 1 or not ir_is_builtin_sum_ctor(b, pv)
+        return ir_emit_field_read(b, fld_type, subj, name, fi)
+    let pay = ir_fresh_reg(b)
+    ir_emit_inst(b, "call", pay, ir_type_any(), [subj], "nova_rt_option_value", 0)
+    if fld_type.kind != "bool"
+        return pay
+    let dest = ir_fresh_reg(b)
+    ir_emit_inst(b, "call", dest, ir_type_int(), [pay], "nova_rt_to_bool", 0)
+    dest
+
 fn ir_destructure_ctor(b: IrBuilder, subj: string, pv: string, pfields: list, next_label: string, subj_expr: Expr)
     let _dc_fi = 1
     for _dc_fp in pfields
@@ -15645,8 +15679,7 @@ fn ir_destructure_ctor(b: IrBuilder, subj: string, pv: string, pfields: list, ne
             Expr(_dc_ft, _dc_fv, _dc_fn, _dc_fc, _dc_ff, _dc_fl) =>
                 if _dc_ft == "pat_ctor"
                     let _dc_nm = ir_variant_field_name(b, pv, _dc_fi - 1)
-                    let _dc_fd = ir_fresh_reg(b)
-                    ir_emit_inst(b, "field_get", _dc_fd, ir_type_any(), [subj], _dc_nm, _dc_fi)
+                    let _dc_fd = ir_emit_payload_read(b, ir_type_any(), subj, pv, _dc_nm, _dc_fi)
                     let _dc_h = ir_fresh_reg(b)
                     ir_emit_inst(b, "field_get", _dc_h, ir_type_int(), [_dc_fd], "__type_hash", 0)
                     let _dc_exp = ir_ctor_expected_tag(b, _dc_fv, _dc_fn)
@@ -15663,7 +15696,7 @@ fn ir_destructure_ctor(b: IrBuilder, subj: string, pv: string, pfields: list, ne
                     // binder path below and bind a variable named after the literal, so `Some(10)`
                     // matched every Some (and the arms after it never ran).
                     let _dc_lty = ir_bind_variant_payload_type(b, pv, _dc_fi - 1, _hyg_name("plit"))
-                    let _dc_lv = ir_emit_field_read(b, _dc_lty, subj, ir_variant_field_name(b, pv, _dc_fi - 1), _dc_fi)
+                    let _dc_lv = ir_emit_payload_read(b, _dc_lty, subj, pv, ir_variant_field_name(b, pv, _dc_fi - 1), _dc_fi)
                     ir_emit_lit_test(b, _dc_lv, _dc_fp, next_label)
                 else if _dc_fv != "_"
                     let _dc_ps = ir_match_ok_payload_stype(b, subj_expr, pv)
@@ -15678,7 +15711,7 @@ fn ir_destructure_ctor(b: IrBuilder, subj: string, pv: string, pfields: list, ne
                     let _dc_rn = _dc_fv
                     if contains(b.ir_sdefs, pv)
                         _dc_rn = ir_variant_field_name(b, pv, _dc_fi - 1)
-                    let _dc_bd = ir_emit_field_read(b, _dc_ty, subj, _dc_rn, _dc_fi)
+                    let _dc_bd = ir_emit_payload_read(b, _dc_ty, subj, pv, _dc_rn, _dc_fi)
                     ir_emit_inst(b, "slot_store", "", ir_hm_bind_store_type(b, _dc_fv), [_dc_bd], _dc_fv, 0)
         _dc_fi = _dc_fi + 1
 
@@ -18285,6 +18318,64 @@ fn ti_occurs(st: TiState, vid: int, t: NType) -> bool
 
 fn ti_constrain(st: TiState, a: NType, b: NType, line: int)
     push(st.ti_constraints, NConstraint(a, b, line, st.ti_in_fn))
+
+// C-01 §8.93: the type of arithmetic on `left` and `right` (already constrained together): the
+// float side when one is a float and the other an int or a bool, else `left`. Unification lets int,
+// float and bool meet without binding either, so `n * 0.5` with `n` an int was typed int (the left
+// side), and a function returning it was int to the checker. A side still a variable here is bound
+// by the constraint to the other, so `left` is right for it.
+fn ti_arith_join(st: TiState, left: NType, right: NType) -> NType
+    let lk = nt_get_kind(ti_walk(st, left))
+    let rk = nt_get_kind(ti_walk(st, right))
+    if rk == "float" and (lk == "int" or lk == "bool")
+        return right
+    left
+
+// C-01 §8.93: the subject type of a `??` / `?.` match (opt_match). An Option is itself; any other
+// resolved type T is a value that is present when it is not null (a dict read, a field), so its
+// Some arm binds a T: `Option<T>`. A read of a `dict<string, int>` was "cannot match constructor
+// 'Some' against a value of type int", and the IR answers a present plain value as Some(itself)
+// (nova_rt_option_tag).
+fn ti_opt_subject(st: TiState, t: NType) -> NType
+    let k = nt_get_kind(ti_walk(st, t))
+    if k == "sum" or k == "any" or k == "var" or k == "unit" or k == "nothing"
+        return t
+    nt_sum(t, nt_unit())
+
+// C-01 §8.93: `if is_err(v)` whose body starts with `return v` passes the error on, so the Ok
+// payload of v says nothing about the function's: the name v, else "". forge_orm's `-> Result`
+// functions (`let acq = pool_acquire_to(...)`, a Result<int>; `if is_err(acq)`, `return acq`) were
+// typed Result<int> by that return, and their later `ok(rows[0])` read rows as an int.
+fn ti_err_pass_name(st: TiState, cond: Expr, body: list) -> string
+    if len(body) == 0 or contains(st.ti_fn_pnames, "is_err")
+        return ""
+    let v = ""
+    match cond
+        Expr(ct, cv, cn, cc, cf, cl) =>
+            if ct == "call" and (cv == "is_err" or _bi_of(cv) == "is_err") and len(cc) == 1
+                match cc[0]
+                    Expr(at, av, an, ac, af, al) =>
+                        if at == "ident"
+                            v = av
+    if v == ""
+        return ""
+    match body[0]
+        Stmt(rtag, rname, rexpr, rbody, rparams, relse, rann, rline) =>
+            if rtag == "return"
+                match rexpr
+                    Expr(et, ev, en, ec, ef, el) =>
+                        if et == "ident" and ev == v
+                            return v
+    ""
+
+// C-01 §8.93: that `return v`: v is an Err, so the function returns a sum with v's error type and
+// a fresh Ok payload (v itself is still constrained to that error type).
+fn ti_err_pass_return(st: TiState, v: string, line: int) -> NType
+    let vt = ti_infer_expr(st, Expr("ident", v, 0, [], [], line))
+    let et = ti_fresh(st)
+    ti_constrain(st, vt, nt_sum(ti_fresh(st), et), line)
+    ti_ret_collect(st, st.ti_ret_var, nt_sum(ti_fresh(st), et), line, st.ti_ret_open)
+    nt_nothing()
 
 // TIER 1: return-position handling. A function WITH a concrete return annotation (is_open=false)
 // is STRICT — a `-> int` that returns a string must error, so we add the normal constraint.
@@ -21526,7 +21617,7 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                     if value != "+"
                         ti_check_arith_operand(st, value, left, eline)
                         ti_check_arith_operand(st, value, right, eline)
-                    return left
+                    return ti_arith_join(st, left, right)
                 if value == "*"
                     let _mlk = nt_get_kind(ti_walk(st, left))
                     let _mrk = nt_get_kind(ti_walk(st, right))
@@ -21539,7 +21630,7 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                         return right
                     else
                         ti_constrain(st, left, right, eline)
-                        return left
+                        return ti_arith_join(st, left, right)
                 if value == "==" or value == "!=" or value == "<" or value == ">" or value == "<=" or value == ">="
                     if (value == "==" or value == "!=") and ti_null_test_unresolved(st, children, left, right)
                         return nt_bool()
@@ -21805,6 +21896,8 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                     // subject is seen as a concrete Sum when checking Ok/Err/Some/None
                     // patterns (ti_constrain only defers; ti_solve binds + clears).
                     ti_solve(st)
+                    if value == "??"
+                        m_subj = ti_opt_subject(st, m_subj)
                 let ex_pats = []
                 let ex_guarded = []
                 let m_result = nt_any()
@@ -22611,8 +22704,13 @@ fn ti_infer_stmt_inner(st: TiState, stmt: Stmt) -> NType
                 ti_constrain(st, cond, nt_bool(), sline)
                 ti_push_scope(st)
                 let last_t = nt_unit()
+                let _ep_v = ti_err_pass_name(st, expr, body)
                 for s in body
-                    last_t = ti_infer_stmt(st, s)
+                    if _ep_v != ""
+                        last_t = ti_err_pass_return(st, _ep_v, sline)
+                        _ep_v = ""
+                    else
+                        last_t = ti_infer_stmt(st, s)
                 ti_pop_scope(st)
                 if len(else_body) > 0
                     ti_push_scope(st)
@@ -27549,7 +27647,9 @@ fn ir_builtin_any_param(name: string, idx: int) -> int
     // So does nova_rt_type_pred (is_bool / is_int / ..., C-01 §8.63), which classifies through
     // type_of: a raw bool register (`let d = id(false)` with `id` only ever given bools) reached it
     // as the int 0, and is_bool(d) said false.
-    let p0g = "|nova_rt_type_of|nova_rt_type_pred|nova_rt_type_name|nova_rt_exit_reason|nova_rt_pid_send|nova_rt_mailbox_of|nova_rt_mailbox_len|nova_rt_sha256_of_bytes|nova_rt_sha256_bytes|nova_rt_term_encode|nova_rt_term_decode|nova_rt_sched_spawn|nova_rt_at_exit|nova_rt_build_toml_format|nova_rt_build_changed_sources|nova_rt_doc_to_markdown|nova_rt_doc_to_html|nova_rt_doc_entry_count|nova_rt_ws_spawn|nova_rt_json_encode|nova_rt_deploy_validate|nova_rt_float_to_bits|nova_rt_to_float|nova_rt_to_f32|nova_rt_to_f64|nova_rt_to_u8|nova_rt_to_u16|nova_rt_to_u32|nova_rt_to_u64|nova_rt_to_i8|nova_rt_to_i16|nova_rt_to_i32|nova_rt_to_i64|nova_rt_pkg_resolve|nova_rt_from_json|nova_rt_form_as|nova_rt_pow_any|nova_rt_to_bool|"
+    // nova_rt_option_tag / nova_rt_option_value (a Some/None match's tag and Some payload, C-01
+    // §8.93) read the subject uniform: a typed int subject (`x ?? 9`) is tagged, else raw 0 is None.
+    let p0g = "|nova_rt_option_tag|nova_rt_option_value|nova_rt_type_of|nova_rt_type_pred|nova_rt_type_name|nova_rt_exit_reason|nova_rt_pid_send|nova_rt_mailbox_of|nova_rt_mailbox_len|nova_rt_sha256_of_bytes|nova_rt_sha256_bytes|nova_rt_term_encode|nova_rt_term_decode|nova_rt_sched_spawn|nova_rt_at_exit|nova_rt_build_toml_format|nova_rt_build_changed_sources|nova_rt_doc_to_markdown|nova_rt_doc_to_html|nova_rt_doc_entry_count|nova_rt_ws_spawn|nova_rt_json_encode|nova_rt_deploy_validate|nova_rt_float_to_bits|nova_rt_to_float|nova_rt_to_f32|nova_rt_to_f64|nova_rt_to_u8|nova_rt_to_u16|nova_rt_to_u32|nova_rt_to_u64|nova_rt_to_i8|nova_rt_to_i16|nova_rt_to_i32|nova_rt_to_i64|nova_rt_pkg_resolve|nova_rt_from_json|nova_rt_form_as|nova_rt_pow_any|nova_rt_to_bool|"
     if idx == 0 and (find(p0a, "|" + name + "|") != -1 or find(p0b, "|" + name + "|") != -1 or find(p0c, "|" + name + "|") != -1 or find(p0d, "|" + name + "|") != -1 or find(p0e, "|" + name + "|") != -1 or find(p0f, "|" + name + "|") != -1 or find(p0g, "|" + name + "|") != -1)
         return 1
     // idx 1 -- second-position `any` params (a genuine mix: some of these ALSO have
@@ -29269,9 +29369,10 @@ fn ir_analyze_return_type(func: IrFunction, frt: dict, fpt: dict, addr_taken: di
 //     "@uniform@", not "any": "any" leaves frt alone, so a kind an earlier pass concluded while
 //     the dynamic return was still typed would survive (§8.21);
 //   - any other mix (an int with a string, two different structs) is uniform, "@uniform@".
-// A dynamic value with no concrete return is "any", which the driver reads as "no information" and
-// leaves frt alone; "@uniform@" forces frt to "any". The register types come from inference run to
-// its own fixpoint (ir_infer_rounds), not a fixed 3 rounds.
+// No typed return at all is "any", which the driver reads as "no information" and leaves frt alone;
+// "@uniform@" forces frt to "any". Only dynamic values is "@dyn@" (C-01 §8.93): no information,
+// except that it overrules an undeclared int (see ir_type_fixpoint). The register types come from
+// inference run to its own fixpoint (ir_infer_rounds), not a fixed 3 rounds.
 fn ir_return_type_of(blocks: list, rt: dict) -> string
     let k = ""
     let has_dyn = false
@@ -29290,6 +29391,8 @@ fn ir_return_type_of(blocks: list, rt: dict) -> string
                                     has_dyn = true
                                 else
                                     k = ir_ret_join(k, rt[rv])
+    if k == "" and has_dyn
+        return "@dyn@"
     if k == ""
         return "any"
     if has_dyn and k != "float"
@@ -29899,8 +30002,19 @@ fn ir_type_fixpoint(all_fns: list, frt: dict, tramp_map: dict, at_esc: dict, dec
                     if contains(frt, fname)
                         old_type = frt[fname]
                     let new_type = ir_analyze_return_type(ir_fn, frt, fpt, at_esc, _icache)
-                    if contains(decl_float, fname) and (new_type == "int" or new_type == "any" or new_type == "val" or new_type == "@uniform@")
+                    if contains(decl_float, fname) and (new_type == "int" or new_type == "any" or new_type == "val" or new_type == "@uniform@" or new_type == "@dyn@")
                         new_type = "float"
+                    // C-01 §8.93: every return is a dynamic value, so an int kind from the checker
+                    // (the seed, ti_fn_types) or an earlier pass is no proof: the checker unifies int
+                    // with float and bool and with `any`, so `fn inc2(x) x + 1` is int to it while a
+                    // caller passing 1.5 or a list element gets the untagged bits of a float box
+                    // (`inc2(xs[0])`, `h(1.5)` through a function value: both modes). The function is
+                    // uniform unless its return is written (@dret@: the return edge converts to it).
+                    if new_type == "@dyn@"
+                        new_type = "any"
+                        if old_type == "int" and not contains(frt, "@dret@" + fname) and not contains(decl_bool, fname) and not contains(hetero, fname)
+                            frt[fname] = "any"
+                            changed = true
                     // C-01 §8.21: "@uniform@" (null first, a pointer or uniform return later) is
                     // `any`, and it may replace a narrower kind an earlier pass concluded while the
                     // later return was still untyped. Gate on only (ir_analyze_return_type).
@@ -30217,6 +30331,8 @@ fn ir_mono_seed(frt: dict, m: dict, decl_float: dict, decl_bool: dict, hetero: d
         if contains(frt, orig)
             frt[cn] = frt[orig]
         frt["@monoc@" + cn] = 1
+        if contains(frt, "@dret@" + orig)
+            frt["@dret@" + cn] = 1
         let pi = 0
         while pi < len(pins)
             for pre in ["@hmp@", "@pdecl@", "@pbool@", "@anyp@"]
@@ -34600,6 +34716,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     ire_line(e, "declare i64 @nova_rt_eq_null_ptr(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_neq_null_ptr(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_option_tag(i64) nounwind readonly")
+    ire_line(e, "declare i64 @nova_rt_option_value(i64) nounwind readonly")
     ire_line(e, "declare i64 @nova_rt_str_concat(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_int_to_str(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_bool_to_str(i64) nounwind")
@@ -36542,6 +36659,8 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     for _fr_fn in keys(b.ir_fn_returns)
         if ir_ann_bind_kind(b.ir_fn_returns[_fr_fn]) == "float"
             _decl_float[_fr_fn] = 1
+        // C-01 §8.93: a written return kind is never overruled by dynamic returns (ir_type_fixpoint).
+        frt["@dret@" + _fr_fn] = 1
     for _ar_fn in keys(b.ir_fn_returns)
         if b.ir_fn_returns[_ar_fn] == "any"
             _decl_bool[_ar_fn] = 1
@@ -36638,8 +36757,13 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                     let _pt = ir_field_decl_norm(_pt_src)
                     if _pt == "float"
                         _sfkinds = _sfkinds + "f"
-                    else if _pt == "any"
+                    else if _pt == "any" or ir_field_is_tparam(b, frt, _sdn, _pt_src)
+                        // C-01 §8.93: a field declared as a type parameter holds any value as an
+                        // `any` field does (its read is not converted), so a bool goes in as its
+                        // bool box (make_struct, field_set by "@sf@"). As ".", `Box(true).value`
+                        // went in as the int 1 (tags on: tagged) and printed 1, both modes.
                         _sfkinds = _sfkinds + "a"
+                        frt["@sf@" + _sdn + "." + _pn] = "any"
                     else if _pt == "int"
                         // C-01 §8.22: "i" for a field declared `int` and "s" for a string field,
                         // the two kinds field_get reads raw besides float. Every other field

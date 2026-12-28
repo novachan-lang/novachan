@@ -24307,17 +24307,38 @@ static int64_t nova_result_tag_is(int64_t handle, int64_t tag) {
 int64_t nova_rt_is_ok(int64_t handle) { return nova_result_tag_is(handle, 0); }
 int64_t nova_rt_is_err(int64_t handle) { return nova_result_tag_is(handle, 1); }
 /* C-01 §8.83: null is the None of every optional (`T?` is `Option<T>`), so is_none(null) holds. */
-int64_t nova_rt_is_some(int64_t handle) { return !nova_is_null_value(handle) && nova_result_tag_is(handle, 0); }
-int64_t nova_rt_is_none(int64_t handle) { return nova_is_null_value(handle) || nova_result_tag_is(handle, 1); }
-
-/* C-01 §8.83: the tag a Some/None match compares (the compiler's ir_emit_match_tag). null and the
-   missing value (raw 0) are None; anything else reads slot 0 as the inline read does (a tagged int
-   reads as 0 there, as the inline read's low-bit test answers). */
+/* C-01 §8.83: the tag a Some/None match compares (the compiler's ir_emit_match_tag). null is None,
+   and so is raw 0 with tags on, where no value is 0 (an int is tagged) and 0 is the old missing
+   value; with tags off 0 is the int 0, a present value. C-01 §8.93: a Result/Option cell answers its
+   own tag; any other value is present, so it is Some(itself) (nova_rt_option_value gives the
+   payload). This read slot 0 of every non-null value as a cell before, so `{"a": 1}["a"] ?? 9` read
+   the payload slot of the int and crashed (both modes; a string's first bytes decided its arm), and
+   `{"z": 0}["z"] ?? 9` was 9 with tags off. nova_result_probe asks the object space first, so a
+   plain int, a string, a box or a foreign pointer is never read. */
 int64_t nova_rt_option_tag(int64_t v) {
-    if (v == 0 || nova_is_null_value(v)) return 1;
-    if (v & 1) return 0;
-    return ((const NovaResult*)(uintptr_t)v)->tag;
+#if NOVA_TAGS_ACTIVE
+    if (v == 0) return 1;
+#endif
+    if (nova_is_null_value(v)) return 1;
+    NovaResult* r = NULL;
+    if (!nova_result_probe(v, &r)) return 0;
+    return r->tag;
 }
+
+/* C-01 §8.93: the payload a Some arm binds: a cell's slot 1, or a present plain value itself (the
+   Some(itself) of nova_rt_option_tag). It neither keeps nor counts what it returns (a reader, as
+   the slot read it replaces). */
+int64_t nova_rt_option_value(int64_t v) {
+    NovaResult* r = NULL;
+    if (nova_result_probe(v, &r)) return r->value;
+    return v;
+}
+
+/* C-01 §8.83: null is the None of every optional (`T?` is `Option<T>`), so is_none(null) holds.
+   C-01 §8.93: the same answer as a Some/None match (nova_rt_option_tag): a present plain value is
+   Some, and no value is read as a cell unless it is one. */
+int64_t nova_rt_is_some(int64_t handle) { return nova_rt_option_tag(handle) == 0; }
+int64_t nova_rt_is_none(int64_t handle) { return nova_rt_option_tag(handle) == 1; }
 
 int64_t nova_rt_unwrap(int64_t handle) {
     if (nova_is_null_value(handle)) {               /* C-01 §8.83: null is a None */
