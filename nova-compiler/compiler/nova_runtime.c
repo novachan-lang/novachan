@@ -2594,13 +2594,13 @@ static inline int64_t nova_clo2(int64_t clo, int64_t a, int64_t b) {
    so no new program calls them; they stay because a compiler built before §8.81 calls them, and
    such a compiler is the bootstrap seed that builds the next one against this runtime. */
 int64_t nova_rt_div_i64(int64_t a, int64_t b) {
-    if (b == 0) nova_rt_divzero_panic("division by zero");
+    if (b == 0) return 0;   /* declared readnone by the compiler: stays total until the compiler half of 3.3 (worker 4) replaces these calls */
     if (b == -1) return (int64_t)(0ULL - (uint64_t)a);
     return a / b;
 }
 
 int64_t nova_rt_mod_i64(int64_t a, int64_t b) {
-    if (b == 0) nova_rt_divzero_panic("modulo by zero");
+    if (b == 0) return 0;   /* see nova_rt_div_i64 */
     if (b == -1) return 0;
     return a % b;
 }
