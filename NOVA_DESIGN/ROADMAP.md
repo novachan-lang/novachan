@@ -515,7 +515,7 @@ Workstream E makes a NOVA package unable to quietly read files, open sockets or 
 | Item | Where | Waits on |
 | --- | --- | --- |
 | [ ] E.1 Signed packages with Sigstore keyless signing; the lockfile stores hashes, checked on install and on every build | `nova_pkg_install` (33,666), lockfile | Nothing |
-| [ ] E.2 Declared capabilities: the manifest lists `net`, `fs`, `process`, `env` and `ffi`; the compiler computes each package's real use from the builtins it reaches and fails the build if one is undeclared | `resolve_runtime_fn` (6,789) | Nothing |
+| [~] E.2 Declared capabilities: the manifest lists `net`, `fs`, `process`, `env` and `ffi`; the compiler computes each package's real use from the builtins it reaches and fails the build if one is undeclared (2026-12-28, worker 3: `nova caps <file>` lists each module's capabilities with the line of first use; `nova build`/`run` refuse a package under nova_packages/ that reaches a capability the project's nova.toml `[capabilities]` table does not grant it, imports included, and print the line to add; the platform smoke checks a package opening a socket. Open: the analysis reads direct builtin calls and imports, so a builtin reached only through a function value is not seen; packages vendored outside nova_packages/ are not checked) | `resolve_runtime_fn` (6,789) | Nothing |
 | [ ] E.3 A program can drop capabilities at start, as OpenBSD's `pledge` does | runtime `nova_rt_init` (14,510) | E.2 |
 | [ ] E.4 Reproducible builds with provenance (SLSA) | `nova_link`, release workflow | Phase 7 |
 

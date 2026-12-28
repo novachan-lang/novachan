@@ -37058,6 +37058,200 @@ fn nova_lock_check_build() -> int
                     bad = bad + 1
     bad
 
+// Roadmap E.2: capabilities. Every builtin a program can reach that touches the outside world
+// belongs to one of five capabilities: net, fs, process, env, ffi (an `extern fn`, `import c`,
+// raw pointer reads and writes, inline asm). `nova caps <file>` lists, for the file and every
+// module it imports, which capabilities it uses and where first. A package installed under
+// nova_packages/ may use only the capabilities the project's nova.toml grants it:
+//     [capabilities]
+//     http_client = ["net"]
+// `nova build` and `nova run` refuse a package that uses one it was not granted, so a new
+// version that starts reading files or opening sockets cannot do so without the project's say.
+// A module's capabilities include those of the modules it imports.
+fn nova_cap_of(name: string) -> string
+    if starts_with(name, "tcp_") or starts_with(name, "udp_") or starts_with(name, "tls_") or starts_with(name, "http_") or starts_with(name, "remote_") or starts_with(name, "dns_")
+        return "net"
+    if name == "reverse_dns" or name == "socket_option" or name == "node_connect" or name == "node_listen" or name == "ws_init" or name == "ws_recv" or name == "ws_send" or name == "ws_close" or name == "ws_shutdown" or name == "ws_spawn" or name == "ws_upgrade"
+        return "net"
+    if name == "read_file" or name == "write_file" or name == "append_file" or name == "remove_file" or name == "remove_dir" or name == "remove" or name == "rename_path" or name == "copy_file" or name == "symlink" or name == "chmod" or name == "chdir" or name == "cwd"
+        return "fs"
+    if name == "mkdir" or name == "mkdir_p" or name == "make_dir" or name == "list_dir" or name == "dir_walk" or name == "is_dir" or name == "is_file" or name == "path_exists" or name == "temp_dir" or name == "self_exe_path" or name == "build_file_mtime" or name == "hot_reload_path" or name == "lockfile_read" or name == "lockfile_write" or name == "mmap_open"
+        return "fs"
+    if starts_with(name, "file_")
+        return "fs"
+    if name == "system" or name == "exec" or name == "shell" or name == "kill"
+        return "process"
+    if name == "env" or name == "set_env"
+        return "env"
+    if starts_with(name, "ptr_read") or starts_with(name, "ptr_write") or name == "ptr_add" or name == "free_raw" or name == "asm" or name == "fn_ptr"
+        return "ffi"
+    ""
+
+type CapUse
+    cap: string
+    file: string
+    line: int
+    what: string
+
+// Capabilities a file uses itself (not through imports): cap -> CapUse of its first use.
+fn nova_caps_direct(path: string) -> dict
+    let out = {}
+    let src = read_file(path)
+    if len(src) == 0
+        return out
+    let toks = tokenize_file(src, path)
+    let i = 0
+    let n = len(toks)
+    while i < n
+        match toks[i]
+            Token(k, v, ln, c) =>
+                let cap = ""
+                let what = v
+                if k == "IDENT" and i + 1 < n
+                    match toks[i + 1]
+                        Token(k2, v2, ln2, c2) =>
+                            if k2 == "DELIM" and v2 == "("
+                                cap = nova_cap_of(v)
+                else if k == "KW" and v == "extern"
+                    cap = "ffi"
+                    what = "extern fn"
+                else if k == "KW" and v == "import" and i + 2 < n
+                    match toks[i + 1]
+                        Token(k3, v3, ln3, c3) =>
+                            if v3 == "c"
+                                cap = "ffi"
+                                what = "import c"
+                if cap != "" and not contains(out, cap)
+                    out[cap] = CapUse(cap, path, ln, what)
+        i = i + 1
+    out
+
+// Modules a file imports (resolved paths), as nova_newest_source_mtime_rec finds them.
+fn nova_caps_imports(path: string) -> list
+    let out = []
+    let dir = path_dir(path)
+    let dir_slash = ""
+    if dir != ""
+        dir_slash = dir + "/"
+    for line in split(read_file(path), "\n")
+        let t = trim(line)
+        if starts_with(t, "import ") and not starts_with(t, "import c \"")
+            let rest = trim(slice(t, 7, len(t)))
+            let sp = find(rest, " ")
+            if sp > 0
+                rest = trim(slice(rest, 0, sp))
+            if len(rest) > 0
+                let dep = resolve_module_file(rest, dir_slash)
+                if dep != ""
+                    push(out, dep)
+    out
+
+// Every module reachable from `path`, the file itself first.
+fn nova_caps_modules(path: string, seen: dict, order: list)
+    if contains(seen, path)
+        return
+    seen[path] = 1
+    push(order, path)
+    for dep in nova_caps_imports(path)
+        nova_caps_modules(dep, seen, order)
+
+// All capabilities a module reaches, its imports' included: cap -> CapUse.
+fn nova_caps_all(path: string) -> dict
+    let mods = []
+    nova_caps_modules(path, {}, mods)
+    let out = {}
+    for m in mods
+        let d = nova_caps_direct(m)
+        for cap in ["net", "fs", "process", "env", "ffi"]
+            if contains(d, cap) and not contains(out, cap)
+                out[cap] = d[cap]
+    out
+
+fn nova_caps_line(d: dict) -> string
+    let parts = []
+    for cap in ["net", "fs", "process", "env", "ffi"]
+        if contains(d, cap)
+            let u = d[cap]
+            push(parts, cap + " (" + u.what + ", " + u.file + ":" + str(u.line) + ")")
+    if len(parts) == 0
+        return "none"
+    join(parts, ", ")
+
+// `nova caps <file>`: what each module uses itself, and what the whole program reaches.
+fn nova_caps_report(path: string) -> int
+    if len(read_file(path)) == 0
+        print("error: cannot read '" + path + "'")
+        return 1
+    let mods = []
+    nova_caps_modules(path, {}, mods)
+    for m in mods
+        print(m + ": " + nova_caps_line(nova_caps_direct(m)))
+    print("whole program: " + nova_caps_line(nova_caps_all(path)))
+    0
+
+// The package a module path belongs to, when it is installed under nova_packages/, else "".
+fn nova_caps_pkg_of(path: string) -> string
+    let p = replace(path, "\\", "/")
+    let i = find(p, "nova_packages/")
+    if i < 0
+        return ""
+    let rest = slice(p, i + 14, len(p))
+    let sl = find(rest, "/")
+    if sl > 0
+        return slice(rest, 0, sl)
+    replace(rest, ".nova", "")
+
+// Capabilities nova.toml grants a package: the list in its [capabilities] table.
+fn nova_caps_granted(toml: string, pkg: string) -> dict
+    let out = {}
+    let in_sec = false
+    for raw in split(toml, "\n")
+        let t = trim(replace(raw, "\r", ""))
+        if starts_with(t, "[")
+            in_sec = t == "[capabilities]"
+        else if in_sec and starts_with(t, pkg)
+            let eq = find(t, "=")
+            if eq > 0 and trim(slice(t, 0, eq)) == pkg
+                let v = replace(replace(replace(trim(slice(t, eq + 1, len(t))), "[", ""), "]", ""), "\"", "")
+                for item in split(v, ",")
+                    let c = trim(item)
+                    if c != ""
+                        out[c] = 1
+    out
+
+// Roadmap E.2: before `nova build` / `nova run`, every installed package the program imports must
+// be granted each capability it reaches. Prints each problem with the line to add; returns how many.
+fn nova_caps_check_build(input_file: string) -> int
+    let mods = []
+    nova_caps_modules(input_file, {}, mods)
+    let toml = read_file("nova.toml")
+    let bad = 0
+    let done = {}
+    for m in mods
+        let pkg = nova_caps_pkg_of(m)
+        if pkg != "" and not contains(done, pkg)
+            done[pkg] = 1
+            let uses = nova_caps_all(m)
+            let granted = nova_caps_granted(toml, pkg)
+            let missing = []
+            for cap in ["net", "fs", "process", "env", "ffi"]
+                if contains(uses, cap) and not contains(granted, cap)
+                    push(missing, cap)
+            if len(missing) > 0
+                print("error: package '" + pkg + "' uses capabilities nova.toml does not grant it: " + join(missing, ", "))
+                for cap in missing
+                    let u = uses[cap]
+                    print("  " + cap + ": " + u.what + " at " + u.file + ":" + str(u.line))
+                let all = []
+                for cap in ["net", "fs", "process", "env", "ffi"]
+                    if contains(uses, cap)
+                        push(all, "\"" + cap + "\"")
+                print("  = help: if you trust it with these, add to nova.toml:")
+                print("      [capabilities]")
+                print("      " + pkg + " = [" + join(all, ", ") + "]")
+                bad = bad + 1
+    bad
+
 // PkgFetchResult: nova_pkg_download used to return a bare int (ok/fail), which lost two things
 // nova_pkg_install needs for C-19: the REF actually fetched (may differ from the request -- see
 // below) and a content hash to pin. `ok` is 1/0 exactly like the old int return.
@@ -40087,6 +40281,7 @@ fn compiler_main()
         print("  install               Download all dependencies from nova.toml")
         print("  doc <file.nova>       Write <file>.md: every fn and type with its comment")
         print("  explain [code]        Explain an error or warning code, such as E1002")
+        print("  caps <file.nova>      List the capabilities (net, fs, process, env, ffi) each module uses")
         print("  publish               Not available yet: there is no package registry to publish to")
         print("")
         print("Tools:")
@@ -40421,6 +40616,11 @@ fn compiler_main()
         print("package as a git repository, and others add it with `nova add <name>` once its registry")
         print("entry exists.")
         exit(1)
+    if cmd == "caps"
+        if len(arguments) < 3
+            print("Usage: nova caps <file.nova>")
+            exit(1)
+        exit(nova_caps_report(arguments[2]))
     if cmd == "explain"
         if len(arguments) < 3
             exit(nova_explain(""))
@@ -40619,6 +40819,9 @@ fn compiler_main()
             set_env("NOVA_DWARF_VARS", "1")
         if cmd != "compile" and nova_lock_check_build() > 0
             print("error: installed packages do not match nova.lock; nothing was built")
+            exit(1)
+        if cmd != "compile" and nova_caps_check_build(input_file) > 0
+            print("error: a package uses capabilities it was not granted; nothing was built")
             exit(1)
         if cmd == "compile"
             let ll = if output_file != ""

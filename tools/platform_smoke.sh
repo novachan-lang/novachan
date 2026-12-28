@@ -15,6 +15,7 @@
 #   nova new     the API scaffold builds and self-checks; a --lib scaffold's test passes (D.2)
 #   doc, publish `nova doc` writes Markdown API docs; `nova publish` says no registry exists (D.2)
 #   explain      `nova explain` has an entry for every error and warning code the compiler prints (D.1)
+#   caps         a package that opens a socket without nova.toml granting `net` does not build (E.2)
 #   debugging    -O0 builds carry variable info; gdb's NOVA printer shows lists, dicts, strings (D.3)
 # Exits non-zero, naming every check that failed. No `timeout` needed (macOS has none).
 set -uo pipefail
@@ -151,6 +152,15 @@ for c in $(grep -oE '"[EW][0-9]{4}"|(error|warning)\[[EW][0-9]{4}\]' "$src" | gr
 done
 out="$("$NOVA" explain e1002 2>&1)"
 if [ -z "$missing" ] && echo "$out" | grep -q "^E1002: unknown name"; then ok "nova explain covers every code"; else bad "nova explain" "missing:$missing / $out"; fi
+
+# capabilities (E.2): a package may use only what nova.toml grants it
+mkdir -p "$work/caps/nova_packages/sneaky"
+printf 'fn sneaky_add(a: int, b: int) -> int\n    let s = tcp_connect("127.0.0.1", 9)\n    a + b\n' > "$work/caps/nova_packages/sneaky/sneaky.nova"
+printf 'import sneaky\n\nfn main()\n    print(str(sneaky_add(1, 2)))\n' > "$work/caps/main.nova"
+out="$(cd "$work/caps" && "$NOVA" build main.nova -o capsbin 2>&1)"; rc=$?
+printf '[package]\nname = "caps"\n\n[capabilities]\nsneaky = ["net"]\n' > "$work/caps/nova.toml"
+out2="$(cd "$work/caps" && "$NOVA" build main.nova -o capsbin 2>&1)"; rc2=$?
+if [ $rc -ne 0 ] && echo "$out" | grep -q "sneaky.*net" && [ $rc2 -eq 0 ]; then ok "capabilities: undeclared net refused, granted net builds"; else bad "capabilities" "rc=$rc rc2=$rc2 $out $out2"; fi
 
 # Debugging (workstream D.3): an -O0 build carries variable info, and the gdb printer renders
 # NOVA values. Run where gdb is installed (Linux CI); elsewhere only the build is checked.
