@@ -9413,7 +9413,10 @@ int64_t nova_rt_field_get(int64_t val, int64_t name) {
    time, a value whose type does not declare that field (the compiled guard compares slot 0
    against every declaring type first). Reading the flat-map slot anyway was an out-of-bounds or
    foreign-field read; this names the field and the receiver's type and panics instead. A null
-   receiver returns, so the guarded read keeps its documented null -> 0 result. */
+   receiver (the raw 0 of an unset pointer) returns, so the guarded read keeps its documented
+   0 result. The null VALUE (C-01 §8.83, its own singleton since null stage 0) is a missing value
+   read as a struct: it stops here and says so (null safety, roadmap Phase 3), where before §8.83 it
+   was the raw 0 and read 0. Returning would let the read that follows index the 2-word box. */
 int64_t nova_rt_field_missing(int64_t val, int64_t name) {
     if (val == 0) return 0;   /* null: the field read that follows yields 0 (C-13c, null is absence) */
     const char* want = ((uint64_t)name > 0x10000ULL) ? (const char*)(uintptr_t)name : "?";
@@ -9425,6 +9428,7 @@ int64_t nova_rt_field_missing(int64_t val, int64_t name) {
     char msg[256];
     if (tn) snprintf(msg, sizeof msg, "field '%s' does not exist on a value of type '%s'", want, tn);
     else if (is_int) snprintf(msg, sizeof msg, "field '%s' used on an int, which has no fields", want);
+    else if (nova_is_null_value(val)) snprintf(msg, sizeof msg, "field '%s' read from null (a missing value)", want);
     else snprintf(msg, sizeof msg, "field '%s' read from a value that is not a struct (a dict is read with x[\"%s\"])", want, want);
     fprintf(stderr, "nova: panic: %s\n", msg);
     nova_panic(msg);
