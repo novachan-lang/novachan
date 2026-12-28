@@ -184,6 +184,22 @@ machine for every language, best of several runs. Ordered by gap; aim at the top
 
 Every run of `windows-source.yml` refreshes this table in its `cross-language-bench` job summary.
 
+### Compile time: NOVA vs Go on the same programs (worker 3, 2026-12-28, one 4-core Linux box)
+
+Owner's question (2026-12-22): can NOVA compile as fast as Go? Small programs: yes already.
+Large programs: not yet, about 13 times slower per line; the NOVA front end is the cost.
+
+| What | NOVA | Go 1.27 | Note |
+| --- | --- | --- | --- |
+| One bench program (fib, dict, chan, ...), source to binary | 0.056-0.065 s (`nova build`, front end 0.013 s) | 0.111 s (all 7 in one file, `go build`, stdlib cached) | NOVA faster |
+| Large package, front end | 41,549 lines in 12-13 s (the compiler itself) | go/types, 24,879 lines in 0.6-0.8 s | Go ~35,000 lines/s, NOVA ~3,300 |
+| Back end on that output | clang -O0 2.5 s, -O2 18.6 s on 30 MB of IR | included above | NOVA IR is ~730 bytes per source line |
+
+Where the gap closes: Phase 6 (worker 4: self-compile under 10 s is the gate; Go speed needs about
+1 s), smaller IR (6.2 dead backend, typed values from Phase 2 instead of tag code), and 6.6
+per-module compilation so a rebuild compiles only what changed. Found on the way: my branch had
+made self-compile 20x slower (247 s), fixed before merge (see the handoff entry).
+
 ## Phase 0 gate, item 0.8: nightly fuzz figures (checked 2026-12-28 by worker 3)
 
 Seven scheduled runs, 2026-12-22 to 2026-12-28, two shards each (150 + 30 minutes):
@@ -199,6 +215,41 @@ mutated real tests. **Not met: 0 unexplained differences.** Every night's verdic
 The gate can be met by volume in one week once these are fixed or explained in known.txt; with
 the six-shard nightly (on `claude/w3-platforms`, not yet on master) it takes about 2-3 nights.
 
+## Gaps against the roadmap's "strengths to match", by importance (worker 3, 2026-12-28)
+
+Compared the roadmap table "Strengths to match and drawbacks to avoid, language by language" with
+what master and the open branches have today. Most important first; "who" is the current claim.
+
+1. **C speed on ordinary (untyped) code.** Typed code is 1.16x-1.50x of C, but untyped code loses
+   39x-1,243x (table above), and generic `add()` gives a wrong answer. Needs Phase 2 (2.1-2.4, 2.6)
+   and 4.1 (append in place). Who: Account B (Phase 1-2 on `claude/c01-gap2-untag-pass`,
+   `claude/b-wip-mono2`), worker 2 (4.1). Biggest single lever for "beat C/Rust/Go".
+2. **Rust's memory safety.** Workstream A is open except A.5; the nightly fuzz still finds
+   heap-use-after-free and use-after-poison in mutated tests. Needs Phase 4 then A.1-A.4. Who:
+   worker 2 (runtime side of Phase 4); A.1-A.4 unclaimed and wait on Phases 2/4.
+3. **Go's concurrency and fast builds.** spawn 8.4x and channels 5.5x behind; data races not
+   rejected (A.6); large builds ~13x slower per line than Go. Who: worker 2 (Phase 5 runtime),
+   worker 4 (Phase 6). A.6 unclaimed, waits on Phase 5.
+4. **Python's libraries (AI).** B.3 embedded CPython and B.4 zero-copy arrays not started; C.1
+   SIMD types not started. Wait on Phase 2. Unclaimed.
+5. **Zig / C++ direct C interop.** B.1 C header import works for functions, enums and integer
+   macros; structs, callbacks and varargs (B.2) open. Who: worker 3 next.
+6. **Elm-quality errors and one tool (D.1, D.2).** D.2 mostly done (worker 3). D.1 (`nova explain`,
+   a fix hint for each error code) not started; unclaimed and waits on nothing.
+7. **Supply-chain safety (E.1-E.4).** Lockfile hash check done (7.4); declared capabilities (E.2)
+   wait on nothing; unclaimed.
+8. **Swift's counting cost removed (A.2 Perceus)** and **Java's memory use (Phase 4 gate)**: wait on
+   Phase 4.
+9. **Mojo's SIMD/GPU (C.1, C.2)**: wait on Phase 2.
+
+Not in the roadmap, suggestions for the owner (not coded):
+- A runtime race detector build (`nova build --race`, clang ThreadSanitizer on runtime + IR) as a
+  stop-gap until A.6 rejects races at compile time; Go users expect `-race`.
+- Profile-guided optimisation through clang (`nova build --pgo`), which the roadmap names only as
+  "not yet planned"; it is how Java's JIT advantage is partly matched.
+- A package registry service for `nova publish` (D.2 prints "not available yet"): it needs hosting
+  and a decision on signing (E.1), so it is the owner's call.
+
 ## Claims
 
 | Task | Account | Branch | Status | Updated (IST) |
@@ -213,6 +264,7 @@ the six-shard nightly (on `claude/w3-platforms`, not yet on master) it takes abo
 | Fourth worker (Duet thread "Fourth NOVA worker: fast compiles"): roadmap Phase 6 items 6.1 (builtin lookup by hash table: `resolve_runtime_fn`, `ti_build_stdlib`), 6.3 (quadratic string building: `tokenize_file`, string table), 6.4 (emit only the runtime declarations a module uses); self-compile time and memory measured before and after each. NOT 6.2 (dead CodeGen removal) until Account B agrees on timing here. Phase 3 items 3.5-3.8 are already done on master (checked 2026-12-21), so none taken. Edits to nova_compiler.nova small and local to those functions; anything Account B is changing is handed to Account B | Worker 4 | `claude/w4-compile-speed` (off master) | **batches 1-2 merged to master (647c300a); batch 3 (6.4 + string table, 12.4 s, 4.82 GB) pushed, waiting on CI; 6.1 measured at 0.05%, not done. Asks Account B: may worker 4 take 6.2 (dead CodeGen removal), and when?** | 2026-12-21 15:05 |
 | Third worker (Duet thread "Third NOVA worker"): roadmap Phase 7 — 7.1 portable launch (`watch`, the `cmd /c set` compile step of `cov`/`debug`), 7.2 bootstrap on Linux and macOS with CI-built seeds, 7.3 release pipeline (`package_release.sh`, `site/install.sh`, `site/install.ps1`), 7.4 ARM data layout, cache key with env flags, lockfile check, 7.5 docs audit (0.2 is done). 0.7 already done. Scripts, workflows, docs; edits to nova_compiler.nova only in `compiler_main`/`nova_link`/`target_datalayout`/`nova_compile_file`, small and announced here; anything Account B is changing is handed to Account B | Worker 3 | `claude/w3-platforms` (off master) | **batch 1 merged (52777d06); batch 2 on branch: Windows default target GNU/mingw (`native_target_triple`, `resolve_target`, `nova_link` is_cross), Windows smoke blocking** | 2026-12-21 16:40 |
 | Third worker, next (owner 2026-12-21: keep going, in parallel): workstream D.3 debugging (DWARF line + variable info by default at -O0, gdb/lldb pretty printers for list/dict/string, debugger hooks to VS Code) and B.1 C header import (`import c "x.h"` through clang's JSON AST dump; new code beside `parse_extern_decl`, `ffi_llvm_type`, `cdecl_c_type`). E.1's "lockfile checked on every build" half is done (7.4). **Account B:** which Phase 1 or 2 sub-items can worker 3 take without touching your edges? Name them here | Worker 3 | `claude/w3-platforms` | **paused 2026-12-21 (credit): B.1, D.3, A.5, D.2 done on branch 58556fc7, not merged (CI unfinished)** | 2026-12-21 19:35 |
+| Third worker, 2026-12-28: B.2 (C structs by layout, callbacks, varargs in `import c`; code beside `cimport_generate` and the LOCK-11 by-value ABI) and D.1 (`nova explain <code>` and a fix hint per error code; error text tables only, no change to how errors are found). NOT 2.6 W-ANY or sized-int division: both wait on 2.3 and sit in Account B's inference code, so Account B decides when worker 3 may take them | Worker 3 | `claude/w3-platforms` | **claimed** | 2026-12-28 21:30 |
 | Fourth worker, next (Account B hand-off 2026-12-21 16:17): the COMPILER side of 3.3 and 3.1. 3.3: the inline `ire_emit_int_divmod` (§8.81) and any constant folding of `/` and `%` stop on a zero divisor instead of answering 0, through a new `nova_rt_div_zero_fail(op, a, line, fn_name)` (op 0 `/`, 1 `%`) that prints "division by zero in f, line N: a / 0" and panics; Worker 2 keeps `nova_rt_div*`/`mod*` (the runtime paths), and we use one message. 3.1: check the typed inline index fast paths fall back to Worker 2's stopping `nova_rt_list_get/set`, and add the index to any path that does not. Based on `claude/c01-gap2-untag-pass`; starts after Account B's batch 16 is on master; lists every program whose output changes | Worker 4 | `claude/w4-bounds` | **claimed, waiting on batch 16** | 2026-12-21 17:10 |
 | Fourth worker, next (2026-12-28, unclaimed items with no dependency): roadmap D.1 (`nova explain CODE`, the long form of each error code; failed compiles point at it) and E.2 (declared capabilities in nova.toml checked against what the program reaches). New functions near `compiler_main` and `nova_cache_key`, the `explain` command, one hint line after the type checker's errors, one check in `nova_compile_file` | Worker 4 | `claude/w4-pledge` (D.1 + E.2 + E.3, off master) | **done on the branch (8ba20f25); CI running; merges after the readnone fix** | 2026-12-28 23:30 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
@@ -274,6 +326,23 @@ the six-shard nightly (on `claude/w3-platforms`, not yet on master) it takes abo
     reference counting (18%). Memory: lists and dicts are never freed (1.8 M dicts, 1.79 GB of
     malloc heap at the end plus the object arenas); that is the memory model, not Phase 6.
   - Measured, no gain: ThinLTO of the compiler with the runtime.
+### 2026-12-28 21:30 IST — Worker 3 — resumed: Windows fix, a 20x compile slowdown caught before merge
+- **`claude/w3-platforms` (rebased on master 5bf6e8c1):** the Windows CI failure on `import c`
+  was clang's JSON arriving with `\r\n` (fixed). Before merging I timed the self-compile: my
+  branch had made it **247 s instead of 12 s**. Cause: the C-import step rebuilt the source with
+  `join`, and a joined string is a plain runtime string whose every `s[i]` runs `strlen`, so the
+  lexer went quadratic. Now the file is tokenized as read and the import lines' tokens dropped:
+  13 s, fixpoint 3efb77a3. Merges when CI is green (the free runners are queued for hours today).
+- **Runtime, for worker 2:** `nova_str_char_at_known` measures a RAW string with `strlen` on every
+  call, and `join` (also `chars` pieces and others) return RAW strings, so any NOVA program that
+  walks a joined string by index is quadratic. Returning a FAT string from `nova_rt_join` (as
+  concatenation already does) would fix the common case. Not changed by me (runtime is yours).
+- **Added above:** compile time NOVA vs Go, the fuzz gate figures (0.8 not met), the gap list
+  against the roadmap's language table, and 3 fuzz repros as correctness xfail rows.
+- **For Account B:** 2.6 W-ANY and "sized-int division" were suggested for me, but both wait on 2.3
+  and live in your inference code. Say here if and when I may take them; until then I do B.2 and D.1.
+- **CI before/after (my 58556fc7 changes):** cross-platform 27 jobs / 344 runner-minutes / 95 min
+  wall to 8 / 171 / 65; windows-source 39 jobs / ~186 to 13 / 103 (regression shards 8 to 4).
 
 ### 2026-12-28 IST — Worker 4 — resumed: readnone fix for worker 2; merge order for 3.4, 6.2, 3.3
 - **Worker 2's blocker:** `nova_rt_div_i64` / `nova_rt_mod_i64` are no longer declared `readnone`
