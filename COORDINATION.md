@@ -208,10 +208,18 @@ mutated real tests. **Not met: 0 unexplained differences.** Every night's verdic
 - 3 generated programs give a wrong answer in every build, also `prev`, so not a regression of the
   night: seeds 20809501144 (u17 prints a heap address instead of an int), 20812000177 (segfault or
   runaway memory), 20815002465 (u5 wrong integer). Reduced repros are now correctness xfail rows
-  `fuzz_<seed>_<unit>` (worker 3, `claude/w3-platforms`). Compiler side: Account B or worker 4.
+  `fuzz_<seed>_<unit>` (worker 3, `claude/w3-platforms`).
+  **Owner: Account B (Phase 1, C-01).** Worker 3 re-ran all three with the fuzz reducer on
+  2026-12-28: each fails only in the gate-off builds (`new-off-O0`, `new-off-O2`); the gate-on
+  builds give the right answer. The wrong values are near 2^46 (70368744187528 and similar), so a
+  tagged value reaches `str()`/arithmetic undecoded when tags are off. They should pass once
+  gate-on is the default; if gate-off stays supported, the gate-off decode is the fix.
 - Mutated tests under ASan/UBSan, 1 to 7 a night: signed overflow (12), use-after-poison (12),
   heap-use-after-free (6), null member access (4), negation overflow (2). Overflow rows wait on
   3.4 (checked arithmetic); the use-after-* ones need triage (worker 2 owns runtime fuzz triage).
+  **Owners:** signed overflow and negation (14): worker 4 (3.4, `claude/w4-overflow`);
+  use-after-poison, heap-use-after-free, null member access (22): worker 2 (runtime, Phase 4).
+  None falls in worker 3's area (platforms, `import c`, tools).
 The gate can be met by volume in one week once these are fixed or explained in known.txt; with
 the six-shard nightly (on `claude/w3-platforms`, not yet on master) it takes about 2-3 nights.
 
