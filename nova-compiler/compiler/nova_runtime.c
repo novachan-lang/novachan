@@ -7543,26 +7543,48 @@ int64_t nova_rt_dict_set_concat2(int64_t handle, int64_t a, int64_t b, int64_t v
    mutable heap state. Strings (immutable) and channels are shared by ref.
    A visited map handles cycles; a depth cap guards the C stack. */
 
+/* Visited map (old object -> its copy), so shared substructure and cycles are copied once. Open
+   addressing on the pointer, so a copy of N objects costs O(N) (the old linear scan made a 20k-element
+   nested list cost 89 ms to send). cap is a power of two, kept at most half full. */
 typedef struct { int64_t* olds; int64_t* news; int64_t n; int64_t cap; } NovaCopyMap;
 
+static inline uint64_t nova_copymap_slot(int64_t key, int64_t cap) {
+    uint64_t h = (uint64_t)key >> 3;
+    h ^= h >> 29; h *= 0xbf58476d1ce4e5b9ULL; h ^= h >> 32;
+    return h & (uint64_t)(cap - 1);
+}
+
 static int64_t nova_copymap_find(NovaCopyMap* m, int64_t key) {
-    for (int64_t i = 0; i < m->n; i++)
+    if (m->cap == 0) return 0;
+    for (uint64_t i = nova_copymap_slot(key, m->cap);; i = (i + 1) & (uint64_t)(m->cap - 1)) {
         if (m->olds[i] == key) return m->news[i];
-    return 0;
+        if (m->olds[i] == 0) return 0;
+    }
 }
 
 static void nova_copymap_put(NovaCopyMap* m, int64_t key, int64_t val) {
-    if (m->n >= m->cap) {
+    if ((m->n + 1) * 2 > m->cap) {
         int64_t nc = m->cap < 16 ? 16 : m->cap * 2;
-        int64_t* no = (int64_t*)realloc(m->olds, (size_t)nc * sizeof(int64_t));
-        if (!no) return;                 /* OOM: keep old map; depth cap backstops */
-        m->olds = no;
-        int64_t* nn = (int64_t*)realloc(m->news, (size_t)nc * sizeof(int64_t));
-        if (!nn) return;
-        m->news = nn;
-        m->cap = nc;
+        int64_t* no = (int64_t*)calloc((size_t)nc, sizeof(int64_t));
+        int64_t* nn = (int64_t*)calloc((size_t)nc, sizeof(int64_t));
+        if (no && nn) {
+            for (int64_t i = 0; i < m->cap; i++) {
+                if (!m->olds[i]) continue;
+                uint64_t j = nova_copymap_slot(m->olds[i], nc);
+                while (no[j]) j = (j + 1) & (uint64_t)(nc - 1);
+                no[j] = m->olds[i]; nn[j] = m->news[i];
+            }
+            free(m->olds); free(m->news);
+            m->olds = no; m->news = nn; m->cap = nc;
+        } else {
+            free(no); free(nn);
+            if (m->n + 1 >= m->cap) return;   /* OOM and full: not recorded (the depth cap backstops) */
+        }
     }
-    m->olds[m->n] = key; m->news[m->n] = val; m->n++;
+    uint64_t j = nova_copymap_slot(key, m->cap);
+    while (m->olds[j] && m->olds[j] != key) j = (j + 1) & (uint64_t)(m->cap - 1);
+    if (!m->olds[j]) m->n++;
+    m->olds[j] = key; m->news[j] = val;
 }
 
 /* Deep-copy recursion ceiling. nova_deep_copy_rec uses ~80-128 bytes of stack per
@@ -7714,6 +7736,67 @@ int64_t nova_rt_deep_copy(int64_t v) {
     free(m.olds);
     free(m.news);
     return r;
+}
+
+/* Roadmap 5.5: may a move-send hand the receiver this value itself instead of a deep copy? Only when
+   no part of it can still be reached by the sender: every mutable object in the graph (list, dict,
+   struct/closure, bytes, typed array) has a count of exactly 1, so its one owner is its parent and,
+   at the root, the reference the sender gives up. Immutable parts (strings, float/bool boxes) and
+   channels may be shared, as nova_deep_copy_rec shares them. Anything arena-owned, a collection
+   handle (pq/deque/lru/... and the string buffer), an iterator, or a graph deeper than the copy's own
+   limit says no, and the caller deep copies. A cycle always has a node with a count of 2 or more, so
+   the walk ends without a visited set. Reads only; never changes a count. */
+static int nova_send_movable_rec(int64_t v, int depth) {
+    if ((uint64_t)v < 0x10000ULL) return 1;
+    if (depth > NOVA_DEEP_COPY_FIBER_LIMIT) return 0;
+    void* p = (void*)(uintptr_t)v;
+    NovaMemTag tag = nova_mem_find_tag(p);
+    if (tag == (NovaMemTag)-1) return 1;              /* scalar / unmanaged: the copy passes it as is */
+    if (tag == NOVA_MEM_CHANNEL) return 1;            /* the shared comm primitive */
+    int32_t c = NOVA_RC_LOAD(p);
+    if (c & NOVA_RC_ARENA_BIT) return 0;              /* freed with its arena: must be copied out */
+    switch (tag) {
+    case NOVA_MEM_RAW:
+        return NOVA_RAW_KINDED(p) ? 0 : 1;            /* string: immutable; kinded = mutable collection */
+    case NOVA_MEM_FAT_STR:
+    case NOVA_MEM_BOX:
+        return 1;
+    case NOVA_MEM_BYTES:
+    case NOVA_MEM_TARRAY:
+        return c == 1;
+    case NOVA_MEM_LIST: {
+        if (c != 1) return 0;
+        NovaList* l = (NovaList*)p;
+        if (l->elem_kind == 2) return 1;              /* raw doubles */
+        if (NOVA_TAGS_ACTIVE && l->elem_kind == 1) return 1;   /* raw ints */
+        for (int64_t i = 0; i < l->size; i++)
+            if (!nova_send_movable_rec(l->data[i], depth + 1)) return 0;
+        return 1;
+    }
+    case NOVA_MEM_DICT: {
+        if (c != 1) return 0;
+        NovaDict* d = (NovaDict*)p;
+        for (int64_t i = 0; i < d->size; i++)
+            if (!nova_send_movable_rec(d->keys[i], depth + 1) || !nova_send_movable_rec(d->vals[i], depth + 1)) return 0;
+        return 1;
+    }
+    case NOVA_MEM_STRUCT: {
+        if (c != 1) return 0;
+        int64_t nslots = NOVA_STRUCT_NSLOTS(p);
+        int64_t* sl = (int64_t*)p;
+        for (int64_t i = 1; i < nslots; i++)
+            if (!nova_send_movable_rec(sl[i], depth + 1)) return 0;
+        return 1;
+    }
+    default:
+        return 0;                                     /* iterator or anything else: copy, as before */
+    }
+}
+static int nova_send_movable(int64_t v) {
+    if ((uint64_t)v < 0x10000ULL) return 1;
+    if (nova_arena_mode) return 0;   /* counts are not kept */
+    if (nova_weak_any()) return 0;   /* a weak reference could hand the object back to the sender */
+    return nova_send_movable_rec(v, 0);
 }
 
 int64_t nova_rt_dict_len(int64_t handle) {
@@ -10808,23 +10891,16 @@ int64_t nova_rt_channel_send(int64_t handle, int64_t value) {
    so we skip the deep copy and transfer the value directly. */
 int64_t nova_rt_channel_send_move(int64_t handle, int64_t value) {
     NovaChannel* ch = (NovaChannel*)(uintptr_t)handle;
-    /* ARENA-ESCAPE SAFETY (the move-send sibling of the nova_rt_channel_send fix). Move proves the sender
-       won't reuse `value`, so we normally enqueue it raw. BUT if `value` is ARENA-resident (built in the
-       active per-request/message arena), a raw enqueue hands the receiver a pointer that arena_exit frees
-       WHOLESALE -> cross-task use-after-free (and rc_dec later on a non-rc arena pointer). In that case fall
-       back to the COPYING send: nova_rt_channel_send materializes an independent RC-heap copy (active_arena
-       cleared) and owns the close-path rc_dec. The arena source is reclaimed wholesale and move semantics
-       means the caller never drops it -> no leak, no double-free, no UAF. RC-heap / scalar / literal values
-       are NOT arena-resident and keep the zero-copy move. The arena test mirrors nova_deep_copy_rec exactly:
-       a managed object (find_tag != -1) whose rc field carries NOVA_RC_ARENA_BIT. */
-    if ((uint64_t)value >= 0x10000ULL) {
-        NovaTaskState* _ms_t = nova_cur();
-        if (_ms_t && _ms_t->active_arena) {
-            void* _ms_p = (void*)(uintptr_t)value;
-            if (nova_mem_find_tag(_ms_p) != (NovaMemTag)-1 && (NOVA_RC_COUNT(_ms_p) & NOVA_RC_ARENA_BIT))
-                return nova_rt_channel_send(handle, value);
-        }
-    }
+    /* Roadmap 5.5: the compiler emits a move-send when the sender gives `value` up. The receiver
+       gets the object itself only when the whole value is uniquely owned (nova_send_movable: every
+       mutable part has count 1, nothing arena-owned or weakly referenced); otherwise part of it is
+       still reachable by the sender (an inner list another variable holds, a struct field, a dict
+       value), and the COPYING send gives the receiver an independent RC-heap copy (active_arena
+       cleared) so neither side sees the other's changes. That fallback does not release `value`:
+       today the compiler also emits a move for a borrowed parameter (its check counts uses only),
+       so dropping the sender's reference here could free the caller's object. */
+    if (!nova_send_movable(value))
+        return nova_rt_channel_send(handle, value);
     /* Green task: PARK (yield to the carrier) on a full bounded channel instead of
        blocking the carrier OS thread — mirrors nova_rt_channel_send (INV-6 / RACE-19).
        Move semantics: enqueue `value` directly (no deep copy). On close, return -1
