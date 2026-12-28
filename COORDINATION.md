@@ -263,6 +263,17 @@ Not in the roadmap, suggestions for the owner (not coded):
 Each line: the pair, the files, the cause, and who resolves. Tracker files and the correctness
 MANIFEST merge as a union, so only code and workflow clashes show here.
 
+- **2026-12-29 05:10 IST, first scheduled run (integration.yml run 52401235165, master 8aafb6a0,
+  6 branches found by the script):** merged together: `w2-runtime-tooling`, `w3-next`, `w4-attrs`;
+  their combined head ed042dd2 is on `claude/integration`, with cross-platform (52403087264) and
+  Windows from source (52403090277) started on it. Left out:
+  - `c01-gap2-untag-pass` vs master: windows-source.yml, the linux-regression matrix. Account B:
+    `mode: [fullrc, nofullrc, tagsoff]`, `shard: [0, 1, 2, 3]` when merging master.
+  - `w4-combined-b` vs `w2-runtime-tooling` and `w4-attrs`: nova_compiler.nova, nova_runtime.c,
+    probe_div_zero.errre (both sides change division by zero). Worker 4 with worker 2.
+  - `w4-pledge` vs `w3-next`: nova_runtime.c, both append an E.3 function at the end of the file
+    (expected; the join plan in the 04:20 IST entry settles it).
+
 - **2026-12-28 23:30 IST, master ce5b0898 + 7 branches (run by hand by worker 3, locally):** merged
   cleanly: `c01-gap2-untag-pass`, `w4-overflow-b`, `w4-6.2-b`, `w4-speed-b`. Clashes, all with
   `claude/c01-gap2-untag-pass`:
