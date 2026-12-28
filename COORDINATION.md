@@ -263,6 +263,12 @@ Not in the roadmap, suggestions for the owner (not coded):
 Each line: the pair, the files, the cause, and who resolves. Tracker files and the correctness
 MANIFEST merge as a union, so only code and workflow clashes show here.
 
+- **2026-12-29 06:40 IST, tests on that combined head (ed042dd2):** Windows build passed; two Linux
+  shards fail on `_kat_pulse` and `_kat_pulse_debug` ("string repeat: out of memory
+  (70368744183656 copies of 5 bytes)": a tagged int reaches string repeat as its count). Checked
+  each branch alone, built from its own seed: master, `w3-next` and `w4-attrs` pass it;
+  **`w2-runtime-tooling` (f5d7f053) alone fails it.** Worker 2.
+
 - **2026-12-29 05:10 IST, first scheduled run (integration.yml run 52401235165, master 8aafb6a0,
   6 branches found by the script):** merged together: `w2-runtime-tooling`, `w3-next`, `w4-attrs`;
   their combined head ed042dd2 is on `claude/integration`, with cross-platform (52403087264) and
