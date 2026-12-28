@@ -16612,7 +16612,9 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                         inc_r = ir_fresh_reg(b)
                         ir_emit_inst(b, "const_int", inc_r, ir_type_int(), [], "1", 1)
                     let new_idx = ir_fresh_reg(b)
-                    ir_emit_inst(b, "add", new_idx, ir_type_int(), [next_idx, inc_r], "+", 0)
+                    // Roadmap 3.4: the step after the last element may pass the int range (the loop
+                    // ends on the remaining count), so this add wraps on purpose ("w": unchecked).
+                    ir_emit_inst(b, "add", new_idx, ir_type_int(), [next_idx, inc_r], "+w", 0)
                     ir_emit_inst(b, "slot_store", "", ir_type_void(), [new_idx], idx_slot, 0)
                     if rem_slot != ""
                         let rem_old = ir_fresh_reg(b)
@@ -25174,7 +25176,7 @@ fn ir_const_fold(func: IrFunction) -> IrFunction
                                         else if contains(const_vals, args[0]) and contains(const_vals, args[1])
                                             match typ
                                                 IrType(tk, _, _, _) =>
-                                                    if (tk == "int" or tk == "any") and const_vals[args[1]] != 0
+                                                    if (tk == "int" or tk == "any") and const_vals[args[1]] != 0 and not (const_vals[args[1]] == 0 - 1 and ir_sub_overflows(0, const_vals[args[0]]))
                                                         let result = const_vals[args[0]] / const_vals[args[1]]
                                                         const_vals[dest] = result
                                                         push(new_insts, IrInst("const_int", dest, ir_type_int(), [], str(result), result, "pure", line))
@@ -29960,7 +29962,22 @@ fn ire_emit_width_wrap(e: IrEmitter, dest: string, raw: string, w: string)
 // it is 0 or -1 (b + 1 <=u 1), so the sdiv/srem can never trap; x % 1 is already the 0 both edges
 // answer, and for the quotient those two edges are exactly the wrapping x * b (0 and -x).
 // Branch-free, and with a constant divisor LLVM folds the selects away.
-fn ire_emit_int_divmod(e: IrEmitter, dest: string, a: string, b: string, is_div: bool)
+fn ire_emit_int_divmod(e: IrEmitter, dest: string, a: string, b: string, is_div: bool, line: int)
+    // Roadmap 3.4: the smallest int divided by -1 does not fit; with checks on it stops (`%` by -1
+    // is 0 and fits).
+    if is_div and ire_overflow_checked(e)
+        let dn = str(e.ire_tc)
+        e.ire_tc = e.ire_tc + 1
+        ire_indent(e, "%dvm" + dn + " = icmp eq i64 " + a + ", -9223372036854775808")
+        ire_indent(e, "%dvn" + dn + " = icmp eq i64 " + b + ", -1")
+        ire_indent(e, "%dvb" + dn + " = and i1 %dvm" + dn + ", %dvn" + dn)
+        ire_indent(e, "%dvk" + dn + " = xor i1 %dvb" + dn + ", true")
+        ire_indent(e, "br i1 %dvk" + dn + ", label %dvok" + dn + ", label %dvfail" + dn + ", !prof !90")
+        ire_line(e, "dvfail" + dn + ":")
+        ire_overflow_fn_str(e, dn)
+        ire_indent(e, "call i64 @nova_rt_overflow_fail(i64 4, i64 " + a + ", i64 " + b + ", i64 " + str(line) + ", i64 %ovs" + dn + ")")
+        ire_indent(e, "unreachable")
+        ire_line(e, "dvok" + dn + ":")
     let bp1 = dest + ".dbp"
     let ok = dest + ".dok"
     let bs = dest + ".dbs"
@@ -30240,7 +30257,7 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                             ire_mark_float(e, dest)   // Repr Inference: SSA temp, provably raw double bits
                         else if tk == "int"
                             // C-01 §8.81 (roadmap 2.5): inline, both modes (see ire_emit_int_divmod).
-                            ire_emit_int_divmod(e, dest, args[0], args[1], true)
+                            ire_emit_int_divmod(e, dest, args[0], args[1], true, line)
                         else
                             ire_indent(e, dest + " = call i64 @nova_rt_div(i64 " + args[0] + ", i64 " + args[1] + ")")
             else if op == "mod"
@@ -30267,7 +30284,7 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                             ire_mark_float(e, dest)   // Repr Inference: SSA temp, provably raw double bits
                         else if tk == "int"
                             // C-01 §8.81 (roadmap 2.5): inline, both modes (see ire_emit_int_divmod).
-                            ire_emit_int_divmod(e, dest, args[0], args[1], false)
+                            ire_emit_int_divmod(e, dest, args[0], args[1], false, line)
                         else
                             // CORE_GAP 0.2/0.3: guard int %0 + box-aware for `any` (never srem on box pointer bits)
                             ire_indent(e, dest + " = call i64 @nova_rt_mod(i64 " + args[0] + ", i64 " + args[1] + ")")
