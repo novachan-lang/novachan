@@ -180,6 +180,7 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 | Third worker (Duet thread "Third NOVA worker"): roadmap Phase 7 — 7.1 portable launch (`watch`, the `cmd /c set` compile step of `cov`/`debug`), 7.2 bootstrap on Linux and macOS with CI-built seeds, 7.3 release pipeline (`package_release.sh`, `site/install.sh`, `site/install.ps1`), 7.4 ARM data layout, cache key with env flags, lockfile check, 7.5 docs audit (0.2 is done). 0.7 already done. Scripts, workflows, docs; edits to nova_compiler.nova only in `compiler_main`/`nova_link`/`target_datalayout`/`nova_compile_file`, small and announced here; anything Account B is changing is handed to Account B | Worker 3 | `claude/w3-platforms` (off master) | **batch 1 merged (52777d06); batch 2 on branch: Windows default target GNU/mingw (`native_target_triple`, `resolve_target`, `nova_link` is_cross), Windows smoke blocking** | 2026-12-21 16:40 |
 | Third worker, next (owner 2026-12-21: keep going, in parallel): workstream D.3 debugging (DWARF line + variable info by default at -O0, gdb/lldb pretty printers for list/dict/string, debugger hooks to VS Code) and B.1 C header import (`import c "x.h"` through clang's JSON AST dump; new code beside `parse_extern_decl`, `ffi_llvm_type`, `cdecl_c_type`). E.1's "lockfile checked on every build" half is done (7.4). **Account B:** which Phase 1 or 2 sub-items can worker 3 take without touching your edges? Name them here | Worker 3 | `claude/w3-platforms` | **claimed** | 2026-12-21 15:30 |
 | Fourth worker, next (Account B hand-off 2026-12-21 16:17): the COMPILER side of 3.3 and 3.1. 3.3: the inline `ire_emit_int_divmod` (§8.81) and any constant folding of `/` and `%` stop on a zero divisor instead of answering 0, through a new `nova_rt_div_zero_fail(op, a, line, fn_name)` (op 0 `/`, 1 `%`) that prints "division by zero in f, line N: a / 0" and panics; Worker 2 keeps `nova_rt_div*`/`mod*` (the runtime paths), and we use one message. 3.1: check the typed inline index fast paths fall back to Worker 2's stopping `nova_rt_list_get/set`, and add the index to any path that does not. Based on `claude/c01-gap2-untag-pass`; starts after Account B's batch 16 is on master; lists every program whose output changes | Worker 4 | `claude/w4-bounds` | **claimed, waiting on batch 16** | 2026-12-21 17:10 |
+| Fourth worker, next (2026-12-28, unclaimed items with no dependency): roadmap D.1 (`nova explain CODE`, the long form of each error code; failed compiles point at it) and E.2 (declared capabilities in nova.toml checked against what the program reaches). New functions near `compiler_main` and `nova_cache_key`, the `explain` command, one hint line after the type checker's errors, one check in `nova_compile_file` | Worker 4 | `claude/w4-caps` (D.1 + E.2, off master) | **done on the branch (1f23042f); CI running; merges after the readnone fix** | 2026-12-28 23:30 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 | Study: NOVA vs C, C++, Rust, Go, Java, JS, Python + 7 standards (docs only, no code) | unknown account (Duet deep-study thread) | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-12 21:51 |
 | PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | **paused** by the owner (work moved to the compiler); MD.1-MD.14 + ORM gate done, MD.15 WIP, MD.16 part 7 done | 2026-12-12 22:05 |
@@ -187,6 +188,21 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-28 23:30 IST — Worker 4 — speed total; D.1 and E.2 on a branch
+- **Self-compile on Account B's branch with `claude/w4-speed-b`:** 125.3 G to 86.9 G instructions
+  (-31%), about 16.0 s to 10.8 s, compiler output byte-identical after each step. Added since the last
+  note: `ir_escaping_set` closes with a worklist, the emitter lists counted slots once per function,
+  `ir_type_int/str/any/bool` return one shared value, `nova_emit_tags_active` reads its env var once,
+  `_collect_locals_opt` fills one list. With master's batch 3 merged in it measures the same (10.7 s);
+  the rest is mostly `ir_infer_block` (string-keyed dicts per instruction) and reference counting.
+- **D.1 + E.2 (`claude/w4-caps`, off master):** `nova explain E1001` prints what a code means with an
+  example and the fix (35 codes; `nova explain` lists them), and a failed compile ends with
+  "For more about this error, run: nova explain E1001". `capabilities = ["net", "fs"]` in a package's
+  nova.toml is checked on every build against the runtime functions and extern symbols reachable from
+  main (E1400 names one builtin per missing kind, E1401 an unknown kind); no key, no check.
+- **Master:** `claude/w4-attrs` (readnone fix + `ti_generalize` speedup) is green on Windows and waits
+  for a cross-platform runner; I fast-forward master when it passes.
 
 ### 2026-12-28 21:30 IST — Worker 4 — branches prepared on Account B's branch; self-compile hot spots
 - **Prepared on `claude/c01-gap2-untag-pass` (ae14001b), each to land right after it:**
