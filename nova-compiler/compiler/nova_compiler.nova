@@ -10603,6 +10603,33 @@ fn ire_emit_elem_rebind(e: IrEmitter, slot: string, new_v: string)
 // C-01 §8.76: the inlined front of nova_rt_rc_rebind. Most rebinds change nothing: a return gives
 // back a counted slot that was never bound (0 -> 0), a loop rebinds the value it already holds.
 // Measured on the compiler compiling itself: 110M of 347M rebind calls were such no-ops.
+// Roadmap 6 (self-compile gate): `s == "lit"` (and `!=`) where one side is a non-empty string
+// literal. The first byte of the other side is compared with the literal's first byte inline, and
+// strcmp runs only when they match. In the compiler compiling itself most such tests fail on the
+// first byte (op == "call", tag == "fn", ...): 84 M of its strcmp calls came from two functions.
+fn ire_emit_str_eq_c_def(e: IrEmitter)
+    ire_line(e, "define internal i64 @nova_str_eq_c(ptr %a, ptr %b, i8 %c) alwaysinline nounwind \{")
+    ire_line(e, "entry:")
+    ire_line(e, "  %f = load i8, ptr %a, align 1")
+    ire_line(e, "  %m = icmp eq i8 %f, %c")
+    ire_line(e, "  br i1 %m, label %slow, label %done")
+    ire_line(e, "slow:")
+    ire_line(e, "  %s = call i32 @strcmp(ptr %a, ptr %b)")
+    ire_line(e, "  %z = icmp eq i32 %s, 0")
+    ire_line(e, "  br label %done")
+    ire_line(e, "done:")
+    ire_line(e, "  %r = phi i1 [ false, %entry ], [ %z, %slow ]")
+    ire_line(e, "  %x = zext i1 %r to i64")
+    ire_line(e, "  ret i64 %x")
+    ire_line(e, "\}")
+
+// The first byte of a literal, as an LLVM i8 constant (signed, as `load i8` reads it).
+fn ire_lit_first_byte(t: string) -> int
+    let c = ord(char_at(t, 0))
+    if c > 127
+        c = c - 256
+    c
+
 fn ire_emit_rc_rebind_inl_def(e: IrEmitter)
     ire_line(e, "define internal i64 @nova_rc_rebind_inl(i64 %o, i64 %n, i64 %k) alwaysinline nounwind \{")
     ire_line(e, "entry:")
@@ -27576,9 +27603,12 @@ type IrEmitter
                                 // ire_const_float which is also filled unconditionally), but every
                                 // SITE that reads it to change codegen is itself gated on
                                 // nova_emit_tags_active(), so gate-off output is unaffected.
+    ire_const_str: dict         // Roadmap 6 (self-compile gate): fn name + "|" + register -> the text
+                                // of the string LITERAL that defined it, so `s == "lit"` tests the
+                                // first byte inline before calling strcmp (@nova_str_eq_c).
 
 fn new_ir_emitter(filename: string, target: string) -> IrEmitter
-    let e = IrEmitter([], [], {}, 0, {}, 0, filename, {}, 200, [], 0, target, {}, [], 0, {}, {}, {}, 0, 0, -1, {}, 0, 0, {}, {}, {}, {}, {}, 0, "", {}, {}, {}, 0, {}, {}, {}, {}, {}, {}, 0, [], 0, {}, {}, {}, {}, {}, {})
+    let e = IrEmitter([], [], {}, 0, {}, 0, filename, {}, 200, [], 0, target, {}, [], 0, {}, {}, {}, 0, 0, -1, {}, 0, 0, {}, {}, {}, {}, {}, 0, "", {}, {}, {}, 0, {}, {}, {}, {}, {}, {}, 0, [], 0, {}, {}, {}, {}, {}, {}, {})
     // #33: enable DWARF variable emission when requested (NOVA_DWARF_VARS or `nova debug`).
     if env("NOVA_DWARF_VARS") != "" and env("NOVA_DWARF_VARS") != "0"
         e.ire_dwarf_vars = 1
@@ -28050,6 +28080,8 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                 ire_mark_float(e, dest)   // Repr Inference: SSA temp, provably raw double bits
                 e.ire_const_float[dest] = 1   // a LITERAL: float-ness can never be invalidated
             else if op == "const_str"
+                if len(value) > 0
+                    e.ire_const_str[e.ire_cur_fn_name + "|" + dest] = value
                 let str_name = ire_intern_string(e, value)
                 let byte_len = len(value) + 1
                 let ptr_reg = dest + ".p"
@@ -28296,9 +28328,16 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                             let tmp = dest + ".cmp"
                             ire_indent(e, p0 + " = inttoptr i64 " + args[0] + " to ptr")
                             ire_indent(e, p1 + " = inttoptr i64 " + args[1] + " to ptr")
-                            ire_indent(e, cmp + " = call i32 @strcmp(ptr " + p0 + ", ptr " + p1 + ")")
-                            ire_indent(e, tmp + " = icmp eq i32 " + cmp + ", 0")
-                            ire_indent(e, dest + " = zext i1 " + tmp + " to i64")
+                            let _sek1 = e.ire_cur_fn_name + "|" + args[1]
+                            let _sek0 = e.ire_cur_fn_name + "|" + args[0]
+                            if contains(e.ire_const_str, _sek1)
+                                ire_indent(e, dest + " = call i64 @nova_str_eq_c(ptr " + p0 + ", ptr " + p1 + ", i8 " + str(ire_lit_first_byte(e.ire_const_str[_sek1])) + ")")
+                            else if contains(e.ire_const_str, _sek0)
+                                ire_indent(e, dest + " = call i64 @nova_str_eq_c(ptr " + p1 + ", ptr " + p0 + ", i8 " + str(ire_lit_first_byte(e.ire_const_str[_sek0])) + ")")
+                            else
+                                ire_indent(e, cmp + " = call i32 @strcmp(ptr " + p0 + ", ptr " + p1 + ")")
+                                ire_indent(e, tmp + " = icmp eq i32 " + cmp + ", 0")
+                                ire_indent(e, dest + " = zext i1 " + tmp + " to i64")
                         else
                             // DYNAMIC COMPARISON: box a PROVABLY-RAW float operand first.
                             // Reaching here means at least one side is statically `any`, so fcmp
@@ -28370,9 +28409,24 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                             let tmp = dest + ".cmp"
                             ire_indent(e, p0 + " = inttoptr i64 " + args[0] + " to ptr")
                             ire_indent(e, p1 + " = inttoptr i64 " + args[1] + " to ptr")
-                            ire_indent(e, cmp + " = call i32 @strcmp(ptr " + p0 + ", ptr " + p1 + ")")
-                            ire_indent(e, tmp + " = icmp ne i32 " + cmp + ", 0")
-                            ire_indent(e, dest + " = zext i1 " + tmp + " to i64")
+                            let _snk1 = e.ire_cur_fn_name + "|" + args[1]
+                            let _snk0 = e.ire_cur_fn_name + "|" + args[0]
+                            if contains(e.ire_const_str, _snk1) or contains(e.ire_const_str, _snk0)
+                                let _snl = p0
+                                let _snr = p1
+                                let _snt = ""
+                                if contains(e.ire_const_str, _snk1)
+                                    _snt = e.ire_const_str[_snk1]
+                                else
+                                    _snl = p1
+                                    _snr = p0
+                                    _snt = e.ire_const_str[_snk0]
+                                ire_indent(e, tmp + " = call i64 @nova_str_eq_c(ptr " + _snl + ", ptr " + _snr + ", i8 " + str(ire_lit_first_byte(_snt)) + ")")
+                                ire_indent(e, dest + " = xor i64 " + tmp + ", 1")
+                            else
+                                ire_indent(e, cmp + " = call i32 @strcmp(ptr " + p0 + ", ptr " + p1 + ")")
+                                ire_indent(e, tmp + " = icmp ne i32 " + cmp + ", 0")
+                                ire_indent(e, dest + " = zext i1 " + tmp + " to i64")
                         else
                             // DYNAMIC COMPARISON: box a PROVABLY-RAW float operand first.
                             // Reaching here means at least one side is statically `any`, so fcmp
@@ -31248,6 +31302,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     ire_line(e, "declare i32 @puts(ptr) nounwind")
     ire_line(e, "declare i32 @printf(ptr, ...) nounwind")
     ire_line(e, "declare i32 @strcmp(ptr, ptr) nounwind readonly")
+    ire_emit_str_eq_c_def(e)
     ire_line(e, "declare i64 @nova_rt_list_create() nounwind")
     ire_line(e, "declare i64 @nova_rt_deep_copy(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_list_create_filled(i64, i64) nounwind")
