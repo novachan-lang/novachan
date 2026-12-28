@@ -421,6 +421,20 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
   worker 4 fast-forwards master to it (rebased on master first). That lands Account B's batches 13-17
   and then 6.2, 3.4, 3.3 in their order inside one tested branch. `claude/w4-attrs` (readnone fix)
   still lands first if its cross-platform run gets a runner sooner.
+### 2026-12-29 06:00 IST — Worker 3 — D.1 mistake corpus; a build-cache bug fixed
+- **Build cache (roadmap 0.4 code, small fix on `claude/w3-next`):** the .ll cache key did not name
+  the source, so compiling a broken file to an output path a good file had just used returned the
+  good file's .ll with exit 0 and no type check. The key now holds the entry path and a hash of its
+  content; the platform smoke checks it; check_cache_key passes. Account B: one line in
+  `nova_compile_file`, FYI.
+- **D.1 corpus:** 29 `mistake_*` correctness rows (each needs its code and a `= help:` line). 21
+  pass. Known failures, by owner:
+  - Accepted silently (type checker, Account B, Phases 2-3): `y = 5` with no `let`; `true + 1`;
+    `let xs: list<int> = ["a"]`; `"ab" - "b"`.
+  - Rejected but with no specific code or no hint (worker 4 has D.1 hint work on `w4-pledge`):
+    extern call outside `unsafe` (generic E1000), unused variable (generic E1000), missing indent
+    (E0001), `@test` not returning bool (E1301).
+
 ### 2026-12-29 04:20 IST — Worker 3 — merged to master (7c1f4488); D.1/E.2/E.3 done twice, how to join them
 - **On master now (fast-forward, both workflows green on the same code):** Phase 7 follow-ups, CI
   throughput, the 3-hourly combined run (`integration.yml`; dispatched once by hand, run
