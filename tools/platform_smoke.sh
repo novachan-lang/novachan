@@ -156,6 +156,14 @@ if [ "$(uname -s)" = "Linux" ]; then
     else bad "drop_capabilities" "$out"; fi
 fi
 
+# build cache: a .ll built from one source is never served for another compiled to the same path
+mkdir -p "$work/cachek"
+printf 'fn main()\n    print("ok")\n' > "$work/cachek/good.nova"
+printf 'fn main()\n    print(str(missing_name))\n' > "$work/cachek/bad.nova"
+(cd "$work/cachek" && "$NOVA" good.nova same.ll > /dev/null 2>&1); rc1=$?
+(cd "$work/cachek" && "$NOVA" bad.nova same.ll > /dev/null 2>&1); rc2=$?
+if [ $rc1 -eq 0 ] && [ $rc2 -ne 0 ]; then ok "build cache keyed on the source file"; else bad "build cache keyed on the source file" "good rc=$rc1, bad into the same .ll rc=$rc2"; fi
+
 # `nova explain` (D.1): every code in the compiler source has an entry, and one prints in full
 src="$here/../nova-compiler/compiler/nova_compiler.nova"
 listed="$("$NOVA" explain 2>&1)"
