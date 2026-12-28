@@ -294,6 +294,66 @@ preference:
    (containers/structs/closures mutated since last collection). This is a real future
    sub-project; the arena removes the urgency (the hot path never needs it).
 
+### 3.8.1 Built: automatic, incremental cycle collection (roadmap 4.5, 2026-12-28)
+Item 2 above now exists in the runtime (`nova_cyc_candidate`, `nova_cyc_slice`; the long comment
+"4.5 AUTOMATIC, INCREMENTAL CYCLE COLLECTION" in nova_runtime.c is the reference). It is
+synchronous trial deletion after Bacon & Rajan (ECOOP 2001, section 3), on by default
+(`NOVA_CYCLE_AUTO=0` turns it off, `-DNOVA_NO_CYCLE_COLLECT` compiles it out, wasm/freestanding
+builds never have it; `NOVA_CYCLE_STATS=1` prints what it did at exit).
+
+* **Candidates.** `nova_rc_dec_internal` records an object when a decrement leaves it alive,
+  only if it can be on a cycle: a boxed list (`elem_kind` 0), a dict, or a hashed struct whose
+  type can reach itself, decided from the field types the compiler already registers
+  (`nova_rt_register_struct_field`): strings, scalars, `list<int>`-style containers of acyclic
+  types and other acyclic struct types do not count; `any`, generics and unknown names do. An
+  object with no cycle-capable child at that moment is skipped too (the decrement that later
+  makes a cycle unreachable lands on a member that has a child then). The candidate set is
+  sharded by address (16 locks) and an object leaves it when it is freed.
+* **Slices.** When the set reaches the trigger (8192 at least), one slice takes up to 1024 roots,
+  builds the subgraph they reach through exactly the slots `nova_rc_free` releases, subtracts
+  internal edges from a side copy of the counts, keeps whatever is referenced from outside (and
+  all it reaches), and frees the rest. A slice that would visit more than 2^20 objects gives up.
+  The trigger returns to its minimum after a slice that found garbage and doubles (up to the
+  live object count) after one that did not. No pass ever walks the whole heap. Measured: 1M
+  two-object cycles, slices of at most ~0.7 ms on one carrier.
+* **Errs safe.** The trial only leaves edges out (never counts one that holds no count), so a
+  mistake can only keep an object alive.
+* **Destructors (4.6) and weak refs.** A group with no destructor gets its counts zeroed while
+  the world is stopped (`weak_upgrade` revives only a count above 0), its internal edges cut,
+  and each member freed through `nova_rc_free` (weak refs read as gone, outbound edges released).
+  A group with a destructor is held, the world released, each destructor run once (recorded
+  first, so no free path runs it again), then re-checked under a stopped world: a member a
+  destructor stored somewhere, and all it reaches, is kept (its destructor stays recorded as run),
+  the rest freed without a second run.
+
+**More than one carrier: a small stop-the-world on points the runtime already has.** A trial
+over a graph another thread is changing can free a live object, so a slice runs only while it
+is the only thread running NOVA code. `g_cyc_world` counts threads that may run NOVA code: the
+main thread and every `@cdecl` entry (`nova_rt_ensure_init`), each carrier except while it sleeps
+in its idle wait, pool and work-stealing workers while they run a task, offload workers while
+they run a job, pmap/pfilter/pfor workers for their life. The collector sets `g_cyc_stw` and
+waits, a bounded spin, for the count to fall to itself; a thread entering the world waits while
+the flag is set (a Dekker handshake on sequentially consistent atomics); a running thread steps
+out at a safepoint -- a decrement that records a candidate, or a struct allocation from compiled
+code -- neither of which holds a lock the collector takes. If the world does not empty in time
+(a task computing without allocating), the slice is skipped and retried after more candidates:
+no unbounded wait, no deadlock. No NOVA code runs while the world is stopped; destructors and
+frees run after it is released, on objects no other thread can reach. Several carriers making
+garbage faster than one slice frees it are slowed (back-pressure) once the set is four times
+past the trigger. Rejected alternatives: collecting only while single-threaded (the default is
+one carrier per CPU, so it would never run), per-object locks (a lock on every count change).
+
+**Compiler hand-off.** The trial sees only counts. A local the compiler never releases (today:
+every local that escapes into another object, and every rebind of such a local) keeps a count
+the collector must treat as a live outside reference, so the canonical `a.other = b; b.other = a`
+in a loop is only collected once the compiler emits the scope-exit / rebind release for escaped
+locals (row `cycle_pairs_memory`, xfail; the runtime half is proven by `cycle_pairs_auto_memory`,
+which releases with `nova_rt_rc_drop_temp`). Field reads that outlive their statement must be
+counted first (the same prerequisite as the 4.2 `field_set_owned` hand-off): a borrow into a
+cycle that a later release makes unreachable would be freed under it. Optional, for speed: a
+per-object "buffered" bit (the allocator or the header) would replace the hash-set insert and
+remove on the hot path.
+
 ### 3.9 Perf plan (to reach default-on)
 - **Typed fast-path dec:** when the compiler KNOWS a slot is heap-typed (list/dict/str/struct),
   emit a direct header decrement that SKIPS `nova_mem_find_tag` validation (validation is only
