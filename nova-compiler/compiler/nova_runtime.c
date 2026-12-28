@@ -7873,10 +7873,10 @@ int64_t nova_rt_deep_copy(int64_t v) {
 
 /* Roadmap 5.5: may a move-send hand the receiver this value itself instead of a deep copy? Only when
    no part of it can still be reached by the sender: every mutable object in the graph (list, dict,
-   struct/closure, bytes, typed array) has a count of exactly 1, so its one owner is its parent and,
+   struct, bytes, typed array) has a count of exactly 1, so its one owner is its parent and,
    at the root, the reference the sender gives up. Immutable parts (strings, float/bool boxes) and
    channels may be shared, as nova_deep_copy_rec shares them. Anything arena-owned, a collection
-   handle (pq/deque/lru/... and the string buffer), an iterator, or a graph deeper than the copy's own
+   handle (pq/deque/lru/... and the string buffer), a closure, an iterator, or a graph deeper than the copy's own
    limit says no, and the caller deep copies. A cycle always has a node with a count of 2 or more, so
    the walk ends without a visited set. Reads only; never changes a count. */
 static int nova_send_movable_rec(int64_t v, int depth) {
@@ -7914,7 +7914,10 @@ static int nova_send_movable_rec(int64_t v, int depth) {
         return 1;
     }
     case NOVA_MEM_STRUCT: {
-        if (c != 1) return 0;
+        /* A closure (or repr_c struct) is not HASHED: a closure's captures are stored without a
+           count (a captured list keeps count 1 while the enclosing scope still holds it), so its
+           counts prove nothing. Copy it. */
+        if (c != 1 || !NOVA_STRUCT_HASHED(p)) return 0;
         int64_t nslots = NOVA_STRUCT_NSLOTS(p);
         int64_t* sl = (int64_t*)p;
         for (int64_t i = 1; i < nslots; i++)
