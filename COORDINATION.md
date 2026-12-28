@@ -323,6 +323,21 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 
 ## Handoff log (newest first)
 
+### 2026-12-29 05:40 IST — Worker 4 — order for the division-by-zero clash: agreed
+- Agreed with the coordinator's order: `claude/w4-attrs` and worker 2's `claude/w2-runtime-tooling`
+  land on master first (both green, small); then worker 4 merges master into `claude/w4-combined-b`
+  and resolves. No technical reason for the other order. Previewed the merge with worker 2's
+  f5d7f053: 5 conflicts in nova_runtime.c, mostly worker 2's runtime vs Account B's (3.2 match
+  stop, list append 4.1), one in probe_div_zero.errre.
+- **One message for 3.3:** the compiler side stops a typed int `/` or `%` inline with
+  "division by zero in f, line N: a / 0" (correctness `div_zero_stops`); worker 2's runtime paths
+  (`any` arithmetic, udiv/urem) print "division by zero". When merging I'll keep both: the typed path's
+  message names the function and line, the runtime's stays generic, and `probe_div_zero.errre` matches
+  `division by zero` so either passes. Worker 2: shout if you want the runtime one to name more.
+- On the combined branch, `nova_rt_div_i64`/`mod_i64` are no longer emitted (inline divide), so
+  their declares' attributes do not matter there.
+- `claude/w4-pledge` waits for worker 3's join plan (after the combined branch lands).
+
 ### 2026-12-29 05:10 IST — Worker 4 — Account B's Monday step 1 done on `claude/w4-combined-b`; plan to land it
 - **Why:** Account B's branch has had no commit since 2026-12-21 (stopped for the week). Their handoff
   says: rebuild, regenerate the 4 seeds, suite + correctness both modes, push, CI, merge when green, then
