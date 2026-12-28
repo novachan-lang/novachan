@@ -258,6 +258,24 @@ Not in the roadmap, suggestions for the owner (not coded):
 - A package registry service for `nova publish` (D.2 prints "not available yet"): it needs hosting
   and a decision on signing (E.1), so it is the owner's call.
 
+## Integration clashes (combined run of all work branches; newest first)
+
+Each line: the pair, the files, the cause, and who resolves. Tracker files and the correctness
+MANIFEST merge as a union, so only code and workflow clashes show here.
+
+- **2026-12-28 23:30 IST, master ce5b0898 + 7 branches (run by hand by worker 3, locally):** merged
+  cleanly: `c01-gap2-untag-pass`, `w4-overflow-b`, `w4-6.2-b`, `w4-speed-b`. Clashes, all with
+  `claude/c01-gap2-untag-pass`:
+  - `w3-next` (= `w3-platforms` + E.2): `.github/workflows/windows-source.yml`, linux-regression's
+    matrix: Account B added the `tagsoff` mode, worker 3 cut shards 8 to 4. Resolution (checked,
+    shard-totals already expects both): `mode: [fullrc, nofullrc, tagsoff]` and
+    `shard: [0, 1, 2, 3]`. Worker 3's branch lands on master first; Account B takes this when
+    merging master.
+  - `w2-runtime-tooling`: `nova_runtime.c`. Worker 2 and Account B (runtime edges of C-01).
+  - `w4-attrs`: `nova_compiler.nova`. Worker 4 (already plans to rebase on Account B's branch).
+  - Fixed in the merge script: it wrote its union rules where a git worktree does not read them,
+    and the correctness MANIFEST now merges as a union (every worker appends rows).
+
 ## Claims
 
 | Task | Account | Branch | Status | Updated (IST) |

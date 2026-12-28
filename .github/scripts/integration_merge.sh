@@ -8,7 +8,7 @@
 # job summary when run in Actions). Exit status: 0 all merged, 1 a branch conflicted (the
 # others are still merged and tested, the conflicting one is left out and the report names the
 # pair it clashes with). Tracker files every worker edits (COORDINATION.md, EXECUTION_STATE.md,
-# ROADMAP.md) merge as a union here, so only real code conflicts are reported.
+# ROADMAP.md, the correctness MANIFEST) merge as a union here, so only real code conflicts are reported.
 set -uo pipefail
 BRANCHES=("$@")
 [ ${#BRANCHES[@]} -gt 0 ] || BRANCHES=(claude/c01-gap2-untag-pass claude/w2-runtime-tooling claude/w3-platforms claude/w4-compile-speed)
@@ -18,8 +18,11 @@ git config user.email > /dev/null || git config user.email "integration@users.no
 mkdir -p "$(git rev-parse --git-dir)/info"
 # Seeds (bootstrap IR) conflict whenever two branches regenerate them; any of them bootstraps the
 # merged source, so keep the first side's copy (CI's fresh-seeds job rebuilds them from source).
-printf 'COORDINATION.md merge=union\nNOVA_DESIGN/EXECUTION_STATE.md merge=union\nNOVA_DESIGN/ROADMAP.md merge=union\nnova-compiler/compiler/nova_compiler_*.ll merge=keepfirst\n' \
-    > "$(git rev-parse --git-dir)/info/attributes"
+# The correctness MANIFEST is a list every worker appends rows to, so it merges as a union too.
+# info/attributes is read from the common git dir (a worktree has its own --git-dir).
+mkdir -p "$(git rev-parse --git-common-dir)/info"
+printf 'COORDINATION.md merge=union\nNOVA_DESIGN/EXECUTION_STATE.md merge=union\nNOVA_DESIGN/ROADMAP.md merge=union\nnova-compiler/test_programs/correctness/MANIFEST.txt merge=union\nnova-compiler/compiler/nova_compiler_*.ll merge=keepfirst\n' \
+    > "$(git rev-parse --git-common-dir)/info/attributes"
 git config merge.keepfirst.name "keep the first side"
 git config merge.keepfirst.driver true
 refspecs=("+refs/heads/master:refs/remotes/origin/master")
