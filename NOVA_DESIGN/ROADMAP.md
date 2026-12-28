@@ -499,7 +499,7 @@ Workstream D makes NOVA as pleasant as Elm's errors, Cargo's single tool and Go'
 
 | Item | Where | Waits on |
 | --- | --- | --- |
-| [~] D.1 Errors that teach: what happened, the source line with a marker, why, and a suggested fix; `nova explain E1015` prints the long form (2026-12-28, worker 4: `nova explain CODE` prints what each of the 33 error and warning codes means, with an example and the fix, and `nova explain` lists them; a failed compile ends with the command for its first error's code; still open: a column marker under the source line) | `ti_error_full` (16,104), `ti_suggest_name` (18,016) | Nothing |
+| [~] D.1 Errors that teach: what happened, the source line with a marker, why, and a suggested fix; `nova explain E1015` prints the long form (2026-12-28, worker 4: `nova explain CODE` prints what each of the 35 error and warning codes means, with an example and the fix, and `nova explain` lists them; a failed compile ends with the command for its first error's code; still open: a column marker under the source line) | `ti_error_full` (16,104), `ti_suggest_name` (18,016) | Nothing |
 | [ ] D.2 One tool: `nova new`, `build`, `run`, `test`, `fmt`, `lint`, `add`, `publish`, `doc` and `bench` behave the same on every platform | `compiler_main` (36,326) | Phase 7 item 7.1 |
 | [ ] D.3 Debugging: line and variable info by default at -O0, gdb and lldb pretty printers for lists, dicts and strings, and the runtime's debugger hooks wired to VS Code | `NOVA_DWARF_VARS`, runtime tooling (27,437) | Nothing |
 | [ ] D.4 Incremental builds: query-based compilation, as Salsa does for rust-analyzer, shared by the compiler and the LSP | per-module compilation from Phase 6 | Phase 6 |
@@ -515,7 +515,7 @@ Workstream E makes a NOVA package unable to quietly read files, open sockets or 
 | Item | Where | Waits on |
 | --- | --- | --- |
 | [ ] E.1 Signed packages with Sigstore keyless signing; the lockfile stores hashes, checked on install and on every build | `nova_pkg_install` (33,666), lockfile | Nothing |
-| [ ] E.2 Declared capabilities: the manifest lists `net`, `fs`, `process`, `env` and `ffi`; the compiler computes each package's real use from the builtins it reaches and fails the build if one is undeclared | `resolve_runtime_fn` (6,789) | Nothing |
+| [~] E.2 Declared capabilities: the manifest lists `net`, `fs`, `process`, `env` and `ffi`; the compiler computes each package's real use from the builtins it reaches and fails the build if one is undeclared (2026-12-28, worker 4: `capabilities = ["net", "fs"]` in nova.toml is checked on every build, cached or not, against the runtime functions and extern symbols reachable from main in the finished IR, imported modules included; E1400 names one builtin per missing kind, E1401 an unknown kind; no key, no check. Open: per-dependency manifests once packages carry their own nova.toml) | `resolve_runtime_fn` (6,789) | Nothing |
 | [ ] E.3 A program can drop capabilities at start, as OpenBSD's `pledge` does | runtime `nova_rt_init` (14,510) | E.2 |
 | [ ] E.4 Reproducible builds with provenance (SLSA) | `nova_link`, release workflow | Phase 7 |
 

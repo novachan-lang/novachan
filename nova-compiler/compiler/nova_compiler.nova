@@ -34357,6 +34357,9 @@ fn nova_compile_file(input_path: string, output_path: string, use_ir: int, targe
         let in_mt = nova_newest_source_mtime(input_path)
         let out_mt = build_file_mtime(output_path)
         if in_mt > 0 and out_mt >= in_mt and read_file(key_path) == cache_key
+            // E.2: nova.toml may have changed since the cached build; check the cached IR too.
+            if nova_check_capabilities(path_dir(input_path), read_file(output_path)) > 0
+                exit(1)
             return output_path
     let source = read_file(input_path)
     let base_dir = path_dir(input_path)
@@ -34364,12 +34367,151 @@ fn nova_compile_file(input_path: string, output_path: string, use_ir: int, targe
     // C-17: use_ir is retained in the signature for call-site compatibility, but the
     // IR pipeline is the ONLY backend -- the legacy compile() path was removed.
     let llvm_ir = compile_ir_core_named(source, base_dir, input_path, target)
+    if nova_check_capabilities(base_dir, llvm_ir) > 0
+        exit(1)
     // Key cleared before the .ll is replaced and written after, so a key on disk never
     // vouches for a .ll other than the one written with it.
     write_file(key_path, "")
     write_file(output_path, llvm_ir)
     write_file(key_path, cache_key)
     return output_path
+
+// E.2: declared capabilities. A package that lists `capabilities = ["net", "fs"]` in its nova.toml
+// may only reach builtins of those kinds; the build fails, naming one builtin, when it reaches one of
+// an undeclared kind. Without the key nothing is checked. What a program reaches is read from the
+// finished IR: the functions reachable from @main (and from anything a global refers to) through
+// the symbols their bodies name, so a module function nobody calls does not count. A reached C
+// symbol other than a runtime function is an `extern fn`, which is "ffi".
+fn nova_cap_names() -> list
+    ["net", "fs", "process", "env", "ffi"]
+
+fn nova_cap_of(n: string) -> string
+    if starts_with(n, "tcp_") or starts_with(n, "udp_") or starts_with(n, "tls_") or starts_with(n, "http_") or starts_with(n, "dns_") or starts_with(n, "node_") or starts_with(n, "remote_")
+        return "net"
+    if n == "reverse_dns" or n == "socket_option" or n == "call_by_name" or n == "ws_accept_key" or n == "ws_upgrade" or n == "ws_send" or n == "ws_recv" or n == "ws_close"
+        return "net"
+    if starts_with(n, "file_") or starts_with(n, "mmap_") or starts_with(n, "lockfile_")
+        return "fs"
+    if n == "read_file" or n == "write_file" or n == "append_file" or n == "copy_file" or n == "remove_file" or n == "rename_path" or n == "path_exists" or n == "is_file" or n == "is_dir" or n == "list_dir" or n == "dir_walk" or n == "make_dir" or n == "mkdir" or n == "mkdir_p" or n == "remove_dir" or n == "chdir" or n == "chmod" or n == "symlink" or n == "readlink" or n == "temp_dir" or n == "hot_reload_watch" or n == "build_file_mtime"
+        return "fs"
+    if n == "system" or n == "exec" or n == "shell"
+        return "process"
+    if n == "env" or n == "set_env"
+        return "env"
+    if starts_with(n, "ptr_") or n == "alloc_raw" or n == "free_raw" or n == "cstr_of" or n == "cstr_to_string" or n == "str_from_cstr"
+        return "ffi"
+    ""
+
+// The symbol a `declare ... @name(...)` line declares, or "".
+fn _cap_decl_name(line: string) -> string
+    let at = find(line, "@")
+    if at < 0
+        return ""
+    let rest = slice(line, at + 1, len(line))
+    let paren = find(rest, "(")
+    if paren <= 0
+        return ""
+    slice(rest, 0, paren)
+
+// The list in `key = ["a", "b"]`; has_key is false when the line is absent.
+fn nova_toml_has_key(content: string, key: string) -> bool
+    for line in split(content, "\n")
+        let t = trim(line)
+        let eq = find(t, "=")
+        if eq > 0 and trim(slice(t, 0, eq)) == key
+            return true
+    false
+
+fn nova_toml_str_list(content: string, key: string) -> list
+    let out = []
+    let v = nova_toml_scalar(content, key)
+    let parts = split(replace(replace(v, "[", ""), "]", ""), ",")
+    for p in parts
+        let q = trim(replace(p, "\"", ""))
+        if q != ""
+            push(out, q)
+    out
+
+// The symbols reachable in an IR module: from @main and from every symbol a global's definition names,
+// through the symbols each reached function's body names (calls and function addresses alike).
+fn nova_ir_reachable_syms(llvm_ir: string) -> dict
+    let refs = {}
+    let roots = ["main"]
+    let cur = ""
+    for line in split(llvm_ir, "\n")
+        if starts_with(line, "define ")
+            cur = _cap_decl_name(line)
+            if not contains(refs, cur)
+                refs[cur] = []
+        else if line == "}"
+            cur = ""
+        else if not starts_with(line, "declare ") and find(line, "@") >= 0
+            let pieces = split(line, "@")
+            let pi = 1
+            // A global's own name opens its line; what follows the name is what it refers to.
+            if cur == "" and starts_with(line, "@")
+                pi = 2
+            while pi < len(pieces)
+                let nm = ir_llvm_ident_prefix(pieces[pi])
+                if nm != ""
+                    if cur == ""
+                        push(roots, nm)
+                    else
+                        push(refs[cur], nm)
+                pi = pi + 1
+    let seen = {}
+    let work = []
+    for r in roots
+        if not contains(seen, r)
+            seen[r] = 1
+            push(work, r)
+    let wi = 0
+    while wi < len(work)
+        let f = work[wi]
+        wi = wi + 1
+        if contains(refs, f)
+            for t in refs[f]
+                if not contains(seen, t)
+                    seen[t] = 1
+                    push(work, t)
+    seen
+
+fn nova_check_capabilities(base_dir: string, llvm_ir: string) -> int
+    let toml = read_file(path_join(base_dir, "nova.toml"))
+    if len(toml) == 0 or not nova_toml_has_key(toml, "capabilities")
+        return 0
+    let declared = {}
+    let bad = 0
+    for c in nova_toml_str_list(toml, "capabilities")
+        if not list_contains(nova_cap_names(), c)
+            print("error[E1401]: nova.toml declares an unknown capability '" + c + "' (known: net, fs, process, env, ffi)")
+            bad = bad + 1
+        declared[c] = 1
+    let reached = nova_ir_reachable_syms(llvm_ir)
+    let used = {}
+    let order = []
+    for line in split(llvm_ir, "\n")
+        if starts_with(line, "declare ") and contains(reached, _cap_decl_name(line))
+            let name = _cap_decl_name(line)
+            let cap = ""
+            let shown = name
+            if starts_with(name, "nova_rt_")
+                shown = slice(name, 8, len(name))
+                cap = nova_cap_of(shown)
+            else if name != "" and not starts_with(name, "nova_") and not starts_with(name, "llvm.") and name != "printf" and name != "puts" and name != "strcmp"
+                cap = "ffi"
+                shown = "extern fn " + name
+            if cap != "" and not contains(used, cap)
+                used[cap] = shown
+                push(order, cap)
+    for cap in order
+        if not contains(declared, cap)
+            print("error[E1400]: this program uses the '" + cap + "' capability (" + used[cap] + ") but nova.toml does not declare it")
+            print("  = help: add \"" + cap + "\" to `capabilities` in nova.toml, or stop using it")
+            bad = bad + 1
+    if bad > 0
+        print("For more about this error, run: nova explain E1400")
+    bad
 
 // The build-cache key for nova_compile_file. Every env("NOVA_...") read in this file is either
 // listed here, because it can change the emitted .ll, or listed in tools/check_cache_key.py as
@@ -39252,7 +39394,7 @@ fn ce_lit_exact(cv: CeVal) -> bool
 // D.1: the long form of each diagnostic code, printed by `nova explain CODE`. Each entry says what
 // the code means, usually with an example and the fix. `nova explain` alone lists the codes.
 fn nova_explain_codes() -> list
-    ["E1000", "E1001", "E1002", "E1003", "E1006", "E1007", "E1008", "E1009", "E1010", "E1011", "E1012", "E1013", "E1014", "E1016", "E1017", "E1018", "E1019", "E1020", "E1021", "E1022", "E1301", "E1302", "E1310", "E1320", "E1321", "E1322", "E1323", "W1000", "W1002", "W1003", "W1004"]
+    ["E1000", "E1001", "E1002", "E1003", "E1006", "E1007", "E1008", "E1009", "E1010", "E1011", "E1012", "E1013", "E1014", "E1016", "E1017", "E1018", "E1019", "E1020", "E1021", "E1022", "E1301", "E1302", "E1310", "E1320", "E1321", "E1322", "E1323", "E1400", "E1401", "W1000", "W1002", "W1003", "W1004"]
 
 fn nova_explain_title(code: string) -> string
     if code == "E1000"
@@ -39309,6 +39451,10 @@ fn nova_explain_title(code: string) -> string
         return "@face returns its own state type"
     else if code == "E1323"
         return "@comptime cannot be evaluated at compile time"
+    else if code == "E1400"
+        return "capability not declared"
+    else if code == "E1401"
+        return "unknown capability"
     else if code == "W1000"
         return "warning"
     else if code == "W1002"
@@ -39543,6 +39689,26 @@ fn nova_explain_text(code: string) -> string
         push(t, "literal form yet (a float).")
         push(t, "")
         push(t, "Fix: make the function pure and integer- or string-valued, or call it at run time instead.")
+        return join(t, "\n")
+    else if code == "E1400"
+        let t = []
+        push(t, "The package's nova.toml lists `capabilities`, and the program reaches a builtin of a kind it does")
+        push(t, "not list. The kinds are net (sockets, HTTP, TLS, DNS), fs (files and directories), process")
+        push(t, "(system, exec, shell), env (env, set_env) and ffi (extern fn and raw pointers). Only code the")
+        push(t, "program can reach counts, imported modules included.")
+        push(t, "")
+        push(t, "Example, with capabilities = [\"fs\"] in nova.toml:")
+        push(t, "    fn main()")
+        push(t, "        print(env(\"HOME\"))")
+        push(t, "")
+        push(t, "Fix: add the kind to the list, capabilities = [\"fs\", \"env\"], or stop using the builtin. Without a")
+        push(t, "`capabilities` line nothing is checked.")
+        return join(t, "\n")
+    else if code == "E1401"
+        let t = []
+        push(t, "nova.toml's `capabilities` list names something that is not one of net, fs, process, env, ffi.")
+        push(t, "")
+        push(t, "Fix: correct the spelling.")
         return join(t, "\n")
     else if code == "W1000"
         let t = []
