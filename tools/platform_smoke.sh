@@ -16,6 +16,7 @@
 #   doc, publish `nova doc` writes Markdown API docs; `nova publish` says no registry exists (D.2)
 #   explain      `nova explain` has an entry for every error and warning code the compiler prints (D.1)
 #   caps         a package that opens a socket without nova.toml granting `net` does not build (E.2)
+#   reproducible the same program built in two folders gives byte-identical binaries (E.4, Linux)
 #   debugging    -O0 builds carry variable info; gdb's NOVA printer shows lists, dicts, strings (D.3)
 # Exits non-zero, naming every check that failed. No `timeout` needed (macOS has none).
 set -uo pipefail
@@ -161,6 +162,19 @@ out="$(cd "$work/caps" && "$NOVA" build main.nova -o capsbin 2>&1)"; rc=$?
 printf '[package]\nname = "caps"\n\n[capabilities]\nsneaky = ["net"]\n' > "$work/caps/nova.toml"
 out2="$(cd "$work/caps" && "$NOVA" build main.nova -o capsbin 2>&1)"; rc2=$?
 if [ $rc -ne 0 ] && echo "$out" | grep -q "sneaky.*net" && [ $rc2 -eq 0 ]; then ok "capabilities: undeclared net refused, granted net builds"; else bad "capabilities" "rc=$rc rc2=$rc2 $out $out2"; fi
+
+# reproducible builds (E.4): same source, two folders, -O2 and -O0, identical binaries. Linux only
+# for now: macOS's debug map names object files by path, and a PE header carries a link time.
+if [ "$(uname -s)" = "Linux" ]; then
+for d in rep1 rep2; do
+    mkdir -p "$work/$d"
+    printf 'fn main()\n    let xs = [3, 1, 2]\n    print(str(len(xs)))\n' > "$work/$d/rep.nova"
+    (cd "$work/$d" && "$NOVA" build rep.nova -o rep_o2 >/dev/null 2>&1 && "$NOVA" build rep.nova -O0 -o rep_o0 >/dev/null 2>&1)
+done
+h() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -c1-64; else shasum -a 256 "$1" | cut -c1-64; fi; }
+ext=""; [ -f "$work/rep1/rep_o2.exe" ] && ext=".exe"
+if [ -f "$work/rep1/rep_o2$ext" ] && [ "$(h "$work/rep1/rep_o2$ext")" = "$(h "$work/rep2/rep_o2$ext")" ] && [ "$(h "$work/rep1/rep_o0$ext")" = "$(h "$work/rep2/rep_o0$ext")" ]; then ok "reproducible build (two folders, -O2 and -O0)"; else bad "reproducible build" "binaries differ between folders"; fi
+fi
 
 # Debugging (workstream D.3): an -O0 build carries variable info, and the gdb printer renders
 # NOVA values. Run where gdb is installed (Linux CI); elsewhere only the build is checked.
