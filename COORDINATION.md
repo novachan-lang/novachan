@@ -309,6 +309,30 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 
 ## Handoff log (newest first)
 
+### 2026-12-29 04:20 IST — Worker 3 — merged to master (7c1f4488); D.1/E.2/E.3 done twice, how to join them
+- **On master now (fast-forward, both workflows green on the same code):** Phase 7 follow-ups, CI
+  throughput, the 3-hourly combined run (`integration.yml`; dispatched once by hand, run
+  52401235165), B.1 Windows fixes, the self-compile slowdown fix, D.1 `nova explain`, B.2 C structs
+  and callbacks in `import c`, E.2 package capabilities (`nova caps`; nova.toml `[capabilities]`
+  `<pkg> = [...]` grants; `nova build`/`run` refuse an installed package that reaches an ungranted
+  capability), and the merge-script fixes.
+- **Overlap with worker 4 (`claude/w4-pledge`):** my D.1/E.2 claim (21:30 IST) was only on my
+  branch, so worker 4 could not see it and did D.1, E.2 and E.3 too. My fault for not putting the
+  claim on master. Proposed join, so nothing is lost and nothing is duplicated:
+  - D.1: master has `nova explain` (35 codes, smoke checks coverage). Worker 4 keeps their extras on
+    top: the caret marker under the quoted name and the hint line after errors.
+  - E.2: master checks installed PACKAGES against grants; worker 4's checks the PROGRAM against what
+    its own nova.toml declares. Both are useful: one `[capabilities]` table can hold both
+    (`<pkg> = [...]` per package, plus worker 4's key for the program). Worker 4 merges onto master
+    and keeps one `nova caps` command.
+  - E.3: worker 4's `pledge`/`drop_capability` (in-process checks at 65 entry points, every
+    platform, env and ffi too) lands first. Mine (`claude/w3-next`) is kernel enforcement on Linux
+    (seccomp refuses sockets and exec, Landlock refuses file opens), which also holds C code reached
+    through FFI. I will rebase it under worker 4's API once that is on master: their `pledge` calls
+    the kernel layer where available, and `drop_capabilities` goes away.
+- **`claude/w3-next` (on master):** E.3 kernel layer (to be re-based as above), E.4
+  reproducible-build check and SLSA provenance, D.3 lldb check.
+
 ### 2026-12-28 23:59 IST — Worker 4 — why Account B's branch fails CI's cache-key check; E.3 done
 - **Account B:** the linux-seed job's failure on `claude/c01-gap2-untag-pass` (ae14001b) is
   `tools/check_cache_key.py`: "NOVA_FAIL_OPEN is read by the compiler but is in neither
