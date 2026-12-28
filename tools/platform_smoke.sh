@@ -17,6 +17,7 @@
 #   explain      `nova explain` has an entry for every error and warning code the compiler prints (D.1)
 #   caps         a package that opens a socket without nova.toml granting `net` does not build (E.2)
 #   reproducible the same program built in two folders gives byte-identical binaries (E.4, Linux)
+#   drop caps    drop_capabilities("process,fs") makes the kernel refuse exec and file opens (E.3, Linux)
 #   debugging    -O0 builds carry variable info; gdb's NOVA printer shows lists, dicts, strings (D.3)
 # Exits non-zero, naming every check that failed. No `timeout` needed (macOS has none).
 set -uo pipefail
@@ -143,6 +144,17 @@ printf '// Adds two numbers.\nfn add2(a: int, b: int) -> int\n    a + b\n\nfn _h
 if grep -q "^## add2" lib1.md 2>/dev/null && grep -q "Adds two numbers." lib1.md && ! grep -q "_hidden" lib1.md; then ok "nova doc"; else bad "nova doc" "$(head -5 lib1.md 2>/dev/null)"; fi
 out="$("$NOVA" publish 2>&1)"; rc=$?
 if [ $rc -ne 0 ] && echo "$out" | grep -q "not available yet"; then ok "nova publish says it is not available"; else bad "nova publish" "rc=$rc $out"; fi
+
+# drop_capabilities (E.3, Linux): after dropping process and fs, the kernel refuses exec and opens
+if [ "$(uname -s)" = "Linux" ]; then
+    mkdir -p "$work/drop"
+    echo hello > "$work/drop/data.txt"
+    printf 'fn main()\n    print("before=" + str(len(read_file("data.txt"))))\n    print("ok=" + str(drop_capabilities("process,fs")))\n    print("system=" + str(system("echo leaked")))\n    print("after=" + str(len(read_file("data.txt"))))\n    print("bad=" + str(drop_capabilities("ffi")))\n' > "$work/drop/drop.nova"
+    out="$(cd "$work/drop" && "$NOVA" build drop.nova -o dropbin >/dev/null 2>&1 && ./dropbin 2>&1)"
+    if echo "$out" | grep -q "^ok=0"; then ok "drop_capabilities (this kernel refused seccomp or Landlock; not checked)"
+    elif [ "$(echo "$out" | tr '\n' ' ')" = "before=6 ok=1 system=127 after=0 bad=0 " ]; then ok "drop_capabilities: exec and file opens refused"
+    else bad "drop_capabilities" "$out"; fi
+fi
 
 # `nova explain` (D.1): every code in the compiler source has an entry, and one prints in full
 src="$here/../nova-compiler/compiler/nova_compiler.nova"
