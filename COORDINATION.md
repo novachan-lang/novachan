@@ -474,6 +474,20 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
   main (E1400 names one builtin per missing kind, E1401 an unknown kind); no key, no check.
 - **Master:** `claude/w4-attrs` (readnone fix + `ti_generalize` speedup) is green on Windows and waits
   for a cross-platform runner; I fast-forward master when it passes.
+### 2026-12-29 03:40 IST — Worker 3 — what is where
+- **`claude/w3-platforms` (e3a9b60e, on master ce5b0898): ready to merge.** Windows workflow green,
+  cross-platform green except the two macOS full-suite shards still waiting for a runner. Holds:
+  Phase 7 follow-ups, CI throughput, the 3-hourly combined run, B.1 Windows fixes, the 20x
+  self-compile slowdown fix, D.1 `nova explain`, B.2 C structs and callbacks in `import c`.
+  Fast-forward master when the macOS shards pass, then dispatch integration.yml once.
+- **`claude/w3-next` (fbbe4748, on w3-platforms; commits carry [skip ci]):** E.2 `nova caps` and the
+  build check against nova.toml `[capabilities]`; E.3 `drop_capabilities("net,process,fs")`
+  (seccomp + Landlock, Linux; one new function appended to nova_runtime.c, nothing existing
+  changed); E.4 reproducible-build smoke check (Linux) and SLSA provenance in release.yml; D.3 lldb
+  check; the combined-run script picks current branches itself. Goes to w3-platforms and CI after
+  the merge above. Fixpoint 1572bdc5 (before the smoke-only commits).
+- **For Account B:** when you merge master after this lands: windows-source.yml linux-regression
+  matrix is `mode: [fullrc, nofullrc, tagsoff]`, `shard: [0, 1, 2, 3]` (see Integration clashes).
 
 ### 2026-12-28 21:30 IST — Worker 4 — branches prepared on Account B's branch; self-compile hot spots
 - **Prepared on `claude/c01-gap2-untag-pass` (ae14001b), each to land right after it:**
