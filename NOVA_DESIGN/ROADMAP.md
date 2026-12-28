@@ -516,7 +516,7 @@ Workstream E makes a NOVA package unable to quietly read files, open sockets or 
 | --- | --- | --- |
 | [ ] E.1 Signed packages with Sigstore keyless signing; the lockfile stores hashes, checked on install and on every build | `nova_pkg_install` (33,666), lockfile | Nothing |
 | [~] E.2 Declared capabilities: the manifest lists `net`, `fs`, `process`, `env` and `ffi`; the compiler computes each package's real use from the builtins it reaches and fails the build if one is undeclared (2026-12-28, worker 4: `capabilities = ["net", "fs"]` in nova.toml is checked on every build, cached or not, against the runtime functions and extern symbols reachable from main in the finished IR, imported modules included; E1400 names one builtin per missing kind, E1401 an unknown kind; no key, no check. Open: per-dependency manifests once packages carry their own nova.toml) | `resolve_runtime_fn` (6,789) | Nothing |
-| [ ] E.3 A program can drop capabilities at start, as OpenBSD's `pledge` does | runtime `nova_rt_init` (14,510) | E.2 |
+| [x] E.3 A program can drop capabilities at start, as OpenBSD's `pledge` does (2026-12-28, worker 4: `pledge(["fs"])` keeps only the listed kinds, `drop_capability("net")` gives up one, for the rest of the run; the 65 runtime entry points of the net, fs, process, env and ffi kinds check first and stop with "env needs the 'env' capability, which this program gave up") | runtime `nova_rt_init` (14,510) | E.2 |
 | [ ] E.4 Reproducible builds with provenance (SLSA) | `nova_link`, release workflow | Phase 7 |
 
 **Gate:** a test package that opens a socket without declaring `net` fails to build; an unsigned or altered package is refused; two builds of the compiler from the same source give identical hashes.
