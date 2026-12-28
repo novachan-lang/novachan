@@ -3321,6 +3321,10 @@ alone was sufficient.
 
 ## Worker 2 log (second worker, branch `claude/w2-runtime-tooling`; Claims row in COORDINATION.md)
 
+### 2026-12-29 — resumed; batch five
+- Saturating timer deadlines; repeat size overflow stops; `receive ... after` parks (idle CPU 160 -> a few ticks); 5.5 runtime half; 4.2 runtime half; json/regex/term/TOML fresh-value leaks moved, `*_owned` HOFs. Rows sleep_huge_deadline, repeat_*_size, recv_after_*, send_move_*, field_set_*_memory, fresh_builtins_memory, store_overwrite_*.
+- Combined gate (batch four + five): FIXPOINT OK 51bd8bec768f098c; correctness 148 (135 pass, 13 xfail) plain and NO_FULLRC; with tags on only probe_div_zero and div_mod_zero_variants fail (div_i64 stays total until worker 4's compiler half); Prism 134/134 both modes; wasm, IR attrs and builtin kinds checks pass.
+
 ### 2026-12-21 evening — paused for the week
 - Added on the branch: 5.3 (g_sched_lock split into injector/io/per-carrier timer/offload locks; contended acquisitions 635 -> 10), 5.4 (select parks; idle select CPU 150 -> 5 ticks; fixed a lost wake of a sender parked on a full bounded channel), stack overflow inside libc now exits with a message. Rows select_park_wake, select_idle_cpu, select_park_tsan, fiber_ovf_libc. Local: fixpoint OK, correctness 134 in three modes, Prism both modes, 2560 stress runs.
 - CI red on 5451fc96 (see COORDINATION 2026-12-21 20:55): udiv/urem fixed in WIP; div_i64/mod_i64 readnone needs the compiler.
