@@ -24175,14 +24175,41 @@ type NfCtx
     fname: string     // the function being walked ("" at top level)
     quiet: bool       // the quiet loop walk: compute states, report nothing
     seen: dict        // warnings already reported (see nf_sink)
+    // C-01 §8.92 (null safety stage 2, `nova fix --null`): in fixing mode nothing is reported; every
+    // use of a value that can be null is recorded as an NfSite (no once-per-name dedup, and a use does
+    // not count as a check), and `visits` counts the index reads per "<line>|<key>" so the fixer can
+    // tell whether every read of a key on a line is a use it can rewrite.
+    fixing: bool
+    sites: list
+    visits: dict
+    pann: dict        // callee name -> its parameters' annotations, aliases resolved
+
+// C-01 §8.92: one use of a value that can be null, as the fixer sees it. `dflt` is the exact value
+// the use gets today when the value is a missing key (null reaches it as that value), "" when no
+// written default would behave the same; only a K origin (a dict read) with a default is rewritten.
+type NfSite
+    line: int
+    key: string
+    origin: string    // the origin's kind letter: N, K, O or P (see the state above)
+    dflt: string
 
 fn nf_check_program(st: TiState, stmts: list)
-    let ctx = NfCtx(st, {}, {}, {}, "", false, {})
+    nf_run(st, stmts, false)
+
+// The walk itself; `fixing` records sites for the fixer instead of warning (C-01 §8.92).
+fn nf_run(st: TiState, stmts: list, fixing: bool) -> NfCtx
+    let ctx = NfCtx(st, {}, {}, {}, "", false, {}, fixing, [], {}, {})
     for s in stmts
         match s
             Stmt(t, name, ex, body, params, eb, anns, sl) =>
                 if t == "fn"
                     ctx.params[name] = nf_fn_param_flags(st, params, ti_extract_generics(anns), false)
+                    let anl = []
+                    for p in params
+                        match p
+                            Param(pn, pt, pd) =>
+                                push(anl, nf_resolve_alias(st, pt))
+                    ctx.pann[name] = anl
                 else if t == "extern_fn"
                     ctx.params[name] = nf_fn_param_flags(st, params, [], true)
                     match ex
@@ -24197,6 +24224,15 @@ fn nf_check_program(st: TiState, stmts: list)
                     nf_fn(ctx, s)
                 else if t != "extern_fn" and t != "type" and t != "enum" and t != "trait" and t != "import" and t != "type_alias"
                     nf_stmt(ctx, top, s)
+    ctx
+
+fn nf_resolve_alias(st: TiState, t: string) -> string
+    let resolved = t
+    let guard = 0
+    while contains(st.ti_aliases, resolved) and guard < 64
+        resolved = st.ti_aliases[resolved]
+        guard = guard + 1
+    resolved
 
 // Per parameter: 1 when its annotation says it can never be null. A user function's parameter
 // with a concrete annotation (not `T?`, `Option`, `any`, a generic name or a variadic); an extern's
@@ -24206,11 +24242,7 @@ fn nf_fn_param_flags(st: TiState, params: list, generics: list, is_extern: bool)
     for p in params
         match p
             Param(pn, pt, pd) =>
-                let resolved = pt
-                let guard = 0
-                while contains(st.ti_aliases, resolved) and guard < 64
-                    resolved = st.ti_aliases[resolved]
-                    guard = guard + 1
+                let resolved = nf_resolve_alias(st, pt)
                 let f = 0
                 if is_extern
                     if contains(st.ti_opaque_types, resolved) or contains(st.ti_structs, resolved)
@@ -24268,10 +24300,14 @@ fn nf_stmt(ctx: NfCtx, env: dict, s: Stmt) -> bool
                 return false
             if t == "compound_assign"
                 let co = nf_expr(ctx, env, ex)
-                nf_sink(ctx, env, ex, co, "arithmetic (" + name + ")", sl)
+                let cop = slice(name, 0, len(name) - 1)
+                let ctg = ex
+                if len(anns) > 0
+                    ctg = anns[0]
+                nf_sink(ctx, env, ex, co, "arithmetic (" + name + ")", sl, nf_arith_dflt(ctx, cop, ex, ctg))
                 if len(anns) > 0
                     let cto = nf_expr(ctx, env, anns[0])
-                    nf_sink(ctx, env, anns[0], cto, "arithmetic (" + name + ")", sl)
+                    nf_sink(ctx, env, anns[0], cto, "arithmetic (" + name + ")", sl, nf_arith_dflt(ctx, cop, anns[0], ex))
                     let ck = nf_key(anns[0])
                     if ck != ""
                         nf_assign(env, ck, "")
@@ -24445,7 +24481,7 @@ fn nf_target(ctx: NfCtx, env: dict, target: Expr)
                     what = "an index write"
                     if len(c) > 1
                         nf_expr(ctx, env, c[1])
-                nf_sink(ctx, env, c[0], to, what, l)
+                nf_sink(ctx, env, c[0], to, what, l, "")
 
 // The null state of an expression, reporting every use that needs a value on the way.
 fn nf_expr(ctx: NfCtx, env: dict, e: Expr) -> string
@@ -24467,15 +24503,22 @@ fn nf_expr(ctx: NfCtx, env: dict, e: Expr) -> string
                 return nf_method(ctx, env, e)
             if t == "member" and len(c) > 0
                 let mo = nf_expr(ctx, env, c[0])
-                nf_sink(ctx, env, c[0], mo, "a field read (." + v + ")", l)
+                nf_sink(ctx, env, c[0], mo, "a field read (." + v + ")", l, "")
                 return nf_path(env, nf_key(e), "")
             if t == "index" and len(c) > 0
                 let io = nf_expr(ctx, env, c[0])
-                nf_sink(ctx, env, c[0], io, "an index", l)
+                let ivk = nf_read_val_kind(ctx, c[0])
+                let idf = ""
+                if ivk == "any" or ivk == "var" or ivk == "dict"
+                    idf = "\{}"
+                nf_sink(ctx, env, c[0], io, "an index", l, idf)
                 let ii = 1
                 while ii < len(c)
                     nf_expr(ctx, env, c[ii])
                     ii = ii + 1
+                if ctx.fixing and not ctx.quiet and nf_key(e) != ""
+                    let vk = str(l) + "|" + nf_key(e)
+                    ctx.visits[vk] = nf_get_int(ctx.visits, vk) + 1
                 let dflt = ""
                 match c[0]
                     Expr(ct, cv, cn, cc, cf, cl) =>
@@ -24492,13 +24535,19 @@ fn nf_expr(ctx: NfCtx, env: dict, e: Expr) -> string
                 let lo = nf_expr(ctx, env, c[0])
                 let ro = nf_expr(ctx, env, c[1])
                 if nf_is_arith(v)
-                    nf_sink(ctx, env, c[0], lo, "arithmetic (" + v + ")", l)
-                    nf_sink(ctx, env, c[1], ro, "arithmetic (" + v + ")", l)
+                    nf_sink(ctx, env, c[0], lo, "arithmetic (" + v + ")", l, nf_arith_dflt(ctx, v, c[0], c[1]))
+                    nf_sink(ctx, env, c[1], ro, "arithmetic (" + v + ")", l, nf_arith_dflt(ctx, v, c[1], c[0]))
                 return ""
             if t == "unary" and len(c) > 0
                 let uo = nf_expr(ctx, env, c[0])
                 if v == "-" or v == "~"
-                    nf_sink(ctx, env, c[0], uo, "arithmetic (" + v + ")", l)
+                    let uvk = nf_read_val_kind(ctx, c[0])
+                    let udf = ""
+                    if uvk == "int" or uvk == "any" or uvk == "var"
+                        udf = "0"
+                    else if uvk == "float" and v == "-"
+                        udf = "0.0"
+                    nf_sink(ctx, env, c[0], uo, "arithmetic (" + v + ")", l, udf)
                 return ""
             if t == "if" and len(c) > 1
                 nf_expr(ctx, env, c[0])
@@ -24569,13 +24618,13 @@ fn nf_call(ctx: NfCtx, env: dict, e: Expr) -> string
             if cn == "null_ptr"
                 return "Pnull_ptr() on line " + str(l)
             if (starts_with(cn, "ptr_read") or starts_with(cn, "ptr_write") or cn == "cstr_to_string") and len(c) > 0
-                nf_sink(ctx, env, c[0], os[0], "a raw pointer access (" + cn + ")", l)
+                nf_sink(ctx, env, c[0], os[0], "a raw pointer access (" + cn + ")", l, "")
             else if contains(ctx.params, cn) and not named
                 let flags = ctx.params[cn]
                 let pi = 0
                 while pi < len(flags) and pi < len(c)
                     if flags[pi] == 1
-                        nf_sink(ctx, env, c[pi], os[pi], "argument " + str(pi + 1) + " of '" + cn + "' (declared non-null)", l)
+                        nf_sink(ctx, env, c[pi], os[pi], "argument " + str(pi + 1) + " of '" + cn + "' (declared non-null)", l, nf_param_dflt(ctx, cn, pi))
                     pi = pi + 1
             if contains(ctx.ffi_fns, cn)
                 return "Pthe C pointer returned by '" + cn + "' on line " + str(l)
@@ -24598,7 +24647,7 @@ fn nf_method(ctx: NfCtx, env: dict, e: Expr) -> string
                 return ro
             if v == "unwrap" or v == "unwrap_or" or v == "unwrap_or_else" or v == "expect" or v == "is_some" or v == "is_none" or v == "is_null" or v == "ok_or" or v == "to_string" or v == "str"
                 return ""
-            nf_sink(ctx, env, c[0], ro, "a method call (." + v + "())", l)
+            nf_sink(ctx, env, c[0], ro, "a method call (." + v + "())", l, "")
     ""
 
 // Does `name`'s type, as inferred, return an optional? Read from the global scope without
@@ -24638,6 +24687,96 @@ fn nf_is_dict(ctx: NfCtx, name: string) -> bool
         return false
     let ts = ctx.st.ti_local_nt[k]
     len(ts) > 0 and nt_get_kind(ti_walk(ctx.st, ts[0])) == "dict"
+
+// ── C-01 §8.92: exact defaults for the fixer ──
+// A missing key reads as null, and at each use below null already behaves as one fixed value: in
+// arithmetic it is the zero of the other operand's kind (0, 0.0, or "" for `+` on strings); a scalar
+// parameter (int, float, bool) receives 0, 0.0 or false; an index on it gives null, as an index on
+// `{}` does. Writing that value as the default (`d.get(k, 0)`) therefore changes nothing, and these
+// helpers return it, or "" where no written value would act the same (a string, list, dict or struct
+// parameter receives the null itself; an operand of unknown kind could be a string at run time).
+
+fn nf_get_int(d: dict, k: string) -> int
+    if contains(d, k)
+        return d[k]
+    0
+
+// The value kind of a dict local read by `e` (`d[k]`): "int", "float", "string", "bool", "dict",
+// "list", "any", "var" (not inferred), ...; "" when `e` is not such a read.
+fn nf_read_val_kind(ctx: NfCtx, e: Expr) -> string
+    match e
+        Expr(t, v, n, c, f, l) =>
+            if t == "index" and len(c) == 2
+                match c[0]
+                    Expr(ct, cv, cn, cc, cf, cl) =>
+                        if ct == "ident" and nf_is_dict(ctx, cv)
+                            let ts = ctx.st.ti_local_nt[ctx.fname + "|" + cv]
+                            match ti_walk(ctx.st, ts[0])
+                                NType(dk, dn, dps, did) =>
+                                    if len(dps) == 2
+                                        return nt_get_kind(ti_walk(ctx.st, dps[1]))
+    ""
+
+// The kind of an operand known before run time: a literal, a negated literal, a local whose every
+// binding has one kind (int, float or string), or `+ - *` of two such; "" otherwise.
+fn nf_static_kind(ctx: NfCtx, e: Expr) -> string
+    match e
+        Expr(t, v, n, c, f, l) =>
+            if t == "int" or t == "float"
+                return t
+            if t == "str"
+                return "string"
+            if t == "unary" and v == "-" and len(c) == 1
+                let uk = nf_static_kind(ctx, c[0])
+                if uk == "int" or uk == "float"
+                    return uk
+            if t == "binop" and len(c) == 2 and (v == "+" or v == "-" or v == "*")
+                let bl = nf_static_kind(ctx, c[0])
+                let br = nf_static_kind(ctx, c[1])
+                if bl == br and (bl == "int" or bl == "float" or (bl == "string" and v == "+"))
+                    return bl
+                if (bl == "float" or br == "float") and (bl == "int" or br == "int")
+                    return "float"
+            if t == "ident" and ctx.fname != "" and contains(ctx.st.ti_local_nt, ctx.fname + "|" + v)
+                let r = ""
+                for bt in ctx.st.ti_local_nt[ctx.fname + "|" + v]
+                    let bk = nt_get_kind(ti_walk(ctx.st, bt))
+                    if bk != "int" and bk != "float" and bk != "string"
+                        return ""
+                    if r != "" and r != bk
+                        return ""
+                    r = bk
+                return r
+    ""
+
+// The default for `side` as an operand of `op` beside `other`.
+fn nf_arith_dflt(ctx: NfCtx, op: string, side: Expr, other: Expr) -> string
+    let k = nf_read_val_kind(ctx, side)
+    if k == "any" or k == "var"
+        k = nf_static_kind(ctx, other)
+    let bitwise = op == "<<" or op == ">>" or op == "&" or op == "|" or op == "^"
+    if k == "int"
+        return "0"
+    if k == "float" and not bitwise
+        return "0.0"
+    if k == "string" and op == "+"
+        return "\"\""
+    ""
+
+// The default for argument `pi` of user function `cn`: the zero of a scalar parameter's type.
+fn nf_param_dflt(ctx: NfCtx, cn: string, pi: int) -> string
+    if not contains(ctx.pann, cn)
+        return ""
+    let anl = ctx.pann[cn]
+    if pi >= len(anl)
+        return ""
+    if anl[pi] == "int"
+        return "0"
+    if anl[pi] == "float"
+        return "0.0"
+    if anl[pi] == "bool"
+        return "false"
+    ""
 
 // The key a value is tracked under: a local's name, or a path through fields and index keys that are
 // constants or paths themselves (`p.next`, `d[k]`, `d["x"]`, `d[a[0]]`); "" when it is not a path.
@@ -24711,10 +24850,20 @@ fn nf_roots_at(p: string, pre: string, anywhere: int) -> bool
 // Reports a use of a value that can be null: once per name and origin in a function (one fix at the
 // source or one check covers every use after it), or once per line for a value with no name.
 // Afterwards the name counts as checked on this path.
-fn nf_sink(ctx: NfCtx, env: dict, ex: Expr, o: string, what: string, line: int)
+// `dflt` is the fixer's exact default for this use (see NfSite); the warning ignores it.
+fn nf_sink(ctx: NfCtx, env: dict, ex: Expr, o: string, what: string, line: int, dflt: string)
     if o == ""
         return
     let k = nf_key(ex)
+    if ctx.fixing
+        if not ctx.quiet
+            let sl = line
+            match ex
+                Expr(xt, xv, xn, xc, xf, xl) =>
+                    if xt == "index" and xl > 0
+                        sl = xl
+            push(ctx.sites, NfSite(sl, k, slice(o, 0, 1), dflt))
+        return
     if k != ""
         env[k] = ""
     if ctx.quiet
@@ -38407,6 +38556,287 @@ fn nova_check_file(path: string) -> int
     print(path + ": ok")
     return 0
 
+// ── `nova fix --null <file|dir>`: null safety stage 2, the automatic fixer (C-01 §8.92) ──
+// ROADMAP "Null safety in three stages", stage 2. Rewrites only what it can rewrite without changing
+// what the program does, then checks the result again:
+// - A use of a dict read `d[k]` that can miss (stage 1's K origin) becomes `d.get(k, D)`, where D is
+//   exactly the value the missing key's null already acts as at that use (nf_arith_dflt,
+//   nf_param_dflt, `{}` before an index; see "exact defaults" at the null flow walk). A compound
+//   `d[k] += e` becomes `d[k] = d.get(k, D) + (e)`. A read is rewritten only when every read of that
+//   key on its line is such a use with the same default, so each textual occurrence maps to one use.
+// - Everything else is left and counted: a null literal, an optional return, a C pointer or a `T?`
+//   parameter reaching a use, and a dict read whose use has no exact default (a string, list, dict or
+//   struct parameter, a field read, a method call, an index write, an operand of unknown kind). Those
+//   need the value's slot marked `T?`, which today is an Option cell that a plain `T` does not convert
+//   to (E1001), so marking it would change the program; that waits for stage 3.
+// A file that does not parse or type-check is skipped; a rewrite that would not type-check is not
+// written. `.get` is skipped in a file that defines its own `get` (a method call would reach it).
+fn nova_fix_null(path: string) -> int
+    let files = []
+    nova_fix_collect(path, files)
+    if len(files) == 0
+        print("error: no .nova file at '" + path + "'")
+        return 1
+    // [files rewritten, sites fixed, W1005 warnings left, files skipped, W1005 warnings before]
+    let tot = [0, 0, 0, 0, 0]
+    for f in files
+        nova_fix_null_file(f, tot)
+    print("nova fix --null: fixed " + str(tot[1]) + " site(s) in " + str(tot[0]) + " file(s); " + str(tot[2]) + " W1005 warning(s) left of " + str(tot[4]) + "; " + str(tot[3]) + " file(s) skipped (attempted=" + str(len(files)) + ")")
+    0
+
+fn nova_fix_collect(path: string, out: list)
+    if is_dir(path)
+        for n in sorted(list_dir(path))
+            nova_fix_collect(path + "/" + n, out)
+    else if ends_with(path, ".nova")
+        push(out, path)
+
+// [stmts, state] for `source` checked as the file at `path`, or [] when it does not parse or has a
+// type error.
+fn nova_fix_check(source: string, path: string) -> list
+    let tokens = tokenize_file(source, path)
+    let pe = []
+    let stmts = parse_program(tokens, pe)
+    if len(pe) > 0
+        return []
+    let mc_cache = {}
+    let mc_errs = []
+    stmts = resolve_module_ctors(stmts, path_dir(path), mc_cache, mc_errs)
+    if len(mc_errs) > 0
+        return []
+    let st = ti_infer_program_named(stmts, split(source, "\n"), path, mc_cache)
+    if len(st.ti_errors) > 0
+        return []
+    [stmts, st]
+
+fn nova_fix_w1005(st: TiState) -> int
+    let n = 0
+    for w in st.ti_warnings
+        if find(w, "[W1005]") >= 0
+            n = n + 1
+    n
+
+fn nova_fix_null_file(path: string, tot: list)
+    let source = read_file(path)
+    let chk = nova_fix_check(source, path)
+    if len(chk) == 0
+        tot[3] = tot[3] + 1
+        print(path + ": skipped (it does not parse or type-check)")
+        return
+    let st = chk[1]
+    let before = nova_fix_w1005(st)
+    if before == 0
+        return
+    tot[4] = tot[4] + before
+    let lines = split(source, "\n")
+    let fixed = 0
+    if not (contains(st.ti_fn_types, "get") or (len(st.ti_scope) > 0 and contains(st.ti_scope[0], "get")))
+        fixed = nova_fix_apply(nf_run(st, chk[0], true), lines)
+    if fixed == 0
+        tot[2] = tot[2] + before
+        print(path + ": fixed 0, left " + str(before) + " of " + str(before))
+        return
+    let out = join(lines, "\n")
+    let chk2 = nova_fix_check(out, path)
+    if len(chk2) == 0
+        tot[2] = tot[2] + before
+        print(path + ": not rewritten (the rewrite does not type-check), left " + str(before) + " of " + str(before))
+        return
+    write_file(path, out)
+    let left = nova_fix_w1005(chk2[1])
+    tot[0] = tot[0] + 1
+    tot[1] = tot[1] + fixed
+    tot[2] = tot[2] + left
+    print(path + ": fixed " + str(fixed) + ", left " + str(left) + " of " + str(before))
+
+// Rewrites `lines` in place from the walk's sites; returns how many sites it rewrote.
+fn nova_fix_apply(ctx: NfCtx, lines: list) -> int
+    let groups = {}
+    let order = []
+    for s in ctx.sites
+        match s
+            NfSite(sl, sk, so, sd) =>
+                let g = str(sl) + "|" + sk
+                if not contains(groups, g)
+                    groups[g] = []
+                    push(order, g)
+                push(groups[g], s)
+    let fixed = 0
+    for g in order
+        let gs = groups[g]
+        let d = nova_fix_group_dflt(gs)
+        if d != "" and len(gs) == nf_get_int(ctx.visits, g)
+            match gs[0]
+                NfSite(sl, sk, so, sd) =>
+                    if sl >= 1 and sl <= len(lines)
+                        let nl = nova_fix_line(lines[sl - 1], sk, d, len(gs))
+                        if nl != ""
+                            lines[sl - 1] = nl
+                            fixed = fixed + len(gs)
+    fixed
+
+// The one default every site of a group shares, or "" when one is not a dict read with a default or
+// two differ.
+fn nova_fix_group_dflt(gs: list) -> string
+    let d = ""
+    for s in gs
+        match s
+            NfSite(sl, sk, so, sd) =>
+                if so != "K" or sd == "" or (d != "" and sd != d)
+                    return ""
+                d = sd
+    d
+
+// `line` with each of the `want` read occurrences of `key` (`recv[...]`) rewritten with default `d`;
+// "" when the line does not hold exactly `want` of them.
+fn nova_fix_line(line: string, key: string, d: string, want: int) -> string
+    let lb = find(key, "[")
+    if lb <= 0
+        return ""
+    let recv = slice(key, 0, lb)
+    let occ = nova_fix_occurrences(line, recv)
+    let hits = []
+    for o in occ
+        if o[3] != "=" and nova_fix_norm(recv, o[2]) == key
+            push(hits, o)
+    if len(hits) != want
+        return ""
+    let out = line
+    let hi = len(hits) - 1
+    while hi >= 0
+        let o = hits[hi]
+        let call = recv + ".get(" + trim(o[2]) + ", " + d + ")"
+        if o[3] == "" or o[3] == "read"
+            out = slice(out, 0, o[0]) + call + slice(out, o[1], len(out))
+        else
+            // compound `recv[k] op= rhs`: o[4] is where the rhs starts; keep a trailing comment
+            let rest = slice(out, o[4], len(out))
+            let cm = nova_fix_comment_at(rest)
+            let rhs = trim(slice(rest, 0, cm))
+            let tail = ""
+            if cm < len(rest)
+                tail = " " + trim(slice(rest, cm, len(rest)))
+            if not nova_fix_simple(rhs)
+                rhs = "(" + rhs + ")"
+            out = slice(out, 0, o[1]) + " = " + call + " " + o[3] + " " + rhs + tail
+        hi = hi - 1
+    out
+
+// Occurrences of `recv[...]` on a line outside strings and comments: [start, end, key text, follow,
+// rhs start], where follow is "read", "=" (an assignment target) or the operator of a compound
+// assignment (`+` for `+=`), whose right side starts at rhs start.
+fn nova_fix_occurrences(line: string, recv: string) -> list
+    let r = []
+    let n = len(line)
+    let i = 0
+    while i < n
+        let ch = line[i]
+        if ch == "\""
+            i = nova_fix_skip_str(line, i)
+        else if ch == "/" and i + 1 < n and line[i + 1] == "/"
+            return r
+        else if nova_fix_ident_char(ch)
+            let st = i
+            while i < n and nova_fix_ident_char(line[i])
+                i = i + 1
+            let prev_dot = st > 0 and line[st - 1] == "."
+            if slice(line, st, i) == recv and not prev_dot and i < n and line[i] == "["
+                let close = nova_fix_close(line, i)
+                if close > 0
+                    let fw = nova_fix_follow(line, close + 1)
+                    push(r, [st, close + 1, slice(line, i + 1, close), fw[0], fw[1]])
+                    i = close + 1
+        else
+            i = i + 1
+    r
+
+fn nova_fix_ident_char(ch: string) -> bool
+    is_alnum(ch) or ch == "_"
+
+// The index after a string literal that starts at `i` (backslash escapes skipped).
+fn nova_fix_skip_str(line: string, i: int) -> int
+    let j = i + 1
+    while j < len(line)
+        if line[j] == "\\"
+            j = j + 2
+        else if line[j] == "\""
+            return j + 1
+        else
+            j = j + 1
+    len(line)
+
+// The `]` matching the `[` at `i`, or -1.
+fn nova_fix_close(line: string, i: int) -> int
+    let depth = 0
+    let j = i
+    while j < len(line)
+        let ch = line[j]
+        if ch == "\""
+            j = nova_fix_skip_str(line, j)
+        else
+            if ch == "[" or ch == "(" or ch == "\{"
+                depth = depth + 1
+            else if ch == "]" or ch == ")" or ch == "\}"
+                depth = depth - 1
+                if depth == 0
+                    if ch == "]"
+                        return j
+                    return 0 - 1
+            j = j + 1
+    0 - 1
+
+// What follows an occurrence ending at `j`: ["=", 0] for an assignment target, [op, rhs start] for a
+// compound assignment, else ["read", 0].
+fn nova_fix_follow(line: string, j: int) -> list
+    let k = j
+    while k < len(line) and line[k] == " "
+        k = k + 1
+    for op in ["**", "+", "-", "*", "/", "%"]
+        let e = k + len(op)
+        if slice(line, k, e) == op and e < len(line) and line[e] == "="
+            return [op, e + 1]
+    if k < len(line) and line[k] == "=" and not (k + 1 < len(line) and line[k + 1] == "=")
+        return ["=", 0]
+    ["read", 0]
+
+// The key written at an occurrence, as nf_key spells it: blanks outside strings removed.
+fn nova_fix_norm(recv: string, key_text: string) -> string
+    let out = ""
+    let i = 0
+    while i < len(key_text)
+        if key_text[i] == "\""
+            let e = nova_fix_skip_str(key_text, i)
+            out = out + slice(key_text, i, e)
+            i = e
+        else
+            if key_text[i] != " " and key_text[i] != "\t"
+                out = out + key_text[i]
+            i = i + 1
+    recv + "[" + out + "]"
+
+// Where a `//` comment starts in `s` (outside strings), or len(s).
+fn nova_fix_comment_at(s: string) -> int
+    let i = 0
+    while i < len(s)
+        if s[i] == "\""
+            i = nova_fix_skip_str(s, i)
+        else if s[i] == "/" and i + 1 < len(s) and s[i + 1] == "/"
+            return i
+        else
+            i = i + 1
+    len(s)
+
+// A right side that needs no parentheses after an operator: one name, number or string.
+fn nova_fix_simple(s: string) -> bool
+    if len(s) == 0
+        return false
+    if s[0] == "\""
+        return nova_fix_skip_str(s, 0) == len(s)
+    for i in range(len(s))
+        if not (nova_fix_ident_char(s[i]) or s[i] == ".")
+            return false
+    true
+
 fn nova_find_runtime() -> string
     // Honor explicit overrides first so users in arbitrary cwds can build:
     //   NOVA_RUNTIME=/full/path/to/nova_runtime.c     ← exact file
@@ -43290,6 +43720,7 @@ fn compiler_main()
         print("  fmt <file.nova>       Format source (whitespace normalization)")
         print("  lint <file.nova>      Static checks (tabs, line length, TODOs)")
         print("  check <file.nova>     Parse + type-check only (no codegen) — fast")
+        print("  fix --null <file|dir> Rewrite missing-key reads to exact `d.get(k, default)` (W1005)")
         print("  repl                  Start interactive shell (compiles + runs repl.nova)")
         print("  debug <file.nova>     Build with debug info and launch lldb")
         print("  bench <file.nova>     Build then time N runs (min/mean/max)")
@@ -43427,6 +43858,11 @@ fn compiler_main()
             print("Usage: nova lint <file.nova>")
             exit(1)
         exit(nova_lint_file(arguments[2]))
+    if cmd == "fix"
+        if len(arguments) < 4 or arguments[2] != "--null"
+            print("Usage: nova fix --null <file.nova|dir>")
+            exit(1)
+        exit(nova_fix_null(arguments[3]))
     if cmd == "check"
         if len(arguments) < 3
             print("Usage: nova check <file.nova>")
