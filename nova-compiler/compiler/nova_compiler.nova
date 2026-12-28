@@ -17493,9 +17493,11 @@ fn s4_returns_from(s: Stmt, xs: string) -> int
 
 // does Stmt s mutate `var` in place? push(var,..) OR var[i]=.. (index-set). Over-detect -> safer bail.
 fn s4_s_mutates(s: Stmt, var: string) -> int
-    // indexed-assign: Stmt("assign", "", rhs, .., else_body=[LHS index Expr])
-    if s.tag == "assign" and s.name == ""
-        for lhs in s.else_body
+    // indexed-assign: Stmt("assign", "", rhs, .., annotations=[LHS index Expr]) (the parser puts an
+    // assignment's targets in `annotations`; C-01 §8.94: this read else_body, which is always empty
+    // there, so `xs[i] = v` in a loop never counted as a write; compound `xs[i] += v` likewise).
+    if (s.tag == "assign" and s.name == "") or s.tag == "compound_assign"
+        for lhs in s.annotations
             if s4_et(lhs) == "index" and s4_e_reads_idx(lhs, var) == 1
                 return 1
     if s4_e_mutates(s.expr, var) == 1
@@ -17583,6 +17585,21 @@ fn s4_collect_writes(s: Stmt, acc: list)
         for es in s.else_body
             s4_collect_writes(es, acc)
 
+// C-01 §8.94: the names `x = e` / `x += e` reassign (the parser puts the targets in `annotations`,
+// so s4_collect_writes, which reads `name`, never sees them). s4_make_versioned renames the float
+// accumulators among them in a loop versioned on a parameter: they used to share the original
+// loop's slot in the fast copy, and with it that slot's uniform type.
+fn s4_collect_reassigns(s: Stmt, acc: list)
+    if (s.tag == "assign" and s.name == "") or s.tag == "compound_assign"
+        for lhs in s.annotations
+            if s4_et(lhs) == "ident" and not contains(acc, s4_ev(lhs))
+                push(acc, s4_ev(lhs))
+    for bs in s.body
+        s4_collect_reassigns(bs, acc)
+    if s4_stmt_is_block(s.tag) == 1
+        for es in s.else_body
+            s4_collect_reassigns(es, acc)
+
 // bounded alpha-rename: clone e/s renaming any ident/target whose name is a key of map m
 fn s4_rename_e(e: Expr, m: dict) -> Expr
     let nv = e.value
@@ -17640,35 +17657,155 @@ fn s4_idx_bases_s(s: Stmt, acc: list)
 
 // build the guarded/versioned replacement for a qualifying loop reading escaped float array `xs`.
 // prevars = var names in scope BEFORE this loop (params + earlier top-level assigns) -> loop-carried.
-fn s4_make_versioned(lp: Stmt, xs: string, prevars: list) -> Stmt
+// C-01 §8.94: `floats` are the variables set from a float literal before the loop (only for a loop
+// versioned on a parameter, s4_param_loop_ok; [] otherwise). One the loop updates, by `let` or by
+// reassignment (s4_collect_reassigns), is copied into the fast copy as a float
+// (`w__s4f = float(w)`), under an `is_float(w)` test added to the guard, so the fast loop's
+// accumulator is a raw float and not the uniform value the original loop's slot holds; the guard
+// keeps the copy exact (no int is ever made a float). Renaming a reassigned variable for the
+// length of the loop is invisible only because such a loop runs no user code (it may be a module
+// variable), which is why the escape versioning keeps its accumulators as they were.
+fn s4_make_versioned(lp: Stmt, xs: string, prevars: list, floats: list) -> Stmt
     let ln = lp.sline
     let sfx = "__s4f" + str(ln)
     let writes = []
     s4_collect_writes(lp, writes)
+    let rws = []
+    s4_collect_reassigns(lp, rws)
+    for rw in rws
+        if contains(floats, rw) and contains(prevars, rw) and not contains(writes, rw)
+            push(writes, rw)
     let m = {}
     m[xs] = xs + sfx
     for w in writes
         m[w] = w + sfx
     let fast = []
+    let guard = _bi_call("list_is_kind2", [Expr("ident", xs, 0, [], [], ln)], [], ln)
     for w in writes
         if w != xs and contains(prevars, w)
-            push(fast, Stmt("assign", w + sfx, Expr("ident", w, 0, [], [], ln), [], [], [], [], ln))
+            let wv = Expr("ident", w, 0, [], [], ln)
+            if contains(floats, w)
+                guard = Expr("binop", "and", 0, [guard, _bi_call("is_float", [wv], [], ln)], [], ln)
+                wv = _bi_call("float", [wv], [], ln)
+            push(fast, Stmt("assign", w + sfx, wv, [], [], [], [], ln))
     push(fast, Stmt("assign", xs + sfx, _bi_call("floatlist_view", [Expr("ident", xs, 0, [], [], ln)], [], ln), [], [], [], [], ln))
     push(fast, s4_rename_s(lp, m))
     for w in writes
         if w != xs and contains(prevars, w)
             push(fast, Stmt("assign", w, Expr("ident", w + sfx, 0, [], [], ln), [], [], [], [], ln))
-    let guard = _bi_call("list_is_kind2", [Expr("ident", xs, 0, [], [], ln)], [], ln)
     let slow = []
     push(slow, lp)
     return Stmt("if", "", guard, fast, [], slow, [], ln)
 
+// C-01 §8.94: the builtins a loop versioned on a parameter may call: each reads its arguments and
+// changes no list (so no list's element kind), and none calls back into user code (`str` and
+// `print` are left out: they call a struct's show).
+fn s4_pure_builtin(name: string) -> bool
+    find("|len|abs|sqrt|float|int|min|max|floor|ceil|round|sin|cos|tan|exp|log|pow|range|", "|" + name + "|") != -1
+
+// C-01 §8.94: does the program define a method that an operator, an index, a call or a `for` on a
+// struct dispatches to (ir_resolve_op_overload, ir_resolve_unary_overload,
+// ir_resolve_method_overload)? Such an expression in a loop runs user code, and at this point the
+// struct types of the function's own locals are not known yet, so a program with any of them
+// versions no loop on a parameter.
+fn s4_program_has_overloads(b: IrBuilder) -> bool
+    let ms = ["add", "sub", "mul", "div", "rem", "eq", "neq", "lt", "le", "gt", "ge", "neg", "not", "index", "index_set", "call", "iter"]
+    for sn in keys(b.ir_sdefs)
+        for m in ms
+            if ir_has_fname(b, sn + "__" + m)
+                return true
+    false
+
+// C-01 §8.94: does Expr e stay inside what a loop versioned on a parameter may do (see
+// s4_param_loop_ok)? Plain values, arithmetic, comparisons, index and field reads, and calls to
+// s4_pure_builtin names that are not user functions; anything else (a user or method call, a
+// lambda, spawn, try) is refused.
+fn s4_e_param_ok(b: IrBuilder, e: Expr) -> bool
+    let t = e.tag
+    if t == "call"
+        if not s4_pure_builtin(e.value) or ir_has_fname(b, e.value)
+            return false
+    else if find("|ident|int|float|str|bool|null|binop|unary|index|member|if|", "|" + t + "|") == -1
+        return false
+    for c in e.children
+        if not s4_e_param_ok(b, c)
+            return false
+    for f in e.fields
+        if not s4_e_param_ok(b, f)
+            return false
+    true
+
+// C-01 §8.94: may top-level loop `s` be versioned on a parameter declared plain `list`? Such a
+// parameter takes no call-site kind (a declaration is the ABI), so its elements were read
+// uniformly even when every caller passes a float array: `fn work(xs: list, n: int) -> float` in
+// the study's floatsum benchmark boxed one float per read, 200x slower than the same function with
+// `xs` unannotated. The list_is_kind2 guard proves the list is raw doubles when the loop starts;
+// it stays so only while no write can change its element kind, and the caller (or anything it
+// stored the list into) may hold an alias. So the loop may not write any list or call anything
+// but s4_pure_builtin (statements: assignments to names or fields, if/while/for, break, continue,
+// expressions; s4_versioning's own rules still apply), and no operator, index or `for` in it may
+// reach a user method (s4_program_has_overloads). It must also do float work, a float
+// literal or a variable set from one before the loop (`floats`): a loop over a list of strings or
+// ints would only grow the code.
+fn s4_param_loop_ok(b: IrBuilder, s: Stmt, floats: list) -> bool
+    if not s4_param_stmt_ok(b, s) or not s4_s_has_float(s, floats)
+        return false
+    not s4_program_has_overloads(b)
+
+fn s4_param_stmt_ok(b: IrBuilder, s: Stmt) -> bool
+    let t = s.tag
+    if t == "assign" or t == "compound_assign"
+        for lhs in s.annotations
+            if s4_et(lhs) != "ident" and s4_et(lhs) != "member"
+                return false
+    else if t != "while" and t != "if" and t != "for" and t != "expr" and t != "break" and t != "continue"
+        return false
+    if not s4_e_param_ok(b, s.expr)
+        return false
+    for bs in s.body
+        if not s4_param_stmt_ok(b, bs)
+            return false
+    if s4_stmt_is_block(t) == 1
+        for es in s.else_body
+            if not s4_param_stmt_ok(b, es)
+                return false
+    true
+
+// C-01 §8.94: does Expr e hold a float literal or name one of `floats`?
+fn s4_e_has_float(e: Expr, floats: list) -> bool
+    if e.tag == "float" or (e.tag == "ident" and contains(floats, e.value))
+        return true
+    for c in e.children
+        if s4_e_has_float(c, floats)
+            return true
+    false
+
+fn s4_s_has_float(s: Stmt, floats: list) -> bool
+    if s4_e_has_float(s.expr, floats)
+        return true
+    for bs in s.body
+        if s4_s_has_float(bs, floats)
+            return true
+    if s4_stmt_is_block(s.tag) == 1
+        for es in s.else_body
+            if s4_s_has_float(es, floats)
+                return true
+    false
+
+// C-01 §8.94: the name `s` assigns a float literal to, or "".
+fn s4_float_init(s: Stmt) -> string
+    if s.tag == "assign" and s.name != "" and s.expr.tag == "float"
+        return s.name
+    ""
+
 // the pre-pass: transform each qualifying top-level loop in a function body. Gated OFF by default
 // (NOVA_S4_ESCAPE=1) so the default build stays byte-identical until validated.
-fn s4_versioning(body: list, pnames: list) -> list
+// C-01 §8.94: `lparams` are the parameters declared plain `list` (s4_param_loop_ok).
+fn s4_versioning(b: IrBuilder, body: list, pnames: list, lparams: list) -> list
     let prevars = []
     for pn in pnames
         push(prevars, pn)
+    let floats = []
     let out = []
     let k = 0
     let n = len(body)
@@ -17687,6 +17824,10 @@ fn s4_versioning(body: list, pnames: list) -> list
                 // mutators, so this escape-in-loop guard closes the user-function case). `f(xs[j])` passes
                 // an element (an index node), not xs, so it does NOT trip this.
                 // A loop that returns a value computed from xs is not versioned (s4_returns_from).
+                // C-01 §8.94: a declared-`list` parameter's loop passes xs only to the builtins
+                // s4_param_loop_ok allows (`len(xs)` in the condition), none of which writes it.
+                if chosen == "" and contains(lparams, xs) and s4_s_mutates(s, xs) == 0 and s4_returns_from(s, xs) == 0 and s4_param_loop_ok(b, s, floats)
+                    chosen = xs
                 if chosen == "" and s4_s_mutates(s, xs) == 0 and s4_s_escapes(s, xs) == 0 and s4_returns_from(s, xs) == 0
                     let esc = 0
                     let j = 0
@@ -17697,11 +17838,19 @@ fn s4_versioning(body: list, pnames: list) -> list
                     if esc == 1
                         chosen = xs
             if chosen != ""
-                push(out, s4_make_versioned(s, chosen, prevars))
+                let vfl = []
+                if contains(lparams, chosen)
+                    vfl = floats
+                push(out, s4_make_versioned(s, chosen, prevars, vfl))
                 did = 1
         if did == 0
             push(out, s)
         s4_collect_writes(s, prevars)
+        // C-01 §8.94: a variable set from a float literal is the float evidence s4_param_loop_ok
+        // looks for (`let s = 0.0` before `while ... s = s + xs[i]`).
+        let fname = s4_float_init(s)
+        if fname != "" and not contains(floats, fname)
+            push(floats, fname)
         k = k + 1
     return out
 
@@ -17787,6 +17936,7 @@ fn _ir_lower_function_body(b: IrBuilder, stmt: Stmt) -> IrFunction
                 _inf_pst = b.ir_fn_param_stypes[_fnkey]
             let _pidx = 0
             let _s4_pnames = []
+            let _s4_lparams = []
             let _mono_tvs = ti_extract_generics(annotations)
             for p in params
                 match p
@@ -17797,6 +17947,8 @@ fn _ir_lower_function_body(b: IrBuilder, stmt: Stmt) -> IrFunction
                         if ptype == "" or contains(_mono_tvs, ptype) or contains(b.ir_sgen, ir_ann_base_name(ptype))
                             b.ir_mono_params[_fnkey + "#" + str(len(ir_params) - 1)] = 1
                         push(_s4_pnames, pname)
+                        if ptype == "list"
+                            push(_s4_lparams, pname)
                         // A written-out `any` and an omitted annotation both lower to IrType("any"),
                         // so the distinction has to be captured HERE, while the source text is still
                         // in hand. ir_collect_param_types needs it: `any` written by the author is a
@@ -17866,7 +18018,7 @@ fn _ir_lower_function_body(b: IrBuilder, stmt: Stmt) -> IrFunction
                 // that have qualifying loops, 0% otherwise). Set NOVA_S4_ESCAPE=0 to disable.
                 let s4body = body
                 if env("NOVA_S4_ESCAPE") != "0"
-                    s4body = s4_versioning(body, _s4_pnames)
+                    s4body = s4_versioning(b, body, _s4_pnames, _s4_lparams)
                 let n_body = len(s4body)
                 if n_body > 0
                     let i = 0
@@ -18736,8 +18888,14 @@ fn ti_collect_fv(st: TiState, t: NType, out: list, seen: dict)
             for p in wp
                 ti_collect_fv(st, p, out, seen)
 
-fn ti_scope_fv(st: TiState) -> dict
+// Which of the variables in `want` (id -> 1) occur free in a scheme of the environment. C-01 §8.94:
+// the scan stops once every one of them is found, and ti_generalize does not scan at all for a
+// type with no variables. It walked every scheme of every frame for every generalization (the
+// global frame holds every function and builtin), which made one fifth of the compiler's
+// self-compile time (gdb samples); either way the answer is the same set.
+fn ti_scope_fv(st: TiState, want: dict, nwant: int) -> dict
     let ids = {}
+    let found = 0
     for frame in st.ti_scope
         for k in keys(frame)
             let scheme = frame[k]
@@ -18746,13 +18904,23 @@ fn ti_scope_fv(st: TiState) -> dict
                     let fv = []
                     ti_collect_fv(st, sb, fv, {})
                     for vid in fv
-                        ids[str(vid)] = 1
+                        let key = str(vid)
+                        if contains(want, key) and not contains(ids, key)
+                            ids[key] = 1
+                            found = found + 1
+                    if found == nwant
+                        return ids
     ids
 
 fn ti_generalize(st: TiState, t: NType) -> NTypeScheme
-    let sfv = ti_scope_fv(st)
     let tfv = []
     ti_collect_fv(st, t, tfv, {})
+    if len(tfv) == 0
+        return NTypeScheme([], t)
+    let want = {}
+    for vid in tfv
+        want[str(vid)] = 1
+    let sfv = ti_scope_fv(st, want, len(tfv))
     let quantified = []
     for vid in tfv
         if not contains(sfv, str(vid))
