@@ -18,7 +18,7 @@
 #   caps         a package that opens a socket without nova.toml granting `net` does not build (E.2)
 #   reproducible the same program built in two folders gives byte-identical binaries (E.4, Linux)
 #   drop caps    drop_capabilities("process,fs") makes the kernel refuse exec and file opens (E.3, Linux)
-#   debugging    -O0 builds carry variable info; gdb's NOVA printer shows lists, dicts, strings (D.3)
+#   debugging    -O0 builds carry variable info; gdb's and lldb's NOVA printers show lists, dicts, strings (D.3)
 # Exits non-zero, naming every check that failed. No `timeout` needed (macOS has none).
 set -uo pipefail
 NOVA="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
@@ -203,6 +203,17 @@ elif command -v gdb > /dev/null 2>&1 && [ $win = 0 ] && [ "$(uname -s)" = Linux 
     fi
 else
     echo "skip  gdb printer (no gdb here); -O0 build ok"
+fi
+# lldb (macOS's debugger, also used by VS Code through lldb-dap): the same locals through nova_lldb.py
+if [ -f "g$ext" ] && [ $win = 0 ] && command -v lldb > /dev/null 2>&1; then
+    out="$(lldb -b -o "command script import $here/debug/nova_lldb.py" -o "b g.nova:5" -o run -o "frame variable" "./g$ext" 2>&1)"
+    if echo "$out" | grep -q 'xs = .*\[1, 2, 3\]' && echo "$out" | grep -q 'd = .*{"k": 1}' && echo "$out" | grep -q 's = .*"hi"'; then
+        ok "lldb shows NOVA locals"
+    elif echo "$out" | grep -qi "process launch failed\|not allowed to attach\|attach failed"; then
+        echo "skip  lldb printer (this machine does not let lldb launch a process)"
+    else
+        bad "lldb shows NOVA locals" "$(echo "$out" | tail -6)"
+    fi
 fi
 # the VS Code extension ships a copy of the lldb printer
 if [ -d "$here/../nova-vscode/debug" ]; then
