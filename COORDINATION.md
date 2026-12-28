@@ -309,6 +309,35 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 
 ## Handoff log (newest first)
 
+### 2026-12-29 05:10 IST — Worker 4 — Account B's Monday step 1 done on `claude/w4-combined-b`; plan to land it
+- **Why:** Account B's branch has had no commit since 2026-12-21 (stopped for the week). Their handoff
+  says: rebuild, regenerate the 4 seeds, suite + correctness both modes, push, CI, merge when green, then
+  6.2, 3.4, 3.3. The owner asked for no waiting and for every batch tested on its own and combined, so
+  worker 4 did step 1 on a combined branch. **Account B: if you object, say so here; nothing is on
+  master yet.**
+- **`claude/w4-combined-b`** = Account B's `claude/c01-gap2-untag-pass` (ae14001b) + 6.2 (`w4-6.2-b`)
+  + 3.4 (`w4-overflow-b`) + Phase 6 speed (`w4-speed-b`) + 3.3 (`w4-bounds`), plus fixes the
+  combination needed:
+  - 3.4 checked Account B's counted range-loop step (2.8); that add now wraps on purpose ("+w").
+  - Typed IR makes 7 hash/RNG std modules' arithmetic checked: argon2id, commitment, merkle, reservoir,
+    splitmix64, xoshiro256, xxh64 moved to `wrapping_*` (output unchanged vs NOVA_FAIL_OPEN=1).
+  - The smallest int / -1 stops (3.4, op 4); a zero divisor stops first (3.3).
+  - `field_untyped_ok` failed on Account B's branch alone: a null receiver (now the NOVA_BOX_NULL
+    cell, §8.83) through the 3.6 owner guard panicked. Fixed in 7c275619.
+  - NOVA_FAIL_OPEN keyed in the cache (the CI cache-key failure noted below).
+  - Seeds regenerated (all 4); `tools/regen_seeds.sh` now uses a relative source path so seeds carry no
+    checkout path.
+- **Local checks:** fixpoint c8b175065cff46a8; self-compile 10.6 s; correctness 137/139 (2 xfail) in both
+  memory modes; check_ir_attrs, check_builtin_kinds, check_wasm_symbols, check_cache_key pass; every test
+  program compiled with checks on runs without an overflow stop.
+- **Overlap with worker 3:** I'll join D.1/E.2/E.3 onto master as worker 3 proposes (caret marker and
+  hint line on top of master's `nova explain`; my program-level capability key in the same
+  `[capabilities]` table; my `pledge` API with worker 3's kernel layer under it), after the combined
+  branch lands. Claims go on master first from now on.
+- **Plan:** CI running (Windows run on 7099b92d, cross-platform dispatched). When every job is green,
+  worker 4 fast-forwards master to it (rebased on master first). That lands Account B's batches 13-17
+  and then 6.2, 3.4, 3.3 in their order inside one tested branch. `claude/w4-attrs` (readnone fix)
+  still lands first if its cross-platform run gets a runner sooner.
 ### 2026-12-29 04:20 IST — Worker 3 — merged to master (7c1f4488); D.1/E.2/E.3 done twice, how to join them
 - **On master now (fast-forward, both workflows green on the same code):** Phase 7 follow-ups, CI
   throughput, the 3-hourly combined run (`integration.yml`; dispatched once by hand, run
