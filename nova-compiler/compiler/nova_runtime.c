@@ -15216,6 +15216,13 @@ int64_t nova_rt_pid_send(int64_t pid, int64_t msg) {
     if (!pid) return -1;
     return nova_rt_channel_send(pid, msg);
 }
+/* Roadmap 5.5, for the compiler: send_msg(pid, v) where the sender gives v up. Same rules as
+   nova_rt_channel_send_move (the object itself when uniquely owned, else a deep copy); emit it
+   under the same ownership proof. `declare i64 @nova_rt_pid_send_move(i64, i64) nounwind`. */
+int64_t nova_rt_pid_send_move(int64_t pid, int64_t msg) {
+    if (!pid) return -1;
+    return nova_rt_channel_send_move(pid, msg);
+}
 int64_t nova_rt_receive(void) {
     NovaSchedTask* t = NOVA_TLS(nova_sched_current);
     if (!t || !t->mailbox) return 0;   /* not in a green task / no mailbox: Stage-0 no-op (OS-pool = Stage 2) */
