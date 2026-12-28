@@ -15,7 +15,9 @@ usage: check_cache_key.py [--source nova_compiler.nova] [--compiler PATH] [--wor
 import argparse, os, re, shutil, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-NOT_KEYED = {"NOVA_HOME", "NOVA_SYSROOT", "NOVA_RUNTIME", "NOVA_REGISTRY", "NOVA_CLANG", "NOVA_NO_CACHE"}
+# NOVA_NO_SPLIT, NOVA_SPLIT_MIN, NOVA_JOBS: read only by nova_link, after the .ll is written (6.6).
+NOT_KEYED = {"NOVA_HOME", "NOVA_SYSROOT", "NOVA_RUNTIME", "NOVA_REGISTRY", "NOVA_CLANG", "NOVA_NO_CACHE",
+             "NOVA_NO_SPLIT", "NOVA_SPLIT_MIN", "NOVA_JOBS"}
 PROGRAM = "fn main()\n    let xs = [1, 2, 3]\n    let d = {}\n    d[\"k\"] = xs[1]\n    print(str(d[\"k\"]) + \" \" + str(len(xs)))\n"
 
 
