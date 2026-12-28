@@ -1710,10 +1710,30 @@ static int      nova_int_str_cache_inited;
    nova_rc_inc_count/nova_rc_dec_count ("debug-only stat" -- approximately right is enough). */
 static int64_t g_findtag_ambiguous_count = 0;
 static int     g_findtag_diag_on = 0;
+/* C-01 §8.96 (the Phase 1 gate, roadmap: "a runtime counter shows 0 calls to nova_mem_find_tag
+   from code whose types are known"): two more tallies under the same flag. g_probe_call_count
+   counts every call of nova_mem_probe_tag, the full header probe that guesses whether an
+   arbitrary word is an object; g_strlit_walk_count counts every nova_is_readable_str that has to
+   walk the loaded-module ranges to decide whether a header-less word is a static literal. With
+   tags on, a native runtime reaches neither from typed code (§8.79), so a whole-suite run with the
+   flag set must print 0 for both; a tags-off runtime prints the probe's real traffic, which is the
+   counter's negative control. Both sit behind tests the hot paths do not reach with tags on, so
+   the flag costs nothing there when unset. Relaxed atomic adds: the counters are bumped from every
+   carrier, and a plain ++ would be a data race (MSVC has no __atomic builtins; there it stays a
+   plain add, approximate like nova_rc_inc_count). */
+static int64_t g_probe_call_count = 0;
+static int64_t g_strlit_walk_count = 0;
+#if defined(__GNUC__) || defined(__clang__)
+#define NOVA_DIAG_COUNT(c) ((void)__atomic_fetch_add(&(c), 1, __ATOMIC_RELAXED))
+#else
+#define NOVA_DIAG_COUNT(c) ((void)((c)++))
+#endif
 static void nova_findtag_ambiguity_dump(void) {
     fprintf(stderr, "=== NOVA find_tag ambiguity stats ===\n");
     fprintf(stderr, "  ambiguous (plausible-object, unconfirmed) probes: %lld\n",
             (long long)g_findtag_ambiguous_count);
+    fprintf(stderr, "  header probe calls (nova_mem_probe_tag): %lld\n", (long long)g_probe_call_count);
+    fprintf(stderr, "  string module-range walks (nova_is_readable_str): %lld\n", (long long)g_strlit_walk_count);
 }
 
 /* NOVA_TAGS_ACTIVE: see the C-01 tagged-int block below for the convention and its history. Its
@@ -1728,6 +1748,7 @@ static void nova_findtag_ambiguity_dump(void) {
    (structural bounds per kind, the envelope, the int-str cache). Used by nova_mem_find_tag in a
    tags-off build and under NOVA_FREESTANDING, whose objects live outside the object space. */
 static NovaMemTag nova_mem_probe_tag(void* ptr) {
+    if (g_findtag_diag_on) NOVA_DIAG_COUNT(g_probe_call_count);
     if (!ptr) return (NovaMemTag)-1;
     uintptr_t addr = (uintptr_t)ptr;
     if (addr < 0x10000ULL) return (NovaMemTag)-1;
@@ -1839,7 +1860,7 @@ static NovaMemTag nova_mem_probe_tag(void* ptr) {
        reaches this line has passed every "plausibly an object" test without yet being confirmed
        -- exactly the ambiguity this counter exists to measure. See its declaration for why the
        tally itself, not just the report, stays behind the flag. */
-    if (g_findtag_diag_on) g_findtag_ambiguous_count++;
+    if (g_findtag_diag_on) NOVA_DIAG_COUNT(g_findtag_ambiguous_count);
     if (!NOVA_RC_VALID(ptr)) return (NovaMemTag)-1;
     /* A live object reachable as an operand always carries a positive reference
        count (every allocator path initializes rc=1). A stray integer that happens
@@ -3253,6 +3274,7 @@ static int nova_is_readable_str(const void* ptr) {
        strict. With tags on, an odd word (a tagged int) is never a string either. */
     if (g_strlit_strict && g_lit_relocated) return 0;
     if (NOVA_TAGS_ACTIVE && (a & 1)) return 0;
+    if (g_findtag_diag_on) NOVA_DIAG_COUNT(g_strlit_walk_count);
 #if defined(_WIN32) || defined(NOVA_FREESTANDING) || defined(__linux__) || defined(__APPLE__)
     /* Exact module ranges on every supported target: PE header (Windows), __heap_base (wasm),
        dl_iterate_phdr (Linux), dyld LC_SEGMENT_64 (Darwin). No scanning anywhere. */
