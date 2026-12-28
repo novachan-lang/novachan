@@ -209,6 +209,7 @@ int    pthread_detach(pthread_t th) { (void)th; return 0; }
 int    pthread_join(pthread_t th, void** r) { (void)th;(void)r; return 0; }
 int    sched_yield(void) { return 0; }
 int    usleep(unsigned int us) { (void)us; return 0; }
+int    nanosleep(const struct timespec* req, struct timespec* rem) { (void)req; if (rem){rem->tv_sec=0;rem->tv_nsec=0;} return 0; }
 unsigned int sleep(unsigned int s) { (void)s; return 0; }
 int    gettimeofday(struct timeval* tv, void* tz) { (void)tz; if (tv){tv->tv_sec=0;tv->tv_usec=0;} return 0; }
 int    clock_gettime(int clk, struct timespec* ts) { (void)clk; if (ts){ts->tv_sec=0;ts->tv_nsec=0;} return 0; }
