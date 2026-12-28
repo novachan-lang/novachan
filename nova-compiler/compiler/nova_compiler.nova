@@ -6318,8 +6318,7 @@ fn _fn_module_names(f: Stmt) -> list
                 match p
                     Param(pn, pt, pd) =>
                         push(bound, pn)
-            for st in body
-                collect_free_vars_stmt(st, bound, free)
+            collect_free_vars_stmts(body, bound, free)
     free
 
 // Ident targets of every bare assignment (`x = e`) and compound assignment (`x += e`) in a
@@ -9599,52 +9598,43 @@ fn collect_locals(stmts: list) -> list
 // is a top-level variable (write rule option 1; C01 §8.45, MODULE_STORAGE §11).
 fn _collect_locals_opt(stmts: list, seq: int) -> list
     let locals = []
+    _cl_into(stmts, seq, locals, {})
+    locals
+
+// Roadmap 6: one list and a set of what is in it, filled in first-occurrence order. The old walk built
+// a list per nested block and merged it with list scans; the result and its order are the same.
+fn _cl_add(name: string, locals: list, seen: dict)
+    if not contains(seen, name)
+        push(locals, name)
+        seen[name] = 1
+
+fn _cl_into(stmts: list, seq: int, locals: list, seen: dict)
     for s in stmts
         match s
             Stmt(tag, name, expr, body, params, else_body, annotations, sline) =>
                 if tag == "assign" and name != ""
-                    if seq == 1 and not list_contains(locals, name)
-                        push(locals, name)
+                    if seq == 1
+                        _cl_add(name, locals, seen)
                 else if tag == "assign" and len(annotations) > 0 and seq == 1
                     let lhs_name = expr_ident_name(annotations[0])
-                    if lhs_name != "" and not list_contains(locals, lhs_name)
-                        push(locals, lhs_name)
+                    if lhs_name != ""
+                        _cl_add(lhs_name, locals, seen)
                 else if tag == "spawn" and name != ""
-                    if not list_contains(locals, name)
-                        push(locals, name)
+                    _cl_add(name, locals, seen)
                 else if tag == "for"
-                    if not list_contains(locals, name)
-                        push(locals, name)
-                    let sub = _collect_locals_opt(body, seq)
-                    for l in sub
-                        if not list_contains(locals, l)
-                            push(locals, l)
-                    let sub_fe = _collect_locals_opt(else_body, seq)
-                    for l in sub_fe
-                        if not list_contains(locals, l)
-                            push(locals, l)
+                    _cl_add(name, locals, seen)
+                    _cl_into(body, seq, locals, seen)
+                    _cl_into(else_body, seq, locals, seen)
                 else if tag == "while" or tag == "if"
-                    let sub = _collect_locals_opt(body, seq)
-                    for l in sub
-                        if not list_contains(locals, l)
-                            push(locals, l)
-                    let sub2 = _collect_locals_opt(else_body, seq)
-                    for l in sub2
-                        if not list_contains(locals, l)
-                            push(locals, l)
+                    _cl_into(body, seq, locals, seen)
+                    _cl_into(else_body, seq, locals, seen)
                 else if tag == "match"
                     for arm in body
                         match arm
                             Stmt(at, an, pattern, arm_body, ap, ae, aa, _aln) =>
-                                let pat_names = extract_pattern_names(pattern)
-                                for pn in pat_names
-                                    if not list_contains(locals, pn)
-                                        push(locals, pn)
-                                let sub = _collect_locals_opt(arm_body, seq)
-                                for l in sub
-                                    if not list_contains(locals, l)
-                                        push(locals, l)
-    locals
+                                for pn in extract_pattern_names(pattern)
+                                    _cl_add(pn, locals, seen)
+                                _cl_into(arm_body, seq, locals, seen)
 
 fn stmts_has_yield(stmts: list) -> bool
     for s in stmts
@@ -9682,75 +9672,114 @@ fn list_contains(lst: list, item: string) -> bool
 // ── Free Variable Analysis (for closures) ──────────────────────────────────
 
 fn collect_free_vars_inner(expr: Expr, bound: list, free: list)
+    let bs = {}
+    for x in bound
+        bs[x] = 1
+    let fs = {}
+    for x in free
+        fs[x] = 1
+    _cfv_inner(expr, bs, free, fs)
+
+fn collect_free_vars_stmt(stmt: Stmt, bound: list, free: list)
+    let bs = {}
+    for x in bound
+        bs[x] = 1
+    let fs = {}
+    for x in free
+        fs[x] = 1
+    _cfv_stmt(stmt, bound, bs, free, fs)
+
+// The same walk over a statement list, with the sets built once for the whole list.
+fn collect_free_vars_stmts(stmts: list, bound: list, free: list)
+    let bs = {}
+    for x in bound
+        bs[x] = 1
+    let fs = {}
+    for x in free
+        fs[x] = 1
+    for st in stmts
+        _cfv_stmt(st, bound, bs, free, fs)
+
+// Roadmap 6: the free-variable walk keeps its bound and free names in sets (`bs`, `fs`) beside the
+// lists, so each identifier is one lookup instead of two list scans (11% of the self-compile). The
+// free list keeps its order, and a name bound at the top level is still pushed onto the caller's
+// `bound` list (`bl`), so callers see exactly what the list-only walk gave them.
+fn _cfv_copy(bs: dict) -> dict
+    let out = {}
+    for k in keys(bs)
+        out[k] = 1
+    out
+
+fn _cfv_free(name: string, bs: dict, free: list, fs: dict)
+    if not contains(bs, name) and not contains(fs, name)
+        push(free, name)
+        fs[name] = 1
+
+fn _cfv_inner(expr: Expr, bs: dict, free: list, fs: dict)
     match expr
         Expr(tag, value, num, children, fields, eline) =>
             if tag == "ident"
-                if not list_contains(bound, value) and not list_contains(free, value)
-                    push(free, value)
+                _cfv_free(value, bs, free, fs)
             else if tag == "call"
                 // C-01 §8.77: a marked builtin callee (`$map`) names no variable, so it is never captured.
-                if value != "" and _bi_of(value) == "" and not list_contains(bound, value) and not list_contains(free, value)
-                    push(free, value)
+                if value != "" and _bi_of(value) == ""
+                    _cfv_free(value, bs, free, fs)
                 for child in children
-                    collect_free_vars_inner(child, bound, free)
+                    _cfv_inner(child, bs, free, fs)
             else if tag == "lambda"
-                let inner_bound = []
-                for b_item in bound
-                    push(inner_bound, b_item)
+                let inner = _cfv_copy(bs)
                 for p in fields
                     match p
                         Expr(pt, pv, pn, pc, pf, pln3) =>
-                            push(inner_bound, pv)
+                            inner[pv] = 1
                 if len(children) > 0
-                    collect_free_vars_inner(children[0], inner_bound, free)
+                    _cfv_inner(children[0], inner, free, fs)
             else if tag == "for"
-                let inner_bound = []
-                for b_item in bound
-                    push(inner_bound, b_item)
-                push(inner_bound, value)
+                let inner = _cfv_copy(bs)
+                inner[value] = 1
                 for child in children
-                    collect_free_vars_inner(child, inner_bound, free)
+                    _cfv_inner(child, inner, free, fs)
             else
                 for child in children
-                    collect_free_vars_inner(child, bound, free)
+                    _cfv_inner(child, bs, free, fs)
 
-fn collect_free_vars_stmt(stmt: Stmt, bound: list, free: list)
+fn _cfv_stmt(stmt: Stmt, bl: list, bs: dict, free: list, fs: dict)
     match stmt
         Stmt(tag, name, expr, body, params, else_body, annotations, sline) =>
             if tag == "fn"
-                let inner_bound = []
-                for b_item in bound
-                    push(inner_bound, b_item)
-                push(inner_bound, name)
+                let inner = _cfv_copy(bs)
+                inner[name] = 1
                 for p in params
                     match p
                         Param(pname, ptype, pdefault) =>
-                            push(inner_bound, pname)
+                            inner[pname] = 1
+                let il = []
                 for s in body
-                    collect_free_vars_stmt(s, inner_bound, free)
-                push(bound, name)
+                    _cfv_stmt(s, il, inner, free, fs)
+                push(bl, name)
+                bs[name] = 1
             else if tag == "let" or tag == "assign" or tag == "const"
-                collect_free_vars_inner(expr, bound, free)
+                _cfv_inner(expr, bs, free, fs)
                 if name != ""
-                    push(bound, name)
+                    push(bl, name)
+                    bs[name] = 1
             else if tag == "return" or tag == "expr" or tag == "defer"
-                collect_free_vars_inner(expr, bound, free)
+                _cfv_inner(expr, bs, free, fs)
             else if tag == "for"
-                collect_free_vars_inner(expr, bound, free)
-                let inner_bound = []
-                for b_item in bound
-                    push(inner_bound, b_item)
-                push(inner_bound, name)
+                _cfv_inner(expr, bs, free, fs)
+                let inner = _cfv_copy(bs)
+                inner[name] = 1
+                let il = []
                 for s in body
-                    collect_free_vars_stmt(s, inner_bound, free)
+                    _cfv_stmt(s, il, inner, free, fs)
             else
-                collect_free_vars_inner(expr, bound, free)
+                _cfv_inner(expr, bs, free, fs)
                 for s in body
-                    collect_free_vars_stmt(s, bound, free)
+                    _cfv_stmt(s, bl, bs, free, fs)
                 for s in else_body
-                    collect_free_vars_stmt(s, bound, free)
+                    _cfv_stmt(s, bl, bs, free, fs)
             for a in annotations
-                collect_free_vars_inner(a, bound, free)
+                _cfv_inner(a, bs, free, fs)
 
 fn filter_captures(free: list, fnames: dict, sdefs: dict, baked: dict, lvars: dict, mvars: dict, builtins: dict) -> list
     let result = []
@@ -10981,8 +11010,11 @@ fn llvm_escape_string(s: string) -> string
 //          enabling direct arithmetic, eliminating runtime calls
 // ══════════════════════════════════════════════════════════════════════════════
 
+// Roadmap 6: one shared value; IrType is never changed in place, and a fresh one per call was
+// a struct and a list allocated about 300,000 times in the self-compile.
+let IR_T_INT = IrType("int", "", [], 0)
 fn ir_type_int() -> IrType
-    IrType("int", "", [], 0)
+    IR_T_INT
 
 // LOCK-4 inc3b: an int IrType carrying a sized WIDTH in `name` (analog of nt_int_w at the
 // type-checker level). "" = default i64 (unchanged codegen; byte-identical + no perf cost).
@@ -11085,17 +11117,26 @@ fn _width_bits(w: string) -> int
 fn _width_is_unsigned(w: string) -> bool
     len(w) > 0 and w[0] == "u"
 
+// Roadmap 6: one shared value; IrType is never changed in place, and a fresh one per call was
+// a struct and a list allocated about 300,000 times in the self-compile.
+let IR_T_STR = IrType("str", "", [], 0)
 fn ir_type_str() -> IrType
-    IrType("str", "", [], 0)
+    IR_T_STR
 
+// Roadmap 6: one shared value; IrType is never changed in place, and a fresh one per call was
+// a struct and a list allocated about 300,000 times in the self-compile.
+let IR_T_ANY = IrType("any", "", [], 0)
 fn ir_type_any() -> IrType
-    IrType("any", "", [], 0)
+    IR_T_ANY
 
 fn ir_type_void() -> IrType
     IrType("void", "", [], 0)
 
+// Roadmap 6: one shared value; IrType is never changed in place, and a fresh one per call was
+// a struct and a list allocated about 300,000 times in the self-compile.
+let IR_T_BOOL = IrType("bool", "", [], 0)
 fn ir_type_bool() -> IrType
-    IrType("bool", "", [], 0)
+    IR_T_BOOL
 
 fn ir_type_list() -> IrType
     IrType("list", "", [], 0)
@@ -14626,8 +14667,7 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                         Param(sp_pn, sp_pt, sp_pd) =>
                             push(sp_bound, sp_pn)
                 let sp_free = []
-                for sp_s in body
-                    collect_free_vars_stmt(sp_s, sp_bound, sp_free)
+                collect_free_vars_stmts(body, sp_bound, sp_free)
                 let sp_caps = filter_captures(sp_free, b.ir_fname_set, b.ir_sdefs, b.ir_const_baked, b.ir_locals, b.ir_mvars, b.ir_builtin_names)
                 let sp_tramp = ir_lift_nested_fn(b, "__spawn", params, body, sp_caps)
                 let sp_cap_regs = []
@@ -14664,8 +14704,7 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                         Param(pname, ptype, pdefault) =>
                             push(fn_bound, pname)
                 let free = []
-                for s in body
-                    collect_free_vars_stmt(s, fn_bound, free)
+                collect_free_vars_stmts(body, fn_bound, free)
                 let captures = filter_captures(free, b.ir_fname_set, b.ir_sdefs, b.ir_const_baked, b.ir_locals, b.ir_mvars, b.ir_builtin_names)
                 let tramp_name = ir_lift_nested_fn(b, name, params, body, captures)
                 let capture_regs = []
@@ -16479,9 +16518,13 @@ fn ti_scope_fv(st: TiState) -> dict
     ids
 
 fn ti_generalize(st: TiState, t: NType) -> NTypeScheme
-    let sfv = ti_scope_fv(st)
     let tfv = []
     ti_collect_fv(st, t, tfv, {})
+    // Roadmap 6: a type with no free variables quantifies nothing, so skip the scope scan (the
+    // free variables of every binding in scope), which made generalization 16% of the self-compile.
+    if len(tfv) == 0
+        return NTypeScheme([], t)
+    let sfv = ti_scope_fv(st)
     let quantified = []
     for vid in tfv
         if not contains(sfv, str(vid))
@@ -22386,6 +22429,17 @@ fn ir_dbe(func: IrFunction) -> IrFunction
             match blocks[0]
                 IrBlock(elabel, _, _) =>
                     push(queue, elabel)
+            // Roadmap 6: blocks by label, so each visit finds its block(s) in one lookup instead of a
+            // scan of every block (quadratic in a long function: 6% of the self-compile).
+            let by_label = {}
+            let bix = 0
+            for block in blocks
+                match block
+                    IrBlock(blabel0, _, _) =>
+                        if not contains(by_label, blabel0)
+                            by_label[blabel0] = []
+                        push(by_label[blabel0], bix)
+                bix = bix + 1
             let qi = 0
             while qi < len(queue)
                 let lbl = queue[qi]
@@ -22393,8 +22447,10 @@ fn ir_dbe(func: IrFunction) -> IrFunction
                 if contains(reachable, lbl)
                     continue
                 reachable[lbl] = 1
-                for block in blocks
-                    match block
+                if not contains(by_label, lbl)
+                    continue
+                for bi in by_label[lbl]
+                    match blocks[bi]
                         IrBlock(blabel, _, terminator) =>
                             if blabel == lbl
                                 match terminator
@@ -22645,34 +22701,48 @@ fn ir_escaping_set(func: IrFunction, summaries: dict, addr_taken: dict) -> dict
                             IrInst(top, _, _, targs, _, _, _, _) =>
                                 if top == "return" and len(targs) > 0
                                     escaping[targs[0]] = 1
-            let changed = true
-            while changed
-                changed = false
-                for block in blocks
-                    match block
-                        IrBlock(_, insts, _) =>
-                            for inst in insts
-                                match inst
-                                    IrInst(op, dest, _, args, value, _, _, _) =>
-                                        if dest != "" and contains(escaping, dest)
-                                            if op == "copy" or op == "slot_load"
-                                                let src_key = ""
-                                                if op == "slot_load"
-                                                    src_key = "slot." + value
-                                                else if len(args) > 0
-                                                    src_key = args[0]
-                                                if src_key != "" and not contains(escaping, src_key)
-                                                    escaping[src_key] = 1
-                                                    changed = true
-                                        if op == "copy" and len(args) > 0
-                                            if contains(escaping, args[0]) and dest != "" and not contains(escaping, dest)
-                                                escaping[dest] = 1
-                                                changed = true
-                                        if op == "slot_store" and len(args) > 0
-                                            let slot_k = "slot." + value
-                                            if contains(escaping, slot_k) and not contains(escaping, args[0])
-                                                escaping[args[0]] = 1
-                                                changed = true
+            // Roadmap 6: the closure below was a fixpoint that rescanned every instruction until
+            // nothing changed (one step of propagation per pass in the worst order). The same edges
+            // are collected once and walked as a worklist; the set reached is the same.
+            //   copy / slot_load whose dest escapes -> its source escapes
+            //   copy whose source escapes -> its dest escapes
+            //   slot_store into an escaping slot -> the stored value escapes
+            let edges = {}
+            for block in blocks
+                match block
+                    IrBlock(_, insts, _) =>
+                        for inst in insts
+                            match inst
+                                IrInst(op, dest, _, args, value, _, _, _) =>
+                                    if dest != "" and (op == "copy" or op == "slot_load")
+                                        let src_key = ""
+                                        if op == "slot_load"
+                                            src_key = "slot." + value
+                                        else if len(args) > 0
+                                            src_key = args[0]
+                                        if src_key != ""
+                                            if not contains(edges, dest)
+                                                edges[dest] = []
+                                            push(edges[dest], src_key)
+                                    if op == "copy" and len(args) > 0 and dest != ""
+                                        if not contains(edges, args[0])
+                                            edges[args[0]] = []
+                                        push(edges[args[0]], dest)
+                                    if op == "slot_store" and len(args) > 0
+                                        let slot_k = "slot." + value
+                                        if not contains(edges, slot_k)
+                                            edges[slot_k] = []
+                                        push(edges[slot_k], args[0])
+            let work = keys(escaping)
+            let wi = 0
+            while wi < len(work)
+                let k = work[wi]
+                wi = wi + 1
+                if contains(edges, k)
+                    for t in edges[k]
+                        if not contains(escaping, t)
+                            escaping[t] = 1
+                            push(work, t)
             escaping
 
 // ir_escape_summaries: fixpoint over all functions computing, per function, the SET of
@@ -24721,9 +24791,18 @@ fn ir_builtin_tvar_param(name: string, idx: int) -> int
 // call whose result NOVA's own compiler cannot know at ITS compile time, so it is never folded and
 // one already-built compiler serves both modes, like every other build-affecting switch in this
 // file (NOVA_TI_STRICT, NOVA_EXPLAIN_ANY, NOVA_NO_SROA, NOVA_NO_TRACK8, ...).
+// Roadmap 6: the answer is kept after the first read (-1: not read yet), because this runs about six
+// million times in a self-compile. nova_self_run_with_env, the only place that changes an
+// environment variable it does not name, forgets it after each change.
+let NOVA_TAGS_STATE = [0 - 1]
 fn nova_emit_tags_active() -> bool
-    let _net_v = env("NOVA_EMIT_TAGS")
-    not (len(_net_v) > 0 and _net_v[0] == "0")
+    if NOVA_TAGS_STATE[0] < 0
+        let _net_v = env("NOVA_EMIT_TAGS")
+        if len(_net_v) > 0 and _net_v[0] == "0"
+            NOVA_TAGS_STATE[0] = 0
+        else
+            NOVA_TAGS_STATE[0] = 1
+    NOVA_TAGS_STATE[0] == 1
 
 // ── C-01 GAP 2 CONSUMER helper: decode a register PROVEN to hold a uniform (`any`) value ──────
 // Emits `call @nova_rt_untag_int(a)` (runtime: odd -> arithmetic shift, NOVA_BOX_INT -> payload,
@@ -29501,6 +29580,10 @@ fn ire_emit_terminator(e: IrEmitter, term: IrInst)
 
 fn ire_collect_slots(blocks: list, param_names: list) -> list
     let slots = []
+    // Roadmap 6: sets beside the lists (two list scans per slot instruction before); order kept.
+    let seen = {}
+    for pn in param_names
+        seen[pn] = 1
     for block in blocks
         match block
             IrBlock(label, insts, terminator) =>
@@ -29508,8 +29591,9 @@ fn ire_collect_slots(blocks: list, param_names: list) -> list
                     match inst
                         IrInst(op, dest, typ, args, value, num, effect, line) =>
                             if (op == "slot_store" or op == "slot_load") and value != ""
-                                if not list_contains(slots, value) and not list_contains(param_names, value)
+                                if not contains(seen, value)
                                     push(slots, value)
+                                    seen[value] = 1
     slots
 
 // Track 8 W8: classical iterative liveness on the IR's basic-block graph.
@@ -30010,6 +30094,12 @@ fn ire_emit_function(e: IrEmitter, func: IrFunction)
                             e.ire_fullrc_drop["@tmpv@" + _w6reg] = 1
                 // C-01 §8.76: slots bound to a value a container may own the only count of.
                 ire_mark_elem_slots(e, name, blocks, params)
+            // Roadmap 6: the counted ("@elem@") slots, listed once per function for the returns below
+            // (each return walked every key of ire_fullrc_drop). Only ire_mark_elem_slots adds them.
+            let _eh_elem_slots = []
+            for _eh_k0 in keys(e.ire_fullrc_drop)
+                if starts_with(_eh_k0, "@elem@")
+                    push(_eh_elem_slots, slice(_eh_k0, 6, len(_eh_k0)))
             // C-01 §8.75: Result/Option boxes, in BOTH memory modes (outside the FULLRC gate above).
             ire_mark_result_box_drops(e, blocks)
             // #15 S5 ABI: build a lookup for this function's by-value param info
@@ -30372,9 +30462,8 @@ fn ire_emit_function(e: IrEmitter, func: IrFunction)
                         match terminator
                             IrInst(_eh_top, _, _, _, _, _, _, _) =>
                                 if _eh_top == "return"
-                                    for _eh_k in keys(e.ire_fullrc_drop)
-                                        if starts_with(_eh_k, "@elem@")
-                                            ire_emit_elem_rebind(e, slice(_eh_k, 6, len(_eh_k)), "0")
+                                    for _eh_sl in _eh_elem_slots
+                                        ire_emit_elem_rebind(e, _eh_sl, "0")
                         ire_emit_terminator(e, terminator)
             e.ire_dbg_loc = 0
             ire_line(e, "}")
@@ -35423,8 +35512,10 @@ fn nova_self_cmd(argv0: string, args: list) -> string
 fn nova_self_run_with_env(argv0: string, args: list, name: string, value: string) -> int
     let before = env(name)
     set_env(name, value)
+    NOVA_TAGS_STATE[0] = 0 - 1
     let rc = system(nova_self_cmd(argv0, args))
     set_env(name, before)
+    NOVA_TAGS_STATE[0] = 0 - 1
     return rc
 
 fn nova_warmup_runtime() -> int
