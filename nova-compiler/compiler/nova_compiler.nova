@@ -12021,12 +12021,16 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                     if contains(out_set, str(ci))
                         match child
                             Expr(ctag, cval, cnum, cch, cfl, cln) =>
-                                let dest = ir_fresh_reg(b)
                                 if ctag == "ident"
+                                    let dest = ir_fresh_reg(b)
                                     ir_emit_inst(b, "slot_addr", dest, ir_type_int(), [], cval, 0)
+                                    push(arg_regs, dest)
                                 else
-                                    ir_emit_inst(b, "slot_addr", dest, ir_type_int(), [], "__bad_out", 0)
-                                push(arg_regs, dest)
+                                    // Not a variable: the value IS the pointer, as in C. `0` passes
+                                    // NULL ("don't write it back", as sqlite3_exec's errmsg allows);
+                                    // an address from alloc_raw passes that address. This emitted a
+                                    // reference to an undefined %slot.__bad_out before (roadmap B.1).
+                                    push(arg_regs, ir_lower_expr(b, child))
                     else
                         if ci == 1 and _chof_elem != ""
                             b.ir_list_elem_stype["@lambda_param_hint@"] = _chof_elem
@@ -21561,7 +21565,7 @@ fn ti_infer_program_named(stmts: list, source_lines: list, filename: string, mod
                                 // C-06(a): tokenize_file (not tokenize) so a parse error in the imported
                                 // module reports its REAL file + a correct source snippet instead of
                                 // "<source>". Filename only affects diagnostic text, never tokenization.
-                                let mod_tokens = tokenize_file(mod_source, mod_path)
+                                let mod_tokens = tokenize_nova_file(mod_source, mod_path)
                                 mod_stmts = parse_program(mod_tokens, mod_pe)
                                 // C-06(a): mod_pe was collected here and NEVER READ -- a syntax error in
                                 // an imported module made its exported functions silently vanish from the
@@ -22097,7 +22101,7 @@ fn _ic_register_module(st: TiState, mod_path: string, visited: dict)
     let _icr_source = read_file(mod_path)
     if len(_icr_source) == 0
         return
-    let _icr_tokens = tokenize_file(_icr_source, mod_path)
+    let _icr_tokens = tokenize_nova_file(_icr_source, mod_path)
     let _icr_pe = []
     let _icr_stmts = parse_program(_icr_tokens, _icr_pe)
     if len(_icr_pe) > 0
@@ -27576,7 +27580,7 @@ type IrEmitter
 fn new_ir_emitter(filename: string, target: string) -> IrEmitter
     let e = IrEmitter([], [], {}, 0, {}, 0, filename, {}, 200, [], 0, target, {}, [], 0, {}, {}, {}, 0, 0, -1, {}, 0, 0, {}, {}, {}, {}, {}, 0, "", {}, {}, {}, 0, {}, {}, {}, {}, {}, {}, 0, [], 0, {}, {}, {}, {}, {}, {})
     // #33: enable DWARF variable emission when requested (NOVA_DWARF_VARS or `nova debug`).
-    if env("NOVA_DWARF_VARS") != ""
+    if env("NOVA_DWARF_VARS") != "" and env("NOVA_DWARF_VARS") != "0"
         e.ire_dwarf_vars = 1
     e
 
@@ -30891,7 +30895,7 @@ fn ir_register_extern(b: IrBuilder, s: Stmt, name: string, params: list, expr: E
         b.ir_ffi_wrapped[name] = 1
 
 fn compile_ir_core_named(source: string, base_dir: string, filename: string, target: string) -> string
-    let tokens = tokenize_file(source, filename)
+    let tokens = tokenize_nova_file(source, filename)
     let parse_errors = []
     let stmts = parse_program(tokens, parse_errors)
     if len(parse_errors) > 0
@@ -34830,7 +34834,7 @@ fn compile_module_ir(b: IrBuilder, mod_source: string, mod_name: string, visited
     if contains(parse_cache, mod_path)
         stmts = parse_cache[mod_path]
     else
-        let tokens = tokenize_file(mod_source, mod_name)
+        let tokens = tokenize_nova_file(mod_source, mod_name)
         let _mpe = []
         stmts = parse_program(tokens, _mpe)
         // C-06(a): _mpe was collected here and NEVER READ -- a syntax error in an imported module's
@@ -35138,6 +35142,653 @@ fn nova_replace_ext(path: string, old_ext: string, new_ext: string) -> string
 // wrong here costs a recompile; being wrong the other way silently runs old code.
 //
 // `seen` guards against import cycles and re-walking a diamond dependency.
+// ── Workstream B.1: C header import ──────────────────────────────────────────────────────────
+// `import c "zlib.h" link "z"` declares every function and integer constant of a C header, so
+// a C library is usable with no hand-written `extern fn` lines (Zig's @cImport, Swift's Clang
+// importer). The header is read by clang itself: `clang -fsyntax-only -Xclang -ast-dump=json`
+// (no libclang linked into the compiler). The import line becomes a comment, and the generated
+// declarations, ordinary NOVA, are tokenized ahead of the file (tokenize_nova_file):
+//   functions   `extern fn name(a: T, ...) -> R`, with `@link("lib")` when `link "lib"` is given
+//   constants   `const NAME = value` for enum members and `#define NAME <integer>` in the header
+// Only names the file uses are imported (see _ci_words).
+// Which declarations: those written in the header itself, plus those in headers it includes
+// from a SUBFOLDER of its own folder through a chain of such subfolder headers (glibc's math.h
+// declares sqrt in bits/mathcalls.h). Other headers it includes (zlib.h -> unistd.h) are not
+// re-exported. Skipped, each listed in a comment: variadic functions, struct or union by value,
+// float (32-bit) and long double, names that are NOVA builtins or already declared in the file.
+// Type mapping (after resolving typedefs): signed int, short, char, _Bool, enum -> i32;
+// long, long long, unsigned -> int; double -> float; const char* / char* param -> string;
+// T** param -> out<int>; any other pointer, a char* result included, -> int (a handle; read a
+// returned C string with cstr_to_string). `link "x.c"` compiles and links a C source instead.
+type CImportSplit
+    skip: dict
+    generated: string
+    line: int
+
+// Tokens of a NOVA source file, with its `import c` lines expanded. The generated declarations
+// are tokenized separately and put FIRST (a const must be declared before it is used), each
+// token carrying the line of its `import c`, so every other line keeps its own number. The file
+// itself is tokenized as read and the `import c` lines' tokens dropped: a rebuilt copy of the
+// source would be a plain runtime string, whose every `s[i]` measures its length again, which
+// made the lexer quadratic (the compiler's own source took 247 s instead of 12 s).
+fn tokenize_nova_file(source: string, filename: string) -> list
+    if not contains(source, "import c \"")
+        return tokenize_file(source, filename)
+    let sp = cimport_split(source, filename)
+    let toks = tokenize_file(source, filename)
+    if sp.line == 0
+        return toks
+    let out = []
+    if sp.generated != ""
+        let gen = tokenize_file(sp.generated, filename)
+        let gi = 0
+        while gi < len(gen) - 1
+            match gen[gi]
+                Token(gk, gv, gl, gc) =>
+                    push(out, Token(gk, gv, sp.line, gc))
+            gi = gi + 1
+    for t in toks
+        match t
+            Token(tk, tv, tln, tc) =>
+                if not contains(sp.skip, str(tln))
+                    push(out, t)
+    out
+
+fn cimport_split(source: string, filename: string) -> CImportSplit
+    let base_dir = path_dir(filename)
+    if base_dir == ""
+        base_dir = "."
+    let lines = split(source, "\n")
+    let skip = {}
+    let gen = ""
+    let first_line = 0
+    let ln = 0
+    for line in lines
+        ln = ln + 1
+        if starts_with(line, "import c \"")
+            let rest = slice(line, 10, len(line))
+            let q = find(rest, "\"")
+            let hdr = ""
+            let lib = ""
+            if q > 0
+                hdr = slice(rest, 0, q)
+                let tail = trim(slice(rest, q + 1, len(rest)))
+                if starts_with(tail, "link \"")
+                    let lt = slice(tail, 6, len(tail))
+                    let lq = find(lt, "\"")
+                    if lq > 0
+                        lib = slice(lt, 0, lq)
+            if hdr == ""
+                print("error: `import c` needs a header in quotes, as in import c \"zlib.h\"")
+                print("  --> " + filename + ":" + str(ln))
+                exit(1)
+            if first_line == 0
+                first_line = ln
+            skip[str(ln)] = 1
+            gen = gen + cimport_generate(hdr, lib, base_dir, source, filename)
+    CImportSplit(skip, gen, first_line)
+
+// Every identifier-shaped word in a source text. Only the C names the file uses are imported:
+// an unused extern still gets a wrapper that the linker must resolve, and headers declare
+// functions a given build of the library leaves out (sqlite3_win32_*, sqlite3_snapshot_*).
+fn _ci_words(source: string) -> dict
+    let words = {}
+    let cur = ""
+    let i = 0
+    let n = len(source)
+    while i < n
+        let c = source[i]
+        if is_alpha(c) or c == "_" or (len(cur) > 0 and is_digit(c))
+            cur = cur + c
+        else
+            if len(cur) > 0
+                words[cur] = 1
+                cur = ""
+        i = i + 1
+    if len(cur) > 0
+        words[cur] = 1
+    words
+
+fn _ci_tmp_dir() -> string
+    let t = env("TMPDIR")
+    if t == ""
+        t = env("TEMP")
+    if t == ""
+        t = env("TMP")
+    if t == ""
+        t = "/tmp"
+    t
+
+// `"file": "..."` value of a trimmed JSON line, or "" when the line is not one.
+fn _ci_json_str_field(jt: string, field: string) -> string
+    let pre = "\"" + field + "\": \""
+    if not starts_with(jt, pre)
+        return ""
+    let v = slice(jt, len(pre), len(jt))
+    if ends_with(v, ",")
+        v = slice(v, 0, len(v) - 1)
+    if ends_with(v, "\"")
+        v = slice(v, 0, len(v) - 1)
+    replace(v, "\\\\", "\\")
+
+fn _ci_norm(p: string) -> string
+    replace(p, "\\", "/")
+
+// Is a declaration in file `f` part of header `hdr`? See the block comment above.
+fn _ci_keep_file(f: string, hdr: string, parent: dict) -> bool
+    if f == ""
+        return false
+    if f == hdr
+        return true
+    let hdir = path_dir(_ci_norm(hdr)) + "/"
+    let cur = f
+    let steps = 0
+    while steps < 64
+        let d = path_dir(_ci_norm(cur)) + "/"
+        if not starts_with(d, hdir) or d == hdir
+            return false
+        if not contains(parent, cur)
+            return false
+        cur = parent[cur]
+        if cur == hdr
+            return true
+        steps = steps + 1
+    false
+
+fn _ci_strip_quals(t: string) -> string
+    let s = " " + t + " "
+    for q in ["const", "volatile", "restrict", "__restrict", "_Nonnull", "_Nullable", "__unaligned"]
+        s = replace(s, " " + q + " ", " ")
+        s = replace(s, " " + q + "*", " *")
+    s = replace(s, "*", " * ")
+    while contains(s, "  ")
+        s = replace(s, "  ", " ")
+    s = trim(s)
+    s = replace(s, " * ", "*")
+    s = replace(s, " *", "*")
+    trim(s)
+
+// C type -> NOVA extern annotation. "" means void, "?" means not supported.
+fn _ci_nova_type(raw: string, typedefs: dict, is_ret: bool, structs: dict) -> string
+    if contains(raw, "(*") or contains(raw, "(^")
+        return "int"
+    if contains(raw, "[")
+        return "int"
+    let t = _ci_strip_quals(raw)
+    // resolve typedefs on the base, keeping the pointer depth
+    let stars = 0
+    let guard = 0
+    while guard < 32
+        while ends_with(t, "*")
+            stars = stars + 1
+            t = trim(slice(t, 0, len(t) - 1))
+        if contains(structs, t)
+            break
+        if contains(typedefs, t)
+            let nt = typedefs[t]
+            if contains(nt, "(*") or contains(nt, "(^")
+                return "int"
+            t = _ci_strip_quals(nt)
+        else
+            break
+        guard = guard + 1
+    let base = t
+    if contains(structs, base)
+        // B.2: an imported C struct (all fields 8 bytes, so the @repr("C") layout matches):
+        // by value through the target's ABI lowering, by pointer as the struct itself (C can
+        // write through it and NOVA reads the fields back); a returned pointer stays a handle.
+        let sn = structs[base]
+        if stars == 0
+            return "byval<" + sn + ">"
+        if stars == 1 and not is_ret
+            return sn
+    if stars >= 2
+        if is_ret
+            return "int"
+        return "out<int>"
+    if stars == 1
+        if base == "char" or base == "signed char" or base == "unsigned char"
+            // A returned char* is a raw C pointer: read it with cstr_to_string(p).
+            if is_ret
+                return "int"
+            return "string"
+        return "int"
+    if base == "void"
+        return ""
+    if base == "double"
+        return "float"
+    if base == "float" or contains(base, "long double") or contains(base, "_Complex")
+        return "?"
+    if starts_with(base, "struct ") or starts_with(base, "union ")
+        return "?"
+    if starts_with(base, "enum ")
+        return "i32"
+    if base == "int" or base == "signed int" or base == "signed" or base == "short" or base == "short int" or base == "signed short" or base == "signed short int" or base == "char" or base == "signed char" or base == "_Bool" or base == "bool"
+        return "i32"
+    if base == "long" or base == "long int" or base == "signed long" or base == "long long" or base == "long long int" or base == "signed long long" or base == "unsigned" or base == "unsigned int" or base == "unsigned long" or base == "unsigned long int" or base == "unsigned long long" or base == "unsigned long long int" or base == "unsigned short" or base == "unsigned short int" or base == "unsigned char" or base == "__int128" or base == "unsigned __int128"
+        return "int"
+    "?"
+
+// Return type of a clang function type such as "int (sqlite3 *, const char *)".
+fn _ci_ret_type(qt: string) -> string
+    let i = 0
+    let depth = 0
+    let last_open = 0 - 1
+    // the parameter list is the LAST top-level "( ... )" of the string
+    while i < len(qt)
+        let c = qt[i]
+        if c == "("
+            if depth == 0
+                last_open = i
+            depth = depth + 1
+        else if c == ")"
+            depth = depth - 1
+        i = i + 1
+    if last_open < 0
+        return "?"
+    trim(slice(qt, 0, last_open))
+
+fn _ci_ident(name: string, i: int) -> string
+    if name == ""
+        return "p" + str(i)
+    if is_keyword(name)
+        return name + "_"
+    name
+
+// Integer value of a #define body, or "" when it is not a plain integer.
+fn _ci_define_int(v: string) -> string
+    let s = trim(v)
+    let ci = find(s, "/*")
+    if ci >= 0
+        s = trim(slice(s, 0, ci))
+    ci = find(s, "//")
+    if ci >= 0
+        s = trim(slice(s, 0, ci))
+    let guard = 0
+    while guard < 4 and starts_with(s, "(") and ends_with(s, ")")
+        s = trim(slice(s, 1, len(s) - 1))
+        guard = guard + 1
+    // a leading cast such as (int) or (unsigned)
+    if starts_with(s, "(")
+        let cp = find(s, ")")
+        if cp > 0
+            s = trim(slice(s, cp + 1, len(s)))
+    let neg = false
+    if starts_with(s, "-")
+        neg = true
+        s = trim(slice(s, 1, len(s)))
+    while len(s) > 0 and (ends_with(s, "u") or ends_with(s, "U") or ends_with(s, "l") or ends_with(s, "L"))
+        s = slice(s, 0, len(s) - 1)
+    if len(s) == 0
+        return ""
+    let val = 0
+    if starts_with(s, "0x") or starts_with(s, "0X")
+        if len(s) == 2 or len(s) > 17
+            return ""
+        let k = 2
+        while k < len(s)
+            let c = s[k]
+            let dv = find("0123456789abcdef", lower(c))
+            if dv < 0
+                return ""
+            val = val * 16 + dv
+            k = k + 1
+    else
+        if len(s) > 18
+            return ""
+        let k = 0
+        while k < len(s)
+            let dv = find("0123456789", s[k])
+            if dv < 0
+                return ""
+            val = val * 10 + dv
+            k = k + 1
+    if neg
+        return "-" + str(val)
+    str(val)
+
+// B.2: NOVA field type of a C struct field, or "?" when its size is not 8 bytes. A @repr("C")
+// struct gives every field an 8-byte slot, so only 8-byte C fields keep the C layout: double,
+// 64-bit integers and pointers. `long` is 4 bytes on Windows.
+fn _ci_field_type(raw: string, typedefs: dict, win: bool) -> string
+    if contains(raw, "(*") or contains(raw, "(^")
+        return "int"
+    if contains(raw, "[")
+        return "?"
+    let t = _ci_strip_quals(raw)
+    let guard = 0
+    while guard < 32 and not ends_with(t, "*") and contains(typedefs, t)
+        let nt = typedefs[t]
+        if contains(nt, "(*") or contains(nt, "(^")
+            return "int"
+        if contains(nt, "[")
+            return "?"
+        let st = _ci_strip_quals(nt)
+        if st == t
+            break
+        t = st
+        guard = guard + 1
+    if ends_with(t, "*")
+        return "int"
+    if t == "double"
+        return "float"
+    if t == "long long" or t == "long long int" or t == "signed long long" or t == "unsigned long long" or t == "unsigned long long int"
+        return "int"
+    if not win and (t == "long" or t == "long int" or t == "signed long" or t == "unsigned long" or t == "unsigned long int")
+        return "int"
+    "?"
+
+fn cimport_generate(hdr: string, lib: string, base_dir: string, source: string, filename: string) -> string
+    let clang = nova_find_clang()
+    let key = slice(sha256(base_dir + "|" + hdr + "|" + filename + "|" + str(time_ms())), 0, 16)
+    let tmp = _ci_tmp_dir()
+    let cfile = path_join(tmp, "nova_ci_" + key + ".c")
+    let jfile = path_join(tmp, "nova_ci_" + key + ".json")
+    let efile = path_join(tmp, "nova_ci_" + key + ".err")
+    write_file(cfile, "#include \"" + hdr + "\"\n")
+    let cmd = "\"" + clang + "\" -x c -fsyntax-only -w -Xclang -ast-dump=json -I\"" + base_dir + "\" \"" + cfile + "\" > \"" + jfile + "\" 2> \"" + efile + "\""
+    let rc = system(_win_wrap_cmd(cmd))
+    let json = read_file(jfile)
+    let errs = read_file(efile)
+    remove_file(cfile)
+    remove_file(jfile)
+    remove_file(efile)
+    if rc != 0 or len(json) == 0
+        print("error: import c \"" + hdr + "\": clang could not read the header")
+        print("  --> " + filename)
+        let el = split(errs, "\n")
+        let shown = 0
+        for e in el
+            if shown < 6 and trim(e) != ""
+                print("  " + e)
+                shown = shown + 1
+        print("  = help: put the header next to this file, or give its full path")
+        exit(1)
+    // clang's stdout goes through the C runtime's text mode on Windows, so the lines end in \r\n
+    let jl = split(replace(json, "\r", ""), "\n")
+    let cur_file = ""
+    let prev_tl = ""
+    let parent = {}
+    let hdr_path = ""
+    let typedefs = {}
+    let typedef_rec = {}
+    let typedef_order = []
+    let chunks = []
+    let chunk_files = []
+    let start = 0 - 1
+    let decl_file = ""
+    let kind = ""
+    let i = 0
+    let n = len(jl)
+    while i < n
+        let l = jl[i]
+        if l == "    \{"
+            start = i
+            decl_file = ""
+            kind = ""
+        let jt = trim(l)
+        let f = _ci_json_str_field(jt, "file")
+        if f != ""
+            if prev_tl == "\"includedFrom\": \{"
+                parent[cur_file] = f
+                // The main file is ours; compare by its unique name, since clang may print the
+                // temp folder in another form than TMPDIR/TEMP gave it (Windows short names).
+                if hdr_path == "" and ends_with(_ci_norm(f), "nova_ci_" + key + ".c")
+                    hdr_path = cur_file
+            else
+                cur_file = f
+        if start >= 0
+            if i == start + 2
+                kind = _ci_json_str_field(jt, "kind")
+            if decl_file == "" and starts_with(l, "      \"range\": \{")
+                decl_file = cur_file
+            if l == "    }" or l == "    },"
+                if kind == "TypedefDecl" or kind == "FunctionDecl" or kind == "EnumDecl" or kind == "RecordDecl"
+                    let parts = []
+                    let k = start
+                    while k < i
+                        push(parts, jl[k])
+                        k = k + 1
+                    push(parts, "    }")
+                    if kind == "TypedefDecl"
+                        let td = json_parse(join(parts, "\n"))
+                        if contains(td, "name") and contains(td, "type")
+                            let tty = td["type"]
+                            let under = ""
+                            if contains(tty, "desugaredQualType")
+                                under = tty["desugaredQualType"]
+                            else if contains(tty, "qualType")
+                                under = tty["qualType"]
+                            typedefs[str(td["name"])] = str(under)
+                            if contains(td, "inner") and len(td["inner"]) > 0
+                                let ti0 = td["inner"][0]
+                                if contains(ti0, "ownedTagDecl")
+                                    typedef_rec[str(td["name"])] = str(ti0["ownedTagDecl"]["id"])
+                                    push(typedef_order, str(td["name"]))
+                                else if contains(ti0, "inner") and len(ti0["inner"]) > 0 and contains(ti0["inner"][0], "decl")
+                                    typedef_rec[str(td["name"])] = str(ti0["inner"][0]["decl"]["id"])
+                                    push(typedef_order, str(td["name"]))
+                    else
+                        push(chunks, join(parts, "\n"))
+                        push(chunk_files, decl_file)
+                start = 0 - 1
+        prev_tl = jt
+        i = i + 1
+    if hdr_path == ""
+        // Fallback: the first file clang names whose path ends in the header as written
+        // (math.h -> .../math.h), in case the main file's name came back in another form.
+        let want = "/" + _ci_norm(hdr)
+        for ln2 in jl
+            let f2 = _ci_json_str_field(trim(ln2), "file")
+            if hdr_path == "" and f2 != "" and (ends_with(_ci_norm(f2), want) or _ci_norm(f2) == _ci_norm(hdr))
+                hdr_path = f2
+    if hdr_path == ""
+        print("error: import c \"" + hdr + "\": clang read nothing from the header")
+        print("  --> " + filename)
+        // what clang gave, so a platform difference can be seen in the log
+        let firsts = []
+        for ln3 in jl
+            let f3 = _ci_json_str_field(trim(ln3), "file")
+            if f3 != "" and len(firsts) < 4 and not contains(firsts, f3)
+                push(firsts, f3)
+        print("  = note: " + str(len(jl)) + " lines of AST; main file nova_ci_" + key + ".c; first files named: " + join(firsts, " | "))
+        exit(1)
+    let seen = {}
+    // names a NOVA program already has: builtins, and externs or consts the file declares
+    for sl in split(source, "\n")
+        let st = trim(sl)
+        if starts_with(st, "extern fn ")
+            let nm = slice(st, 10, len(st))
+            let pp = find(nm, "(")
+            if pp > 0
+                seen[trim(slice(nm, 0, pp))] = 1
+    let used = _ci_words(source)
+    let win = target_is_windows(native_target_triple()) == 1
+    for sl in split(source, "\n")
+        let st = trim(sl)
+        if starts_with(st, "type ")
+            seen[trim(slice(st, 5, len(st)))] = 1
+    // B.2: C structs whose every field is 8 bytes become @repr("C") types
+    let skipped = []
+    let rec_by_id = {}
+    let rids = []
+    let rec_name = {}
+    let ri = 0
+    while ri < len(chunks)
+        if contains(chunks[ri], "\"kind\": \"RecordDecl\"") and _ci_keep_file(chunk_files[ri], hdr_path, parent)
+            let rd = json_parse(chunks[ri])
+            if str(rd["kind"]) == "RecordDecl" and contains(rd, "completeDefinition") and contains(rd, "tagUsed") and str(rd["tagUsed"]) == "struct"
+                rec_by_id[str(rd["id"])] = rd
+                push(rids, str(rd["id"]))
+                if contains(rd, "name") and str(rd["name"]) != ""
+                    rec_name[str(rd["id"])] = str(rd["name"])
+        ri = ri + 1
+    let structs = {}
+    let struct_decl = {}
+    let struct_order = []
+    let struct_ref = {}
+    for rid in rids
+        let nm = ""
+        for tn in typedef_order
+            if nm == "" and typedef_rec[tn] == rid
+                nm = tn
+        if nm == "" and contains(rec_name, rid)
+            nm = rec_name[rid]
+        if nm != "" and not starts_with(nm, "_") and not is_keyword(nm) and not contains(seen, nm) and resolve_runtime_fn(nm) == nm
+            let rd = rec_by_id[rid]
+            let fl = []
+            let ok = contains(rd, "inner")
+            if ok
+                for fd in rd["inner"]
+                    if ok and str(fd["kind"]) == "FieldDecl"
+                        let fty = fd["type"]
+                        let fqt = str(fty["qualType"])
+                        if contains(fty, "desugaredQualType")
+                            fqt = str(fty["desugaredQualType"])
+                        let ft = _ci_field_type(fqt, typedefs, win)
+                        if ft == "?" or contains(fd, "isBitfield") or not contains(fd, "name")
+                            ok = false
+                        else
+                            push(fl, "    " + _ci_ident(str(fd["name"]), len(fl)) + ": " + ft)
+                    else if ok and str(fd["kind"]) == "RecordDecl"
+                        ok = false
+            if ok and len(fl) > 0
+                seen[nm] = 1
+                structs[nm] = nm
+                if contains(rec_name, rid)
+                    structs["struct " + rec_name[rid]] = nm
+                struct_decl[nm] = "@repr(\"C\")\ntype " + nm + "\n" + join(fl, "\n")
+                push(struct_order, nm)
+            else if contains(used, nm)
+                seen[nm] = 1
+                push(skipped, "type " + nm + " (a field is not 8 bytes: a NOVA @repr(\"C\") struct gives each field 8)")
+    let fns = []
+    let consts = []
+    let ci = 0
+    while ci < len(chunks)
+        let cf = chunk_files[ci]
+        if _ci_keep_file(cf, hdr_path, parent)
+            let d = json_parse(chunks[ci])
+            let dk = str(d["kind"])
+            if dk == "FunctionDecl" and contains(d, "name")
+                let name = str(d["name"])
+                let implicit = contains(d, "isImplicit")
+                let ok = true
+                let why = ""
+                if implicit or starts_with(name, "__") or contains(seen, name) or not contains(used, name)
+                    ok = false
+                else if resolve_runtime_fn(name) != name or is_keyword(name)
+                    ok = false
+                    why = "a NOVA builtin has this name"
+                else if contains(d, "variadic")
+                    ok = false
+                    why = "variadic"
+                else if contains(d, "storageClass") and str(d["storageClass"]) == "static"
+                    // a static inline function has no symbol to link against
+                    ok = false
+                    why = "static inline"
+                let params = []
+                let ret = ""
+                if ok
+                    let qt = str(d["type"]["qualType"])
+                    let rt = _ci_ret_type(qt)
+                    if contains(rt, "(")
+                        ok = false
+                        why = "returns a function pointer"
+                    else
+                        ret = _ci_nova_type(rt, typedefs, true, structs)
+                        if ret == "?"
+                            ok = false
+                            why = "returns " + rt
+                if ok and contains(d, "inner")
+                    let pi = 0
+                    for p in d["inner"]
+                        if ok and str(p["kind"]) == "CompoundStmt" and contains(d, "inline")
+                            // an inline definition may have no symbol in the library
+                            ok = false
+                            why = "inline"
+                        if ok and str(p["kind"]) == "ParmVarDecl"
+                            let pty = p["type"]
+                            let pts = str(pty["qualType"])
+                            if contains(pty, "desugaredQualType")
+                                let dq = str(pty["desugaredQualType"])
+                                if contains(pts, "char") or not contains(dq, "char")
+                                    pts = dq
+                            let nt = _ci_nova_type(pts, typedefs, false, structs)
+                            if nt == "?" or nt == ""
+                                ok = false
+                                why = "takes " + pts
+                            else
+                                let pn = ""
+                                if contains(p, "name")
+                                    pn = str(p["name"])
+                                push(params, _ci_ident(pn, pi) + ": " + nt)
+                            pi = pi + 1
+                if ok
+                    seen[name] = 1
+                    for sn in struct_order
+                        if ret == sn or ret == "byval<" + sn + ">"
+                            struct_ref[sn] = 1
+                        for pd in params
+                            if ends_with(pd, ": " + sn) or ends_with(pd, "<" + sn + ">")
+                                struct_ref[sn] = 1
+                    let decl = "extern fn " + name + "(" + join(params, ", ") + ")"
+                    if ret != ""
+                        decl = decl + " -> " + ret
+                    if ends_with(lib, ".c")
+                        push(fns, "@link_source(\"" + lib + "\")")
+                    else if lib != ""
+                        push(fns, "@link(\"" + lib + "\")")
+                    push(fns, decl)
+                else if why != "" and not contains(seen, name)
+                    seen[name] = 1
+                    push(skipped, name + " (" + why + ")")
+            else if dk == "EnumDecl" and contains(d, "inner")
+                let next_v = 0
+                for ec in d["inner"]
+                    if str(ec["kind"]) == "EnumConstantDecl" and contains(ec, "name")
+                        let en = str(ec["name"])
+                        let v = next_v
+                        if contains(ec, "inner")
+                            for ex in ec["inner"]
+                                if contains(ex, "value")
+                                    v = parse_int(str(ex["value"]))
+                        next_v = v + 1
+                        if contains(used, en) and not contains(seen, en) and not is_keyword(en)
+                            seen[en] = 1
+                            push(consts, "const " + en + " = " + str(v))
+        ci = ci + 1
+    // integer #defines written in the header itself
+    let htext = replace(read_file(hdr_path), "\r", "")
+    for hl in split(htext, "\n")
+        let ht = trim(hl)
+        if starts_with(ht, "#define ") or starts_with(ht, "# define ")
+            let body = trim(slice(ht, find(ht, "define") + 6, len(ht)))
+            let sp = find(body, " ")
+            let tb = find(body, "\t")
+            if tb >= 0 and (sp < 0 or tb < sp)
+                sp = tb
+            if sp > 0
+                let dn = slice(body, 0, sp)
+                if contains(used, dn) and not contains(dn, "(") and not starts_with(dn, "_") and not contains(seen, dn) and not is_keyword(dn)
+                    let dv = _ci_define_int(slice(body, sp + 1, len(body)))
+                    if dv != ""
+                        seen[dn] = 1
+                        push(consts, "const " + dn + " = " + dv)
+    let nfn = len(fns)
+    if lib != ""
+        nfn = nfn / 2
+    let g = "\n// ---- generated by `import c \"" + hdr + "\"` (roadmap B.1): " + str(nfn) + " functions, " + str(len(consts)) + " constants ----\n"
+    if len(skipped) > 0
+        g = g + "// not imported: " + join(skipped, ", ") + "\n"
+    let types = []
+    for sn in struct_order
+        if contains(used, sn) or contains(struct_ref, sn)
+            push(types, struct_decl[sn])
+    if len(types) > 0
+        g = g + join(types, "\n\n") + "\n\n"
+    g + join(fns, "\n") + "\n" + join(consts, "\n") + "\n"
+
 fn nova_newest_source_mtime_rec(path: string, seen: dict) -> int
     if contains(seen, path)
         return 0
@@ -35152,7 +35803,16 @@ fn nova_newest_source_mtime_rec(path: string, seen: dict) -> int
     let newest = mt
     for line in split(src, "\n")
         let t = trim(line)
-        if starts_with(t, "import ")
+        if starts_with(t, "import c \"")
+            // B.1: a C header import depends on the header; one not found next to the file
+            // (a system header) is taken as unchanged.
+            let hq = slice(t, 10, len(t))
+            let hqe = find(hq, "\"")
+            if hqe > 0
+                let hmt = build_file_mtime(path_join(dir, slice(hq, 0, hqe)))
+                if hmt > newest
+                    newest = hmt
+        else if starts_with(t, "import ")
             // `import name` / `import name as alias` -- the module name is the first token.
             let rest = trim(slice(t, 7, len(t)))
             let mod_name = rest
@@ -35240,7 +35900,7 @@ fn nova_check_file(path: string) -> int
         print("error: cannot read '" + path + "': file not found")
         return 1
     let source = read_file(path)
-    let tokens = tokenize_file(source, path)
+    let tokens = tokenize_nova_file(source, path)
     let parse_errors = []
     let stmts = parse_program(tokens, parse_errors)
     if len(parse_errors) > 0
@@ -35856,15 +36516,15 @@ fn nn_api_main() -> string
         title: string
         done: bool
 
-    type Health
+    type ApiStatus
         status: string
         service: string
 
     fn seed() -> list
         [Todo(1, "Learn NOVA", true), Todo(2, "Build with Forge", false)]
 
-    fn health(req: Request) -> Health
-        Health("ok", "api")
+    fn health(req: Request) -> ApiStatus
+        ApiStatus("ok", "api")
 
     fn list_todos(req: Request) -> list
         seed()
@@ -35874,7 +36534,7 @@ fn nn_api_main() -> string
         for t in seed()
             if str(t.id) == id
                 return forge.resp_json(200, t)
-        forge.resp_json(404, Health("not found", "api"))
+        forge.resp_json(404, ApiStatus("not found", "api"))
 
     // POST a JSON body -> a typed Todo, rebuilt by field name -> 201. Inbound "return your type".
     fn create_todo(req: Request) -> Response
@@ -36002,7 +36662,7 @@ fn nn_fullstack_main() -> string
         title: string
         done: bool
 
-    type Health
+    type ApiStatus
         status: string
 
     fn seed() -> list
@@ -36011,8 +36671,8 @@ fn nn_fullstack_main() -> string
     fn api_todos(req: Request) -> list
         seed()
 
-    fn api_health(req: Request) -> Health
-        Health("ok")
+    fn api_health(req: Request) -> ApiStatus
+        ApiStatus("ok")
 
     fn build_app()
         let a = forge.app()
@@ -36277,6 +36937,7 @@ fn nova_lint_file(path: string) -> int
         return 1
     let lines = split(content, "\n")
     let warnings = 0
+    let unsafe_uses = 0
     let i = 0
     while i < len(lines)
         let raw = lines[i]
@@ -36317,9 +36978,48 @@ fn nova_lint_file(path: string) -> int
             if len(tname) > 0 and not _lint_is_upper(tname[0])
                 print(path + ":" + line_no + ": warn: type '" + tname + "' should start with uppercase (PascalCase)")
                 warnings = warnings + 1
+        // Workstream A.5: list every `unsafe` (raw memory or a C call) so a review sees them all.
+        if _lint_has_unsafe(l)
+            print(path + ":" + line_no + ": info: unsafe: " + lt)
+            unsafe_uses = unsafe_uses + 1
         i = i + 1
-    print(path + ": " + str(warnings) + " warning(s)")
+    print(path + ": " + str(warnings) + " warning(s), " + str(unsafe_uses) + " unsafe use(s)")
     return 0
+
+// Does this source line use the `unsafe` keyword (not inside a string or a // comment)?
+fn _lint_has_unsafe(l: string) -> bool
+    let code = ""
+    let in_str = false
+    let i = 0
+    while i < len(l)
+        let c = l[i]
+        if in_str
+            if c == "\\"
+                i = i + 1
+            else if c == "\""
+                in_str = false
+            code = code + " "
+        else if c == "\""
+            in_str = true
+            code = code + " "
+        else if c == "/" and i + 1 < len(l) and l[i + 1] == "/"
+            break
+        else
+            code = code + c
+        i = i + 1
+    let at = find(code, "unsafe")
+    while at >= 0
+        let before_ok = at == 0 or not (is_alpha(code[at - 1]) or is_digit(code[at - 1]) or code[at - 1] == "_")
+        let e = at + 6
+        let after_ok = e >= len(code) or not (is_alpha(code[e]) or is_digit(code[e]) or code[e] == "_")
+        if before_ok and after_ok
+            return true
+        let rest = slice(code, at + 6, len(code))
+        let nx = find(rest, "unsafe")
+        if nx < 0
+            return false
+        at = at + 6 + nx
+    false
 
 // ── #34 AST-reprint formatter ──────────────────────────────────────────────
 // Parses to AST and reprints canonical NOVA source FROM the AST, with an absolute
@@ -37254,6 +37954,200 @@ fn nova_lock_check_build() -> int
                     bad = bad + 1
     bad
 
+// Roadmap E.2: capabilities. Every builtin a program can reach that touches the outside world
+// belongs to one of five capabilities: net, fs, process, env, ffi (an `extern fn`, `import c`,
+// raw pointer reads and writes, inline asm). `nova caps <file>` lists, for the file and every
+// module it imports, which capabilities it uses and where first. A package installed under
+// nova_packages/ may use only the capabilities the project's nova.toml grants it:
+//     [capabilities]
+//     http_client = ["net"]
+// `nova build` and `nova run` refuse a package that uses one it was not granted, so a new
+// version that starts reading files or opening sockets cannot do so without the project's say.
+// A module's capabilities include those of the modules it imports.
+fn nova_cap_of(name: string) -> string
+    if starts_with(name, "tcp_") or starts_with(name, "udp_") or starts_with(name, "tls_") or starts_with(name, "http_") or starts_with(name, "remote_") or starts_with(name, "dns_")
+        return "net"
+    if name == "reverse_dns" or name == "socket_option" or name == "node_connect" or name == "node_listen" or name == "ws_init" or name == "ws_recv" or name == "ws_send" or name == "ws_close" or name == "ws_shutdown" or name == "ws_spawn" or name == "ws_upgrade"
+        return "net"
+    if name == "read_file" or name == "write_file" or name == "append_file" or name == "remove_file" or name == "remove_dir" or name == "remove" or name == "rename_path" or name == "copy_file" or name == "symlink" or name == "chmod" or name == "chdir" or name == "cwd"
+        return "fs"
+    if name == "mkdir" or name == "mkdir_p" or name == "make_dir" or name == "list_dir" or name == "dir_walk" or name == "is_dir" or name == "is_file" or name == "path_exists" or name == "temp_dir" or name == "self_exe_path" or name == "build_file_mtime" or name == "hot_reload_path" or name == "lockfile_read" or name == "lockfile_write" or name == "mmap_open"
+        return "fs"
+    if starts_with(name, "file_")
+        return "fs"
+    if name == "system" or name == "exec" or name == "shell" or name == "kill"
+        return "process"
+    if name == "env" or name == "set_env"
+        return "env"
+    if starts_with(name, "ptr_read") or starts_with(name, "ptr_write") or name == "ptr_add" or name == "free_raw" or name == "asm" or name == "fn_ptr"
+        return "ffi"
+    ""
+
+type CapUse
+    cap: string
+    file: string
+    line: int
+    what: string
+
+// Capabilities a file uses itself (not through imports): cap -> CapUse of its first use.
+fn nova_caps_direct(path: string) -> dict
+    let out = {}
+    let src = read_file(path)
+    if len(src) == 0
+        return out
+    let toks = tokenize_file(src, path)
+    let i = 0
+    let n = len(toks)
+    while i < n
+        match toks[i]
+            Token(k, v, ln, c) =>
+                let cap = ""
+                let what = v
+                if k == "IDENT" and i + 1 < n
+                    match toks[i + 1]
+                        Token(k2, v2, ln2, c2) =>
+                            if k2 == "DELIM" and v2 == "("
+                                cap = nova_cap_of(v)
+                else if k == "KW" and v == "extern"
+                    cap = "ffi"
+                    what = "extern fn"
+                else if k == "KW" and v == "import" and i + 2 < n
+                    match toks[i + 1]
+                        Token(k3, v3, ln3, c3) =>
+                            if v3 == "c"
+                                cap = "ffi"
+                                what = "import c"
+                if cap != "" and not contains(out, cap)
+                    out[cap] = CapUse(cap, path, ln, what)
+        i = i + 1
+    out
+
+// Modules a file imports (resolved paths), as nova_newest_source_mtime_rec finds them.
+fn nova_caps_imports(path: string) -> list
+    let out = []
+    let dir = path_dir(path)
+    let dir_slash = ""
+    if dir != ""
+        dir_slash = dir + "/"
+    for line in split(read_file(path), "\n")
+        let t = trim(line)
+        if starts_with(t, "import ") and not starts_with(t, "import c \"")
+            let rest = trim(slice(t, 7, len(t)))
+            let sp = find(rest, " ")
+            if sp > 0
+                rest = trim(slice(rest, 0, sp))
+            if len(rest) > 0
+                let dep = resolve_module_file(rest, dir_slash)
+                if dep != ""
+                    push(out, dep)
+    out
+
+// Every module reachable from `path`, the file itself first.
+fn nova_caps_modules(path: string, seen: dict, order: list)
+    if contains(seen, path)
+        return
+    seen[path] = 1
+    push(order, path)
+    for dep in nova_caps_imports(path)
+        nova_caps_modules(dep, seen, order)
+
+// All capabilities a module reaches, its imports' included: cap -> CapUse.
+fn nova_caps_all(path: string) -> dict
+    let mods = []
+    nova_caps_modules(path, {}, mods)
+    let out = {}
+    for m in mods
+        let d = nova_caps_direct(m)
+        for cap in ["net", "fs", "process", "env", "ffi"]
+            if contains(d, cap) and not contains(out, cap)
+                out[cap] = d[cap]
+    out
+
+fn nova_caps_line(d: dict) -> string
+    let parts = []
+    for cap in ["net", "fs", "process", "env", "ffi"]
+        if contains(d, cap)
+            let u = d[cap]
+            push(parts, cap + " (" + u.what + ", " + u.file + ":" + str(u.line) + ")")
+    if len(parts) == 0
+        return "none"
+    join(parts, ", ")
+
+// `nova caps <file>`: what each module uses itself, and what the whole program reaches.
+fn nova_caps_report(path: string) -> int
+    if len(read_file(path)) == 0
+        print("error: cannot read '" + path + "'")
+        return 1
+    let mods = []
+    nova_caps_modules(path, {}, mods)
+    for m in mods
+        print(m + ": " + nova_caps_line(nova_caps_direct(m)))
+    print("whole program: " + nova_caps_line(nova_caps_all(path)))
+    0
+
+// The package a module path belongs to, when it is installed under nova_packages/, else "".
+fn nova_caps_pkg_of(path: string) -> string
+    let p = replace(path, "\\", "/")
+    let i = find(p, "nova_packages/")
+    if i < 0
+        return ""
+    let rest = slice(p, i + 14, len(p))
+    let sl = find(rest, "/")
+    if sl > 0
+        return slice(rest, 0, sl)
+    replace(rest, ".nova", "")
+
+// Capabilities nova.toml grants a package: the list in its [capabilities] table.
+fn nova_caps_granted(toml: string, pkg: string) -> dict
+    let out = {}
+    let in_sec = false
+    for raw in split(toml, "\n")
+        let t = trim(replace(raw, "\r", ""))
+        if starts_with(t, "[")
+            in_sec = t == "[capabilities]"
+        else if in_sec and starts_with(t, pkg)
+            let eq = find(t, "=")
+            if eq > 0 and trim(slice(t, 0, eq)) == pkg
+                let v = replace(replace(replace(trim(slice(t, eq + 1, len(t))), "[", ""), "]", ""), "\"", "")
+                for item in split(v, ",")
+                    let c = trim(item)
+                    if c != ""
+                        out[c] = 1
+    out
+
+// Roadmap E.2: before `nova build` / `nova run`, every installed package the program imports must
+// be granted each capability it reaches. Prints each problem with the line to add; returns how many.
+fn nova_caps_check_build(input_file: string) -> int
+    let mods = []
+    nova_caps_modules(input_file, {}, mods)
+    let toml = read_file("nova.toml")
+    let bad = 0
+    let done = {}
+    for m in mods
+        let pkg = nova_caps_pkg_of(m)
+        if pkg != "" and not contains(done, pkg)
+            done[pkg] = 1
+            let uses = nova_caps_all(m)
+            let granted = nova_caps_granted(toml, pkg)
+            let missing = []
+            for cap in ["net", "fs", "process", "env", "ffi"]
+                if contains(uses, cap) and not contains(granted, cap)
+                    push(missing, cap)
+            if len(missing) > 0
+                print("error: package '" + pkg + "' uses capabilities nova.toml does not grant it: " + join(missing, ", "))
+                for cap in missing
+                    let u = uses[cap]
+                    print("  " + cap + ": " + u.what + " at " + u.file + ":" + str(u.line))
+                let all = []
+                for cap in ["net", "fs", "process", "env", "ffi"]
+                    if contains(uses, cap)
+                        push(all, "\"" + cap + "\"")
+                print("  = help: if you trust it with these, add to nova.toml:")
+                print("      [capabilities]")
+                print("      " + pkg + " = [" + join(all, ", ") + "]")
+                bad = bad + 1
+    bad
+
 // PkgFetchResult: nova_pkg_download used to return a bare int (ok/fail), which lost two things
 // nova_pkg_install needs for C-19: the REF actually fetched (may differ from the request -- see
 // below) and a content hash to pin. `ok` is 1/0 exactly like the old int return.
@@ -37465,6 +38359,131 @@ fn nova_pkg_install()
     if use_lock == 0 and installed > 0
         if nova_lock_write("nova.lock", resolved, resolved_hashes) == 1
             print("Wrote nova.lock (" + str(len(keys(resolved))) + " packages pinned)")
+
+// Roadmap D.1: `nova explain <code>` prints the long form of each error and warning code.
+// tools/check_error_codes.py checks that every code the compiler can print has an entry.
+type ExplainEntry
+    code: string
+    title: string
+    body: string
+
+fn nova_explain_entries() -> list
+    let e = []
+    push(e, ExplainEntry("E0001", "syntax error", "The parser could not read the line shown. The message says what it expected, such as a closing bracket or an indented block.\nBlocks are made by indentation, not braces; check that the line under fn, if, for or match is indented and that brackets are closed. After many syntax errors the compiler stops and reports how many."))
+    push(e, ExplainEntry("E0010", "unterminated string", "A string was opened with \" (or a triple quote) and never closed. A normal string must close on the same line.\nWrong:  let s = \"hello\nRight:  let s = \"hello\"\nFor text over several lines, use a triple-quoted string, or \\n inside a normal one."))
+    push(e, ExplainEntry("E0011", "invalid escape in a string", "After a backslash only these escapes are allowed: \\n \\t \\r \\\\ \\\" \\0 \\u\{XXXX\} \\\{ \\\}. A \\u\{...\} escape takes hex digits.\nWrong:  print(\"C:\\data\")\nRight:  print(\"C:\\\\data\")\nA literal brace needs a backslash too, because \{ starts interpolation: \"\\\{not code\\\}\"."))
+    push(e, ExplainEntry("E0012", "integer literal too large", "Integers are 64-bit. The largest is 9223372036854775807 (19 digits).\nUse a float for larger magnitudes, or keep the number as a string if it is an identifier such as a card or account number."))
+    push(e, ExplainEntry("E0013", "unexpected character", "The lexer found a character NOVA source does not use, such as a semicolon or a non-ASCII symbol outside a string.\nStatements end at the end of the line, not with ;. Non-ASCII text is fine inside strings and comments."))
+    push(e, ExplainEntry("E1000", "type error", "A general type error that has no more specific code yet. The message names the two types that disagree.\nCheck the line shown: usually a value of one type is used where another is needed. Converting with str(), int() or float() is the most common fix."))
+    push(e, ExplainEntry("E1001", "type mismatch", "Two types that cannot be mixed meet in one expression, assignment or call.\nWrong:  let n = 3\n        print(\"n is \" + n)\nRight:  print(\"n is \" + str(n))\nContainers must agree too: a list<int> cannot be assigned where a list<string> is expected."))
+    push(e, ExplainEntry("E1002", "unknown name", "A name is used that is not declared in scope: a variable, function or type.\nCheck the spelling (the message suggests the closest name), declare it with let, fn or type, or import the module that defines it."))
+    push(e, ExplainEntry("E1003", "wrong number of arguments", "A function was called with more or fewer arguments than it declares.\nWrong:  fn add(a: int, b: int) -> int ...\n        add(1)\nRight:  add(1, 2)"))
+    push(e, ExplainEntry("E1006", "trait not fully implemented", "A type claims a trait but a method is missing, has a different number of parameters, or has different parameter or return types.\nImplement each trait method as TypeName__method with the trait's exact signature; dynamic dispatch relies on it."))
+    push(e, ExplainEntry("E1007", "unknown trait", "An impl or bound names a trait that is not declared.\nDeclare it first with `trait Name` and its methods, or import the module that declares it."))
+    push(e, ExplainEntry("E1008", "cannot iterate", "A for loop was given a value that is not a list, dict, string or range.\nWrong:  for x in 10\nRight:  for x in range(10)"))
+    push(e, ExplainEntry("E1009", "match does not cover every case", "A match over an enum or union leaves out at least one variant, so some values would fall through.\nAdd an arm for each missing variant (the message lists them), or a wildcard arm `_ => ...` for the rest."))
+    push(e, ExplainEntry("E1010", "no such field", "The struct has no field with this name.\nCheck the type's definition for the field names; the message suggests the closest one."))
+    push(e, ExplainEntry("E1011", "not indexable", "[] was used on a value that is not a list, dict, string or bytes.\nIndex the container itself, not one of its elements, or convert the value first."))
+    push(e, ExplainEntry("E1012", "duplicate function", "Two functions with the same name are declared in one module.\nRename one, remove the duplicate, or put them in different modules."))
+    push(e, ExplainEntry("E1013", "unknown column in a query", "A database query names a column that the struct used as its schema does not have. The struct is the schema, checked at compile time.\nFix the column name (the message suggests the closest field), or add the field to the struct."))
+    push(e, ExplainEntry("E1014", "asm() arguments must be literals", "The template and constraints of asm() are written into the module when it compiles, so they must be string literals, and must not contain @@.\nWrite the template and constraints as literal strings in the call."))
+    push(e, ExplainEntry("E1016", "no such method", "The value's type has no method, field, function or builtin with this name.\nCheck the spelling, or define it with `fn TypeName.method(self)`."))
+    push(e, ExplainEntry("E1017", "extern declared twice differently", "The same C function is declared with extern in two places with different parameter or return types. Only one signature can be linked.\nMake the declarations agree, or keep one and import it where it is needed."))
+    push(e, ExplainEntry("E1018", "struct literal fields wrong", "A struct literal gives a field twice, or leaves fields out.\nGive every field exactly once, or copy the rest from an existing value: `P \{ ...base, x: 1 \}`."))
+    push(e, ExplainEntry("E1301", "@test must return bool", "A @test function reports pass or fail by its result, so it must be declared `-> bool` (true means pass)."))
+    push(e, ExplainEntry("E1302", "@test takes no parameters", "A @test function is called with no arguments, so it cannot declare parameters.\nBuild any inputs inside the test."))
+    push(e, ExplainEntry("E1310", "route needs a path", "A routing annotation such as @get or @post needs the path as a string.\nWrong:  @get\nRight:  @get(\"/users\")"))
+    push(e, ExplainEntry("E1320", "@face needs a state parameter", "A @face function computes UI from state, so it must take at least one parameter whose type is a known struct.\nAdd the state struct as a parameter."))
+    push(e, ExplainEntry("E1321", "@face reads module state", "A @face function reads a mutable module-level variable. The face would not re-run when it changes, so the UI would go stale.\nPass the value in as a parameter instead."))
+    push(e, ExplainEntry("E1322", "@face returns its own state", "A @face function returns the same type as its state parameter. A function that takes and returns the state is a reducer, not a face.\nReturn the UI value, and move the state change into a separate function."))
+    push(e, ExplainEntry("E1323", "@comptime function cannot run at compile time", "A @comptime call could not be evaluated while compiling: the message says why (for example a division by zero, too many steps, or a float result).\nCall it with arguments known at compile time, or drop @comptime and compute the value at run time."))
+    push(e, ExplainEntry("W1000", "warning", "A general warning with no more specific code yet. It does not stop the build."))
+    push(e, ExplainEntry("W1002", "unknown name in string interpolation", "A \{name\} inside a string refers to a name that does not exist, so it prints as 0.\nFix the name, or escape the brace if you meant a literal one: \"\\\{name\\\}\"."))
+    push(e, ExplainEntry("W1003", "trait bound not checked", "A generic function requires a trait, but the argument's type is still `any` at this call, so the compiler could not check the bound.\nAdd a type annotation at the call site or on the value."))
+    push(e, ExplainEntry("W1004", "raw pointer stored as any", "A raw pointer from an FFI call is stored in an `any` slot, where it looks like an ordinary int.\nKeep FFI pointers in variables with a concrete type, and use them only inside `unsafe`."))
+    push(e, ExplainEntry("W2001", "SQL that differs between databases", "The query uses syntax that behaves differently on sqlite, postgres and mysql (for example || or NOW()).\nUse the portable form the message suggests, such as CONCAT(a, b) or CURRENT_TIMESTAMP."))
+    push(e, ExplainEntry("W2002", "database query inside a loop", "An ORM query runs once per loop iteration (the N+1 problem): one round trip each time.\nFetch all rows in one query before the loop, for example with orm_in or orm_spec().in_(...)."))
+    push(e, ExplainEntry("W2003", "outer connection inside a transaction", "Inside orm_with_tx, a write goes through the outer connection, so it is not part of the transaction.\nUse the transaction parameter for every query inside the block."))
+    e
+
+fn nova_explain(code: string) -> int
+    let es = nova_explain_entries()
+    if code == ""
+        print("Error and warning codes (nova explain <code> for the long form):")
+        for en in es
+            print("  " + en.code + "  " + en.title)
+        return 0
+    let want = upper(code)
+    for en in es
+        if en.code == want
+            print(en.code + ": " + en.title)
+            print("")
+            print(en.body)
+            return 0
+    print("nova explain: no code '" + code + "'. Run `nova explain` for the list.")
+    1
+
+// Roadmap D.2: `nova doc <file.nova>` writes Markdown API docs: each top-level fn (its
+// signature) and type (its fields), with the // comment lines right above it, in file order.
+// Names starting with `_` are private and left out. Returns 0, or 1 when the file is missing.
+fn nova_doc_file(path: string, out_path: string) -> int
+    let content = read_file(path)
+    if len(content) == 0
+        print("error: cannot read '" + path + "'")
+        return 1
+    let lines = split(content, "\n")
+    let md = "# " + path_basename_nova(path) + "\n"
+    let pending = []
+    let n_fn = 0
+    let n_ty = 0
+    let i = 0
+    while i < len(lines)
+        let l = replace(lines[i], "\r", "")
+        let t = trim(l)
+        if starts_with(l, "//")
+            let c = trim(slice(t, 2, len(t)))
+            if starts_with(c, "/")
+                c = trim(slice(c, 1, len(c)))
+            push(pending, c)
+        else if starts_with(l, "fn ") or starts_with(l, "type ") or starts_with(l, "enum ")
+            let is_fn = starts_with(l, "fn ")
+            let kw = 5
+            if is_fn
+                kw = 3
+            let name = trim(slice(t, kw, len(t)))
+            let cut = 0
+            while cut < len(name) and (is_alpha(name[cut]) or is_digit(name[cut]) or name[cut] == "_")
+                cut = cut + 1
+            let short = slice(name, 0, cut)
+            if len(short) > 0 and not starts_with(short, "_")
+                md = md + "\n## " + short + "\n\n```nova\n" + t + "\n"
+                if not is_fn
+                    // the indented member lines of a type or enum
+                    let j = i + 1
+                    while j < len(lines) and (starts_with(lines[j], "    ") or trim(lines[j]) == "") and j - i < 200
+                        if trim(lines[j]) != "" and not starts_with(trim(lines[j]), "//")
+                            md = md + "    " + trim(replace(lines[j], "\r", "")) + "\n"
+                        j = j + 1
+                    n_ty = n_ty + 1
+                else
+                    n_fn = n_fn + 1
+                md = md + "```\n"
+                if len(pending) > 0
+                    md = md + "\n" + join(pending, "\n") + "\n"
+            pending = []
+        else if t == "" or not starts_with(l, " ")
+            pending = []
+        i = i + 1
+    write_file(out_path, md)
+    print("Wrote " + out_path + ": " + str(n_fn) + " functions, " + str(n_ty) + " types")
+    0
+
+fn path_basename_nova(p: string) -> string
+    let q = replace(p, "\\", "/")
+    let k = len(q) - 1
+    while k >= 0 and q[k] != "/"
+        k = k - 1
+    slice(q, k + 1, len(q))
 
 fn nova_pkg_get(pkg_spec: string)
     let pkg_name = pkg_spec
@@ -40165,8 +41184,12 @@ fn compiler_main()
         print("  wasm <file.nova>      Compile to a runnable WebAssembly bundle (.wasm + JS loader)")
         print("")
         print("Package commands:")
-        print("  get <package>[@ver]   Add a dependency to nova.toml")
+        print("  add <package>[@ver]   Add a dependency to nova.toml and download it (also: get)")
         print("  install               Download all dependencies from nova.toml")
+        print("  doc <file.nova>       Write <file>.md: every fn and type with its comment")
+        print("  explain [code]        Explain an error or warning code, such as E1002")
+        print("  caps <file.nova>      List the capabilities (net, fs, process, env, ffi) each module uses")
+        print("  publish               Not available yet: there is no package registry to publish to")
         print("")
         print("Tools:")
         print("  setup                 Pre-compile build cache (one-time, makes builds instant)")
@@ -40494,9 +41517,32 @@ fn compiler_main()
             print("error: repl link failed (exit " + str(lret) + ")")
             exit(1)
         exit(system(nova_run_exe_cmd(exe)))
-    if cmd == "get"
+    if cmd == "publish"
+        // Roadmap D.2: say so plainly instead of "cannot read 'publish'".
+        print("nova publish: not available yet. NOVA has no package registry to publish to; share a")
+        print("package as a git repository, and others add it with `nova add <name>` once its registry")
+        print("entry exists.")
+        exit(1)
+    if cmd == "caps"
         if len(arguments) < 3
-            print("Usage: nova get <package>[@version]")
+            print("Usage: nova caps <file.nova>")
+            exit(1)
+        exit(nova_caps_report(arguments[2]))
+    if cmd == "explain"
+        if len(arguments) < 3
+            exit(nova_explain(""))
+        exit(nova_explain(arguments[2]))
+    if cmd == "doc"
+        if len(arguments) < 3
+            print("Usage: nova doc <file.nova> [-o out.md]")
+            exit(1)
+        let doc_out = nova_replace_ext(arguments[2], ".nova", ".md")
+        if len(arguments) >= 5 and arguments[3] == "-o"
+            doc_out = arguments[4]
+        exit(nova_doc_file(arguments[2], doc_out))
+    if cmd == "get" or cmd == "add"
+        if len(arguments) < 3
+            print("Usage: nova add <package>[@version]")
             exit(1)
         nova_pkg_get(arguments[2])
         exit(0)
@@ -40673,8 +41719,16 @@ fn compiler_main()
         if input_file == ""
             print("error: no input file and no src/main.nova found in project")
             exit(1)
+        // Workstream D.3: an -O0 build (`nova run`, `nova build -O0`, `nova compile -O0`) carries
+        // variable info as well as line info, so gdb and lldb show NOVA locals by name
+        // (tools/debug/nova_gdb.py and nova_lldb.py render them). NOVA_DWARF_VARS=0 turns it off.
+        if opt_level == "-O0" and env("NOVA_DWARF_VARS") == ""
+            set_env("NOVA_DWARF_VARS", "1")
         if cmd != "compile" and nova_lock_check_build() > 0
             print("error: installed packages do not match nova.lock; nothing was built")
+            exit(1)
+        if cmd != "compile" and nova_caps_check_build(input_file) > 0
+            print("error: a package uses capabilities it was not granted; nothing was built")
             exit(1)
         if cmd == "compile"
             let ll = if output_file != ""
