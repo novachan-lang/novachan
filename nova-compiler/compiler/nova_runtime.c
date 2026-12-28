@@ -9428,7 +9428,9 @@ int64_t nova_rt_field_get(int64_t val, int64_t name) {
    foreign-field read; this names the field and the receiver's type and panics instead. A null
    receiver returns, so the guarded read keeps its documented null -> 0 result. */
 int64_t nova_rt_field_missing(int64_t val, int64_t name) {
-    if (val == 0) return 0;   /* null: the field read that follows yields 0 (C-13c, null is absence) */
+    /* null: the read or write that follows goes through the 0 returned here and yields 0 (C-13c,
+       null is absence). C-01 §8.83 made null the NOVA_BOX_NULL cell, which is null as much as raw 0. */
+    if (val == 0 || nova_is_null_value(val)) return 0;
     const char* want = ((uint64_t)name > 0x10000ULL) ? (const char*)(uintptr_t)name : "?";
     const char* tn = NULL;
     /* C-01 §8.80: an odd value is a tagged int (the compiled guard reads its type hash as 0); it

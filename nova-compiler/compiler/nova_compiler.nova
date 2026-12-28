@@ -12788,7 +12788,7 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                 // the object. Check the receiver's slot-0 type hash against the declaring types
                 // first: a compare per declaring type (usually one), no call on the success path.
                 if recv_stype == "" or not contains(b.ir_sdefs, recv_stype)
-                    ir_guard_field_owner(b, obj, value)
+                    obj = ir_guard_field_owner(b, obj, value)
                     // C01 §8.25: past the guard the receiver IS one of the declaring types, so when
                     // they all declare the field with one scalar type the read has that type. Typed
                     // `any`, a raw int field (`find_user(1)?.age`) reached uniform consumers untagged
@@ -13191,12 +13191,19 @@ fn ir_emit_field_read(b: IrBuilder, fld_type: IrType, obj: string, name: string,
 // 3.6: before reading field `name` from `obj` at its flat-map slot, check that obj's type hash
 // is one of the types declaring `name`; otherwise stop with a message naming the field and the
 // receiver's type (nova_rt_field_missing). Emits: compare chain -> ok block, else fail block.
-fn ir_guard_field_owner(b: IrBuilder, obj: string, name: string)
+//
+// It returns the receiver to read or write through: obj itself past the owner check, and on the
+// stop path what nova_rt_field_missing returns, 0 for null (C-01 §8.83: null is the NOVA_BOX_NULL
+// cell, not raw 0, so reading slot `fi` of obj there would read past that cell). The read or write
+// that follows then sees raw 0 and keeps its documented null -> 0 result.
+fn ir_guard_field_owner(b: IrBuilder, obj: string, name: string) -> string
     let owners = ir_field_owners(b, name)
     if len(owners) == 0
-        return
+        return obj
     let ok_l = ir_fresh_label(b, "fld_ok")
     let bad_l = ir_fresh_label(b, "fld_bad")
+    let recv_slot = "__fg_recv_" + ok_l
+    ir_emit_inst(b, "slot_store", "", ir_type_void(), [obj], recv_slot, 0)
     let h = ir_fresh_reg(b)
     ir_emit_inst(b, "field_get", h, ir_type_int(), [obj], "__type_hash", 0)
     let oi = 0
@@ -13217,8 +13224,12 @@ fn ir_guard_field_owner(b: IrBuilder, obj: string, name: string)
     let nm = ir_lower_expr(b, Expr("str", name, 0, [], [], 0))
     let fr = ir_fresh_reg(b)
     ir_emit_side(b, "call", fr, ir_type_int(), [obj, nm], "nova_rt_field_missing", 0)
+    ir_emit_inst(b, "slot_store", "", ir_type_void(), [fr], recv_slot, 0)
     ir_finish_block(b, IrInst("goto", "", ir_type_void(), [], ok_l, 0, "pure", b.ir_cur_line))
     ir_start_block(b, ok_l)
+    let recv = ir_fresh_reg(b)
+    ir_emit_inst(b, "slot_load", recv, ir_type_any(), [], recv_slot, 0)
+    recv
 
 fn get_ir_field_index(b: IrBuilder, field_name: string) -> int
     if contains(b.ir_fmap, field_name)
@@ -14976,7 +14987,7 @@ fn ir_lower_assign_target(b: IrBuilder, target: Expr, val_reg: string)
                     if _fs_gst == ""
                         _fs_gst = ir_expr_struct_type(b, children[0])
                     if not contains(b.ir_sdefs, _fs_gst)
-                        ir_guard_field_owner(b, target_r, value)
+                        target_r = ir_guard_field_owner(b, target_r, value)
                 let ptr_reg = ir_fresh_reg(b)
                 // CORE_GAP 0.8: thread the field's declared type (kind slot of typ) so the emitter can
                 // keep scalar writes inline and route managed/unknown writes through nova_rt_field_set.
