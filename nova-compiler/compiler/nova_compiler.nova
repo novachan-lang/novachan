@@ -6149,8 +6149,7 @@ fn _fn_module_names(f: Stmt) -> list
                 match p
                     Param(pn, pt, pd) =>
                         push(bound, pn)
-            for st in body
-                collect_free_vars_stmt(st, bound, free)
+            collect_free_vars_stmts(body, bound, free)
     free
 
 // Ident targets of every bare assignment (`x = e`) and compound assignment (`x += e`) in a
@@ -11666,75 +11665,114 @@ fn list_contains(lst: list, item: string) -> bool
 // ── Free Variable Analysis (for closures) ──────────────────────────────────
 
 fn collect_free_vars_inner(expr: Expr, bound: list, free: list)
+    let bs = {}
+    for x in bound
+        bs[x] = 1
+    let fs = {}
+    for x in free
+        fs[x] = 1
+    _cfv_inner(expr, bs, free, fs)
+
+fn collect_free_vars_stmt(stmt: Stmt, bound: list, free: list)
+    let bs = {}
+    for x in bound
+        bs[x] = 1
+    let fs = {}
+    for x in free
+        fs[x] = 1
+    _cfv_stmt(stmt, bound, bs, free, fs)
+
+// The same walk over a statement list, with the sets built once for the whole list.
+fn collect_free_vars_stmts(stmts: list, bound: list, free: list)
+    let bs = {}
+    for x in bound
+        bs[x] = 1
+    let fs = {}
+    for x in free
+        fs[x] = 1
+    for st in stmts
+        _cfv_stmt(st, bound, bs, free, fs)
+
+// Roadmap 6: the free-variable walk keeps its bound and free names in sets (`bs`, `fs`) beside the
+// lists, so each identifier is one lookup instead of two list scans (11% of the self-compile). The
+// free list keeps its order, and a name bound at the top level is still pushed onto the caller's
+// `bound` list (`bl`), so callers see exactly what the list-only walk gave them.
+fn _cfv_copy(bs: dict) -> dict
+    let out = {}
+    for k in keys(bs)
+        out[k] = 1
+    out
+
+fn _cfv_free(name: string, bs: dict, free: list, fs: dict)
+    if not contains(bs, name) and not contains(fs, name)
+        push(free, name)
+        fs[name] = 1
+
+fn _cfv_inner(expr: Expr, bs: dict, free: list, fs: dict)
     match expr
         Expr(tag, value, num, children, fields, eline) =>
             if tag == "ident"
-                if not list_contains(bound, value) and not list_contains(free, value)
-                    push(free, value)
+                _cfv_free(value, bs, free, fs)
             else if tag == "call"
                 // C-01 §8.77: a marked builtin callee (`$map`) names no variable, so it is never captured.
-                if value != "" and _bi_of(value) == "" and not list_contains(bound, value) and not list_contains(free, value)
-                    push(free, value)
+                if value != "" and _bi_of(value) == ""
+                    _cfv_free(value, bs, free, fs)
                 for child in children
-                    collect_free_vars_inner(child, bound, free)
+                    _cfv_inner(child, bs, free, fs)
             else if tag == "lambda"
-                let inner_bound = []
-                for b_item in bound
-                    push(inner_bound, b_item)
+                let inner = _cfv_copy(bs)
                 for p in fields
                     match p
                         Expr(pt, pv, pn, pc, pf, pln3) =>
-                            push(inner_bound, pv)
+                            inner[pv] = 1
                 if len(children) > 0
-                    collect_free_vars_inner(children[0], inner_bound, free)
+                    _cfv_inner(children[0], inner, free, fs)
             else if tag == "for"
-                let inner_bound = []
-                for b_item in bound
-                    push(inner_bound, b_item)
-                push(inner_bound, value)
+                let inner = _cfv_copy(bs)
+                inner[value] = 1
                 for child in children
-                    collect_free_vars_inner(child, inner_bound, free)
+                    _cfv_inner(child, inner, free, fs)
             else
                 for child in children
-                    collect_free_vars_inner(child, bound, free)
+                    _cfv_inner(child, bs, free, fs)
 
-fn collect_free_vars_stmt(stmt: Stmt, bound: list, free: list)
+fn _cfv_stmt(stmt: Stmt, bl: list, bs: dict, free: list, fs: dict)
     match stmt
         Stmt(tag, name, expr, body, params, else_body, annotations, sline) =>
             if tag == "fn"
-                let inner_bound = []
-                for b_item in bound
-                    push(inner_bound, b_item)
-                push(inner_bound, name)
+                let inner = _cfv_copy(bs)
+                inner[name] = 1
                 for p in params
                     match p
                         Param(pname, ptype, pdefault) =>
-                            push(inner_bound, pname)
+                            inner[pname] = 1
+                let il = []
                 for s in body
-                    collect_free_vars_stmt(s, inner_bound, free)
-                push(bound, name)
+                    _cfv_stmt(s, il, inner, free, fs)
+                push(bl, name)
+                bs[name] = 1
             else if tag == "let" or tag == "assign" or tag == "const"
-                collect_free_vars_inner(expr, bound, free)
+                _cfv_inner(expr, bs, free, fs)
                 if name != ""
-                    push(bound, name)
+                    push(bl, name)
+                    bs[name] = 1
             else if tag == "return" or tag == "expr" or tag == "defer"
-                collect_free_vars_inner(expr, bound, free)
+                _cfv_inner(expr, bs, free, fs)
             else if tag == "for"
-                collect_free_vars_inner(expr, bound, free)
-                let inner_bound = []
-                for b_item in bound
-                    push(inner_bound, b_item)
-                push(inner_bound, name)
+                _cfv_inner(expr, bs, free, fs)
+                let inner = _cfv_copy(bs)
+                inner[name] = 1
+                let il = []
                 for s in body
-                    collect_free_vars_stmt(s, inner_bound, free)
+                    _cfv_stmt(s, il, inner, free, fs)
             else
-                collect_free_vars_inner(expr, bound, free)
+                _cfv_inner(expr, bs, free, fs)
                 for s in body
-                    collect_free_vars_stmt(s, bound, free)
+                    _cfv_stmt(s, bl, bs, free, fs)
                 for s in else_body
-                    collect_free_vars_stmt(s, bound, free)
+                    _cfv_stmt(s, bl, bs, free, fs)
             for a in annotations
-                collect_free_vars_inner(a, bound, free)
+                _cfv_inner(a, bs, free, fs)
 
 fn filter_captures(free: list, fnames: dict, sdefs: dict, baked: dict, lvars: dict, mvars: dict, builtins: dict) -> list
     let result = []
@@ -16575,8 +16613,7 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                         Param(sp_pn, sp_pt, sp_pd) =>
                             push(sp_bound, sp_pn)
                 let sp_free = []
-                for sp_s in body
-                    collect_free_vars_stmt(sp_s, sp_bound, sp_free)
+                collect_free_vars_stmts(body, sp_bound, sp_free)
                 let sp_caps = filter_captures(sp_free, b.ir_fname_set, b.ir_sdefs, b.ir_const_baked, b.ir_locals, b.ir_mvars, b.ir_builtin_names)
                 let sp_tramp = ir_lift_nested_fn(b, "__spawn", params, body, sp_caps)
                 let sp_cap_regs = []
@@ -16613,8 +16650,7 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                         Param(pname, ptype, pdefault) =>
                             push(fn_bound, pname)
                 let free = []
-                for s in body
-                    collect_free_vars_stmt(s, fn_bound, free)
+                collect_free_vars_stmts(body, fn_bound, free)
                 let captures = filter_captures(free, b.ir_fname_set, b.ir_sdefs, b.ir_const_baked, b.ir_locals, b.ir_mvars, b.ir_builtin_names)
                 let tramp_name = ir_lift_nested_fn(b, name, params, body, captures)
                 let capture_regs = []
