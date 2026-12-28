@@ -273,6 +273,13 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
     merging master.
   - `w2-runtime-tooling`: `nova_runtime.c`. Worker 2 and Account B (runtime edges of C-01).
   - `w4-attrs`: `nova_compiler.nova`. Worker 4 (already plans to rebase on Account B's branch).
+  - Tested: the combined head (master + Account B + worker 4's three -b branches) bootstraps from
+    its own seed and reaches a fixpoint (260de93a). Quick sweep, combined vs Account B's branch
+    alone, both tag modes and both memory modes: every difference is worker 4's intended 3.4 change
+    (`wrapping_*` builtins in c01_num_types, module_neg_const, value_model_ptr; c01_p28's
+    "div minus one" line, already noted by worker 4). Note: a branch with tags on by default
+    must be bootstrapped from its own seed, not from master's compiler (master's IR with a
+    tags-on runtime is the mixed pair C-01 §8.74 warns about; it fails with E1001 errors).
   - Fixed in the merge script: it wrote its union rules where a git worktree does not read them,
     and the correctness MANIFEST now merges as a union (every worker appends rows).
 
