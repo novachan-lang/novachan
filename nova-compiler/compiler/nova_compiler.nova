@@ -34455,7 +34455,7 @@ fn _ci_strip_quals(t: string) -> string
     trim(s)
 
 // C type -> NOVA extern annotation. "" means void, "?" means not supported.
-fn _ci_nova_type(raw: string, typedefs: dict, is_ret: bool) -> string
+fn _ci_nova_type(raw: string, typedefs: dict, is_ret: bool, structs: dict) -> string
     if contains(raw, "(*") or contains(raw, "(^")
         return "int"
     if contains(raw, "[")
@@ -34468,6 +34468,8 @@ fn _ci_nova_type(raw: string, typedefs: dict, is_ret: bool) -> string
         while ends_with(t, "*")
             stars = stars + 1
             t = trim(slice(t, 0, len(t) - 1))
+        if contains(structs, t)
+            break
         if contains(typedefs, t)
             let nt = typedefs[t]
             if contains(nt, "(*") or contains(nt, "(^")
@@ -34477,6 +34479,15 @@ fn _ci_nova_type(raw: string, typedefs: dict, is_ret: bool) -> string
             break
         guard = guard + 1
     let base = t
+    if contains(structs, base)
+        // B.2: an imported C struct (all fields 8 bytes, so the @repr("C") layout matches):
+        // by value through the target's ABI lowering, by pointer as the struct itself (C can
+        // write through it and NOVA reads the fields back); a returned pointer stays a handle.
+        let sn = structs[base]
+        if stars == 0
+            return "byval<" + sn + ">"
+        if stars == 1 and not is_ret
+            return sn
     if stars >= 2
         if is_ret
             return "int"
@@ -34582,6 +34593,37 @@ fn _ci_define_int(v: string) -> string
         return "-" + str(val)
     str(val)
 
+// B.2: NOVA field type of a C struct field, or "?" when its size is not 8 bytes. A @repr("C")
+// struct gives every field an 8-byte slot, so only 8-byte C fields keep the C layout: double,
+// 64-bit integers and pointers. `long` is 4 bytes on Windows.
+fn _ci_field_type(raw: string, typedefs: dict, win: bool) -> string
+    if contains(raw, "(*") or contains(raw, "(^")
+        return "int"
+    if contains(raw, "[")
+        return "?"
+    let t = _ci_strip_quals(raw)
+    let guard = 0
+    while guard < 32 and not ends_with(t, "*") and contains(typedefs, t)
+        let nt = typedefs[t]
+        if contains(nt, "(*") or contains(nt, "(^")
+            return "int"
+        if contains(nt, "[")
+            return "?"
+        let st = _ci_strip_quals(nt)
+        if st == t
+            break
+        t = st
+        guard = guard + 1
+    if ends_with(t, "*")
+        return "int"
+    if t == "double"
+        return "float"
+    if t == "long long" or t == "long long int" or t == "signed long long" or t == "unsigned long long" or t == "unsigned long long int"
+        return "int"
+    if not win and (t == "long" or t == "long int" or t == "signed long" or t == "unsigned long" or t == "unsigned long int")
+        return "int"
+    "?"
+
 fn cimport_generate(hdr: string, lib: string, base_dir: string, source: string, filename: string) -> string
     let clang = nova_find_clang()
     let key = slice(sha256(base_dir + "|" + hdr + "|" + filename + "|" + str(time_ms())), 0, 16)
@@ -34615,6 +34657,8 @@ fn cimport_generate(hdr: string, lib: string, base_dir: string, source: string, 
     let parent = {}
     let hdr_path = ""
     let typedefs = {}
+    let typedef_rec = {}
+    let typedef_order = []
     let chunks = []
     let chunk_files = []
     let start = 0 - 1
@@ -34645,7 +34689,7 @@ fn cimport_generate(hdr: string, lib: string, base_dir: string, source: string, 
             if decl_file == "" and starts_with(l, "      \"range\": \{")
                 decl_file = cur_file
             if l == "    }" or l == "    },"
-                if kind == "TypedefDecl" or kind == "FunctionDecl" or kind == "EnumDecl"
+                if kind == "TypedefDecl" or kind == "FunctionDecl" or kind == "EnumDecl" or kind == "RecordDecl"
                     let parts = []
                     let k = start
                     while k < i
@@ -34662,6 +34706,14 @@ fn cimport_generate(hdr: string, lib: string, base_dir: string, source: string, 
                             else if contains(tty, "qualType")
                                 under = tty["qualType"]
                             typedefs[str(td["name"])] = str(under)
+                            if contains(td, "inner") and len(td["inner"]) > 0
+                                let ti0 = td["inner"][0]
+                                if contains(ti0, "ownedTagDecl")
+                                    typedef_rec[str(td["name"])] = str(ti0["ownedTagDecl"]["id"])
+                                    push(typedef_order, str(td["name"]))
+                                else if contains(ti0, "inner") and len(ti0["inner"]) > 0 and contains(ti0["inner"][0], "decl")
+                                    typedef_rec[str(td["name"])] = str(ti0["inner"][0]["decl"]["id"])
+                                    push(typedef_order, str(td["name"]))
                     else
                         push(chunks, join(parts, "\n"))
                         push(chunk_files, decl_file)
@@ -34682,9 +34734,67 @@ fn cimport_generate(hdr: string, lib: string, base_dir: string, source: string, 
             if pp > 0
                 seen[trim(slice(nm, 0, pp))] = 1
     let used = _ci_words(source)
+    let win = target_is_windows(native_target_triple()) == 1
+    for sl in split(source, "\n")
+        let st = trim(sl)
+        if starts_with(st, "type ")
+            seen[trim(slice(st, 5, len(st)))] = 1
+    // B.2: C structs whose every field is 8 bytes become @repr("C") types
+    let skipped = []
+    let rec_by_id = {}
+    let rids = []
+    let rec_name = {}
+    let ri = 0
+    while ri < len(chunks)
+        if contains(chunks[ri], "\"kind\": \"RecordDecl\"") and _ci_keep_file(chunk_files[ri], hdr_path, parent)
+            let rd = json_parse(chunks[ri])
+            if str(rd["kind"]) == "RecordDecl" and contains(rd, "completeDefinition") and contains(rd, "tagUsed") and str(rd["tagUsed"]) == "struct"
+                rec_by_id[str(rd["id"])] = rd
+                push(rids, str(rd["id"]))
+                if contains(rd, "name") and str(rd["name"]) != ""
+                    rec_name[str(rd["id"])] = str(rd["name"])
+        ri = ri + 1
+    let structs = {}
+    let struct_decl = {}
+    let struct_order = []
+    let struct_ref = {}
+    for rid in rids
+        let nm = ""
+        for tn in typedef_order
+            if nm == "" and typedef_rec[tn] == rid
+                nm = tn
+        if nm == "" and contains(rec_name, rid)
+            nm = rec_name[rid]
+        if nm != "" and not starts_with(nm, "_") and not is_keyword(nm) and not contains(seen, nm) and resolve_runtime_fn(nm) == nm
+            let rd = rec_by_id[rid]
+            let fl = []
+            let ok = contains(rd, "inner")
+            if ok
+                for fd in rd["inner"]
+                    if ok and str(fd["kind"]) == "FieldDecl"
+                        let fty = fd["type"]
+                        let fqt = str(fty["qualType"])
+                        if contains(fty, "desugaredQualType")
+                            fqt = str(fty["desugaredQualType"])
+                        let ft = _ci_field_type(fqt, typedefs, win)
+                        if ft == "?" or contains(fd, "isBitfield") or not contains(fd, "name")
+                            ok = false
+                        else
+                            push(fl, "    " + _ci_ident(str(fd["name"]), len(fl)) + ": " + ft)
+                    else if ok and str(fd["kind"]) == "RecordDecl"
+                        ok = false
+            if ok and len(fl) > 0
+                seen[nm] = 1
+                structs[nm] = nm
+                if contains(rec_name, rid)
+                    structs["struct " + rec_name[rid]] = nm
+                struct_decl[nm] = "@repr(\"C\")\ntype " + nm + "\n" + join(fl, "\n")
+                push(struct_order, nm)
+            else if contains(used, nm)
+                seen[nm] = 1
+                push(skipped, "type " + nm + " (a field is not 8 bytes: a NOVA @repr(\"C\") struct gives each field 8)")
     let fns = []
     let consts = []
-    let skipped = []
     let ci = 0
     while ci < len(chunks)
         let cf = chunk_files[ci]
@@ -34717,7 +34827,7 @@ fn cimport_generate(hdr: string, lib: string, base_dir: string, source: string, 
                         ok = false
                         why = "returns a function pointer"
                     else
-                        ret = _ci_nova_type(rt, typedefs, true)
+                        ret = _ci_nova_type(rt, typedefs, true, structs)
                         if ret == "?"
                             ok = false
                             why = "returns " + rt
@@ -34735,7 +34845,7 @@ fn cimport_generate(hdr: string, lib: string, base_dir: string, source: string, 
                                 let dq = str(pty["desugaredQualType"])
                                 if contains(pts, "char") or not contains(dq, "char")
                                     pts = dq
-                            let nt = _ci_nova_type(pts, typedefs, false)
+                            let nt = _ci_nova_type(pts, typedefs, false, structs)
                             if nt == "?" or nt == ""
                                 ok = false
                                 why = "takes " + pts
@@ -34747,6 +34857,12 @@ fn cimport_generate(hdr: string, lib: string, base_dir: string, source: string, 
                             pi = pi + 1
                 if ok
                     seen[name] = 1
+                    for sn in struct_order
+                        if ret == sn or ret == "byval<" + sn + ">"
+                            struct_ref[sn] = 1
+                        for pd in params
+                            if ends_with(pd, ": " + sn) or ends_with(pd, "<" + sn + ">")
+                                struct_ref[sn] = 1
                     let decl = "extern fn " + name + "(" + join(params, ", ") + ")"
                     if ret != ""
                         decl = decl + " -> " + ret
@@ -34796,6 +34912,12 @@ fn cimport_generate(hdr: string, lib: string, base_dir: string, source: string, 
     let g = "\n// ---- generated by `import c \"" + hdr + "\"` (roadmap B.1): " + str(nfn) + " functions, " + str(len(consts)) + " constants ----\n"
     if len(skipped) > 0
         g = g + "// not imported: " + join(skipped, ", ") + "\n"
+    let types = []
+    for sn in struct_order
+        if contains(used, sn) or contains(struct_ref, sn)
+            push(types, struct_decl[sn])
+    if len(types) > 0
+        g = g + join(types, "\n\n") + "\n\n"
     g + join(fns, "\n") + "\n" + join(consts, "\n") + "\n"
 
 fn nova_newest_source_mtime_rec(path: string, seen: dict) -> int

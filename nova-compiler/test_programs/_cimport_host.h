@@ -23,4 +23,16 @@ const char *cih_greeting(void);
 unsigned int cih_umax(void);
 int cih_printf(const char *fmt, ...);
 float cih_f32(float x);
+/* B.2: structs whose fields are all 8 bytes, passed by value, by pointer and returned */
+typedef struct { double x; double y; } cih_pt;
+typedef struct cih_span { long long lo; long long hi; const char *label; } cih_span;
+struct cih_mixed { int a; double b; };
+double cih_pt_len2(cih_pt p);
+cih_pt cih_pt_add(cih_pt a, cih_pt b);
+void cih_pt_scale(cih_pt *p, double k);
+long long cih_span_width(cih_span s);
+cih_span cih_span_make(long long lo, long long hi);
+int cih_mixed_a(struct cih_mixed m);
+/* B.2: a callback, given a @cdecl NOVA function through fn_ptr */
+int cih_apply(int (*f)(int), int v);
 #endif

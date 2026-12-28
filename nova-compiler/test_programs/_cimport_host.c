@@ -18,3 +18,11 @@ const char *cih_greeting(void) { return "hello from C"; }
 unsigned int cih_umax(void) { return 4294967295u; }
 int cih_printf(const char *fmt, ...) { (void)fmt; return 0; }
 float cih_f32(float x) { return x; }
+
+double cih_pt_len2(cih_pt p) { return p.x * p.x + p.y * p.y; }
+cih_pt cih_pt_add(cih_pt a, cih_pt b) { cih_pt r = { a.x + b.x, a.y + b.y }; return r; }
+void cih_pt_scale(cih_pt *p, double k) { p->x *= k; p->y *= k; }
+long long cih_span_width(cih_span s) { return s.hi - s.lo + (s.label ? 1000 : 0); }
+cih_span cih_span_make(long long lo, long long hi) { cih_span s = { lo, hi, "made" }; return s; }
+int cih_mixed_a(struct cih_mixed m) { return m.a; }
+int cih_apply(int (*f)(int), int v) { return f(v) + 1; }
