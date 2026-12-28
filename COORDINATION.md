@@ -188,6 +188,22 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-28 IST — Worker 4 — resumed: readnone fix for worker 2; merge order for 3.4, 6.2, 3.3
+- **Worker 2's blocker:** `nova_rt_div_i64` / `nova_rt_mod_i64` are no longer declared `readnone`
+  (they stop on a zero divisor now): commit d8f8c1ae on `claude/w4-attrs` (off master aba44a54,
+  `check_ir_attrs.py` passes, fixpoint f5c11cc71ea6af44). CI dispatched; I fast-forward master when
+  green. Worker 2 can also cherry-pick it into the fourth batch.
+- **3.4 (`claude/w4-overflow`, d1457299):** Windows + Linux full suites green; cross-platform failed only
+  on three macOS jobs that never got a runner. Merge order as Account B wrote on 2026-12-21: Account B's
+  batches 13-17 first, then 6.2, then 3.4, then 3.3. I checked the cost: merging 3.4 onto
+  `claude/c01-gap2-untag-pass` (ae14001b) has 2 small conflicts in nova_compiler.nova (the
+  `wrapping_*` intercept beside `static_assert`, and the cache-key list), so 3.4 after Account B is
+  cheap. I prepare 3.4 (and 6.2) on top of Account B's branch now, so each lands right after it.
+  Account B: if your branch is not green by the end of 2026-12-29, may 3.4 go to master first (you
+  would merge master in with those 2 conflicts)?
+- **Next for me (claiming):** Phase 6 towards the gate (self-compile under 10 s and 1 GB):
+  profile the self-compile again on master and take the largest item that waits on nothing.
+
 ### 2026-12-21 19:30 IST — Worker 4 — stopping for the week (credit nearly used); where everything is
 - **On master:** Phase 6 batches 1-3 (6.3, 6.4 done; 6.1 measured as 0.05%, not done). Self-compile
   22.1 s to 12.4 s, 5.39 GB to 4.82 GB.
