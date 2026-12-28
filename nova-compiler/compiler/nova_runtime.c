@@ -27508,6 +27508,95 @@ int64_t nova_rt_field_set_by_name(int64_t struct_val, int64_t name,
     return 0;   /* unknown field -> no-op, mirroring field_get's "unknown -> null" */
 }
 
+/* Roadmap 4.2, runtime half: a managed-field store that RELEASES THE OLD VALUE, exactly once.
+   nova_rt_field_set above never drops the value it overwrites (field reads are borrows, see
+   there), so every `p.f = new` in a loop keeps the previous value forever (row
+   field_set_loop_memory: 1M reassignments of a 1 KB string field run out of a 1 GiB cap). This
+   entry point is the one the compiler calls once it can guarantee that no uncounted borrow of
+   the OLD value outlives the store (the hand-off below says when). Same arguments as
+   nova_rt_field_set, with do_inc read STRICTLY:
+     do_inc = 1  SHARE: the caller keeps its reference (a value loaded from a variable, a field,
+                 an index or a call that may return a borrow); the field takes a count of its own.
+     do_inc = 0  MOVE: the caller owns one count of newv and gives it up (a fresh temporary used
+                 exactly once). On every path that does not store newv the moved count is
+                 released, so it is consumed on EVERY path, as in nova_list_append_impl.
+   On a managed slot of a counted struct: newv is counted first (SHARE), the slot is swapped
+   (atomically when threads run, so two racing stores each release a different old value), then
+   the old value is released -- inc-before-dec, so `p.next = p.next.next` (newv owned by old)
+   survives. old == newv (`p.x = p.x`) changes no count at all: under SHARE the field already
+   holds its count, and a MOVE of the value the field already holds cannot be a fresh temporary,
+   so it is treated as a borrow (the conservative choice: at worst one count is kept, never one
+   too few). An unmanaged slot, an unhashed object or an arena struct is a plain store exactly as
+   in nova_rt_field_set (an arena struct is immortal and does no per-field counting); nova_rc_dec
+   is pointer-validated, so an int, a literal, a null or an arena value in the old slot is never
+   released.
+   COMPILER HAND-OFF (row field_set_loop_memory, xfail until done), in ire_emit_inst's
+   "field_set" branch, managed/unknown kind (the nova_rt_field_set / _by_name calls), default
+   memory mode only (NOVA_NO_FULLRC=1 releases nothing, keep nova_rt_field_set there):
+     (1) emit `call i64 @nova_rt_field_set_owned(i64 obj, i64 slot, i64 val, i64 do_inc)`
+         (by name: @nova_rt_field_set_by_name_owned(i64 obj, i64 name, i64 val, i64 do_inc));
+         declare both `(i64, i64, i64, i64) nounwind`;
+     (2) do_inc = 0 ONLY when val is a Wave-B #6 owned temporary (the "@tmpv@" registers:
+         fresh allocation, used once, here) and then emit no nova_rt_rc_drop_temp for it;
+         do_inc = 1 for EVERYTHING else -- today's emitter passes 0 for a field_get / index_get
+         / call result too (`p.x = q.y` stores q.y's value with no count of its own), which this
+         entry point would read as a move;
+     (3) the precondition that makes releasing sound: no uncounted borrow of the old value may
+         be live across the store. Field reads are borrows today (`let saved = p.f` stores the
+         field's value with no inc, and `g(p, p.f)` passes one into a callee that may store to
+         p.f), so before (1) the compiler must either count a field read that outlives its
+         statement (inc when a field_get result is stored to a local / passed as an argument,
+         dropped with that slot) or restrict (1) to receivers it proves have no such borrow
+         (e.g. a struct made in this function by make_struct, never passed, stored or returned,
+         and no field_get of the stored field kept past its statement). Without (3) the
+         save/restore idiom `saved = obj.f; obj.f = new; ...; obj.f = saved` frees `saved`. */
+int64_t nova_rt_field_set_owned(int64_t struct_val, int64_t slot, int64_t newv, int64_t do_inc) {
+    int64_t* slots = (int64_t*)(uintptr_t)struct_val;
+    if ((uint64_t)struct_val <= 0x10000ULL) {          /* null / non-pointer receiver: nothing stored */
+        if (!do_inc) nova_rc_dec(newv);
+        return 0;
+    }
+    if (!NOVA_STRUCT_HASHED((void*)slots) || (NOVA_RC_COUNT((void*)slots) & NOVA_RC_ARENA_BIT)) {
+        slots[slot] = newv;                             /* as nova_rt_field_set: plain store */
+        return 0;
+    }
+    uint64_t mask = nova_struct_bitmap_for_hash(slots[0]);
+    if (slot < 1 || slot >= 64 || !((mask >> (uint64_t)slot) & 1ull) || !nova_rt_is_struct_value(struct_val)) {
+        slots[slot] = newv;                             /* unmanaged slot: no counts involved */
+        return 0;
+    }
+    if (slots[slot] == newv) return 0;                  /* self-assignment: no count changes hands */
+    if (do_inc) nova_rc_inc(newv);                      /* inc BEFORE the old value can go */
+    int64_t old;
+    if (nova_is_multithreaded) old = __atomic_exchange_n(&slots[slot], newv, __ATOMIC_ACQ_REL);
+    else { old = slots[slot]; slots[slot] = newv; }
+    if (old == newv) {          /* lost a race to an identical store: the field already holds a
+                                   count of newv, so ours (taken above, or moved in) is surplus */
+        nova_rc_dec(newv);
+        return 0;
+    }
+    nova_rc_dec(old);                                   /* the field's count on the old value */
+    return 0;
+}
+
+/* Roadmap 4.2: the by-name twin of nova_rt_field_set_owned (the 1.4 ambiguous-slot path), resolved
+   exactly as nova_rt_field_set_by_name. An unknown field or a non-struct stores nothing, so a
+   moved value is released. */
+int64_t nova_rt_field_set_by_name_owned(int64_t struct_val, int64_t name, int64_t newv, int64_t do_inc) {
+    if (nova_rt_is_struct_value(struct_val) && (uint64_t)name > 0x10000ULL) {
+        const char* want = (const char*)(uintptr_t)name;
+        int64_t h = ((const int64_t*)(uintptr_t)struct_val)[0];
+        int fc = nova_rt_field_count(struct_val, h);
+        for (int i = 0; i < fc; i++) {
+            const char* fn = nova_struct_meta_fname(h, i);
+            if (fn && strcmp(want, fn) == 0)
+                return nova_rt_field_set_owned(struct_val, (int64_t)(i + 1), newv, do_inc);
+        }
+    }
+    if (!do_inc) nova_rc_dec(newv);
+    return 0;
+}
+
 /* Hash-keyed struct field metadata (RTTI). Recovers a struct's field names/types
    through the `any` boundary for json/show/from_json. Keyed on the SAME slot-0 DJB2
    type hash as the name registry above — deep_copy/channel-send copy slot-0, so a
