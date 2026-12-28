@@ -15334,7 +15334,7 @@ int64_t nova_rt_recv_begin_timed(int64_t timeout_ms) {
     /* negative (or >= ~35 years) timeout == wait forever (degenerates to the untimed path); else an
        absolute deadline. `after 0` -> deadline = now -> drains currently-available messages then
        times out immediately. */
-    t->recv_deadline_ms = nova_deadline_or_forever(timeout_ms, 0);
+    t->recv_deadline_ms = nova_deadline_or_forever(timeout_ms, timeout_ms > 0 ? 1 : 0);   /* +1: the ms clock truncates; wait at least N ms (as select_timeout does) */
     return 0;
 }
 int64_t nova_rt_recv_next_timed(void) {
