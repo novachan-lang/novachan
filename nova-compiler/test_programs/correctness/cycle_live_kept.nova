@@ -1,0 +1,120 @@
+// Roadmap 4.5 control (run under AddressSanitizer): the automatic cycle collector must never free
+// a cycle that the program can still reach. Live cycles hang off a list, a dict, a struct held in a
+// variable, and a list<->dict container cycle; each has its locals' own counts released the way
+// the compiler releases a dead local (nova_rt_rc_drop_temp), so every member becomes a candidate
+// root. Meanwhile garbage cycles are made in bulk, which runs many collection slices with the live
+// members among their roots. Afterwards every live cycle is walked: a member freed by mistake is a
+// heap-use-after-free here. The garbage must be gone: weak refs to a sample of it read as gone.
+extern fn nova_rt_rc_drop_temp(x: any) -> int
+
+type Node
+    peer: Node
+    tag: int
+    name: string
+
+type Holder
+    child: Node
+    n: int
+
+fn garbage(i: int, gw: list) -> int
+    let a = Node(null, i, "g" + str(i))
+    let b = Node(null, i + 1, "h" + str(i))
+    a.peer = b
+    b.peer = a
+    if i % 1000 == 0
+        gw.push(weak_create(b))
+    unsafe nova_rt_rc_drop_temp(a)
+    unsafe nova_rt_rc_drop_temp(b)
+    1
+
+fn garbage_containers(i: int) -> int
+    let xs = ["x" + str(i)]
+    let d = {}
+    d["xs"] = xs
+    xs.push(d)
+    unsafe nova_rt_rc_drop_temp(xs)
+    unsafe nova_rt_rc_drop_temp(d)
+    1
+
+fn kept_in_list(i: int, keep: list) -> int
+    let a = Node(null, i, "a" + str(i))
+    let b = Node(null, i + 1, "b" + str(i))
+    let c = Node(null, i + 2, "c" + str(i))
+    a.peer = b
+    b.peer = c
+    c.peer = a
+    keep.push(a)
+    unsafe nova_rt_rc_drop_temp(a)
+    unsafe nova_rt_rc_drop_temp(b)
+    unsafe nova_rt_rc_drop_temp(c)
+    1
+
+fn kept_in_dict(i: int, d: dict) -> int
+    let a = Node(null, i, "d" + str(i))
+    let b = Node(null, i + 1, "e" + str(i))
+    a.peer = b
+    b.peer = a
+    d[str(i)] = b
+    unsafe nova_rt_rc_drop_temp(a)
+    unsafe nova_rt_rc_drop_temp(b)
+    1
+
+fn kept_containers(i: int, keep: list) -> int
+    let xs = ["k" + str(i)]
+    let d = {}
+    d["xs"] = xs
+    xs.push(d)
+    keep.push(d)
+    unsafe nova_rt_rc_drop_temp(xs)
+    unsafe nova_rt_rc_drop_temp(d)
+    1
+
+fn main()
+    let keep = []
+    let dk = {}
+    let boxes = []
+    let a0 = Node(null, 5, "held")
+    let b0 = Node(a0, 6, "held2")
+    a0.peer = b0
+    let h = Holder(a0, 1)
+    unsafe nova_rt_rc_drop_temp(a0)
+    unsafe nova_rt_rc_drop_temp(b0)
+    let gw = []
+    let mut i = 0
+    let mut n = 0
+    while i < 30000
+        n = n + garbage(i * 10, gw)
+        if i % 3 == 0
+            n = n + garbage_containers(i)
+        if i % 10 == 0
+            n = n + kept_in_list(i * 10, keep)
+            n = n + kept_in_dict(i * 10, dk)
+            n = n + kept_containers(i, boxes)
+        i = i + 1
+    let freed = cycle_collect()
+    print(freed >= 0)
+    let bad = 0
+    let j = 0
+    while j < len(keep)
+        let a = keep[j]
+        let t = j * 100
+        if a.tag != t or a.peer.tag != t + 1 or a.peer.peer.tag != t + 2 or a.peer.peer.peer.tag != t
+            bad = bad + 1
+        if a.name != "a" + str(t) or a.peer.peer.name != "c" + str(t)
+            bad = bad + 1
+        let b = dk[str(t)]
+        if b.tag != t + 1 or b.peer.tag != t or b.peer.peer.name != "e" + str(t)
+            bad = bad + 1
+        let d = boxes[j]
+        let xs = d["xs"]
+        if xs[0] != "k" + str(j * 10) or len(xs) != 2
+            bad = bad + 1
+        j = j + 1
+    print(len(keep))
+    print(bad)
+    print(h.child.peer.peer.name + " " + h.child.peer.name)
+    let still = 0
+    for w in gw
+        if weak_alive(w)
+            still = still + 1
+    print(str(len(gw)) + " sampled garbage cycles, " + str(still) + " still alive")

@@ -1,0 +1,48 @@
+// Roadmap 4.5 on four carriers (the .runtime sidecar builds the runtime with
+// -DNOVA_DEFAULT_CARRIERS=4): four tasks make 250k two-object cycles each, every object holding a
+// 500-byte string, under the 1 GiB cap of cycle_mt_memory.memlimit. The locals' counts are released
+// as the compiler releases a dead local (nova_rt_rc_drop_temp). Without the collector the 1M pairs
+// need over 1 GB and the run fails; with it, slices stop the world (the other carriers park at a
+// safepoint or sleep in their idle wait) and free the pairs while all four tasks keep running.
+extern fn nova_rt_rc_drop_temp(x: any) -> int
+
+type Pair
+    other: Pair
+    pad: string
+    id: int
+
+fn pad_of(n: int) -> string
+    let mut p = ""
+    let mut i = 0
+    while i < n
+        p = p + "x"
+        i = i + 1
+    p
+
+fn churn(n: int, out)
+    let pad = pad_of(500)
+    let mut i = 0
+    let mut s = 0
+    while i < n
+        let a = Pair(null, pad + str(i), i)
+        let b = Pair(null, pad + str(i + 1), i + 1)
+        a.other = b
+        b.other = a
+        s = s + a.other.id - b.other.id
+        unsafe nova_rt_rc_drop_temp(a)
+        unsafe nova_rt_rc_drop_temp(b)
+        i = i + 1
+    send(out, s)
+
+fn main()
+    let out = channel()
+    let t = 0
+    while t < 4
+        spawn churn(250000, out)
+        t = t + 1
+    let total = 0
+    let got = 0
+    while got < 4
+        total = total + receive(out)
+        got = got + 1
+    print(total)
