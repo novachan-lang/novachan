@@ -4,14 +4,36 @@
 #
 #   .github/scripts/integration_merge.sh [branch ...]
 #
-# Default branches are the four work branches. Writes a report to $REPORT (and to the GitHub
+# Default branches: every recent claude/* branch not contained in master or in another one. Writes a report to $REPORT (and to the GitHub
 # job summary when run in Actions). Exit status: 0 all merged, 1 a branch conflicted (the
 # others are still merged and tested, the conflicting one is left out and the report names the
 # pair it clashes with). Tracker files every worker edits (COORDINATION.md, EXECUTION_STATE.md,
 # ROADMAP.md, the correctness MANIFEST) merge as a union here, so only real code conflicts are reported.
 set -uo pipefail
 BRANCHES=("$@")
-[ ${#BRANCHES[@]} -gt 0 ] || BRANCHES=(claude/c01-gap2-untag-pass claude/w2-runtime-tooling claude/w3-platforms claude/w4-compile-speed)
+if [ ${#BRANCHES[@]} -eq 0 ]; then
+    # Default: every claude/* work branch with a commit in the last 3 days that is not already in
+    # master or in another such branch (workers move to new branch names; a fixed list goes stale).
+    git fetch -q origin '+refs/heads/claude/*:refs/remotes/origin/claude/*' 2>/dev/null
+    git fetch -q origin '+refs/heads/master:refs/remotes/origin/master' 2>/dev/null
+    since=$(( $(date +%s) - 3 * 86400 ))
+    cand=()
+    for r in $(git for-each-ref --format='%(refname:short)' refs/remotes/origin/claude/); do
+        b="${r#origin/}"
+        [ "$b" = "claude/integration" ] && continue
+        [ "$(git log -1 --format=%ct "$r")" -ge "$since" ] || continue
+        git merge-base --is-ancestor "$r" origin/master && continue
+        cand+=("$b")
+    done
+    for b in "${cand[@]}"; do
+        inside=0
+        for o in "${cand[@]}"; do
+            [ "$o" = "$b" ] && continue
+            if git merge-base --is-ancestor "origin/$b" "origin/$o"; then inside=1; break; fi
+        done
+        [ $inside = 0 ] && BRANCHES+=("$b")
+    done
+fi
 REPORT="${REPORT:-integration_report.md}"
 git config user.name > /dev/null || git config user.name "NOVA integration"
 git config user.email > /dev/null || git config user.email "integration@users.noreply.github.com"
