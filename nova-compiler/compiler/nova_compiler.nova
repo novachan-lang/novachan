@@ -34307,30 +34307,37 @@ fn nova_replace_ext(path: string, old_ext: string, new_ext: string) -> string
 // T** param -> out<int>; any other pointer, a char* result included, -> int (a handle; read a
 // returned C string with cstr_to_string). `link "x.c"` compiles and links a C source instead.
 type CImportSplit
-    stripped: string
+    skip: dict
     generated: string
     line: int
 
 // Tokens of a NOVA source file, with its `import c` lines expanded. The generated declarations
 // are tokenized separately and put FIRST (a const must be declared before it is used), each
-// token carrying the line of its `import c`, so every other line keeps its own number.
+// token carrying the line of its `import c`, so every other line keeps its own number. The file
+// itself is tokenized as read and the `import c` lines' tokens dropped: a rebuilt copy of the
+// source would be a plain runtime string, whose every `s[i]` measures its length again, which
+// made the lexer quadratic (the compiler's own source took 247 s instead of 12 s).
 fn tokenize_nova_file(source: string, filename: string) -> list
     if not contains(source, "import c \"")
         return tokenize_file(source, filename)
     let sp = cimport_split(source, filename)
-    let toks = tokenize_file(sp.stripped, filename)
-    if sp.generated == ""
+    let toks = tokenize_file(source, filename)
+    if sp.line == 0
         return toks
-    let gen = tokenize_file(sp.generated, filename)
     let out = []
-    let gi = 0
-    while gi < len(gen) - 1
-        match gen[gi]
-            Token(gk, gv, gl, gc) =>
-                push(out, Token(gk, gv, sp.line, gc))
-        gi = gi + 1
+    if sp.generated != ""
+        let gen = tokenize_file(sp.generated, filename)
+        let gi = 0
+        while gi < len(gen) - 1
+            match gen[gi]
+                Token(gk, gv, gl, gc) =>
+                    push(out, Token(gk, gv, sp.line, gc))
+            gi = gi + 1
     for t in toks
-        push(out, t)
+        match t
+            Token(tk, tv, tln, tc) =>
+                if not contains(sp.skip, str(tln))
+                    push(out, t)
     out
 
 fn cimport_split(source: string, filename: string) -> CImportSplit
@@ -34338,7 +34345,7 @@ fn cimport_split(source: string, filename: string) -> CImportSplit
     if base_dir == ""
         base_dir = "."
     let lines = split(source, "\n")
-    let out = []
+    let skip = {}
     let gen = ""
     let first_line = 0
     let ln = 0
@@ -34363,11 +34370,9 @@ fn cimport_split(source: string, filename: string) -> CImportSplit
                 exit(1)
             if first_line == 0
                 first_line = ln
-            push(out, "// " + line)
+            skip[str(ln)] = 1
             gen = gen + cimport_generate(hdr, lib, base_dir, source, filename)
-        else
-            push(out, line)
-    CImportSplit(join(out, "\n"), gen, first_line)
+    CImportSplit(skip, gen, first_line)
 
 // Every identifier-shaped word in a source text. Only the C names the file uses are imported:
 // an unused extern still gets a wrapper that the linker must resolve, and headers declare
