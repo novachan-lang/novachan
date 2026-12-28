@@ -89,6 +89,12 @@ export function activate(context: vscode.ExtensionContext) {
             // Rewrite the session's program to point at the built .exe so
             // lldb-dap launches it instead of the .nova source.
             (session.configuration as unknown as { program: string }).program = exe;
+            // Workstream D.3: load NOVA's value printer into lldb-dap, so the Variables panel
+            // shows [1, 2], {"k": 1} and "text" instead of raw 64-bit numbers. The printer
+            // (debug/nova_lldb.py) is a copy of tools/debug in the NOVA repository.
+            const printer = path.join(context.extensionPath, 'debug', 'nova_lldb.py');
+            const cfg = session.configuration as unknown as { initCommands?: string[] };
+            cfg.initCommands = [`command script import "${printer}"`, ...(cfg.initCommands || [])];
             return new vscode.DebugAdapterExecutable(lldbDapPath, []);
         }
     };

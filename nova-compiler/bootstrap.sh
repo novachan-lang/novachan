@@ -60,6 +60,23 @@ clang -O2 -o "$out" "$seed" "$runtime" $libs -Wno-everything
 echo "[2/2] verifying"
 "$out" --version
 
+# Install the frameworks where the compiler looks for modules (<nova-compiler>/lib), as CI and the
+# release bundles do: forge/*.nova and prism/**/*.nova, flattened. Without this a source build
+# cannot compile `import forge`, which is what `nova new` scaffolds. lib/ is generated (see
+# .gitignore); the few copies git tracks there are left as they are.
+root="$(cd "$here/.." && pwd)"
+mkdir -p "$here/lib"
+installed=0
+for f in "$root"/forge/*.nova $(find "$root/prism" -name '*.nova' 2>/dev/null); do
+    [ -f "$f" ] || continue
+    dest="$here/lib/$(basename "$f")"
+    if git -C "$root" ls-files --error-unmatch "nova-compiler/lib/$(basename "$f")" > /dev/null 2>&1; then
+        continue
+    fi
+    cp -f "$f" "$dest" && installed=$((installed + 1))
+done
+echo "installed $installed framework modules into nova-compiler/lib"
+
 if [ "${1:-}" = "--check" ]; then
     echo
     echo "=== self-host check: seed -> gen4 -> gen5 -> gen6, then gen5 == gen6 ==="
