@@ -14,6 +14,7 @@
 #   import c     C header import (B.1): math.h, and zlib.h where it is installed
 #   nova new     the API scaffold builds and self-checks; a --lib scaffold's test passes (D.2)
 #   doc, publish `nova doc` writes Markdown API docs; `nova publish` says no registry exists (D.2)
+#   explain      `nova explain` has an entry for every error and warning code the compiler prints (D.1)
 #   debugging    -O0 builds carry variable info; gdb's NOVA printer shows lists, dicts, strings (D.3)
 # Exits non-zero, naming every check that failed. No `timeout` needed (macOS has none).
 set -uo pipefail
@@ -140,6 +141,16 @@ printf '// Adds two numbers.\nfn add2(a: int, b: int) -> int\n    a + b\n\nfn _h
 if grep -q "^## add2" lib1.md 2>/dev/null && grep -q "Adds two numbers." lib1.md && ! grep -q "_hidden" lib1.md; then ok "nova doc"; else bad "nova doc" "$(head -5 lib1.md 2>/dev/null)"; fi
 out="$("$NOVA" publish 2>&1)"; rc=$?
 if [ $rc -ne 0 ] && echo "$out" | grep -q "not available yet"; then ok "nova publish says it is not available"; else bad "nova publish" "rc=$rc $out"; fi
+
+# `nova explain` (D.1): every code in the compiler source has an entry, and one prints in full
+src="$here/../nova-compiler/compiler/nova_compiler.nova"
+listed="$("$NOVA" explain 2>&1)"
+missing=""
+for c in $(grep -oE '"[EW][0-9]{4}"|(error|warning)\[[EW][0-9]{4}\]' "$src" | grep -oE '[EW][0-9]{4}' | sort -u); do
+    echo "$listed" | grep -q "^  $c " || missing="$missing $c"
+done
+out="$("$NOVA" explain e1002 2>&1)"
+if [ -z "$missing" ] && echo "$out" | grep -q "^E1002: unknown name"; then ok "nova explain covers every code"; else bad "nova explain" "missing:$missing / $out"; fi
 
 # Debugging (workstream D.3): an -O0 build carries variable info, and the gdb printer renders
 # NOVA values. Run where gdb is installed (Linux CI); elsewhere only the build is checked.
