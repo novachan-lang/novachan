@@ -11456,17 +11456,19 @@ int64_t nova_rt_channel_recv_timeout(int64_t handle, int64_t timeout_ms) {
 #ifdef _WIN32
     EnterCriticalSection(&ch->lock);
     DWORD start = GetTickCount();
+    /* fz8: cap the wait so a huge timeout_ms never truncates to a small DWORD (0x7FFFFFFF ms ~ 24 days). */
+    DWORD tmo_cap = (timeout_ms < 0 || timeout_ms > 0x7FFFFFFFLL) ? (DWORD)0x7FFFFFFF : (DWORD)timeout_ms;   /* negative: as before, a very long wait */
     while (ch->count == 0) {
         if (ch->closed) {
             LeaveCriticalSection(&ch->lock);
             return -1;
         }
         DWORD elapsed = GetTickCount() - start;
-        if (elapsed >= (DWORD)timeout_ms) {
+        if (elapsed >= tmo_cap) {
             LeaveCriticalSection(&ch->lock);
             return -1;
         }
-        DWORD remaining = (DWORD)timeout_ms - elapsed;
+        DWORD remaining = tmo_cap - elapsed;
         ch->os_waiters++;   /* R-14: mark "genuinely blocked in a condvar wait" for nova_rc_free */
         BOOL ct_ok = SleepConditionVariableCS(&ch->not_empty, &ch->lock, remaining);
         ch->os_waiters--;
@@ -11483,9 +11485,13 @@ int64_t nova_rt_channel_recv_timeout(int64_t handle, int64_t timeout_ms) {
     struct timeval now;
     gettimeofday(&now, NULL);
     struct timespec deadline;
-    int64_t total_us = (int64_t)now.tv_sec * 1000000LL + now.tv_usec + timeout_ms * 1000LL;
-    deadline.tv_sec = total_us / 1000000LL;
-    deadline.tv_nsec = (total_us % 1000000LL) * 1000LL;
+    /* fz8: no `timeout_ms * 1000` (it overflowed for a huge timeout and wrapped the deadline into the
+       past): add whole seconds and the sub-second rest separately. time_t holds now + INT64_MAX/1000.
+       A negative timeout keeps its old meaning here (a deadline already passed: drain or time out). */
+    int64_t tmo = (timeout_ms < 0) ? 0 : timeout_ms;
+    int64_t usec = (int64_t)now.tv_usec + (tmo % 1000) * 1000LL;
+    deadline.tv_sec = (time_t)now.tv_sec + (time_t)(tmo / 1000) + (time_t)(usec / 1000000LL);
+    deadline.tv_nsec = (long)((usec % 1000000LL) * 1000LL);
     while (ch->count == 0) {
         if (ch->closed) {
             pthread_mutex_unlock(&ch->lock);
@@ -13802,6 +13808,20 @@ static int64_t nova_sched_now_ms(void) {
 #endif
 }
 
+/* fz8: a saturating absolute deadline, nova_sched_now_ms() + ms + extra (extra is the 0/1 round-up the
+   callers add). A timeout near INT64_MAX (sleep(9223372036854775807), recv_timeout/select_timeout/
+   `receive ... after` with a huge count) used to overflow the signed add (UB) and wrap to a deadline in
+   the PAST, so "wait practically forever" returned at once. It now saturates at INT64_MAX ("never",
+   for every consumer, which only compares now >= deadline or sizes a wait from deadline - now). A
+   negative ms is treated as 0 (callers that give negative a meaning, "forever", test it first). */
+static int64_t nova_deadline_after_ms(int64_t ms, int64_t extra) {
+    int64_t now = nova_sched_now_ms();
+    if (ms < 0) ms = 0;
+    if (now < 0) now = 0;
+    if (ms > INT64_MAX - now - extra) return INT64_MAX;
+    return now + ms + extra;
+}
+
 /* Like nova_sched_park_io but the task ALSO wakes after `timeout_ms` even if the fd never becomes ready
    (the poll loop scans deadlines and re-enqueues expired waiters). The task PARKS (yields the carrier) --
    it is removed from the run queue, so unlike a busy-poll this does NOT starve the netpoller or other tasks.
@@ -13816,7 +13836,7 @@ static void nova_sched_park_io_timeout(int64_t fd, int events, int64_t timeout_m
     w->events = events;
     w->poll_idx = -1;   /* R-21: explicit, never rely on calloc's 0 (which would alias a real pollfd slot) */
     /* +1 so a sub-ms remainder still parks for at least the requested time (now_ms floors to whole ms). */
-    w->deadline_ms = (timeout_ms > 0) ? (nova_sched_now_ms() + timeout_ms + 1) : 0;
+    w->deadline_ms = (timeout_ms > 0) ? nova_deadline_after_ms(timeout_ms, 1) : 0;
     nova_slock(&g_io_lock);
     t->status = 2;   /* Stage 3a: PARKED inside the publish lock (see nova_sched_park_io). */
     w->next = nova_io_waiters;
@@ -13926,7 +13946,7 @@ static void nova_sched_park_sleep(int64_t ms) {
     /* +1 (for ms>0) guarantees AT LEAST ms of real sleep: nova_sched_now_ms() floors to
        whole ms, so a bare "+ ms" deadline can be satisfied ~1ms early (the park instant's
        sub-ms fraction is truncated). sleep(ms) must never return before ms elapses. */
-    w->wake_time_ms = nova_sched_now_ms() + ms + (ms > 0 ? 1 : 0);
+    w->wake_time_ms = nova_deadline_after_ms(ms, ms > 0 ? 1 : 0);   /* fz8: saturating */
     int cid = (g_carrier_count > 1) ? (NOVA_TLS(nova_carrier_id) & 63) : 0;   /* 5.3: this carrier's list */
     nova_slock(&g_timer_lock_c[cid]);
     t->status = 2;   /* Stage 3a: PARKED inside the publish lock (see nova_sched_park_io). */
@@ -14036,7 +14056,7 @@ static inline void nova_ch_unlock(NovaChannel* ch) {
    waits for the selector to finish parking. */
 #define NOVA_SEL_STACK_NODES 8
 static int64_t nova_select_park(NovaChannel** chs, int64_t n, int64_t timeout_ms, int64_t* out_value) {
-    int64_t deadline = (timeout_ms >= 0) ? nova_sched_now_ms() + timeout_ms + (timeout_ms > 0 ? 1 : 0) : -1;
+    int64_t deadline = (timeout_ms >= 0) ? nova_deadline_after_ms(timeout_ms, timeout_ms > 0 ? 1 : 0) : -1;   /* fz8: saturating */
     NovaSelNode stack_nodes[NOVA_SEL_STACK_NODES];
     NovaSelNode* nodes = (n <= NOVA_SEL_STACK_NODES) ? stack_nodes : (NovaSelNode*)malloc((size_t)n * sizeof(NovaSelNode));
     int green = nova_sched_in_task();
@@ -14150,7 +14170,7 @@ static int64_t nova_select_park(NovaChannel** chs, int64_t n, int64_t timeout_ms
                             if (nova_sel_fire(&w)) { w.index = -1; w.os_done = 1; break; }
                             rem = 1;
                         }
-                        ms = (DWORD)rem;
+                        ms = (rem > 0x7FFFFFFFLL) ? (DWORD)0x7FFFFFFF : (DWORD)rem;   /* fz8: no DWORD wrap */
                     }
                     SleepConditionVariableCS(&w.cv, &w.m, ms);
                 }
@@ -15185,7 +15205,7 @@ int64_t nova_rt_recv_begin_timed(int64_t timeout_ms) {
     t->recv_has_deadline = 1;
     /* negative timeout == wait forever (degenerates to the untimed path); else absolute deadline.
        `after 0` -> deadline = now -> drains currently-available messages then times out immediately. */
-    t->recv_deadline_ms = (timeout_ms >= 0) ? (nova_sched_now_ms() + timeout_ms) : -1;
+    t->recv_deadline_ms = (timeout_ms >= 0) ? nova_deadline_after_ms(timeout_ms, 0) : -1;   /* fz8: saturating */
     return 0;
 }
 int64_t nova_rt_recv_next_timed(void) {
@@ -20449,10 +20469,23 @@ int64_t nova_rt_sleep_ms(int64_t ms) {
         nova_sched_park_sleep(ms);
         return 0;
     }
+    /* fz8: `usleep((useconds_t)(ms * 1000))` overflowed the multiply for a huge ms and truncated to 32
+       bits past ~71 minutes; sleep in bounded pieces instead (a huge ms sleeps practically forever). A
+       negative ms returns at once (as the green path's past deadline does). */
+    if (ms <= 0) return 0;
 #ifdef _WIN32
-    Sleep((DWORD)ms);
+    while (ms > 0) {
+        DWORD piece = (ms > 0x7FFFFFFFLL) ? (DWORD)0x7FFFFFFF : (DWORD)ms;
+        Sleep(piece);
+        ms -= (int64_t)piece;
+    }
 #else
-    usleep((useconds_t)(ms * 1000));
+    {
+        struct timespec req, rem;
+        req.tv_sec = (time_t)(ms / 1000);
+        req.tv_nsec = (long)(ms % 1000) * 1000000L;
+        while (nanosleep(&req, &rem) != 0 && errno == EINTR) req = rem;
+    }
 #endif
     return 0;
 }
