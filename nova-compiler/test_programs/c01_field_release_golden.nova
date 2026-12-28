@@ -1,0 +1,108 @@
+// Golden for a field write releasing the old value (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.95,
+// roadmap 4.2). With FULLRC a write of a string, list or struct field now gives back the struct's
+// count of what the field held, so a field rebound in a loop no longer keeps every value. Each
+// check is a way the old value can still be in use when the write releases it: kept in a variable
+// (save/restore), swapped between two structs, the same value written back, a field of the value
+// being replaced, a value two structs share, and a value still held by a list. Run under ASan
+// these would be use-after-free reports; without it, wrong text.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+type Node
+    name: string
+    next: Node
+
+type Holder
+    label: string
+    items: list
+    inner: Node
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 9
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+fn rebind_loop(n: int) -> string
+    let h = Holder { label: "x", items: [], inner: null }
+    let i = 0
+    while i < n
+        h.label = "label-" + str(i)
+        h.items = [i, i * 2]
+        i = i + 1
+    return h.label + ":" + str(h.items[1])
+
+fn save_restore() -> string
+    let h = Holder { label: "first-" + str(1), items: [1], inner: null }
+    let saved = h.label
+    h.label = "second-" + str(2)
+    let mid = h.label
+    h.label = saved
+    return saved + "," + mid + "," + h.label
+
+fn swap_fields() -> string
+    let a = Holder { label: "a-" + str(1), items: [], inner: null }
+    let b = Holder { label: "b-" + str(2), items: [], inner: null }
+    let t = a.label
+    a.label = b.label
+    b.label = t
+    return a.label + "," + b.label
+
+fn self_assign() -> string
+    let h = Holder { label: "same-" + str(3), items: [3], inner: null }
+    h.label = h.label
+    h.items = h.items
+    return h.label + ":" + str(len(h.items))
+
+fn unlink() -> string
+    let c = Node { name: "c-" + str(3), next: null }
+    let b = Node { name: "b-" + str(2), next: c }
+    let a = Node { name: "a-" + str(1), next: b }
+    a.next = a.next.next
+    return a.name + "->" + a.next.name
+
+fn shared_value() -> string
+    let s = "shared-" + str(7)
+    let a = Holder { label: s, items: [], inner: null }
+    let b = Holder { label: s, items: [], inner: null }
+    a.label = "other"
+    return b.label + "," + s
+
+fn kept_by_list() -> string
+    let h = Holder { label: "l", items: [1, 2, 3], inner: null }
+    let keep = [h.items]
+    h.items = [9]
+    return str(keep[0][2]) + "," + str(h.items[0])
+
+fn struct_field() -> string
+    let n1 = Node { name: "n1-" + str(1), next: null }
+    let h = Holder { label: "h", items: [], inner: n1 }
+    let held = h.inner
+    h.inner = Node { name: "n2-" + str(2), next: null }
+    return held.name + "," + h.inner.name
+
+fn main()
+    check("rebound in a loop", rebind_loop(1000), "label-999:1998")
+    check("save and restore", save_restore(), "first-1,second-2,first-1")
+    check("swap through a variable", swap_fields(), "b-2,a-1")
+    check("same value written back", self_assign(), "same-3:1")
+    check("field of the replaced value", unlink(), "a-1->c-3")
+    check("value two structs share", shared_value(), "shared-7,shared-7")
+    check("value a list still holds", kept_by_list(), "3,9")
+    check("struct field kept in a variable", struct_field(), "n1-1,n2-2")
+    let h = Holder { label: "m", items: [], inner: null }
+    let i = 0
+    while i < 50
+        h.label = h.label + "."
+        i = i + 1
+    check("grown in place", str(len(h.label)), "51")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

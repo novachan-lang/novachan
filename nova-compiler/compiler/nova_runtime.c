@@ -26578,12 +26578,26 @@ static uint64_t nova_struct_bitmap_for_hash(int64_t hash) {
 /* CORE_GAP 0.8 — mutable managed-struct field write with correct ownership. Self-classifies the
    target slot via the type's managed-slot bitmap (slot-0 hash), so it is consistent with nova_rc_free
    BY CONSTRUCTION and needs no compile-time field type at the call site (handles arr[i].f = x where
-   the receiver's static type is unknown). do_inc=1 => SHARE (new value came from a slot, may alias):
-   inc-BEFORE-dec so a self-assign s.f=s.f or an aliased new==old survives. do_inc=0 => MOVE (new value
-   is a fresh uniquely-owned temp): store then release the old. Non-managed slots and unhashed/closure
-   objects: plain store. Arena structs are immortal (freed wholesale) -> no per-field RC, matching
-   rc_dec's arena no-op. */
-int64_t nova_rt_field_set(int64_t struct_val, int64_t slot, int64_t newv, int64_t do_inc) {
+   the receiver's static type is unknown). Bit 1 of `mode` (SHARE: the new value came from a slot or
+   may be a borrow, so it may alias) takes a count of the new value, inc-BEFORE-dec so a self-assign
+   s.f = s.f or an aliased new == old survives; without it the new value is MOVEd (a fresh temp whose
+   count the struct takes). Non-managed slots and unhashed/closure objects: plain store. Arena
+   structs are immortal (freed wholesale) -> no per-field RC, matching rc_dec's arena no-op.
+
+   C-01 §8.95 (roadmap 4.2): bit 2 (RELEASE) gives back the struct's count of the OLD value, so a
+   field rebound in a loop no longer keeps every value it held. The struct owns one count of each
+   managed field (make_struct takes it, nova_rc_free gives it back); after the store it owns one of
+   the new value, so the old one's is released, also when old == new (the inc above or the moved
+   count made it two). The compiler sets RELEASE only with FULLRC, where a field read held in a
+   variable across this write is COUNTED (C-01 §8.76 treats every non-scalar field write as a
+   release point), so the save/restore idiom `saved = obj.f; obj.f = new; ...; obj.f = saved` keeps
+   its own count of the old value; before §8.76 that idiom held an uncounted borrow, which is why
+   this used to store without releasing (the self-compile reconverge caught the use-after-free in
+   ti_infer_stmt_inner's ret_var save/restore). NO_FULLRC counts no variable, so it still leaks the
+   old value instead (safe, bounded by the number of writes). */
+#define NOVA_FS_SHARE   1
+#define NOVA_FS_RELEASE 2
+int64_t nova_rt_field_set(int64_t struct_val, int64_t slot, int64_t newv, int64_t mode) {
     int64_t* slots = (int64_t*)(uintptr_t)struct_val;
     if (!slots) return 0;
     /* Only a HASHED struct has a managed-slot bitmap; anything else is a plain store. */
@@ -26591,18 +26605,10 @@ int64_t nova_rt_field_set(int64_t struct_val, int64_t slot, int64_t newv, int64_
     if (NOVA_RC_COUNT((void*)slots) & NOVA_RC_ARENA_BIT) { slots[slot] = newv; return 0; }
     uint64_t mask = nova_struct_bitmap_for_hash(slots[0]);
     if (slot >= 1 && slot < 64 && ((mask >> (uint64_t)slot) & 1ull)) {
-        /* CORE_GAP 0.8: inc-NEW only (do_inc = new value is slot-sourced / may alias; a fresh temp is
-           MOVEd, so the struct takes its existing rc=1). We deliberately do NOT dec the OLD value:
-           NOVA field reads are BORROW-based -- field_get returns the field WITHOUT rc_inc -- so the
-           ubiquitous save/restore idiom `saved = obj.f; obj.f = new; ...; obj.f = saved` holds a LIVE,
-           un-counted borrow of the old value in `saved`. Dec'ing the old here would free it out from
-           under that borrow -> use-after-free (the self-compile reconverge caught exactly this in
-           ti_infer_stmt_inner's ret_var save/restore). Net: rc_free still releases the CURRENT field on
-           drop (inc-new balances that dec); a value that is REASSIGNED away leaks (safe, bounded by the
-           reassignment count) until field_get-inc / borrow tracking lands (tracked follow-on). This keeps
-           the headline 0.8 win -- managed fields are released on struct DROP -- while staying UAF-safe. */
-        if (do_inc) nova_rc_inc(newv);
+        int64_t oldv = slots[slot];
+        if (mode & NOVA_FS_SHARE) nova_rc_inc(newv);
         slots[slot] = newv;
+        if (mode & NOVA_FS_RELEASE) nova_rc_dec(oldv);
     } else {
         slots[slot] = newv;
     }
@@ -26614,7 +26620,7 @@ int64_t nova_rt_field_set(int64_t struct_val, int64_t slot, int64_t newv, int64_
    struct's hash: an object with that hash keeps the uniform slot (nova_rt_field_set); an instance
    declares the slot int or float, and takes the value converted to its raw form, as the compiled
    instance store would hold it. base 0 (the by-name write) checks every object's field type. */
-int64_t nova_rt_field_set_u(int64_t struct_val, int64_t slot, int64_t newv, int64_t do_inc, int64_t base) {
+int64_t nova_rt_field_set_u(int64_t struct_val, int64_t slot, int64_t newv, int64_t mode, int64_t base) {
     int64_t* slots = (int64_t*)(uintptr_t)struct_val;
     if (slots && slot >= 1 && slots[0] != base) {
         const char* ft = nova_struct_meta_ftype(slots[0], (int)(slot - 1));
@@ -26630,7 +26636,7 @@ int64_t nova_rt_field_set_u(int64_t struct_val, int64_t slot, int64_t newv, int6
             return 0;
         }
     }
-    return nova_rt_field_set(struct_val, slot, newv, do_inc);
+    return nova_rt_field_set(struct_val, slot, newv, mode);
 }
 
 /* Write a field by NAME, resolved against the object's OWN slot-0 type hash.
@@ -26648,14 +26654,12 @@ int64_t nova_rt_field_set_u(int64_t struct_val, int64_t slot, int64_t newv, int6
 
    WHY IT DELEGATES instead of storing directly: nova_rt_field_set above carries
    semantics that must not be duplicated -- the managed-slot bitmap test, the
-   arena-bit bypass, and above all inc-NEW-only. It deliberately does NOT dec the
-   old value, because NOVA field reads are BORROW-based (field_get returns without
-   an rc_inc), so the ubiquitous `saved = obj.f; obj.f = new; ...; obj.f = saved`
-   idiom holds a live un-counted borrow that a dec here would free out from under
-   -- the self-compile reconverge caught exactly that. A second copy of that
-   reasoning is a second place for it to drift, so: resolve the name, hand off. */
+   arena-bit bypass, and the SHARE/RELEASE ownership of its `mode` (C-01 §8.95: the
+   old value is released only when the compiler counted the borrows that could still
+   name it). A second copy of that reasoning is a second place for it to drift, so:
+   resolve the name, hand off. */
 int64_t nova_rt_field_set_by_name(int64_t struct_val, int64_t name,
-                                  int64_t newv, int64_t do_inc) {
+                                  int64_t newv, int64_t mode) {
     if (!nova_rt_is_struct_value(struct_val)) return 0;   /* null / non-struct: no-op */
     if ((uint64_t)name <= 0x10000ULL) return 0;           /* not a real string pointer */
     const char* want = (const char*)(uintptr_t)name;      /* NOVA string: NUL-terminated */
@@ -26664,7 +26668,7 @@ int64_t nova_rt_field_set_by_name(int64_t struct_val, int64_t name,
     for (int i = 0; i < fc; i++) {
         const char* fn = nova_struct_meta_fname(h, i);
         if (fn && strcmp(want, fn) == 0)
-            return nova_rt_field_set(struct_val, (int64_t)(i + 1), newv, do_inc);
+            return nova_rt_field_set(struct_val, (int64_t)(i + 1), newv, mode);
     }
     return 0;   /* unknown field -> no-op, mirroring field_get's "unknown -> null" */
 }
@@ -26672,7 +26676,7 @@ int64_t nova_rt_field_set_by_name(int64_t struct_val, int64_t name,
 /* C-01 §8.90: the by-name write of a UNIFORM value (a field name some generic struct declares as a
    type parameter): resolved like nova_rt_field_set_by_name, then stored as nova_rt_field_set_u
    stores it, converted to the raw int or double a slot declared int or float holds. */
-int64_t nova_rt_field_set_by_name_u(int64_t struct_val, int64_t name, int64_t newv, int64_t do_inc) {
+int64_t nova_rt_field_set_by_name_u(int64_t struct_val, int64_t name, int64_t newv, int64_t mode) {
     if (!nova_rt_is_struct_value(struct_val)) return 0;
     if ((uint64_t)name <= 0x10000ULL) return 0;
     const char* want = (const char*)(uintptr_t)name;
@@ -26681,7 +26685,7 @@ int64_t nova_rt_field_set_by_name_u(int64_t struct_val, int64_t name, int64_t ne
     for (int i = 0; i < fc; i++) {
         const char* fn = nova_struct_meta_fname(h, i);
         if (fn && strcmp(want, fn) == 0)
-            return nova_rt_field_set_u(struct_val, (int64_t)(i + 1), newv, do_inc, 0);
+            return nova_rt_field_set_u(struct_val, (int64_t)(i + 1), newv, mode, 0);
     }
     return 0;
 }
