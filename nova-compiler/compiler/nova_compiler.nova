@@ -24653,34 +24653,48 @@ fn ir_escaping_set(func: IrFunction, summaries: dict, addr_taken: dict) -> dict
                             IrInst(top, _, _, targs, _, _, _, _) =>
                                 if top == "return" and len(targs) > 0
                                     escaping[targs[0]] = 1
-            let changed = true
-            while changed
-                changed = false
-                for block in blocks
-                    match block
-                        IrBlock(_, insts, _) =>
-                            for inst in insts
-                                match inst
-                                    IrInst(op, dest, _, args, value, _, _, _) =>
-                                        if dest != "" and contains(escaping, dest)
-                                            if op == "copy" or op == "slot_load"
-                                                let src_key = ""
-                                                if op == "slot_load"
-                                                    src_key = "slot." + value
-                                                else if len(args) > 0
-                                                    src_key = args[0]
-                                                if src_key != "" and not contains(escaping, src_key)
-                                                    escaping[src_key] = 1
-                                                    changed = true
-                                        if op == "copy" and len(args) > 0
-                                            if contains(escaping, args[0]) and dest != "" and not contains(escaping, dest)
-                                                escaping[dest] = 1
-                                                changed = true
-                                        if op == "slot_store" and len(args) > 0
-                                            let slot_k = "slot." + value
-                                            if contains(escaping, slot_k) and not contains(escaping, args[0])
-                                                escaping[args[0]] = 1
-                                                changed = true
+            // Roadmap 6: the closure below was a fixpoint that rescanned every instruction until
+            // nothing changed (one step of propagation per pass in the worst order). The same edges
+            // are collected once and walked as a worklist; the set reached is the same.
+            //   copy / slot_load whose dest escapes -> its source escapes
+            //   copy whose source escapes -> its dest escapes
+            //   slot_store into an escaping slot -> the stored value escapes
+            let edges = {}
+            for block in blocks
+                match block
+                    IrBlock(_, insts, _) =>
+                        for inst in insts
+                            match inst
+                                IrInst(op, dest, _, args, value, _, _, _) =>
+                                    if dest != "" and (op == "copy" or op == "slot_load")
+                                        let src_key = ""
+                                        if op == "slot_load"
+                                            src_key = "slot." + value
+                                        else if len(args) > 0
+                                            src_key = args[0]
+                                        if src_key != ""
+                                            if not contains(edges, dest)
+                                                edges[dest] = []
+                                            push(edges[dest], src_key)
+                                    if op == "copy" and len(args) > 0 and dest != ""
+                                        if not contains(edges, args[0])
+                                            edges[args[0]] = []
+                                        push(edges[args[0]], dest)
+                                    if op == "slot_store" and len(args) > 0
+                                        let slot_k = "slot." + value
+                                        if not contains(edges, slot_k)
+                                            edges[slot_k] = []
+                                        push(edges[slot_k], args[0])
+            let work = keys(escaping)
+            let wi = 0
+            while wi < len(work)
+                let k = work[wi]
+                wi = wi + 1
+                if contains(edges, k)
+                    for t in edges[k]
+                        if not contains(escaping, t)
+                            escaping[t] = 1
+                            push(work, t)
             escaping
 
 // ir_escape_summaries: fixpoint over all functions computing, per function, the SET of
