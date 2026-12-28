@@ -184,6 +184,21 @@ machine for every language, best of several runs. Ordered by gap; aim at the top
 
 Every run of `windows-source.yml` refreshes this table in its `cross-language-bench` job summary.
 
+## Phase 0 gate, item 0.8: nightly fuzz figures (checked 2026-12-28 by worker 3)
+
+Seven scheduled runs, 2026-12-22 to 2026-12-28, two shards each (150 + 30 minutes):
+**1,073,200 generated programs** (volume part of the gate: met, 1M in a week) and about 45,000
+mutated real tests. **Not met: 0 unexplained differences.** Every night's verdict was red:
+- 3 generated programs give a wrong answer in every build, also `prev`, so not a regression of the
+  night: seeds 20809501144 (u17 prints a heap address instead of an int), 20812000177 (segfault or
+  runaway memory), 20815002465 (u5 wrong integer). Reduced repros are now correctness xfail rows
+  `fuzz_<seed>_<unit>` (worker 3, `claude/w3-platforms`). Compiler side: Account B or worker 4.
+- Mutated tests under ASan/UBSan, 1 to 7 a night: signed overflow (12), use-after-poison (12),
+  heap-use-after-free (6), null member access (4), negation overflow (2). Overflow rows wait on
+  3.4 (checked arithmetic); the use-after-* ones need triage (worker 2 owns runtime fuzz triage).
+The gate can be met by volume in one week once these are fixed or explained in known.txt; with
+the six-shard nightly (on `claude/w3-platforms`, not yet on master) it takes about 2-3 nights.
+
 ## Claims
 
 | Task | Account | Branch | Status | Updated (IST) |
