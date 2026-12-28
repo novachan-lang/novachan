@@ -8482,6 +8482,8 @@ static int64_t nova_struct_meta_drop(int64_t hash);              /* L10 Drop */
 static const char* nova_struct_meta_ftype(int64_t hash, int idx);
 static const char* nova_struct_meta_name(int64_t hash);
 static int nova_struct_meta_is_variant(int64_t hash);           /* C-01 §8.71 */
+static int64_t nova_struct_base_hash(int64_t hash);              /* C-01 §8.90 */
+static int64_t nova_struct_slot_uniform(const int64_t* s, int64_t i);   /* C-01 §8.90 */
 
 typedef struct NovaResult NovaResult;
 static int nova_result_probe(int64_t handle, NovaResult** out);   /* with the Result accessors */
@@ -10156,7 +10158,15 @@ int64_t nova_rt_eq(int64_t a, int64_t b) {
         if (na != nb) return 0;
         const int64_t* sa = (const int64_t*)pa;
         const int64_t* sb = (const int64_t*)pb;
-        if (na > 0 && sa[0] != sb[0]) return 0;
+        if (na > 0 && sa[0] != sb[0]) {
+            /* C-01 §8.90: two layouts of one generic struct (an instance and the generic one, or
+               two instances) are equal when their fields are, compared as uniform values. */
+            if (nova_struct_base_hash(sa[0]) != nova_struct_base_hash(sb[0])) return 0;
+            for (int64_t i = 1; i < na; i++) {
+                if (!nova_rt_eq(nova_struct_slot_uniform(sa, i), nova_struct_slot_uniform(sb, i))) return 0;
+            }
+            return 1;
+        }
         for (int64_t i = 1; i < na; i++) {
             if (!nova_rt_eq(sa[i], sb[i])) return 0;
         }
@@ -10176,7 +10186,7 @@ int64_t nova_rt_type_hash(int64_t val) {
     void* ptr = (void*)(uintptr_t)val;
     NovaMemTag tag = nova_mem_find_tag(ptr);
     switch (tag) {
-        case NOVA_MEM_STRUCT: return ((int64_t*)ptr)[0]; /* slot 0 = type hash */
+        case NOVA_MEM_STRUCT: return nova_struct_base_hash(((int64_t*)ptr)[0]); /* slot 0 = type hash; §8.90 an instance's is its generic struct's */
         case NOVA_MEM_LIST:    return 6385440353LL;       /* djb2("list") */
         case NOVA_MEM_DICT:    return 6385152329LL;       /* djb2("dict") */
         case NOVA_MEM_RAW:     return 6954031493116LL;    /* djb2("string") */
@@ -22532,8 +22542,11 @@ int64_t nova_rt_hash(int64_t val) {
         const int64_t* s = (const int64_t*)ptr;
         int64_t n = NOVA_STRUCT_NSLOTS(ptr);
         uint64_t h = (n > 0) ? (uint64_t)s[0] : 14695981039346656037ULL;
+        /* C-01 §8.90: an instance hashes as its generic struct with uniform fields, as == compares it. */
+        int inst = n > 0 && nova_struct_base_hash(s[0]) != s[0];
+        if (inst) h = (uint64_t)nova_struct_base_hash(s[0]);
         for (int64_t i = 1; i < n; i++) {
-            h ^= (uint64_t)nova_rt_hash(s[i]);
+            h ^= (uint64_t)nova_rt_hash(inst ? nova_struct_slot_uniform(s, i) : s[i]);
             h *= 1099511628211ULL;
         }
         return (int64_t)h;
@@ -26575,6 +26588,30 @@ int64_t nova_rt_field_set(int64_t struct_val, int64_t slot, int64_t newv, int64_
     return 0;
 }
 
+/* C-01 §8.90: a write of uniform value `newv` to slot `slot` of a generic struct's type-parameter
+   field, through a receiver whose layout the compiler did not prove. `base` is the generic
+   struct's hash: an object with that hash keeps the uniform slot (nova_rt_field_set); an instance
+   declares the slot int or float, and takes the value converted to its raw form, as the compiled
+   instance store would hold it. base 0 (the by-name write) checks every object's field type. */
+int64_t nova_rt_field_set_u(int64_t struct_val, int64_t slot, int64_t newv, int64_t do_inc, int64_t base) {
+    int64_t* slots = (int64_t*)(uintptr_t)struct_val;
+    if (slots && slot >= 1 && slots[0] != base) {
+        const char* ft = nova_struct_meta_ftype(slots[0], (int)(slot - 1));
+        if (ft && strcmp(ft, "int") == 0) {
+            slots[slot] = NOVA_TAGS_ACTIVE ? nova_rt_untag_int(newv) : newv;
+            return 0;
+        }
+        if (ft && strcmp(ft, "float") == 0) {
+            /* A float is boxed in a uniform value; anything else is an int (tagged with the gate). */
+            double d = nova_is_box(newv) ? nova_float_arg(newv)
+                     : (double)(NOVA_TAGS_ACTIVE ? nova_rt_untag_int(newv) : newv);
+            memcpy(&slots[slot], &d, 8);
+            return 0;
+        }
+    }
+    return nova_rt_field_set(struct_val, slot, newv, do_inc);
+}
+
 /* Write a field by NAME, resolved against the object's OWN slot-0 type hash.
    The read-side twin of this is nova_rt_field_get (~6848); the two use identical
    resolution so a read and a write of the same name can never disagree about which
@@ -26611,6 +26648,23 @@ int64_t nova_rt_field_set_by_name(int64_t struct_val, int64_t name,
     return 0;   /* unknown field -> no-op, mirroring field_get's "unknown -> null" */
 }
 
+/* C-01 §8.90: the by-name write of a UNIFORM value (a field name some generic struct declares as a
+   type parameter): resolved like nova_rt_field_set_by_name, then stored as nova_rt_field_set_u
+   stores it, converted to the raw int or double a slot declared int or float holds. */
+int64_t nova_rt_field_set_by_name_u(int64_t struct_val, int64_t name, int64_t newv, int64_t do_inc) {
+    if (!nova_rt_is_struct_value(struct_val)) return 0;
+    if ((uint64_t)name <= 0x10000ULL) return 0;
+    const char* want = (const char*)(uintptr_t)name;
+    int64_t h = ((const int64_t*)(uintptr_t)struct_val)[0];
+    int fc = nova_rt_field_count(struct_val, h);
+    for (int i = 0; i < fc; i++) {
+        const char* fn = nova_struct_meta_fname(h, i);
+        if (fn && strcmp(want, fn) == 0)
+            return nova_rt_field_set_u(struct_val, (int64_t)(i + 1), newv, do_inc, 0);
+    }
+    return 0;
+}
+
 /* Hash-keyed struct field metadata (RTTI). Recovers a struct's field names/types
    through the `any` boundary for json/show/from_json. Keyed on the SAME slot-0 DJB2
    type hash as the name registry above — deep_copy/channel-send copy slot-0, so a
@@ -26634,6 +26688,9 @@ typedef struct {
     /* C-01 §8.71: an enum variant (nova_rt_register_struct_variant). Rendering only: a variant with
        no payload prints as its bare name, a record with no fields as "Name {}" (its __show). */
     int32_t       is_variant;
+    /* C-01 §8.90: an instance of a generic struct (`Box$g$int`, raw slots) records its generic
+       struct's hash here (nova_rt_register_struct_base); 0 for every other type. */
+    int64_t       base_hash;
 } NovaStructMeta;
 static NovaStructMeta g_struct_meta[NOVA_MAX_STRUCT_TYPES];
 static int            g_struct_meta_count = 0;
@@ -26657,6 +26714,7 @@ void nova_rt_register_struct_meta(int64_t hash, int64_t name_val, int64_t fcount
     g_struct_meta[idx].redact_mask = 0;
     g_struct_meta[idx].drop_fn = 0;
     g_struct_meta[idx].is_variant = 0;
+    g_struct_meta[idx].base_hash = 0;
 }
 void nova_rt_register_struct_field(int64_t hash, int64_t idx, int64_t fname_val, int64_t ftype_val) {
     for (int i = 0; i < g_struct_meta_count; i++) {
@@ -26685,6 +26743,32 @@ void nova_rt_register_struct_variant(int64_t hash) {
     for (int i = 0; i < g_struct_meta_count; i++) {
         if (g_struct_meta[i].hash == hash) { g_struct_meta[i].is_variant = 1; return; }
     }
+}
+/* C-01 §8.90: generic structs specialised per instance. A `type Box<T>  v: T` value built from raw
+   ints is an instance with its own type hash (its own field types and managed-slot bitmap above),
+   whose slot holds the raw int; one built from anything else keeps the generic (uniform) layout.
+   Identity is the generic struct's: dynamic dispatch, ==, hash and the compiled constructor tests
+   map an instance's hash to its base. g_struct_inst_count is 0 in a program with no instance, so
+   nothing else pays for the lookup. */
+static int g_struct_inst_count = 0;
+void nova_rt_register_struct_base(int64_t hash, int64_t base) {
+    for (int i = 0; i < g_struct_meta_count; i++) {
+        if (g_struct_meta[i].hash == hash) {
+            if (g_struct_meta[i].base_hash == 0) g_struct_inst_count++;
+            g_struct_meta[i].base_hash = base;
+            return;
+        }
+    }
+}
+static int64_t nova_struct_base_hash(int64_t hash) {
+    if (g_struct_inst_count == 0) return hash;
+    for (int i = 0; i < g_struct_meta_count; i++)
+        if (g_struct_meta[i].hash == hash) return g_struct_meta[i].base_hash ? g_struct_meta[i].base_hash : hash;
+    return hash;
+}
+/* Slot i (>= 1) of struct s as the uniform value an untyped reader holds. */
+static int64_t nova_struct_slot_uniform(const int64_t* s, int64_t i) {
+    return nova_field_slot_uniform(nova_struct_meta_ftype(s[0], (int)(i - 1)), s[i]);
 }
 static const NovaStructMeta* nova_struct_meta_for_hash(int64_t hash) {
     for (int i = 0; i < g_struct_meta_count; i++)

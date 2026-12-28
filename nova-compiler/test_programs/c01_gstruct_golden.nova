@@ -1,0 +1,175 @@
+// Golden for generic structs specialised per instance (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.90,
+// roadmap 2.4). `Box { v: 7 }` is now an instance `Box$g$int` whose slot holds the raw int (a
+// `Box<float>` the raw double), typed like a concrete struct; a Box built from anything else keeps
+// the uniform layout. Every check reads or writes a type-parameter field through a path that meets
+// one layout or the other: a register proven to hold the instance (raw), a generic function's
+// clone, a list element or `any` (the layout check), a pattern, a write by name, an
+// address-taken function, ==, hash, copy, str and JSON of both layouts.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 29
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+type Box<T>
+    v: T
+
+type Pair<A, B>
+    a: A
+    b: B
+
+type Tagged<T>
+    id: int
+    v: T
+    name: string
+
+type Node<T>
+    val: T
+    kids: List<Node<T>>
+
+type Cat
+    name: string
+
+fn Cat.speak(self) -> string
+    "meow " + self.name
+
+fn Box.speak(self) -> string
+    "box " + str(self.v)
+
+fn<T> Box.get(self: Box<T>) -> T
+    self.v
+
+fn<T> mk(x: T) -> Box<T>
+    Box { v: x }
+
+fn getv(b)
+    b.v
+
+fn setv(b, x)
+    b.v = x
+
+fn int_inc(a: Box<int>) -> int
+    a.v + 1
+
+fn total(n: Node<int>) -> int
+    let s = n.val
+    for k in n.kids
+        s = s + total(k)
+    s
+
+fn sum_box(n: int) -> int
+    let b = Box { v: 0 }
+    let i = 0
+    while i < n
+        b = Box { v: b.v + i }
+        i = i + 1
+    b.v
+
+fn fsum(n: int) -> float
+    let p = Pair { a: 0.0, b: "x" }
+    let i = 0
+    while i < n
+        p = Pair { a: p.a + 0.5, b: p.b }
+        i = i + 1
+    p.a
+
+// Address-taken (used as values below): their callers are not all visible.
+fn rd(b) -> string
+    match b
+        Box(x) => "box " + str(x)
+        _ => "other"
+
+fn inc(b)
+    b.v = b.v + 1
+    b.v
+
+fn main()
+    check("raw int loop", str(sum_box(1000)), "499500")
+    check("raw float loop", str(fsum(10)), "5.0")
+    let a = Box(7)
+    let pat = [0]
+    match a
+        Box(n) => pat[0] = n + 100
+    check("pattern", str(pat[0]), "107")
+    check("generic fn", str(mk(5).v + 1) + mk("s").v + str(mk(2.5).v * 2.0), "6s5.0")
+    check("untyped param", str(getv(Box(3))) + str(getv(Box("q"))) + str(getv(Box(1.5))), "3q1.5")
+    let xs = [Box(1), Box("a"), Box(2.5), mk(4)]
+    let out = ""
+    for x in xs
+        out = out + str(x.v) + ","
+    check("list elements", out, "1,a,2.5,4,")
+    xs[0].v = 10
+    xs[3].v = 11
+    check("write through list", str(xs[0].v + xs[3].v), "21")
+    let m = Box(1)
+    m.v = m.v + 5
+    setv(m, 40)
+    check("field write", str(m.v + 1), "41")
+    let fb = Box(2.5)
+    fb.v = fb.v * 2.0
+    check("float field write", str(fb.v), "5.0")
+    let b = Box(1)
+    let al = [b]
+    al[0].v = 5
+    check("alias int", str(b.v + 1), "6")
+    let fl = Box(1.25)
+    let ys: list = [fl]
+    ys[0].v = 3
+    check("alias float by name", str(fl.v + 0.5), "3.5")
+    let d = {"k": 5, "f": 2.5}
+    let e1 = Box(d["k"])
+    let e2 = Box(d["f"])
+    check("eq across layouts", str(e1 == Box(5)) + str(Box(5) == Box(5)) + str(Box(5) == Box(6)) + str(e2 == Box(2.5)), "truetruefalsetrue")
+    check("hash across layouts", str(hash(e1) == hash(Box(5))) + str(hash(e2) == hash(Box(2.5))), "truetrue")
+    check("str", str(Box(5)) + " " + str(Pair(1.5, "z")) + " " + str(e1), "Box \{ v: 5 } Pair \{ a: 1.5, b: z } Box \{ v: 5 }")
+    check("type name", type_name(Box(5)) + type_name(Box(1.5)) + type_name(e1), "BoxBoxBox")
+    check("annotated param", str(int_inc(Box(41))) + " " + str(int_inc(e1)), "42 6")
+    let tree = Node(1, [Node(2, []), Node(3, [Node(4, [])])])
+    check("recursive", str(total(tree)), "10")
+    check("method", Box(3).speak() + Box("s").speak() + str(b.get() + 1) + Box("z").get(), "box 3box s6z")
+    let things: list = [Cat("c"), Box(3), Box("s"), Box(1.5)]
+    let dyn = ""
+    for th in things
+        dyn = dyn + th.speak() + ";"
+    check("dynamic dispatch", dyn, "meow c;box 3;box s;box 1.5;")
+    let p2 = Pair(3, 4)
+    let q = Pair(p2.b, p2.a)
+    check("two params", str(q.a * 10 + q.b), "43")
+    let t = Tagged(7, 2.5, "t")
+    t.v = t.v + 1.0
+    t.id = t.id + 1
+    check("mixed fields", str(t.id) + " " + str(t.v) + " " + t.name, "8 3.5 t")
+    let c = copy(b)
+    c.v = 99
+    check("copy", str(b.v) + " " + str(c.v), "5 99")
+    let anyb: any = Box(9)
+    check("any receiver", str(anyb.v + 1), "10")
+    check("json", to_json(Box(5)) + to_json(Pair(1.5, 2)), "\{\"v\":5}\{\"a\":1.5,\"b\":2}")
+    check("big and negative", str(Box(4611686018427387904).v) + " " + str(Box(-3).v * 2), "4611686018427387904 -6")
+    let bt = Box(true)
+    let bs = "no"
+    if bt.v
+        bs = "yes"
+    check("bool stays uniform", bs + str(not bt.v), "yesfalse")
+    let f = rd
+    let g = inc
+    check("address-taken direct", rd(Box(1)) + " " + str(inc(Box(5))), "box 1 6")
+    let rs = ""
+    for x in [Box(2), Box("s"), Box(2.5)]
+        rs = rs + f(x) + ";"
+    check("address-taken through value", rs + rd(7), "box 2;box s;box 2.5;other")
+    check("address-taken write", str(g(Box(9))) + " " + str(g(Box(1.5))), "10 2.5")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)
