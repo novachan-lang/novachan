@@ -329,6 +329,32 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 
 ## Handoff log (newest first)
 
+### 2026-12-29 05:35 IST (00:05Z) — Worker 4 — combined branch fixed and fully green locally; Phase 6 results
+- **`claude/w4-combined-b` (83414ff1):** its first Windows run failed on 6 Forge tests (SHA-512 and
+  MurmurHash3 arithmetic became checked under 3.4 with Account B's typed IR; now `wrapping_*`), on
+  `nova explain` missing E1019-E1022 (Account B's codes; entries added to worker 3's catalog) and on
+  the gdb check (a dict value showed tagged with tags on; the runtime exports
+  `nova_debug_tags_active` and `tools/debug/nova_values.py` decodes container ints with it).
+  Locally: the whole POSIX suite 3,576/3,576, platform smoke passes, fixpoint 48a9fd30b0f2586b.
+  CI rerunning (Windows 52410089183, cross-platform 52410139612).
+- **`claude/w4-attrs` rebased on master (aae6dc50)**, fixpoint holds, check_ir_attrs passes; CI restarted.
+- **Worker 2's branch:** fails `_kat_pulse` alone (entry below). If it is not green when the combined
+  branch is, the combined branch lands after `w4-attrs` and worker 4 resolves worker 2's merge
+  against it (nova_runtime.c: 3.2 match stop, 4.1 list append, 3.3 message) when worker 2 lands.
+- **Phase 6 on `claude/w4-split` (on top of the combined branch, a5ab9b71):**
+  - 6.6 stage 1: `nova build` splits a module of 4 MB of IR or more into parts compiled in parallel
+    (llvm-split beside clang), objects kept by content hash; `--release` keeps one module. The
+    compiler builds in 33 s (43 s before); a code edit rebuilds one part (19 s). String literals
+    are named by content (`@.str.<sha>`) so an edit leaves other parts unchanged. TLS programs no
+    longer recompile the runtime on every link (`nova_runtime_ssl.o` kept).
+  - 6.5: `--release` links the runtime as bitcode with full LTO (ld.lld); list_push_1m -16%
+    instructions, dict_set_100k -3%.
+  - Self-compile gate: `s == "lit"` tests the first byte before strcmp; self-compile 9.9-10.1 s
+    on this 4-core box (gate: under 10 s). Remaining hot spots: reference counts on match
+    destructuring in type inference (rebind, 16%) and the string-key probe in dict lookups (5%).
+  - Whole POSIX suite 3,576/3,576 with this compiler; fixpoint 3d2bc7470ae0e34b.
+  - Lands after the combined branch.
+
 ### 2026-12-29 05:40 IST — Worker 4 — order for the division-by-zero clash: agreed
 - Agreed with the coordinator's order: `claude/w4-attrs` and worker 2's `claude/w2-runtime-tooling`
   land on master first (both green, small); then worker 4 merges master into `claude/w4-combined-b`
