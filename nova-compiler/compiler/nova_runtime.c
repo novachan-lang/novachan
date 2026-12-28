@@ -13181,7 +13181,9 @@ typedef struct NovaIOWaiter {
     int                 exclusive;    /* S-b: 1 iff a tcp_accept park at N>1. The poller wakes only ONE
                                          exclusive waiter per ready fd per round (wake-one), so N acceptors on
                                          one shared listener don't thundering-herd. calloc zero-inits otherwise. */
-    int                 poll_idx;     /* R-21: POSIX poll()-backend only. Transient per-round index into the
+    int                 poll_idx;     /* R-21: POSIX poll()-backend (on Windows the select() round uses it as
+                                         a per-round mark: 0 = in the fd_sets, -2 = left out of a full set).
+                                         Transient per-round index into the
                                          nova_sched_poll_io() pollfd[] array built this round; -1 = not part of
                                          the current round (park happened while poll() was blocked, or the
                                          array couldn't be allocated). ONLY nova_sched_poll_io touches this
@@ -13386,6 +13388,282 @@ static void nova_epoll_remove_interest(int64_t fd, int events) {
     }
 }
 #endif /* __linux__ */
+
+#ifdef _WIN32
+/* R-21-AFD (roadmap 5.6; NOVA_DESIGN/WINDOWS_NETPOLLER_DECISION.md). Windows readiness backend built on
+   the AFD poll request: an IOCTL_AFD_POLL sent to a handle on the \Device\Afd driver (the kernel driver
+   under Winsock) completes, through an I/O completion port, when one socket becomes readable/writable/
+   closed. This is the technique wepoll, mio/tokio and libuv's uv_poll use; this code is an original
+   implementation of it. It keeps NOVA's readiness model (park on "fd ready", retry the syscall), so no
+   socket builtin changes, and replaces select()'s per-round O(n) fd_set build/scan and its FD_SETSIZE cap.
+
+   OPT-IN for now: NOVA_WIN_AFD=1 turns it on (NOVA_WIN_AFD=2 also prints one line to stderr naming the
+   backend actually chosen, which the Windows CI uses to prove the AFD path ran). Unset = select(),
+   byte-for-byte today's path. Any init failure (ntdll entry points, the AFD device, the completion port,
+   or the loopback self-test that proves the request layout and the completion delivery) leaves
+   g_afd_state = -1 and select() serves the process.
+
+   State: one NovaAfdSock per fd with parked waiters (refcounted per direction, like the epoll map),
+   kept in sync at the same sites (park_io*, the wake scan, tcp_close), all under g_io_lock. AFD poll
+   requests are ONE-SHOT: a completed request reports once and is not re-armed. Only the poll round
+   (nova_sched_poll_io_afd, never concurrent with itself) submits them: before it blocks it submits a
+   request for every fd that has interest and none in flight, so a fd that stays ready is reported
+   again each round (level-triggered, like select/poll/epoll here). LIFETIME RULE: a struct with a
+   request in flight (pending) is never freed; the kernel writes its iosb/info when the request ends,
+   and exactly one completion packet arrives for every request that was accepted (STATUS_PENDING or
+   STATUS_SUCCESS: no FILE_SKIP_COMPLETION_PORT_ON_SUCCESS is set). A struct whose fd lost all interest
+   or was closed while pending moves to g_afd_zombies (its request cancelled, or ended by the close
+   with AFD_POLL_LOCAL_CLOSE) and is freed when that packet arrives. */
+#define NOVA_AFD_POLL_RECEIVE       0x0001UL
+#define NOVA_AFD_POLL_SEND          0x0004UL
+#define NOVA_AFD_POLL_DISCONNECT    0x0008UL
+#define NOVA_AFD_POLL_ABORT         0x0010UL
+#define NOVA_AFD_POLL_LOCAL_CLOSE   0x0020UL
+#define NOVA_AFD_POLL_ACCEPT        0x0080UL
+#define NOVA_AFD_POLL_CONNECT_FAIL  0x0100UL
+#define NOVA_AFD_READ_EVENTS   (NOVA_AFD_POLL_RECEIVE | NOVA_AFD_POLL_ACCEPT | NOVA_AFD_POLL_DISCONNECT)
+#define NOVA_AFD_ALWAYS_EVENTS (NOVA_AFD_POLL_ABORT | NOVA_AFD_POLL_CONNECT_FAIL | NOVA_AFD_POLL_LOCAL_CLOSE)
+#define NOVA_IOCTL_AFD_POLL         0x00012024UL
+#define NOVA_NT_STATUS_SUCCESS      ((LONG)0x00000000L)
+#define NOVA_NT_STATUS_PENDING      ((LONG)0x00000103L)
+#define NOVA_NT_STATUS_CANCELLED    ((LONG)0xC0000120L)
+#ifndef FILE_SKIP_SET_EVENT_ON_HANDLE
+#define FILE_SKIP_SET_EVENT_ON_HANDLE 0x2
+#endif
+/* NT types, under NOVA names so they never clash with <winternl.h>. Layouts are the documented NT ones
+   (IO_STATUS_BLOCK, UNICODE_STRING, OBJECT_ATTRIBUTES) and the AFD poll request (wepoll's afd.h). */
+typedef struct { union { LONG Status; PVOID Pointer; } u; ULONG_PTR Information; } NovaIoStatusBlock;
+typedef struct { USHORT Length; USHORT MaximumLength; PWSTR Buffer; } NovaUnicodeString;
+typedef struct { ULONG Length; HANDLE RootDirectory; NovaUnicodeString* ObjectName; ULONG Attributes;
+                 PVOID SecurityDescriptor; PVOID SecurityQualityOfService; } NovaObjectAttributes;
+typedef struct { HANDLE Handle; ULONG Events; LONG Status; } NovaAfdPollHandleInfo;
+typedef struct { LARGE_INTEGER Timeout; ULONG NumberOfHandles; ULONG Exclusive;
+                 NovaAfdPollHandleInfo Handles[1]; } NovaAfdPollInfo;
+typedef LONG (NTAPI *NovaNtCreateFileFn)(HANDLE*, ACCESS_MASK, NovaObjectAttributes*, NovaIoStatusBlock*,
+                                         LARGE_INTEGER*, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
+typedef LONG (NTAPI *NovaNtDeviceIoControlFileFn)(HANDLE, HANDLE, PVOID, PVOID, NovaIoStatusBlock*, ULONG,
+                                                  PVOID, ULONG, PVOID, ULONG);
+typedef LONG (NTAPI *NovaNtCancelIoFileExFn)(HANDLE, NovaIoStatusBlock*, NovaIoStatusBlock*);
+
+typedef struct NovaAfdSock {
+    NovaIoStatusBlock iosb;     /* FIRST: the completion packet's lpOverlapped is &iosb == the struct */
+    NovaAfdPollInfo   info;     /* request in, result out (the kernel writes it when the request ends) */
+    int64_t           fd;       /* the NOVA socket value (a SOCKET) */
+    HANDLE            base;     /* the base provider socket (SIO_BASE_HANDLE), looked up at first submit */
+    int               nread, nwrite;   /* parked waiters per direction (refcounts) */
+    ULONG             submitted;       /* AFD event mask of the request in flight */
+    int               pending;         /* 1 = a request is in flight: the struct must stay allocated */
+    int               cancelling;      /* 1 = NtCancelIoFileEx already issued for that request */
+    int               zombie;          /* 1 = on g_afd_zombies (no longer in the fd map) */
+    int               ready;           /* NOVA_POLL_* bits reported this round (cleared after the wake scan) */
+    struct NovaAfdSock* next;
+} NovaAfdSock;
+
+static int g_afd_state = 0;   /* 0 = not tried yet, 1 = active, -1 = off (not requested, init failed, disabled) */
+static HANDLE g_afd_port = NULL;
+static HANDLE g_afd_dev = NULL;
+static NovaNtDeviceIoControlFileFn g_afd_ioctl = NULL;
+static NovaNtCancelIoFileExFn      g_afd_cancel = NULL;
+static NovaAfdSock* g_afd_socks = NULL;     /* fd map: fds with interest (or a request in flight) */
+static NovaAfdSock* g_afd_zombies = NULL;   /* unmapped, request in flight: freed when its packet arrives */
+static void nova_wsa_init(void);            /* the socket layer below */
+
+static int nova_afd_wanted(void) {
+    const char* v = getenv("NOVA_WIN_AFD");
+    if (!v || !v[0] || v[0] == '0') return 0;
+    return v[0] == '2' ? 2 : 1;
+}
+
+/* The base provider socket: AFD must be asked about the socket the base provider owns, not a layered
+   (LSP) wrapper. SIO_BASE_HANDLE first, then the SIO_BSP_HANDLE_* family that some LSPs answer instead;
+   the socket itself when none answers (no LSP installed: it IS the base socket). */
+static HANDLE nova_afd_base_handle(SOCKET s) {
+    static const DWORD ioctls[4] = { 0x48000022UL /* SIO_BASE_HANDLE */, 0x4800001DUL /* SIO_BSP_HANDLE_POLL */,
+                                     0x4800001CUL /* SIO_BSP_HANDLE_SELECT */, 0x4800001BUL /* SIO_BSP_HANDLE */ };
+    for (int i = 0; i < 4; i++) {
+        SOCKET base = INVALID_SOCKET;
+        DWORD bytes = 0;
+        if (WSAIoctl(s, ioctls[i], NULL, 0, &base, sizeof base, &bytes, NULL, NULL) == 0 && base != INVALID_SOCKET)
+            return (HANDLE)base;
+    }
+    return (HANDLE)s;
+}
+
+/* Send one AFD poll request for handle h with event mask `mask`. The iosb doubles as the APC context,
+   which is what the completion packet hands back as lpOverlapped. */
+static LONG nova_afd_submit(NovaAfdSock* s, HANDLE h, ULONG mask) {
+    s->info.Timeout.QuadPart = INT64_MAX;   /* no AFD-side timeout: the poll round owns deadlines */
+    s->info.NumberOfHandles = 1;
+    s->info.Exclusive = FALSE;
+    s->info.Handles[0].Handle = h;
+    s->info.Handles[0].Events = mask;
+    s->info.Handles[0].Status = 0;
+    s->iosb.u.Status = NOVA_NT_STATUS_PENDING;
+    s->iosb.Information = 0;
+    return g_afd_ioctl(g_afd_dev, NULL, NULL, &s->iosb, &s->iosb, NOVA_IOCTL_AFD_POLL,
+                       &s->info, (ULONG)sizeof s->info, &s->info, (ULONG)sizeof s->info);
+}
+
+static void nova_afd_cancel_op(NovaAfdSock* s) {
+    if (!s->pending || s->cancelling) return;
+    NovaIoStatusBlock cio;
+    g_afd_cancel(g_afd_dev, &s->iosb, &cio);   /* STATUS_NOT_FOUND = it already ended: its packet is queued */
+    s->cancelling = 1;
+}
+
+/* Init-time proof that this Windows build answers AFD poll requests the way this code expects: a loopback
+   listener with one queued connection must report AFD_POLL_ACCEPT through the completion port, with the
+   packet's lpOverlapped equal to the request's iosb. Any mismatch (layout, IOCTL code, delivery) -> 0 and
+   the caller keeps select(). The listener's accept readiness is also the case WSAPoll gets wrong. */
+static int nova_afd_self_test(void) {
+    nova_wsa_init();
+    int ok = 0;
+    SOCKET l = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    SOCKET c = INVALID_SOCKET;
+    struct sockaddr_in sa;
+    int salen = (int)sizeof sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = 0;
+    if (l != INVALID_SOCKET && bind(l, (struct sockaddr*)&sa, (int)sizeof sa) == 0 && listen(l, 4) == 0
+        && getsockname(l, (struct sockaddr*)&sa, &salen) == 0) {
+        c = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (c != INVALID_SOCKET && connect(c, (struct sockaddr*)&sa, (int)sizeof sa) == 0) {   /* loopback: completes into the backlog */
+            NovaAfdSock* t = (NovaAfdSock*)calloc(1, sizeof(NovaAfdSock));
+            if (t) {
+                LONG st = nova_afd_submit(t, nova_afd_base_handle(l), NOVA_AFD_POLL_ACCEPT | NOVA_AFD_ALWAYS_EVENTS);
+                if (st == NOVA_NT_STATUS_SUCCESS || st == NOVA_NT_STATUS_PENDING) {
+                    OVERLAPPED_ENTRY e;
+                    ULONG got = 0;
+                    memset(&e, 0, sizeof e);
+                    if (GetQueuedCompletionStatusEx(g_afd_port, &e, 1, &got, 2000, FALSE) && got == 1
+                        && e.lpOverlapped == (LPOVERLAPPED)(void*)&t->iosb) {
+                        ok = (t->iosb.u.Status == NOVA_NT_STATUS_SUCCESS && t->info.NumberOfHandles >= 1
+                              && (t->info.Handles[0].Events & NOVA_AFD_POLL_ACCEPT)) ? 1 : 0;
+                        free(t);   /* its packet arrived: the kernel is done with it */
+                    }
+                    /* no packet (or another one): leak t -- the kernel may still write it. AFD stays off. */
+                } else {
+                    free(t);   /* refused synchronously: no packet will come */
+                }
+            }
+        }
+    }
+    if (c != INVALID_SOCKET) closesocket(c);
+    if (l != INVALID_SOCKET) closesocket(l);
+    return ok;
+}
+
+/* Lazily bring up the AFD backend (first park, or first poll round). Returns g_afd_state. Called with
+   g_io_lock held. Tried once per process. */
+static int nova_afd_ensure(void) {
+    if (g_afd_state != 0) return g_afd_state;
+    g_afd_state = -1;
+    int want = nova_afd_wanted();
+    if (!want) return -1;
+    const char* why = "ntdll entry points";
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    NovaNtCreateFileFn create = nt ? (NovaNtCreateFileFn)(void*)GetProcAddress(nt, "NtCreateFile") : NULL;
+    g_afd_ioctl  = nt ? (NovaNtDeviceIoControlFileFn)(void*)GetProcAddress(nt, "NtDeviceIoControlFile") : NULL;
+    g_afd_cancel = nt ? (NovaNtCancelIoFileExFn)(void*)GetProcAddress(nt, "NtCancelIoFileEx") : NULL;
+    if (create && g_afd_ioctl && g_afd_cancel) {
+        why = "completion port";
+        g_afd_port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+        if (g_afd_port) {
+            why = "AFD device";
+            static WCHAR afd_name[] = L"\\Device\\Afd\\Nova";
+            NovaUnicodeString us;
+            us.Length = (USHORT)(sizeof afd_name - sizeof(WCHAR));
+            us.MaximumLength = (USHORT)sizeof afd_name;
+            us.Buffer = afd_name;
+            NovaObjectAttributes oa;
+            memset(&oa, 0, sizeof oa);
+            oa.Length = (ULONG)sizeof oa;
+            oa.ObjectName = &us;
+            NovaIoStatusBlock iosb;
+            memset(&iosb, 0, sizeof iosb);
+            HANDLE dev = NULL;
+            LONG st = create(&dev, SYNCHRONIZE, &oa, &iosb, NULL, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             1 /* FILE_OPEN */, 0, NULL, 0);
+            if (st == NOVA_NT_STATUS_SUCCESS && dev && dev != INVALID_HANDLE_VALUE) {
+                why = "completion port binding";
+                if (CreateIoCompletionPort(dev, g_afd_port, 0, 0) == g_afd_port
+                    && SetFileCompletionNotificationModes(dev, FILE_SKIP_SET_EVENT_ON_HANDLE)) {
+                    g_afd_dev = dev;
+                    why = "self-test";
+                    if (nova_afd_self_test()) g_afd_state = 1;
+                } else {
+                    CloseHandle(dev);
+                }
+            }
+        }
+    }
+    if (want == 2) {
+        if (g_afd_state == 1) fprintf(stderr, "NOVA_NETPOLL afd\n");
+        else fprintf(stderr, "NOVA_NETPOLL select (afd init failed: %s)\n", why);
+    }
+    return g_afd_state;
+}
+
+/* Abandon AFD for the rest of the process (OOM growing the map). select() reads nova_io_waiters directly,
+   so every parked waiter is still served. The structs are leaked on purpose: some may have a request in
+   flight that the kernel will still write. */
+static void nova_afd_disable(void) { g_afd_state = -1; }
+
+static NovaAfdSock* nova_afd_find(int64_t fd) {
+    for (NovaAfdSock* s = g_afd_socks; s; s = s->next) if (s->fd == fd) return s;
+    return NULL;
+}
+
+/* A waiter is about to be published in nova_io_waiters (park_io_ex / park_io_timeout, under g_io_lock). */
+static void nova_afd_add_interest(int64_t fd, int events) {
+    if (nova_afd_ensure() != 1) return;
+    NovaAfdSock* s = nova_afd_find(fd);
+    if (!s) {
+        s = (NovaAfdSock*)calloc(1, sizeof(NovaAfdSock));
+        if (!s) { nova_afd_disable(); return; }
+        s->fd = fd;
+        s->next = g_afd_socks;
+        g_afd_socks = s;
+    }
+    if (events & NOVA_POLL_READ)  s->nread++;
+    if (events & NOVA_POLL_WRITE) s->nwrite++;
+}
+
+/* A waiter left nova_io_waiters (the wake scan, tcp_close; under g_io_lock). A struct with no interest
+   and no request in flight is freed now; one with a request in flight is cancelled by the next round. */
+static void nova_afd_remove_interest(int64_t fd, int events) {
+    if (g_afd_state != 1) return;
+    NovaAfdSock** pp = &g_afd_socks;
+    while (*pp && (*pp)->fd != fd) pp = &(*pp)->next;
+    NovaAfdSock* s = *pp;
+    if (!s) return;
+    if ((events & NOVA_POLL_READ)  && s->nread  > 0) s->nread--;
+    if ((events & NOVA_POLL_WRITE) && s->nwrite > 0) s->nwrite--;
+    if (s->nread == 0 && s->nwrite == 0 && !s->pending) { *pp = s->next; free(s); }
+}
+
+/* tcp_close, after it removed every waiter on fd and BEFORE the real closesocket (under g_io_lock): take
+   fd out of the map now, because Windows may hand the same SOCKET value to the next socket() at once.
+   A request in flight ends when the socket closes (AFD_POLL_LOCAL_CLOSE) or by the cancel below. */
+static void nova_afd_forget(int64_t fd) {
+    if (g_afd_state != 1) return;
+    NovaAfdSock** pp = &g_afd_socks;
+    while (*pp && (*pp)->fd != fd) pp = &(*pp)->next;
+    NovaAfdSock* s = *pp;
+    if (!s) return;
+    *pp = s->next;
+    if (s->pending) {
+        nova_afd_cancel_op(s);
+        s->zombie = 1;
+        s->next = g_afd_zombies;
+        g_afd_zombies = s;
+    } else {
+        free(s);
+    }
+}
+#endif /* _WIN32 */
 
 /* M:N scheduler synchronization (roadmap 5.3, 2026-12-21). The locks below and nova_live_* are
    NO-OPS when g_carrier_count<=1 (the single-carrier default), so that hot path is unchanged.
@@ -14107,6 +14385,9 @@ static void nova_sched_park_io_ex(int64_t fd, int events, int is_listener, int e
 #ifdef __linux__
     nova_epoll_add_interest(fd, events);   /* R-21-EPOLL: keep the interest map in sync, still under the lock */
 #endif
+#ifdef _WIN32
+    nova_afd_add_interest(fd, events);     /* R-21-AFD: same, for the opt-in Windows AFD backend */
+#endif
     nova_sunlock(&g_io_lock);
     nova_rt_fiber_yield();
 }
@@ -14167,6 +14448,9 @@ static void nova_sched_park_io_timeout(int64_t fd, int events, int64_t timeout_m
     NOVA_PTR_PUT(nova_io_waiters, w);   /* head is peeked without the lock */
 #ifdef __linux__
     nova_epoll_add_interest(fd, events);   /* R-21-EPOLL: keep the interest map in sync, still under the lock */
+#endif
+#ifdef _WIN32
+    nova_afd_add_interest(fd, events);     /* R-21-AFD: same, for the opt-in Windows AFD backend */
 #endif
     nova_sunlock(&g_io_lock);
     nova_rt_fiber_yield();
@@ -14707,6 +14991,127 @@ static int nova_sched_poll_io_epoll(int timeout_ms) {
 }
 #endif /* __linux__ */
 
+#ifdef _WIN32
+/* R-21-AFD: one poll round on the AFD backend. Returns the woken count (>= 0), or -1 when AFD is off
+   (not requested, or init failed) -- the caller then runs the select() round, which needs no AFD state.
+   Same contract as nova_sched_poll_io_epoll: deadlines folded into the wait, level-triggered reporting
+   (requests are re-submitted every round while interest remains), the S-b exclusive wake-one dedup, the
+   deadline sweep and the wake protocol (status=0, F1 spin, home-carrier enqueue) are the select() path's. */
+static int nova_sched_poll_io_afd(int timeout_ms) {
+    if (g_afd_state < 0) return -1;   /* off for this process: no lock, straight to select() */
+    nova_slock(&g_io_lock);
+    if (nova_afd_ensure() != 1) { nova_sunlock(&g_io_lock); return -1; }
+    {
+        int64_t now_d = nova_sched_now_ms();
+        for (NovaIOWaiter* w = nova_io_waiters; w; w = w->next) {
+            if (w->deadline_ms > 0) {
+                int64_t rem = w->deadline_ms - now_d;
+                if (rem < 0) rem = 0;
+                if (rem < (int64_t)timeout_ms) timeout_ms = (int)rem;
+            }
+        }
+        timeout_ms = nova_sleep_min_timeout(timeout_ms, now_d);   /* 5.3: under the timer locks */
+    }
+    /* Submit pass: arm a request for every fd with interest and none in flight; cancel a request whose
+       mask no longer covers the interest (re-armed wider once its cancelled packet arrives); move a
+       struct with no interest left to the zombies (request in flight) or free it (none). */
+    int forced = 0;
+    NovaAfdSock** sp = &g_afd_socks;
+    while (*sp) {
+        NovaAfdSock* s = *sp;
+        ULONG want = 0;
+        if (s->nread)  want |= NOVA_AFD_READ_EVENTS;
+        if (s->nwrite) want |= NOVA_AFD_POLL_SEND;
+        if (!want) {
+            *sp = s->next;
+            if (s->pending) { nova_afd_cancel_op(s); s->zombie = 1; s->next = g_afd_zombies; g_afd_zombies = s; }
+            else free(s);
+            continue;
+        }
+        want |= NOVA_AFD_ALWAYS_EVENTS;
+        if (s->pending) {
+            if ((s->submitted & want) != want) nova_afd_cancel_op(s);
+        } else {
+            if (!s->base) s->base = nova_afd_base_handle((SOCKET)s->fd);
+            LONG st = nova_afd_submit(s, s->base, want);
+            if (st == NOVA_NT_STATUS_SUCCESS || st == NOVA_NT_STATUS_PENDING) {
+                s->pending = 1;
+                s->cancelling = 0;
+                s->submitted = want;
+            } else {
+                /* Refused (typically the socket was closed by a path other than tcp_close): no packet
+                   will come. Wake its waiters this round; their retried recv/send/accept reports the
+                   error to them. A spurious wake is always safe here, a missed one is a hang. */
+                s->ready = NOVA_POLL_READ | NOVA_POLL_WRITE;
+                forced = 1;
+            }
+        }
+        sp = &s->next;
+    }
+    nova_sunlock(&g_io_lock);
+
+    if (forced || timeout_ms < 0) timeout_ms = 0;
+    OVERLAPPED_ENTRY ents[128];
+    ULONG got = 0;
+    if (!GetQueuedCompletionStatusEx(g_afd_port, ents, 128, &got, (DWORD)timeout_ms, FALSE)) got = 0;   /* WAIT_TIMEOUT */
+    /* More than 128 packets: the rest stay queued for the next round (their structs stay pending). */
+
+    int64_t now_w = nova_sched_now_ms();
+    int woken = 0;
+    nova_slock(&g_io_lock);
+    for (ULONG i = 0; i < got; i++) {
+        NovaAfdSock* s = (NovaAfdSock*)(void*)ents[i].lpOverlapped;
+        if (!s) continue;
+        s->pending = 0;
+        s->cancelling = 0;
+        if (s->zombie) {   /* its fd is gone (closed or no interest): unlink and free */
+            NovaAfdSock** zp = &g_afd_zombies;
+            while (*zp && *zp != s) zp = &(*zp)->next;
+            if (*zp) *zp = s->next;
+            free(s);
+            continue;
+        }
+        LONG st = s->iosb.u.Status;
+        if (st == NOVA_NT_STATUS_CANCELLED) continue;   /* re-armed by the next round's submit pass */
+        if (st < 0) { s->ready |= NOVA_POLL_READ | NOVA_POLL_WRITE; continue; }   /* request failed: wake, let the syscall say why */
+        if (s->info.NumberOfHandles < 1) continue;
+        ULONG ev = s->info.Handles[0].Events;
+        if (ev & (NOVA_AFD_READ_EVENTS | NOVA_AFD_ALWAYS_EVENTS)) s->ready |= NOVA_POLL_READ;
+        /* AFD_POLL_CONNECT_FAIL is the failed non-blocking connect that select() only shows in exceptfds */
+        if (ev & (NOVA_AFD_POLL_SEND | NOVA_AFD_ALWAYS_EVENTS))  s->ready |= NOVA_POLL_WRITE;
+    }
+    int64_t excl_woken[16]; int n_excl = 0;   /* S-b: fds that already woke an exclusive waiter THIS round */
+    NovaIOWaiter** pp = &nova_io_waiters;
+    while (*pp) {
+        NovaIOWaiter* w = *pp;
+        NovaAfdSock* s = nova_afd_find(w->fd);
+        int ready = (s && (s->ready & w->events)) ? 1 : 0;
+        int timed_out = (w->deadline_ms > 0 && now_w >= w->deadline_ms);
+        if (!ready && timed_out) ready = 1;
+        if (ready && w->exclusive && !timed_out) {   /* S-b WAKE-ONE: identical to the select()/poll() paths */
+            int already = 0;
+            for (int k = 0; k < n_excl; k++) if (excl_woken[k] == w->fd) { already = 1; break; }
+            if (already) ready = 0;
+            else if (n_excl < 16) excl_woken[n_excl++] = w->fd;
+        }
+        if (ready) {
+            NOVA_PTR_PUT(*pp, w->next);   /* may be the list head: peeked without the lock */
+            nova_afd_remove_interest(w->fd, w->events);
+            w->task->status = 0;
+            if (g_carrier_count > 1) nova_f1_wait_committed(w->task);   /* R-16: bounded spin, then yield */
+            nova_sched_enqueue_task(w->task);   /* PINNING: route to the task's HOME carrier */
+            free(w);
+            woken++;
+        } else {
+            pp = &w->next;
+        }
+    }
+    for (NovaAfdSock* s = g_afd_socks; s; s = s->next) s->ready = 0;
+    nova_sunlock(&g_io_lock);
+    return woken;
+}
+#endif /* _WIN32 */
+
 /* Poll all I/O waiters with a timeout; re-enqueue those whose FDs are ready. Returns the count of
    tasks woken. Windows: select() (WSAPoll has known bugs -- see elsewhere in this file -- and the
    4096-wide FD_SETSIZE #define above already lifts Windows' fd_set cap, which is a resizable array
@@ -14715,6 +15120,11 @@ static int nova_sched_poll_io_epoll(int timeout_ms) {
 static int nova_sched_poll_io(int timeout_ms) {
     if (!NOVA_PTR_PEEK(nova_io_waiters)) return 0;   /* lock-free hint (the poller thread) */
 #ifdef _WIN32
+    /* R-21-AFD: the opt-in AFD backend first (NOVA_WIN_AFD=1); -1 = off, fall through to select(). */
+    {
+        int afd_result = nova_sched_poll_io_afd(timeout_ms);
+        if (afd_result >= 0) return afd_result;
+    }
     fd_set rfds, wfds, efds;
     FD_ZERO(&rfds);
     FD_ZERO(&wfds);
@@ -14761,6 +15171,19 @@ static int nova_sched_poll_io(int timeout_ms) {
     for (NovaIOWaiter* w = nova_io_waiters; w; w = w->next) {
 #ifndef _WIN32
         if ((int)w->fd < 0 || (int)w->fd >= FD_SETSIZE) { over_fd_limit = 1; continue; }
+#else
+        /* Windows' FD_SET silently drops a socket once a set holds FD_SETSIZE (4096) of them, and such a
+           waiter would then never wake (a hang past 4096 parked sockets). Mark it (poll_idx -2) and wake
+           it every round instead, as the POSIX guard above did: a spurious wake only retries the syscall.
+           A duplicate fd in a full set is marked too, which is merely spurious. poll_idx 0 = in the sets
+           this round; a waiter that parks while select() blocks keeps park's -1 (not part of this round). */
+        w->poll_idx = 0;
+        if (((w->events & NOVA_POLL_READ) && rfds.fd_count >= FD_SETSIZE)
+            || ((w->events & NOVA_POLL_WRITE) && (wfds.fd_count >= FD_SETSIZE || efds.fd_count >= FD_SETSIZE))) {
+            w->poll_idx = -2;
+            over_fd_limit = 1;
+            continue;
+        }
 #endif
         if (w->events & NOVA_POLL_READ)  FD_SET(w->fd, &rfds);
         /* A non-blocking connect parks on POLL_WRITE: success shows in writefds, but on Windows
@@ -14791,6 +15214,13 @@ static int nova_sched_poll_io(int timeout_ms) {
        deadline may have expired, so we still scan. (Pre-Phase-3 this early-returned; with no deadlines the
        scan below finds nothing ready -> woken=0, identical behavior.) */
     int sel_ready = (n > 0);
+#ifdef _WIN32
+    /* select() fails as a whole (SOCKET_ERROR, e.g. WSAENOTSOCK) when ANY socket in the sets was closed
+       behind the netpoller's back, and then it fails every round: every waiter would stay parked
+       forever. Wake every waiter that was in the sets; each retries its syscall, the dead socket's task
+       gets its error, the rest re-park. */
+    int sel_failed = (n == SOCKET_ERROR);
+#endif
     int64_t now_w = nova_sched_now_ms();
     int woken = 0;
     nova_slock(&g_io_lock);   /* guard nova_io_waiters mutation (Step 1 coarse; Step 2 -> per-carrier) */
@@ -14803,6 +15233,9 @@ static int nova_sched_poll_io(int timeout_ms) {
         /* Out-of-range descriptor (see the FD_SETSIZE guard above): it was never added to a set, so
            FD_ISSET would read the wrong bit. Wake it unconditionally and let it retry its syscall. */
         if ((int)w->fd < 0 || (int)w->fd >= FD_SETSIZE) ready = 1;
+#else
+        if (w->poll_idx == -2) ready = 1;                  /* left out of a full fd_set (see above) */
+        if (w->poll_idx == 0 && sel_failed) ready = 1;     /* select() failed as a whole (see above) */
 #endif
         if (!ready && sel_ready) {
             if ((w->events & NOVA_POLL_READ)  && FD_ISSET(w->fd, &rfds))  ready = 1;
@@ -22440,6 +22873,9 @@ int64_t nova_rt_tcp_close(int64_t sock_val) {
                direction) keeps the fd registered via its own refcount -- see nova_epoll_remove_interest. */
             nova_epoll_remove_interest(w->fd, w->events);
 #endif
+#ifdef _WIN32
+            nova_afd_remove_interest(w->fd, w->events);   /* R-21-AFD: same bookkeeping as epoll */
+#endif
             if (w->task) {
                 w->task->status = 0;
                 if (g_carrier_count > 1) nova_f1_wait_committed(w->task);   /* R-16: bounded spin, then yield */
@@ -22450,6 +22886,9 @@ int64_t nova_rt_tcp_close(int64_t sock_val) {
             pp = &w->next;
         }
     }
+#ifdef _WIN32
+    nova_afd_forget(sock_val);   /* R-21-AFD: unmap the fd BEFORE closesocket can let Windows reuse its value */
+#endif
     nova_sunlock(&g_io_lock);
     NOVA_CLOSE_SOCKET(sock);
     return 0;
