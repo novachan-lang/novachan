@@ -499,7 +499,7 @@ Workstream D makes NOVA as pleasant as Elm's errors, Cargo's single tool and Go'
 
 | Item | Where | Waits on |
 | --- | --- | --- |
-| [~] D.1 Errors that teach: what happened, the source line with a marker, why, and a suggested fix; `nova explain E1015` prints the long form (2026-12-28, worker 4: `nova explain CODE` prints what each of the 35 error and warning codes means, with an example and the fix, and `nova explain` lists them; a failed compile ends with the command for its first error's code; still open: a column marker under the source line) | `ti_error_full` (16,104), `ti_suggest_name` (18,016) | Nothing |
+| [x] D.1 Errors that teach: what happened, the source line with a marker, why, and a suggested fix; `nova explain E1015` prints the long form (2026-12-28, worker 4: `nova explain CODE` prints what each of the 35 error and warning codes means, with an example and the fix, and `nova explain` lists them; a failed compile ends with the command for its first error's code; carets mark the name a message quotes under the source line) | `ti_error_full` (16,104), `ti_suggest_name` (18,016) | Nothing |
 | [ ] D.2 One tool: `nova new`, `build`, `run`, `test`, `fmt`, `lint`, `add`, `publish`, `doc` and `bench` behave the same on every platform | `compiler_main` (36,326) | Phase 7 item 7.1 |
 | [ ] D.3 Debugging: line and variable info by default at -O0, gdb and lldb pretty printers for lists, dicts and strings, and the runtime's debugger hooks wired to VS Code | `NOVA_DWARF_VARS`, runtime tooling (27,437) | Nothing |
 | [ ] D.4 Incremental builds: query-based compilation, as Salsa does for rust-analyzer, shared by the compiler and the LSP | per-module compilation from Phase 6 | Phase 6 |
