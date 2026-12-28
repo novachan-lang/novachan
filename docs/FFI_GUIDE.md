@@ -211,6 +211,16 @@ Opaque types have:
 - No type-hash slot (it's a raw pointer)
 - No reference counting (you're responsible for the matching close call)
 
+### Importing a whole header with `import c`
+
+`import c "x.h" link "lib"` (or `link "x.c"`) reads the header through clang and declares, for
+the names your file uses: functions, enum members, integer `#define`s, and structs whose fields
+are all 8 bytes (`double`, 64-bit integers, pointers). Such a struct becomes a `@repr("C")` type;
+a parameter taking it by value is declared `byval<T>`, one taking `T*` passes the struct itself,
+and a function returning it by value returns `byval<T>`. A function-pointer parameter takes a
+`@cdecl` NOVA function through `fn_ptr("name")`. What cannot be imported is listed in a comment
+in the generated code (variadic functions, `float`, structs with smaller fields).
+
 ## 7. C-layout structs with `@repr(C)`
 
 By default, NOVA structs reserve slot 0 for a 64-bit type hash used at runtime for dynamic dispatch. C code doesn't know about that slot, so when you pass a struct to C you must drop it:

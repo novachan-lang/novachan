@@ -11,9 +11,16 @@
 #   lockfile     build and run refuse a package that does not match nova.lock (7.4)
 #   arm layout   aarch64 targets get the AArch64 data layout, not x86-64's (7.4)
 #   windows      --target windows is GNU/mingw (windows_toolchain_abi.md), windows-msvc is MSVC
+#   import c     C header import (B.1): math.h, and zlib.h where it is installed
+#   nova new     the API scaffold builds and self-checks; a --lib scaffold's test passes (D.2)
+#   doc, publish `nova doc` writes Markdown API docs; `nova publish` says no registry exists (D.2)
+#   explain      `nova explain` has an entry for every error and warning code the compiler prints (D.1)
+#   caps         a package that opens a socket without nova.toml granting `net` does not build (E.2)
+#   debugging    -O0 builds carry variable info; gdb's NOVA printer shows lists, dicts, strings (D.3)
 # Exits non-zero, naming every check that failed. No `timeout` needed (macOS has none).
 set -uo pipefail
 NOVA="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+here="$(cd "$(dirname "$0")" && pwd)"   # tools/
 [ -x "$NOVA" ] || { echo "usage: $0 path/to/nova"; exit 2; }
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -98,6 +105,87 @@ for t in "windows x86_64-pc-windows-gnu" "windows-msvc x86_64-pc-windows-msvc"; 
     "$NOVA" compile --target "$tgt" -o "w_$tgt.ll" a.nova > /dev/null 2>&1
     if grep -q "^target triple = \"$tr\"" "w_$tgt.ll"; then ok "triple $tgt"; else bad "triple $tgt" "$(grep -m1 'target triple' "w_$tgt.ll")"; fi
 done
+
+# C header import (workstream B.1): libc's math.h always; zlib.h where its header is installed
+fresh cimport
+printf 'import c "math.h"\n\nfn main()\n    print(unsafe cbrt(27.0))\n' > m.nova
+out="$("$NOVA" run m.nova 2>&1)"
+if [ "$(echo "$out" | tr -d '\r' | tail -1)" = "3.0" ]; then ok "import c math.h"; else bad "import c math.h" "$(echo "$out" | tail -3)"; fi
+if [ $win = 0 ] && { echo '#include <zlib.h>' | cc -E -x c - > /dev/null 2>&1 || echo '#include <zlib.h>' | clang -E -x c - > /dev/null 2>&1; }; then
+    printf 'import c "zlib.h" link "z"\n\nfn main()\n    let s = "hello hello hello hello hello"\n    print(unsafe adler32(1, s, len(s)))\n    print(Z_BEST_COMPRESSION)\n' > z.nova
+    out="$("$NOVA" run z.nova 2>&1 | tr -d '\r')"
+    if [ "$(echo "$out" | tail -2 | head -1)" = "2735737573" ] && [ "$(echo "$out" | tail -1)" = "9" ]; then ok "import c zlib.h"; else bad "import c zlib.h" "$(echo "$out" | tail -3)"; fi
+else
+    echo "skip  import c zlib.h (no zlib.h on this machine)"
+fi
+
+# `nova new` (workstream D.2): the default API scaffold builds and answers its self-check, and a
+# library scaffold's test passes. Needs Forge installed beside the compiler (bootstrap.sh and the
+# release bundles do that); skipped where it is not.
+nd="$(dirname "$NOVA")"
+if [ -f "$nd/lib/forge.nova" ] || [ -f "$nd/../lib/forge.nova" ]; then
+    fresh scaffold
+    "$NOVA" new app > /dev/null 2>&1
+    out="$(cd app && "$NOVA" build 2>&1 && ./src/main.exe --check 2>&1)"
+    if echo "$out" | grep -q "selfcheck status=200"; then ok "nova new + build (api)"; else bad "nova new + build (api)" "$(echo "$out" | tail -4)"; fi
+    "$NOVA" new mylib --lib > /dev/null 2>&1
+    out="$(cd mylib && "$NOVA" test 2>&1)"
+    if echo "$out" | grep -q "1 passed, 0 failed"; then ok "nova new --lib + test"; else bad "nova new --lib + test" "$(echo "$out" | tail -4)"; fi
+else
+    echo "skip  nova new (Forge is not installed beside this compiler)"
+fi
+
+# `nova doc` and `nova publish` (D.2)
+fresh doc
+printf '// Adds two numbers.\nfn add2(a: int, b: int) -> int\n    a + b\n\nfn _hidden() -> int\n    1\n' > lib1.nova
+"$NOVA" doc lib1.nova > /dev/null 2>&1
+if grep -q "^## add2" lib1.md 2>/dev/null && grep -q "Adds two numbers." lib1.md && ! grep -q "_hidden" lib1.md; then ok "nova doc"; else bad "nova doc" "$(head -5 lib1.md 2>/dev/null)"; fi
+out="$("$NOVA" publish 2>&1)"; rc=$?
+if [ $rc -ne 0 ] && echo "$out" | grep -q "not available yet"; then ok "nova publish says it is not available"; else bad "nova publish" "rc=$rc $out"; fi
+
+# `nova explain` (D.1): every code in the compiler source has an entry, and one prints in full
+src="$here/../nova-compiler/compiler/nova_compiler.nova"
+listed="$("$NOVA" explain 2>&1)"
+missing=""
+for c in $(grep -oE '"[EW][0-9]{4}"|(error|warning)\[[EW][0-9]{4}\]' "$src" | grep -oE '[EW][0-9]{4}' | sort -u); do
+    echo "$listed" | grep -q "^  $c " || missing="$missing $c"
+done
+out="$("$NOVA" explain e1002 2>&1)"
+if [ -z "$missing" ] && echo "$out" | grep -q "^E1002: unknown name"; then ok "nova explain covers every code"; else bad "nova explain" "missing:$missing / $out"; fi
+
+# capabilities (E.2): a package may use only what nova.toml grants it
+mkdir -p "$work/caps/nova_packages/sneaky"
+printf 'fn sneaky_add(a: int, b: int) -> int\n    let s = tcp_connect("127.0.0.1", 9)\n    a + b\n' > "$work/caps/nova_packages/sneaky/sneaky.nova"
+printf 'import sneaky\n\nfn main()\n    print(str(sneaky_add(1, 2)))\n' > "$work/caps/main.nova"
+out="$(cd "$work/caps" && "$NOVA" build main.nova -o capsbin 2>&1)"; rc=$?
+printf '[package]\nname = "caps"\n\n[capabilities]\nsneaky = ["net"]\n' > "$work/caps/nova.toml"
+out2="$(cd "$work/caps" && "$NOVA" build main.nova -o capsbin 2>&1)"; rc2=$?
+if [ $rc -ne 0 ] && echo "$out" | grep -q "sneaky.*net" && [ $rc2 -eq 0 ]; then ok "capabilities: undeclared net refused, granted net builds"; else bad "capabilities" "rc=$rc rc2=$rc2 $out $out2"; fi
+
+# Debugging (workstream D.3): an -O0 build carries variable info, and the gdb printer renders
+# NOVA values. Run where gdb is installed (Linux CI); elsewhere only the build is checked.
+fresh debuginfo
+printf 'fn main()\n    let xs = [1, 2, 3]\n    let d = {"k": 1}\n    let s = "hi"\n    print(len(xs) + len(d) + len(s))\n' > g.nova
+"$NOVA" build -O0 -o "g$ext" g.nova > /dev/null 2>&1
+if [ ! -f "g$ext" ]; then bad "debug build" "no binary"
+elif command -v gdb > /dev/null 2>&1 && [ $win = 0 ] && [ "$(uname -s)" = Linux ]; then
+    out="$(gdb -q -batch -ex "source $here/debug/nova_gdb.py" -ex "break g.nova:5" -ex run -ex "info locals" "./g$ext" 2>&1)"
+    if echo "$out" | grep -q 'xs = \[1, 2, 3\]' && echo "$out" | grep -q 'd = {"k": 1}' && echo "$out" | grep -q 's = "hi"'; then
+        ok "gdb shows NOVA locals"
+    else
+        bad "gdb shows NOVA locals" "$(echo "$out" | tail -6)"
+    fi
+else
+    echo "skip  gdb printer (no gdb here); -O0 build ok"
+fi
+# the VS Code extension ships a copy of the lldb printer
+if [ -d "$here/../nova-vscode/debug" ]; then
+    if cmp -s "$here/debug/nova_lldb.py" "$here/../nova-vscode/debug/nova_lldb.py" && cmp -s "$here/debug/nova_values.py" "$here/../nova-vscode/debug/nova_values.py"; then
+        ok "printer copies in nova-vscode match tools/debug"
+    else
+        bad "printer copies" "nova-vscode/debug differs from tools/debug: copy them over"
+    fi
+fi
 
 if [ -n "$fails" ]; then echo "platform smoke FAILED:$fails"; exit 1; fi
 echo "platform smoke passed"
