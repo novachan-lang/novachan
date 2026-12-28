@@ -1628,6 +1628,9 @@ static void nova_cyc_untrack(void* ptr);
 #endif
 
 static void* nova_heap_alloc(size_t size, NovaMemTag tag) {
+    /* fz8: a size within NOVA_RC_HDR_SIZE of SIZE_MAX wrapped `total` to a few bytes, so the caller got
+       a tiny block for a huge request and wrote past it. No allocator can serve it: fail (NULL). */
+    if (size > (size_t)PTRDIFF_MAX - NOVA_RC_HDR_SIZE) return NULL;
     size_t total = NOVA_RC_HDR_SIZE + size;
     char* base;
     /* #31 heap profiler tally. Struct tags encode the slot count in the high bits (low 3 bits
@@ -4925,6 +4928,40 @@ int64_t nova_rt_lower(int64_t s) {
     return (int64_t)(uintptr_t)result;
 }
 
+/* fz8: `s * n` and `xs * n` with an impossible size. nova_rt_repeat's guard let len * count reach
+   SIZE_MAX - 1 (e.g. "ha" * 9223372036854775807), so `total + 1` plus the heap header wrapped to a tiny
+   block and the memcpy loop wrote through it; nova_rt_list_repeat appended until the machine ran out of
+   memory. A result whose size overflows, or exceeds what one object can be (PTRDIFF_MAX bytes), now
+   STOPS with a clear message through nova_panic (contained in a spawned Process like any fault), and so
+   does an allocation that fails. A count <= 0 still gives the empty string / empty list. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline, cold, noreturn))
+#elif defined(_MSC_VER)
+__declspec(noinline) __declspec(noreturn)
+#endif
+static void nova_repeat_panic(const char* what, const char* why, uint64_t len, int64_t count) {
+    char msg[200];
+    snprintf(msg, sizeof msg, "%s: %s (%lld copies of %llu %s)", what, why, (long long)count,
+             (unsigned long long)len, (what[0] == 'l') ? "elements" : "bytes");
+    fflush(stdout);
+    fprintf(stderr, "nova: panic: %s\n", msg);
+    nova_panic(msg);
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_unreachable();
+#else
+    abort();
+#endif
+}
+/* len * count units of unit_size bytes, plus `extra` bytes, or a panic when no object can be that big. */
+static size_t nova_repeat_size(const char* what, size_t len, int64_t count, size_t unit_size, size_t extra) {
+    const size_t limit = (size_t)PTRDIFF_MAX - 64;   /* room for headers; malloc refuses more anyway */
+    size_t n = (size_t)count;
+    if (len != 0 && n > limit / len) nova_repeat_panic(what, "result too large", len, count);
+    size_t units = len * n;
+    if (unit_size != 0 && units > (limit - extra) / unit_size) nova_repeat_panic(what, "result too large", len, count);
+    return units * unit_size + extra;
+}
+
 int64_t nova_rt_repeat(int64_t s, int64_t count) {
     if (count <= 0) {
         char* r = (char*)nova_heap_alloc(1, NOVA_MEM_RAW);
@@ -4933,16 +4970,12 @@ int64_t nova_rt_repeat(int64_t s, int64_t count) {
     }
     const char* str = nova_str_safe(s);
     size_t len = strlen(str);
-    if (len > 0 && (size_t)count > SIZE_MAX / len) {
-        char* r = (char*)nova_heap_alloc(1, NOVA_MEM_RAW);
-        if (r) r[0] = '\0';
-        return (int64_t)(uintptr_t)r;
-    }
-    size_t total = len * (size_t)count;
+    size_t total = nova_repeat_size("string repeat", len, count, 1, 0);
     char* result = (char*)nova_heap_alloc(total + 1, NOVA_MEM_RAW);
-    if (!result) return 0;
-    for (int64_t i = 0; i < count; i++)
-        memcpy(result + i * len, str, len);
+    if (!result) nova_repeat_panic("string repeat", "out of memory", len, count);
+    if (len > 0)
+        for (int64_t i = 0; i < count; i++)
+            memcpy(result + (size_t)i * len, str, len);
     result[total] = '\0';
     return (int64_t)(uintptr_t)result;
 }
@@ -4952,6 +4985,8 @@ int64_t nova_rt_list_repeat(int64_t list, int64_t count) {
     int64_t result = nova_rt_list_create();
     if (count <= 0) return result;
     int64_t len = nova_rt_list_len(list);
+    if (len <= 0) return result;
+    (void)nova_repeat_size("list repeat", (size_t)len, count, sizeof(int64_t), 0);
     for (int64_t rep = 0; rep < count; rep++) {
         for (int64_t i = 0; i < len; i++) {
             nova_rt_list_append(result, nova_rt_list_get(list, i));
@@ -30051,10 +30086,9 @@ int64_t nova_rt_str_repeat(int64_t str_val, int64_t count) {
     const char* s = (const char*)(uintptr_t)str_val;
     size_t slen = strlen(s);
     if (slen == 0) return empty;
-    size_t total = slen * (size_t)count;
-    if (total / slen != (size_t)count) return empty;
+    size_t total = nova_repeat_size("str_repeat", slen, count, 1, 0);   /* fz8: panics when impossible */
     char* buf = (char*)malloc(total + 1);
-    if (!buf) return empty;
+    if (!buf) nova_repeat_panic("str_repeat", "out of memory", slen, count);
     for (int64_t i = 0; i < count; i++) {
         memcpy(buf + i * slen, s, slen);
     }
