@@ -1721,6 +1721,13 @@ static void nova_findtag_ambiguity_dump(void) {
 #ifndef NOVA_TAGS_ACTIVE
 #define NOVA_TAGS_ACTIVE 1
 #endif
+/* D.3 with C-01: the debugger scripts (tools/debug/nova_values.py) read this to know whether an
+   odd word inside a list or dict is a tagged int (value << 1 | 1) or a raw one. Pure data, never
+   read by the program. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((used))
+#endif
+const int nova_debug_tags_active = NOVA_TAGS_ACTIVE;
 
 /* The FULL PROBE (was nova_mem_find_tag until C-01 §8.79): classify an ARBITRARY word, where an
    integer may sit unmarked in a uniform slot (tags off) and may equal a NOVA object's address.
