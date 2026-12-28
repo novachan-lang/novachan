@@ -2500,19 +2500,20 @@ static inline int64_t nova_clo2(int64_t clo, int64_t a, int64_t b) {
    NOVA_TAGS_ACTIVE is on, both functions decode an odd operand as a tagged int -- correct for the
    first caller, silently wrong for the second, whose operands are RAW (`17 % 5` printed 1, and a
    `while` loop over `%` never ended). These two take and return raw int64 only, with the exact
-   integer semantics of the int path of nova_rt_div / nova_rt_mod: x/0 and x%0 stop the program
-   (roadmap 3.3, nova_rt_divzero_panic), INT64_MIN/-1 wraps, x%-1 == 0. No null, box, float or tag handling, because a statically-typed
+   integer semantics of the int path of nova_rt_div / nova_rt_mod except at zero: x/0 and x%0 still give 0 here,
+   because the compiler declares these two readnone (roadmap 3.3's compiler half, worker 4, replaces the calls
+   with an inline divide that stops on 0), INT64_MIN/-1 wraps, x%-1 == 0. No null, box, float or tag handling, because a statically-typed
    int has none of those.
 
    The compiler emits them only behind NOVA_EMIT_TAGS, so the gate-off build is unchanged. */
 int64_t nova_rt_div_i64(int64_t a, int64_t b) {
-    if (b == 0) nova_rt_divzero_panic("division by zero");
+    if (b == 0) return 0;   /* declared readnone by the compiler: stays total until the compiler half of 3.3 (worker 4) replaces these calls */
     if (b == -1) return (int64_t)(0ULL - (uint64_t)a);
     return a / b;
 }
 
 int64_t nova_rt_mod_i64(int64_t a, int64_t b) {
-    if (b == 0) nova_rt_divzero_panic("modulo by zero");
+    if (b == 0) return 0;   /* see nova_rt_div_i64 */
     if (b == -1) return 0;
     return a % b;
 }
