@@ -1643,6 +1643,58 @@ static int  g_cyc_on = -1;                 /* -1 = env not yet read; 0 = off; 1/
 static int  nova_cyc_enabled(void);
 static void nova_cyc_track(void* ptr);
 static void nova_cyc_untrack(void* ptr);
+/* 4.5 automatic cycle collection: state the hot paths (nova_rc_dec_internal, nova_rc_free, the
+   struct allocator) and the scheduler read. The collector itself and its design notes are
+   with the 1.7 detector, after nova_rt_cycle_collect ("4.5 AUTOMATIC, INCREMENTAL CYCLE
+   COLLECTION"). Freestanding/wasm builds bump-allocate and free nothing, so it is compiled out. */
+#if defined(NOVA_FREESTANDING) || defined(NOVA_NO_SYSHEADERS)
+#ifndef NOVA_NO_CYCLE_COLLECT
+#define NOVA_NO_CYCLE_COLLECT 1
+#endif
+#endif
+#ifndef NOVA_NO_CYCLE_COLLECT
+static int g_cyc_auto = -1;                  /* -1 before nova_rt_init; then 0 (NOVA_CYCLE_AUTO=0) or 1 */
+/* The candidate set is split in NOVA_CYC_SHARDS shards by address, each with its own lock and
+   count, so carriers recording and forgetting candidates at once rarely meet. */
+#define NOVA_CYC_SHARDS 16
+typedef struct { void** tab; size_t cap, used, tomb; } NovaPtrSet;
+typedef struct {
+    NovaPtrSet set;
+    volatile long spin;
+    int64_t n;                                /* set.used, readable without the lock (a hint) */
+    size_t cursor;                            /* where the next slice starts taking roots */
+    char pad[64];
+} NovaCycShard;
+static NovaCycShard g_cyc_sh[NOVA_CYC_SHARDS];
+static int64_t g_cyc_nfin = 0;               /* finalised-not-freed count, read unlocked as a hint */
+static inline NovaCycShard* nova_cyc_shard(void* p) {
+    uintptr_t x = ((uintptr_t)p >> 4) * (uintptr_t)0x9E3779B97F4A7C15ull;
+    return &g_cyc_sh[(x >> 58) & (NOVA_CYC_SHARDS - 1)];
+}
+static int g_cyc_world = 0;                  /* threads that may run NOVA code right now */
+static int g_cyc_stw = 0;                    /* a collector is stopping (or has stopped) the world */
+#ifdef _WIN32
+static __declspec(thread) int nova_cyc_tls_world = 0;
+#else
+static NOVA_TLS_DECL __thread int nova_cyc_tls_world = 0;
+#endif
+static void nova_cyc_candidate(void* p, NovaMemTag tag);
+static int  nova_cyc_forget(void* p, NovaMemTag tag);
+static void nova_cyc_world_enter(void);
+static void nova_cyc_world_leave(void);
+static void nova_cyc_safepoint(void);
+#define NOVA_CYC_WORLD_ENTER() nova_cyc_world_enter()
+#define NOVA_CYC_WORLD_LEAVE() nova_cyc_world_leave()
+#define NOVA_CYC_SAFEPOINT() do { if (NOVA_CYC_UNLIKELY(__atomic_load_n(&g_cyc_stw, __ATOMIC_RELAXED))) nova_cyc_safepoint(); } while (0)
+#else
+#define NOVA_CYC_WORLD_ENTER() do { } while (0)
+#define NOVA_CYC_WORLD_LEAVE() do { } while (0)
+#define NOVA_CYC_SAFEPOINT()   do { } while (0)
+#endif
+static void nova_cyc_auto_init(void);
+static void nova_cyc_auto_report(void);
+static int64_t nova_cyc_collect_all(void);
+static int64_t nova_struct_meta_hash_by_name(const char* name, int* found);
 /* The hook sits in the two HOTTEST functions in the runtime (nova_heap_alloc and
    nova_rc_free), so it must not perturb them. `g_cyc_on > 0` is a single compare against a
    cached global with NO call in the off case -- g_cyc_on is resolved eagerly in
@@ -1738,6 +1790,7 @@ void* nova_rt_struct_alloc(int64_t size) {
    Closures and repr_c/aligned structs keep nova_rt_struct_alloc (unhashed) -> no bitmap lookup on a
    non-hash slot0 -> the fn_ptr/first-field vs type-hash collision class cannot occur. */
 void* nova_rt_hashed_struct_alloc(int64_t size) {
+    NOVA_CYC_SAFEPOINT();   /* 4.5: compiled code allocating a struct holds no runtime lock */
     int64_t nslots = size / 8;
     if (nslots < 0) nslots = 0;
     if (nslots > 0x1FFF) nslots = 0x1FFF;
@@ -15464,7 +15517,9 @@ static void* nova_offload_worker(void* unused) {
         nova_offload_qhead = job->qnext; if (!nova_offload_qhead) nova_offload_qtail = NULL;
         pthread_mutex_unlock(&nova_offload_lock);
 #endif
+        NOVA_CYC_WORLD_ENTER();                         /* 4.5: a job may allocate and count */
         job->fn(job->arg);                              /* the blocking op (writes its result slot) */
+        NOVA_CYC_WORLD_LEAVE();
         __atomic_store_n(&job->done, 1, __ATOMIC_RELEASE);  /* publish result, then done */
     }
 #ifndef _WIN32
@@ -16084,11 +16139,13 @@ int64_t nova_rt_sched_run(void) {
             int poll_ms = nova_offload_waiters ? 1 : 10;
             if (nova_io_waiters) nova_sched_poll_io(poll_ms);
             else { /* only sleep/offload waiters, brief OS sleep to avoid spin */
+                NOVA_CYC_WORLD_LEAVE();   /* 4.5: asleep, so a collector need not wait for this thread */
 #ifdef _WIN32
                 Sleep(1);
 #else
                 usleep(1000);
 #endif
+                NOVA_CYC_WORLD_ENTER();
             }
             nova_sched_wake_sleepers();
             nova_sched_check_offload();   /* re-enqueue green tasks whose DNS/offload job finished */
@@ -16110,6 +16167,7 @@ int64_t nova_rt_sched_run(void) {
                    This is exactly NOVA's existing N=1 semantics, now matched at N>1. */
                 if (nova_sched_root_task && nova_flag_get(&g_sched_root_done)) break;
                 if (g_watchdog_on) g_carrier_pc[_wcid] = 4;
+                NOVA_CYC_WORLD_LEAVE();   /* 4.5: an idle carrier runs no NOVA code: a collector need not wait for it */
                 if (g_single_poller_mode) {
                     nova_carrier_idle_wait(NOVA_TLS(nova_carrier_id), 10);   /* S-a: park on the per-carrier cv (the poller drives io/sleep/offload) */
                 } else {
@@ -16119,6 +16177,7 @@ int64_t nova_rt_sched_run(void) {
                     usleep(1000);
 #endif
                 }
+                NOVA_CYC_WORLD_ENTER();   /* waits while a collection has the world stopped */
                 continue;
             }
             /* single-carrier: keep looping while a SLEEP/OFFLOAD waiter is pending AND the
@@ -16277,7 +16336,9 @@ static DWORD WINAPI nova_carrier_thread(LPVOID arg) {
     NOVA_TLS(nova_carrier_id) = (int)(intptr_t)arg;
     nova_ensure_carrier();          /* ConvertThreadToFiber for this carrier */
     if (g_watchdog_on) g_carrier_fiber_addr[NOVA_TLS(nova_carrier_id) & 63] = NOVA_TLS(nova_current_fiber);
+    NOVA_CYC_WORLD_ENTER();   /* 4.5: a carrier runs NOVA code (it leaves only in its idle wait) */
     nova_rt_sched_run();
+    NOVA_CYC_WORLD_LEAVE();
     return 0;
 }
 #else
@@ -16291,7 +16352,9 @@ static void* nova_carrier_thread(void* arg) {
     if (g_steal_on) nova_ensure_stack_guard();
 #endif
     if (g_watchdog_on) g_carrier_fiber_addr[NOVA_TLS(nova_carrier_id) & 63] = NOVA_TLS(nova_current_fiber);
+    NOVA_CYC_WORLD_ENTER();   /* 4.5: a carrier runs NOVA code (it leaves only in its idle wait) */
     nova_rt_sched_run();
+    NOVA_CYC_WORLD_LEAVE();
     return NULL;
 }
 #endif
@@ -16701,6 +16764,7 @@ ws_worker_loop(void* arg) {
         if (task) {
             spin = 0;
             task->status = 1;
+            NOVA_CYC_WORLD_ENTER();   /* 4.5: the task and its teardown run NOVA code */
             int64_t done = nova_rt_fiber_resume(task->fiber);
             if (done == 1) {
                 task->status = 3;
@@ -16715,6 +16779,7 @@ ws_worker_loop(void* arg) {
                 task->status = 0;
                 ws_deque_push(&w->deque, task);
             }
+            NOVA_CYC_WORLD_LEAVE();
         } else {
             spin++;
             if (spin > 100) {
@@ -16949,6 +17014,7 @@ static DWORD WINAPI nova_pool_worker(LPVOID arg) {
         pool->size--;
         WakeConditionVariable(&pool->not_full);
         LeaveCriticalSection(&pool->lock);
+        NOVA_CYC_WORLD_ENTER();   /* 4.5: the task runs NOVA code (left again before the next wait) */
 
         if (task.proc) {
             NovaProcessInfo* proc = task.proc;
@@ -16987,6 +17053,7 @@ static DWORD WINAPI nova_pool_worker(LPVOID arg) {
         nova_rt_defer_drain();       /* crash-safe defer: drain any leftover deferred calls */
         nova_task_arena_cleanup();   /* between tasks on the shared pool thread: a faulted/leaked arena must
                                         not carry into the next task (cross-task corruption) */
+        NOVA_CYC_WORLD_LEAVE();
     }
     return 0;
 }
@@ -17008,6 +17075,7 @@ static void* nova_pool_worker(void* arg) {
         pool->size--;
         pthread_cond_signal(&pool->not_full);
         pthread_mutex_unlock(&pool->lock);
+        NOVA_CYC_WORLD_ENTER();   /* 4.5: the task runs NOVA code (left again before the next wait) */
 
         if (task.proc) {
             NovaProcessInfo* proc = task.proc;
@@ -17046,6 +17114,7 @@ static void* nova_pool_worker(void* arg) {
         nova_rt_defer_drain();       /* crash-safe defer: drain any leftover deferred calls */
         nova_task_arena_cleanup();   /* between tasks on the shared pool thread: a faulted/leaked arena must
                                         not carry into the next task (cross-task corruption) */
+        NOVA_CYC_WORLD_LEAVE();
     }
     return NULL;
 }
@@ -17197,6 +17266,8 @@ void nova_rt_init(void) {
     /* 1.7: resolve the cycle-detector flag ONCE, here, so the allocator hot path only ever
        tests `g_cyc_on > 0` and never calls into the resolver. */
     (void)nova_cyc_enabled();
+    nova_cyc_auto_init();         /* 4.5: NOVA_CYCLE_AUTO / NOVA_CYCLE_STATS, once */
+    NOVA_CYC_WORLD_ENTER();       /* 4.5: the initialising thread runs NOVA code */
     nova_preempt_init();          /* 4.3: resolve NOVA_REDUCTIONS once, never per iteration */
 #ifndef _WIN32
     /* IGNORE SIGPIPE. On POSIX, send()/write() to a socket whose peer has closed delivers SIGPIPE,
@@ -17309,11 +17380,13 @@ static BOOL CALLBACK nova_rt_init_once_cb(PINIT_ONCE o, PVOID param, PVOID* ctx)
 }
 void nova_rt_ensure_init(void) {
     InitOnceExecuteOnce(&g_nova_rt_once, nova_rt_init_once_cb, NULL, NULL);
+    NOVA_CYC_WORLD_ENTER();   /* 4.5: a @cdecl entry on a foreign thread is counted from here on */
 }
 #else
 static pthread_once_t g_nova_rt_once = PTHREAD_ONCE_INIT;
 void nova_rt_ensure_init(void) {
     pthread_once(&g_nova_rt_once, nova_rt_init);
+    NOVA_CYC_WORLD_ENTER();   /* 4.5: a @cdecl entry on a foreign thread is counted from here on */
 }
 #endif
 
@@ -17869,8 +17942,10 @@ static void* nova_pmap_worker(void* arg) {
     NovaPTask* t = (NovaPTask*)arg;
     int64_t* rec = (int64_t*)(uintptr_t)t->closure;
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
+    NOVA_CYC_WORLD_ENTER();   /* 4.5: runs the closure (NOVA code) */
     for (int64_t i = t->start; i < t->end; i++)
         t->output[i] = fn(t->closure, t->input->data[i]);
+    NOVA_CYC_WORLD_LEAVE();
 #ifdef _WIN32
     return 0;
 #else
@@ -17886,8 +17961,10 @@ static void* nova_pfilter_worker(void* arg) {
     NovaPTask* t = (NovaPTask*)arg;
     int64_t* rec = (int64_t*)(uintptr_t)t->closure;
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
+    NOVA_CYC_WORLD_ENTER();   /* 4.5: runs the closure (NOVA code) */
     for (int64_t i = t->start; i < t->end; i++)
         t->keep[i] = nova_cb_truth(fn(t->closure, t->input->data[i])) ? 1 : 0;
+    NOVA_CYC_WORLD_LEAVE();
 #ifdef _WIN32
     return 0;
 #else
@@ -18105,8 +18182,10 @@ static void* nova_pfor_worker(void* arg) {
     NovaPForTask* t = (NovaPForTask*)arg;
     int64_t* rec = (int64_t*)(uintptr_t)t->closure;
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
+    NOVA_CYC_WORLD_ENTER();   /* 4.5: runs the closure (NOVA code) */
     for (int64_t i = t->start; i < t->end; i++)
         fn(t->closure, nova_int_to_uniform(i));   /* C01 §8.22: a callback argument is uniform */
+    NOVA_CYC_WORLD_LEAVE();
 #ifdef _WIN32
     return 0;
 #else
@@ -19532,10 +19611,17 @@ static int nova_rc_run_drop(void* ptr) {
 
 static void nova_rc_free(void* ptr) {
     NovaMemTag tag = NOVA_RC_TAG(ptr);
+    int _cyc_finalised = 0;
+#ifndef NOVA_NO_CYCLE_COLLECT
+    /* 4.5: a freed object leaves the cycle collector's candidate set (it holds no count of its
+       own), and one whose destructor a slice already ran is not finalised twice. */
+    if (NOVA_CYC_UNLIKELY((__atomic_load_n(&nova_cyc_shard(ptr)->n, __ATOMIC_RELAXED) | __atomic_load_n(&g_cyc_nfin, __ATOMIC_RELAXED)) != 0))
+        _cyc_finalised = nova_cyc_forget(ptr, tag);
+#endif
     /* L10 Drop runs FIRST, before any teardown (weak refs, cycle registry, live count), so a
        destructor that resurrects the object leaves it exactly as it was, as Python does: the
        finaliser runs before weak references are cleared. */
-    if ((tag & 0x7) == NOVA_MEM_STRUCT && NOVA_STRUCT_HASHED(ptr) && nova_rc_run_drop(ptr)) return;
+    if (!_cyc_finalised && (tag & 0x7) == NOVA_MEM_STRUCT && NOVA_STRUCT_HASHED(ptr) && nova_rc_run_drop(ptr)) return;
     NOVA_MEM_LIVE_ADD(-1);
     NOVA_CYC_HOOK(nova_cyc_untrack(ptr));
     /* Auto-invalidate any weak refs pointing to this object (soundness:
@@ -19824,6 +19910,15 @@ static void nova_rc_release_counted(void* ptr) {
     if (new_count <= 0) {
         nova_rc_free(ptr);
     }
+#ifndef NOVA_NO_CYCLE_COLLECT
+    /* 4.5: a decrement that leaves the object alive may have left a garbage cycle behind.
+       The header word is already in cache; only lists, dicts and hashed structs go further. */
+    else if (g_cyc_auto > 0) {
+        NovaMemTag _ct = NOVA_RC_TAG(ptr);
+        if (_ct == NOVA_MEM_LIST || _ct == NOVA_MEM_DICT || ((_ct & 0x7) == NOVA_MEM_STRUCT && NOVA_STRUCT_HASHED(ptr)))
+            nova_cyc_candidate(ptr, _ct);
+    }
+#endif
 }
 
 static void nova_rc_dec_internal(int64_t val) {
@@ -20553,16 +20648,813 @@ static void nova_cyc_report(void) {
    Unlike the exit path this REQUIRES the per-SCC refcount proof, because mid-program
    there certainly are reachable cycles and freeing one would be catastrophic. */
 int64_t nova_rt_cycle_collect(void) {
-    if (nova_cyc_enabled() < 1) return -1;
-    if (g_carrier_count > 1) return -1;
-    return nova_cyc_analyze(0, 1, 1);
+    /* 4.5: first the automatic collector's full pass over its candidates (it stops the world
+       itself, so it runs at any carrier count); then, when the 1.7 detector is armed and the
+       program is on one carrier, the detector's proof-checked pass over every live object. */
+    int64_t got = nova_cyc_collect_all();
+    if (nova_cyc_enabled() < 1 || g_carrier_count > 1) return got;
+    int64_t more = nova_cyc_analyze(0, 1, 1);
+    return (got > 0 ? got : 0) + more;
 }
+
+/* ══ 4.5 AUTOMATIC, INCREMENTAL CYCLE COLLECTION ═══════════════════════════════════════════
+   Reference counting frees an object when its last reference goes; a group of objects that
+   refer to each other (a.other = b; b.other = a) keeps its counts above zero after the program
+   lets go of it, and leaks. This collector finds such groups and frees them, automatically and
+   in small steps. It is synchronous trial deletion after Bacon & Rajan, "Concurrent Cycle
+   Collection in Reference Counted Systems" (ECOOP 2001), section 3 (the synchronous algorithm):
+
+   CANDIDATES. A garbage cycle can only appear when a count is decremented to a value that is
+   NOT zero (zero frees at once). nova_rc_dec_internal therefore records the object as a
+   candidate root when a decrement leaves it alive -- but only for objects that can be part of a
+   cycle: lists of boxed values (elem_kind 0), dicts, and hashed structs whose TYPE can hold a
+   reference back (nova_cyc_type_may_cycle, decided from the field types the compiler registers:
+   a struct whose managed fields are all strings, int lists or other provably acyclic struct
+   types is never recorded). Strings, bytes, boxes, typed arrays, float/int lists, channels,
+   closures (whose captures nova_rc_free does not release) and collection handles are never
+   candidates. The candidate set is deduplicated and an object leaves it when it is freed.
+
+   SLICES. When the set reaches g_cyc_trigger entries, one SLICE runs: it takes at most
+   NOVA_CYC_SLICE_ROOTS roots and, for the subgraph reachable from them (through exactly the
+   edges nova_rc_free releases, restricted to cycle-capable children), subtracts every internal
+   edge from a side copy of the counts. An object whose copy stays above zero is referenced from
+   outside the subgraph (a variable, the stack, a C local, another object), so it and everything
+   it reaches is live (black). What is left (white) is referenced only from inside the group: it
+   is unreachable, and is freed. The real counts are never touched by the trial, so an
+   abandoned slice changes nothing. A slice that would visit more than NOVA_CYC_SLICE_NODES
+   objects is abandoned (its roots are dropped: they come back on their next decrement). The
+   trigger adapts: a slice that found garbage keeps it at the minimum; one that found little
+   doubles it, up to the live object count, so an acyclic program runs few or no slices. There
+   is never a pass over the whole heap.
+
+   ERRS SAFE. Leaving an edge out of the trial can only keep an object alive (a leak we already
+   had); counting an edge that holds no count could free a live object. So the trial counts
+   exactly the slots nova_rc_free decrements (nova_cyc_slots mirrors it), and every filter
+   (type, list kind, validation) only removes edges.
+
+   DESTRUCTORS AND WEAK REFERENCES. With no destructor in the white group, its counts are set to
+   0 while the world is stopped (so weak_upgrade, which only revives a count above 0, can no
+   longer hand one out), the edges inside the group are cut, and each member goes through
+   nova_rc_free: weak refs are invalidated there and read as gone, and edges leaving the group
+   are released normally. With a destructor in the group (roadmap 4.6), every member is held
+   (+1), the world is released, each member's destructor runs ONCE (recorded in g_cyc_fin before
+   it runs, so nova_rc_free never runs it again), then the world is stopped again and the group
+   is re-checked: a member a destructor stored somewhere (resurrection), and everything it
+   reaches, is kept; the rest is freed without a second destructor run. If the world cannot be
+   stopped again, the group is kept, re-recorded as candidates, and freed by a later slice.
+
+   MORE THAN ONE CARRIER (the strategy, also in NOVA_DESIGN/FULL_TOTAL_RC_DESIGN.md §4.5). A
+   trial on a graph that another thread is changing can free a live object, so a slice runs only
+   while no other thread runs NOVA code: a small stop-the-world built on the points the runtime
+   already has.
+     * g_cyc_world counts threads that may run NOVA code ("in the world"): the main thread and
+       every @cdecl entry (nova_rt_ensure_init), every carrier except while it sleeps in its idle
+       wait, pool and work-stealing workers while they run a task, offload workers while they run
+       a job, pmap/pfilter/pfor workers for their life.
+     * The collecting thread sets g_cyc_stw and waits (a bounded spin, NOVA_CYC_STW_SPINS) until
+       it is the only one in the world. A thread entering the world while g_cyc_stw is set waits
+       until it clears (a Dekker handshake on sequentially consistent atomics: either the
+       entering thread sees the flag or the collector sees its count). A running thread leaves
+       the world for the duration at a SAFEPOINT: a decrement that records a candidate, or a
+       struct allocation from compiled code -- places that hold no lock the collector takes.
+     * If the world does not empty in time (a task computing without allocating), the slice is
+       skipped and retried after more candidates: never a wait without bound, never a deadlock.
+     * While the world is stopped no NOVA code runs: destructors and frees run after it is
+       released, on objects no other thread can reach.
+   A thread that runs NOVA code without being counted would break this, so every thread start
+   in this file that runs NOVA code is counted; a foreign thread entering through a @cdecl
+   callback is counted from its first entry for the rest of its life.
+
+   OFF SWITCHES. NOVA_CYCLE_AUTO=0 turns automatic collection off at run time (cycle_collect()
+   still runs a full pass on request); -DNOVA_NO_CYCLE_COLLECT compiles it out. Freestanding/wasm
+   builds bump-allocate (nothing is freed individually) and compile it out. NOVA_CYCLE_STATS=1
+   prints the slice count, roots, objects visited and freed, and the longest slice at exit.
+
+   KNOWN LIMIT (compiler hand-off): the trial sees only counts. A local that the compiler never
+   drops (today: every local that escapes into another object) keeps a count the collector must
+   treat as a live outside reference, so such a cycle is only collected once the compiler emits
+   the scope-exit / rebind drop for it (rows cycle_pairs_memory vs cycle_pairs_auto_memory). */
+#ifndef NOVA_NO_CYCLE_COLLECT
+#define NOVA_CYC_MIN_TRIGGER  8192            /* candidates recorded before a slice runs */
+#define NOVA_CYC_SLICE_ROOTS  1024            /* roots one slice takes: bounds one step */
+#define NOVA_CYC_SLICE_NODES  (1 << 20)       /* objects one slice may visit before it gives up */
+#define NOVA_CYC_SLICE_EDGES  (1 << 23)
+#define NOVA_CYC_BUF_MAX      (1 << 22)       /* past this many candidates, new ones are not recorded */
+#define NOVA_CYC_STW_WAIT_NS  2000000         /* how long the collector waits for the world to empty */
+
+/* Caller holds the set's lock. Rehash into a table sized for `used`. 0 on OOM (old table kept). */
+static int nova_ps_rehash(NovaPtrSet* s) {
+    size_t ncap = 256;
+    while (ncap < (s->used + 1) * 4) ncap *= 2;
+    void** nt = (void**)calloc(ncap, sizeof(void*));
+    if (!nt) return 0;
+    for (size_t i = 0; i < s->cap; i++) {
+        void* v = s->tab[i];
+        if (!v || v == NOVA_CYC_TOMB) continue;
+        size_t j = nova_cyc_hash(v) & (ncap - 1);
+        while (nt[j]) j = (j + 1) & (ncap - 1);
+        nt[j] = v;
+    }
+    free(s->tab);
+    s->tab = nt; s->cap = ncap; s->tomb = 0;
+    return 1;
+}
+/* 1 inserted, 0 already there, -1 out of memory. */
+static int nova_ps_insert(NovaPtrSet* s, void* p) {
+    if ((s->used + s->tomb + 1) * 2 > s->cap && !nova_ps_rehash(s)) return -1;
+    size_t m = s->cap - 1, j = nova_cyc_hash(p) & m, reuse = (size_t)-1;
+    while (s->tab[j]) {
+        if (s->tab[j] == p) return 0;
+        if (s->tab[j] == NOVA_CYC_TOMB && reuse == (size_t)-1) reuse = j;
+        j = (j + 1) & m;
+    }
+    if (reuse != (size_t)-1) { s->tab[reuse] = p; s->tomb--; } else s->tab[j] = p;
+    s->used++;
+    return 1;
+}
+static int nova_ps_remove(NovaPtrSet* s, void* p) {
+    if (!s->used) return 0;
+    size_t m = s->cap - 1, j = nova_cyc_hash(p) & m;
+    while (s->tab[j]) {
+        if (s->tab[j] == p) { s->tab[j] = NOVA_CYC_TOMB; s->used--; s->tomb++; return 1; }
+        j = (j + 1) & m;
+    }
+    return 0;
+}
+static int nova_ps_has(const NovaPtrSet* s, void* p) {
+    if (!s->used) return 0;
+    size_t m = s->cap - 1, j = nova_cyc_hash(p) & m;
+    while (s->tab[j]) {
+        if (s->tab[j] == p) return 1;
+        j = (j + 1) & m;
+    }
+    return 0;
+}
+
+static NovaPtrSet       g_cyc_fin  = {0, 0, 0, 0};   /* destructor already run by a slice, not yet freed */
+static volatile long    g_cyc_fspin = 0;             /* guards g_cyc_fin */
+static int64_t          g_cyc_trigger = NOVA_CYC_MIN_TRIGGER;
+static int64_t          g_cyc_retry_at = 0;
+static int              g_cyc_fail_streak = 0;      /* slices in a row that could not stop the world */
+static volatile int     g_cyc_busy = 0;              /* a slice is running (one at a time) */
+static int              g_cyc_stats_on = 0;
+static int64_t          g_cyc_st_slices = 0, g_cyc_st_roots = 0, g_cyc_st_visited = 0,
+                        g_cyc_st_freed = 0, g_cyc_st_skipped = 0, g_cyc_st_maxns = 0,
+                        g_cyc_st_resurrected = 0, g_cyc_st_finalized = 0;
+
+static void nova_cyc_relax(void) {
+#ifdef _WIN32
+    SwitchToThread();
+#else
+    sched_yield();
+#endif
+}
+static void nova_cyc_lock_spin(volatile long* l) {
+    int n = 0;
+    while (__atomic_exchange_n(l, 1L, __ATOMIC_ACQUIRE))
+        while (__atomic_load_n(l, __ATOMIC_RELAXED)) { if (++n < 128) NOVA_CPU_PAUSE(); else { n = 0; nova_cyc_relax(); } }
+}
+static void nova_cyc_unlock_spin(volatile long* l) { __atomic_store_n(l, 0L, __ATOMIC_RELEASE); }
+static void nova_cyc_fin_lock(void)   { nova_cyc_lock_spin(&g_cyc_fspin); }
+static void nova_cyc_fin_unlock(void) {
+    __atomic_store_n(&g_cyc_nfin, (int64_t)g_cyc_fin.used, __ATOMIC_RELAXED);
+    nova_cyc_unlock_spin(&g_cyc_fspin);
+}
+/* Record p as a candidate. Returns the shard's new size. */
+static int64_t nova_cyc_cand_add(void* p) {
+    NovaCycShard* sh = nova_cyc_shard(p);
+    nova_cyc_lock_spin(&sh->spin);
+    if (sh->n < NOVA_CYC_BUF_MAX / NOVA_CYC_SHARDS) (void)nova_ps_insert(&sh->set, p);
+    int64_t n = (int64_t)sh->set.used;
+    __atomic_store_n(&sh->n, n, __ATOMIC_RELAXED);
+    nova_cyc_unlock_spin(&sh->spin);
+    return n;
+}
+static int64_t nova_cyc_cand_total(void) {
+    int64_t t = 0;
+    for (int i = 0; i < NOVA_CYC_SHARDS; i++) t += __atomic_load_n(&g_cyc_sh[i].n, __ATOMIC_RELAXED);
+    return t;
+}
+
+/* ── the world (see "MORE THAN ONE CARRIER" above) ── */
+static void nova_cyc_world_enter(void) {
+    if (NOVA_TLS(nova_cyc_tls_world)) return;
+    for (;;) {
+        __atomic_add_fetch(&g_cyc_world, 1, __ATOMIC_SEQ_CST);
+        if (!__atomic_load_n(&g_cyc_stw, __ATOMIC_SEQ_CST)) break;
+        __atomic_sub_fetch(&g_cyc_world, 1, __ATOMIC_SEQ_CST);
+        while (__atomic_load_n(&g_cyc_stw, __ATOMIC_ACQUIRE)) nova_cyc_relax();
+    }
+    NOVA_TLS(nova_cyc_tls_world) = 1;
+}
+static void nova_cyc_world_leave(void) {
+    if (!NOVA_TLS(nova_cyc_tls_world)) return;
+    NOVA_TLS(nova_cyc_tls_world) = 0;
+    __atomic_sub_fetch(&g_cyc_world, 1, __ATOMIC_SEQ_CST);
+}
+/* A running thread steps out of the world while a collector waits for it, then back in. */
+static void nova_cyc_safepoint(void) {
+    if (!NOVA_TLS(nova_cyc_tls_world)) return;
+    nova_cyc_world_leave();
+    nova_cyc_world_enter();
+}
+static int64_t nova_cyc_now_ns(void);
+/* Stop the world: 1 when the caller is the only thread that can run NOVA code until
+   nova_cyc_stw_release. Waits at most NOVA_CYC_STW_WAIT_NS (a thread computing without reaching
+   a safepoint, or blocked on a lock this thread holds, just makes the slice wait for later). */
+static int nova_cyc_stw_acquire(void) {
+    int self = NOVA_TLS(nova_cyc_tls_world) ? 1 : 0;
+    if (!self && nova_is_multithreaded) return 0;   /* an uncounted thread cannot know who else runs */
+    int expect = 0;
+    if (!__atomic_compare_exchange_n(&g_cyc_stw, &expect, 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+        return 0;
+    if (__atomic_load_n(&g_cyc_world, __ATOMIC_SEQ_CST) == self) return 1;
+    int64_t deadline = nova_cyc_now_ns() + NOVA_CYC_STW_WAIT_NS;
+    for (int i = 1; ; i++) {
+        if (__atomic_load_n(&g_cyc_world, __ATOMIC_SEQ_CST) == self) return 1;
+        if (i < 64) { NOVA_CPU_PAUSE(); continue; }
+        nova_cyc_relax();
+        if ((i & 7) == 0 && nova_cyc_now_ns() > deadline) break;
+    }
+    __atomic_store_n(&g_cyc_stw, 0, __ATOMIC_SEQ_CST);
+    return 0;
+}
+static void nova_cyc_stw_release(void) { __atomic_store_n(&g_cyc_stw, 0, __ATOMIC_SEQ_CST); }
+
+/* ── which types can be part of a cycle ── */
+static uint64_t g_cyc_tcache[512];   /* (hash & ~3) | (answer + 1); 0 = empty. A stale or colliding
+                                        entry only changes which objects are candidates or which
+                                        edges the trial follows -- both errs-safe directions. */
+static int nova_cyc_type_rec(int64_t hash, int64_t* stk, int depth);
+static int nova_cyc_ftype_capable(const char* t, int64_t* stk, int depth) {
+    char buf[160];
+    size_t n = 0;
+    while (*t == ' ') t++;
+    if (*t == '?') t++;
+    while (t[n] && n < sizeof(buf) - 1) { buf[n] = t[n]; n++; }
+    if (t[n]) return 1;                                   /* too long to read: assume it can */
+    while (n && (buf[n - 1] == ' ' || buf[n - 1] == '?')) n--;
+    buf[n] = 0;
+    if (!n) return 1;
+    static const char* const scalars[] = { "int", "float", "bool", "string", "str", "bytes", "char",
+        "byte", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "uint",
+        "usize", "isize", "rune", "void", "unit", NULL };
+    for (int i = 0; scalars[i]; i++) if (strcmp(buf, scalars[i]) == 0) return 0;
+    if (depth > 24) return 1;
+    char* lt = strchr(buf, '<');
+    if (lt && buf[n - 1] == '>') {
+        size_t plen = (size_t)(lt - buf);
+        char* inner = lt + 1;
+        buf[n - 1] = 0;
+        int one = (plen == 4 && (!strncmp(buf, "list", 4) || !strncmp(buf, "List", 4))) ||
+                  (plen == 3 && (!strncmp(buf, "set", 3) || !strncmp(buf, "Set", 3) || !strncmp(buf, "Vec", 3) || !strncmp(buf, "vec", 3))) ||
+                  (plen == 6 && (!strncmp(buf, "Option", 6) || !strncmp(buf, "option", 6)));
+        int two = (plen == 4 && (!strncmp(buf, "dict", 4) || !strncmp(buf, "Dict", 4))) ||
+                  (plen == 3 && (!strncmp(buf, "map", 3) || !strncmp(buf, "Map", 3)));
+        if (one) return nova_cyc_ftype_capable(inner, stk, depth + 1);
+        if (two) {
+            int lvl = 0; char* comma = NULL;
+            for (char* q = inner; *q; q++) {
+                if (*q == '<' || *q == '[' || *q == '(') lvl++;
+                else if (*q == '>' || *q == ']' || *q == ')') lvl--;
+                else if (*q == ',' && lvl == 0) { comma = q; break; }
+            }
+            if (!comma) return 1;
+            *comma = 0;
+            return nova_cyc_ftype_capable(inner, stk, depth + 1) || nova_cyc_ftype_capable(comma + 1, stk, depth + 1);
+        }
+        return 1;                                         /* any other generic: assume it can */
+    }
+    if (buf[0] == '[' && buf[n - 1] == ']') { buf[n - 1] = 0; return nova_cyc_ftype_capable(buf + 1, stk, depth + 1); }
+    int found = 0;
+    int64_t h = nova_struct_meta_hash_by_name(buf, &found);
+    if (!found) return 1;                                 /* any, fn types, enums, generics T... */
+    return nova_cyc_type_rec(h, stk, depth + 1);
+}
+static int nova_cyc_type_cached(int64_t hash, int* out) {
+    uint64_t h = (uint64_t)hash;
+    uint64_t e = __atomic_load_n(&g_cyc_tcache[((h >> 2) ^ (h >> 17)) & 511], __ATOMIC_RELAXED);
+    if (e && (e & ~3ull) == (h & ~3ull)) { *out = (int)(e & 3) - 1; return 1; }
+    return 0;
+}
+static int nova_cyc_type_rec(int64_t hash, int64_t* stk, int depth) {
+    int r;
+    if (nova_cyc_type_cached(hash, &r)) return r;
+    if (depth >= 32) return 1;
+    for (int i = 0; i < depth; i++) if (stk[i] == hash) return 1;   /* a recursive type */
+    stk[depth] = hash;
+    r = 0;
+    uint64_t mask = nova_struct_bitmap_for_hash(hash);
+    if (mask) {
+        int fc = nova_struct_meta_fcount(hash);
+        if (fc <= 0) r = 1;                               /* shape unknown */
+        for (int b = 1; b < 64 && !r; b++) {
+            if (!((mask >> (uint64_t)b) & 1ull)) continue;
+            const char* ft = (b - 1 < fc) ? nova_struct_meta_ftype(hash, b - 1) : NULL;
+            if (!ft || nova_cyc_ftype_capable(ft, stk, depth + 1)) r = 1;
+        }
+    }
+    /* Only a top-level answer is final for a type on a recursion path; an inner "no" is final
+       too (it saw every field), and an inner "yes" is always right. */
+    uint64_t h = (uint64_t)hash;
+    __atomic_store_n(&g_cyc_tcache[((h >> 2) ^ (h >> 17)) & 511], (h & ~3ull) | (uint64_t)(r + 1), __ATOMIC_RELAXED);
+    return r;
+}
+static int nova_cyc_type_may_cycle(int64_t hash) {
+    int r;
+    if (nova_cyc_type_cached(hash, &r)) return r;
+    int64_t stk[40];
+    return nova_cyc_type_rec(hash, stk, 0);
+}
+
+/* The object behind v when it is a counted heap object that can be part of a cycle, else NULL.
+   nova_rc_counted is the same validation nova_rc_dec_internal applies to every child. */
+static void* nova_cyc_capable(int64_t v) {
+    if ((uint64_t)v < 0x10000ULL || !nova_rc_counted(v)) return NULL;
+    void* c = (void*)(uintptr_t)v;
+    NovaMemTag t = NOVA_RC_TAG(c);
+    if ((t & 0x7) == NOVA_MEM_STRUCT)
+        return (NOVA_STRUCT_HASHED(c) && nova_cyc_type_may_cycle(((int64_t*)c)[0])) ? c : NULL;
+    if (t == NOVA_MEM_LIST) {
+        int64_t k = ((NovaList*)c)->elem_kind;
+        return (k == 0 || (k == 1 && !NOVA_TAGS_ACTIVE)) ? c : NULL;
+    }
+    if (t == NOVA_MEM_DICT) return c;
+    return NULL;
+}
+
+/* Every slot nova_rc_free releases for `obj` (and none it does not): MUST mirror its struct,
+   list and dict arms. `visit` gets the slot's address. */
+typedef void (*nova_cyc_slot_fn)(void* ctx, int64_t* at);
+static void nova_cyc_slots(void* obj, nova_cyc_slot_fn visit, void* ctx) {
+    NovaMemTag tag = NOVA_RC_TAG(obj);
+    if ((tag & 0x7) == NOVA_MEM_STRUCT) {
+        if (!NOVA_STRUCT_HASHED(obj)) return;
+        int64_t  nslots = NOVA_STRUCT_NSLOTS(obj);
+        int64_t* slots  = (int64_t*)obj;
+        uint64_t mask   = nova_struct_bitmap_for_hash(slots[0]);
+        int64_t  lim    = nslots < 64 ? nslots : 64;
+        for (int64_t i = 1; i < lim; i++)
+            if ((mask >> (uint64_t)i) & 1ull) visit(ctx, &slots[i]);
+        return;
+    }
+    if (tag == NOVA_MEM_LIST) {
+        NovaList* l = (NovaList*)obj;
+        if (l->elem_kind == 2 || (NOVA_TAGS_ACTIVE && l->elem_kind == 1)) return;
+        for (int64_t i = 0; i < l->size; i++) visit(ctx, &l->data[i]);
+        return;
+    }
+    if (tag == NOVA_MEM_DICT) {
+        NovaDict* d = (NovaDict*)obj;
+        for (int64_t i = 0; i < d->size; i++) { visit(ctx, &d->keys[i]); visit(ctx, &d->vals[i]); }
+    }
+}
+
+/* ── one slice ── */
+typedef struct {
+    void**   key; int32_t* kidx; size_t kcap;          /* object -> node index */
+    void**   obj; int32_t* trial; uint8_t* color;     /* per node; color 0 grey, 1 black, 2 kept */
+    int64_t* ebeg; int64_t* eend;
+    size_t   n, ncap;
+    int32_t* edge; size_t ne, ecap;
+    int32_t* stk; size_t sp, scap;
+    int      oom;
+} NovaCycG;
+
+static int32_t nova_cycg_find(const NovaCycG* g, void* p) {
+    size_t m = g->kcap - 1, j = nova_cyc_hash(p) & m;
+    while (g->key[j]) { if (g->key[j] == p) return g->kidx[j]; j = (j + 1) & m; }
+    return -1;
+}
+static int nova_cycg_grow_keys(NovaCycG* g) {
+    size_t ncap = g->kcap ? g->kcap * 2 : 4096;
+    void** nk = (void**)calloc(ncap, sizeof(void*));
+    int32_t* ni = (int32_t*)malloc(ncap * sizeof(int32_t));
+    if (!nk || !ni) { free(nk); free(ni); return 0; }
+    for (size_t i = 0; i < g->kcap; i++) {
+        if (!g->key[i]) continue;
+        size_t j = nova_cyc_hash(g->key[i]) & (ncap - 1);
+        while (nk[j]) j = (j + 1) & (ncap - 1);
+        nk[j] = g->key[i]; ni[j] = g->kidx[i];
+    }
+    free(g->key); free(g->kidx);
+    g->key = nk; g->kidx = ni; g->kcap = ncap;
+    return 1;
+}
+static int nova_cycg_push(NovaCycG* g, int32_t i) {
+    if (g->sp == g->scap) {
+        size_t nc = g->scap ? g->scap * 2 : 1024;
+        int32_t* ns = (int32_t*)realloc(g->stk, nc * sizeof(int32_t));
+        if (!ns) return 0;
+        g->stk = ns; g->scap = nc;
+    }
+    g->stk[g->sp++] = i;
+    return 1;
+}
+/* Index of p, adding it (trial = its count, pushed for a visit) when new; -1 on OOM/limit. */
+static int32_t nova_cycg_add(NovaCycG* g, void* p) {
+    if ((g->n + 1) * 2 > g->kcap && !nova_cycg_grow_keys(g)) return -1;
+    size_t m = g->kcap - 1, j = nova_cyc_hash(p) & m;
+    while (g->key[j]) { if (g->key[j] == p) return g->kidx[j]; j = (j + 1) & m; }
+    if (g->n >= NOVA_CYC_SLICE_NODES) return -1;
+    if (g->n == g->ncap) {
+        size_t nc = g->ncap ? g->ncap * 2 : 1024;
+        void** no = (void**)realloc(g->obj, nc * sizeof(void*));       if (no) g->obj = no;
+        int32_t* nt = (int32_t*)realloc(g->trial, nc * sizeof(int32_t)); if (nt) g->trial = nt;
+        uint8_t* nl = (uint8_t*)realloc(g->color, nc);                  if (nl) g->color = nl;
+        int64_t* nb = (int64_t*)realloc(g->ebeg, nc * sizeof(int64_t));  if (nb) g->ebeg = nb;
+        int64_t* ne = (int64_t*)realloc(g->eend, nc * sizeof(int64_t));  if (ne) g->eend = ne;
+        if (!no || !nt || !nl || !nb || !ne) return -1;
+        g->ncap = nc;
+    }
+    int32_t i = (int32_t)g->n++;
+    g->key[j] = p; g->kidx[j] = i;
+    g->obj[i] = p;
+    int32_t rc = NOVA_RC_COUNT(p);
+    /* A pinned object (its destructor is running) or an immortal one is live by definition. */
+    g->trial[i] = (rc >= NOVA_RC_DROP_PIN) ? 0x3FFFFFFF : rc;
+    g->color[i] = 0;
+    g->ebeg[i] = g->eend[i] = 0;
+    if (!nova_cycg_push(g, i)) return -1;
+    return i;
+}
+static void nova_cycg_free(NovaCycG* g) {
+    free(g->key); free(g->kidx); free(g->obj); free(g->trial); free(g->color);
+    free(g->ebeg); free(g->eend); free(g->edge); free(g->stk);
+}
+
+typedef struct { NovaCycG* g; } NovaCycEdgeCtx;
+static void nova_cyc_v_edge(void* ctx, int64_t* at) {
+    NovaCycG* g = ((NovaCycEdgeCtx*)ctx)->g;
+    if (g->oom) return;
+    void* c = nova_cyc_capable(*at);
+    if (!c) return;
+    int32_t j = nova_cycg_add(g, c);
+    if (j < 0) { g->oom = 1; return; }
+    if (g->ne == g->ecap) {
+        size_t nc = g->ecap ? g->ecap * 2 : 4096;
+        int32_t* ne = (nc <= NOVA_CYC_SLICE_EDGES) ? (int32_t*)realloc(g->edge, nc * sizeof(int32_t)) : NULL;
+        if (!ne) { g->oom = 1; return; }
+        g->edge = ne; g->ecap = nc;
+    }
+    g->edge[g->ne++] = j;
+    g->trial[j]--;
+}
+/* Mark i and everything reachable from it (inside the graph) black. */
+static void nova_cycg_blacken(NovaCycG* g, int32_t i, uint8_t col) {
+    g->sp = 0;
+    if (g->color[i] == col) return;
+    g->color[i] = col;
+    if (!nova_cycg_push(g, i)) { g->oom = 1; return; }
+    while (g->sp) {
+        int32_t v = g->stk[--g->sp];
+        for (int64_t e = g->ebeg[v]; e < g->eend[v]; e++) {
+            int32_t w = g->edge[e];
+            if (g->color[w] == col) continue;
+            g->color[w] = col;
+            if (!nova_cycg_push(g, w)) { g->oom = 1; return; }
+        }
+    }
+}
+
+/* Recheck support (after destructors): edges are re-read from the objects, but only between
+   white members, matched by address without touching any other object. */
+typedef struct { NovaCycG* g; int32_t* incnt; } NovaCycInCtx;
+static void nova_cyc_v_incount(void* ctx, int64_t* at) {
+    NovaCycInCtx* c = (NovaCycInCtx*)ctx;
+    if ((uint64_t)*at < 0x10000ULL) return;
+    int32_t j = nova_cycg_find(c->g, (void*)(uintptr_t)*at);
+    if (j >= 0 && c->g->color[j] == 0) c->incnt[j]++;
+}
+typedef struct { NovaCycG* g; uint8_t want; int32_t* out; size_t n; } NovaCycKids;
+static void nova_cyc_v_kids(void* ctx, int64_t* at) {
+    NovaCycKids* c = (NovaCycKids*)ctx;
+    if ((uint64_t)*at < 0x10000ULL) return;
+    int32_t j = nova_cycg_find(c->g, (void*)(uintptr_t)*at);
+    if (j >= 0 && c->g->color[j] == c->want) c->out[c->n++] = j;
+}
+static void nova_cyc_v_cut(void* ctx, int64_t* at) {
+    NovaCycG* g = (NovaCycG*)ctx;
+    if ((uint64_t)*at < 0x10000ULL) return;
+    int32_t j = nova_cycg_find(g, (void*)(uintptr_t)*at);
+    if (j >= 0 && g->color[j] == 0) *at = 0;
+}
+
+/* Run the destructor of a white member once. The member is held, so it cannot be freed here;
+   it is recorded in g_cyc_fin BEFORE its destructor runs, so no free path runs it again. */
+static void nova_cyc_finalize(void* p) {
+    int64_t fn = nova_struct_meta_drop(((int64_t*)p)[0]);
+    if (!fn) return;
+    nova_cyc_fin_lock();
+    int already = nova_ps_has(&g_cyc_fin, p);
+    if (!already) (void)nova_ps_insert(&g_cyc_fin, p);
+    nova_cyc_fin_unlock();
+    if (already) return;
+    if (nova_drop_done_take(p)) return;   /* finalised by an earlier free (resurrected then): not again */
+    __atomic_add_fetch(&NOVA_RC_COUNT(p), NOVA_RC_DROP_PIN, __ATOMIC_ACQ_REL);
+    ((void (*)(int64_t))(uintptr_t)fn)((int64_t)(uintptr_t)p);
+    __atomic_sub_fetch(&NOVA_RC_COUNT(p), NOVA_RC_DROP_PIN, __ATOMIC_ACQ_REL);
+    g_cyc_st_finalized++;
+}
+
+static int64_t nova_cyc_now_ns(void) {
+#ifdef _WIN32
+    return (int64_t)GetTickCount64() * 1000000;
+#else
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+#endif
+}
+
+/* One slice: up to max_roots roots. Returns objects freed, or -1 when it could not run (another
+   slice running, arena mode, the world did not stop). */
+static int64_t nova_cyc_slice(int64_t max_roots) {
+    if (nova_arena_mode) return -1;
+    int expect = 0;
+    if (!__atomic_compare_exchange_n(&g_cyc_busy, &expect, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return -1;
+    if (!nova_cyc_stw_acquire()) {
+        /* Back off: 1024 more candidates, doubling per failure in a row (up to 1M). */
+        if (g_cyc_fail_streak < 10) g_cyc_fail_streak++;
+        __atomic_store_n(&g_cyc_retry_at, nova_cyc_cand_total() + ((int64_t)1024 << g_cyc_fail_streak), __ATOMIC_RELAXED);
+        g_cyc_st_skipped++;
+        __atomic_store_n(&g_cyc_busy, 0, __ATOMIC_RELEASE);
+        return -1;
+    }
+    g_cyc_fail_streak = 0;
+    int64_t t0 = g_cyc_stats_on ? nova_cyc_now_ns() : 0;
+    NovaCycG g;
+    memset(&g, 0, sizeof(g));
+    int stw = 1;
+    int64_t nroots = 0, freed = 0;
+
+    /* Take the roots, an equal share from each shard (the world is stopped, so none can be
+       freed while we read them; the shard locks are still taken, as the rule for the sets). */
+    for (int si = 0; si < NOVA_CYC_SHARDS && !g.oom; si++) {
+        NovaCycShard* sh = &g_cyc_sh[(si + (int)g_cyc_st_slices) & (NOVA_CYC_SHARDS - 1)];
+        int64_t quota = (max_roots - nroots) / (NOVA_CYC_SHARDS - si);
+        if (quota < 1) quota = 1;
+        nova_cyc_lock_spin(&sh->spin);
+        NovaPtrSet* cs = &sh->set;
+        if (cs->used && cs->cap) {
+            size_t cap = cs->cap, i = sh->cursor % cap, seen = 0;
+            int64_t took = 0;
+            while (seen < cap && took < quota && !g.oom) {
+                void* p = cs->tab[i];
+                if (p && p != NOVA_CYC_TOMB) {
+                    cs->tab[i] = NOVA_CYC_TOMB; cs->used--; cs->tomb++;
+                    if (NOVA_RC_COUNT(p) > 0 && nova_cycg_add(&g, p) < 0) g.oom = 1;
+                    took++;
+                }
+                i = (i + 1) % cap; seen++;
+            }
+            nroots += took;
+            sh->cursor = i;
+            if (cs->used == 0 && cs->cap > 16384) {
+                free(cs->tab); cs->tab = NULL; cs->cap = 0; cs->tomb = 0;
+            } else if (cs->tomb > cs->cap / 4) {
+                (void)nova_ps_rehash(cs);
+            }
+        }
+        __atomic_store_n(&sh->n, (int64_t)cs->used, __ATOMIC_RELAXED);
+        nova_cyc_unlock_spin(&sh->spin);
+    }
+
+    /* MarkGray: the subgraph and the trial counts. */
+    while (g.sp && !g.oom) {
+        int32_t v = g.stk[--g.sp];
+        g.ebeg[v] = (int64_t)g.ne;
+        NovaCycEdgeCtx ec; ec.g = &g;
+        nova_cyc_slots(g.obj[v], nova_cyc_v_edge, &ec);
+        g.eend[v] = (int64_t)g.ne;
+    }
+    int64_t nwhite = 0, ndrop = 0;
+    if (!g.oom) {
+        /* Scan: anything referenced from outside, and all it reaches, is live. */
+        for (size_t i = 0; i < g.n && !g.oom; i++)
+            if (g.trial[i] > 0 && g.color[i] != 1) nova_cycg_blacken(&g, (int32_t)i, 1);
+    }
+    if (!g.oom) {
+        for (size_t i = 0; i < g.n; i++) {
+            if (g.color[i] != 0) continue;
+            nwhite++;
+            void* o = g.obj[i];
+            if ((NOVA_RC_TAG(o) & 0x7) == NOVA_MEM_STRUCT && nova_struct_meta_drop(((int64_t*)o)[0])) ndrop++;
+        }
+    }
+    if (g.oom || nwhite == 0) {
+        nova_cyc_stw_release(); stw = 0;
+        goto done;
+    }
+
+    if (ndrop == 0) {
+        /* No destructor: zero the counts (weak_upgrade can no longer revive one), cut the
+           edges inside the group, then free outside the stopped world. */
+        for (size_t i = 0; i < g.n; i++) if (g.color[i] == 0) NOVA_RC_COUNT(g.obj[i]) = 0;
+        for (size_t i = 0; i < g.n; i++) if (g.color[i] == 0) nova_cyc_slots(g.obj[i], nova_cyc_v_cut, &g);
+        nova_cyc_stw_release(); stw = 0;
+        for (size_t i = 0; i < g.n; i++) if (g.color[i] == 0) { nova_rc_free(g.obj[i]); freed++; }
+        goto done;
+    }
+
+    /* Destructors: hold every member, let the world go, run each destructor once. */
+    for (size_t i = 0; i < g.n; i++) if (g.color[i] == 0) NOVA_RC_COUNT(g.obj[i]) += 1;
+    nova_cyc_stw_release(); stw = 0;
+    for (size_t i = 0; i < g.n; i++) {
+        if (g.color[i] != 0) continue;
+        void* o = g.obj[i];
+        if ((NOVA_RC_TAG(o) & 0x7) == NOVA_MEM_STRUCT && NOVA_STRUCT_HASHED(o)) nova_cyc_finalize(o);
+    }
+    if (nova_cyc_stw_acquire()) {
+        stw = 1;
+        /* Recheck: a member whose count now exceeds hold + edges from the group was stored
+           somewhere by a destructor; it and all it reaches in the group stay. */
+        int32_t* incnt = (int32_t*)calloc(g.n, sizeof(int32_t));
+        int32_t* kids = (int32_t*)malloc(sizeof(int32_t) * 64);
+        if (!incnt || !kids) {
+            free(incnt); free(kids);
+            for (size_t i = 0; i < g.n; i++) if (g.color[i] == 0) g.color[i] = 2;
+        } else {
+            NovaCycInCtx ic; ic.g = &g; ic.incnt = incnt;
+            for (size_t i = 0; i < g.n; i++) if (g.color[i] == 0) nova_cyc_slots(g.obj[i], nova_cyc_v_incount, &ic);
+            g.sp = 0;
+            for (size_t i = 0; i < g.n; i++)
+                if (g.color[i] == 0 && NOVA_RC_COUNT(g.obj[i]) - 1 - incnt[i] > 0) {
+                    g.color[i] = 2;
+                    if (!nova_cycg_push(&g, (int32_t)i)) g.oom = 1;
+                }
+            size_t kcap = 64;
+            while (g.sp && !g.oom) {
+                int32_t v = g.stk[--g.sp];
+                /* children of v that are still white: count first, then collect */
+                NovaCycKids kc; kc.g = &g; kc.want = 0; kc.n = 0;
+                /* worst case: every slot is a white member */
+                size_t need = 0;
+                {
+                    NovaMemTag t = NOVA_RC_TAG(g.obj[v]);
+                    if ((t & 0x7) == NOVA_MEM_STRUCT) need = 64;
+                    else if (t == NOVA_MEM_LIST) need = (size_t)((NovaList*)g.obj[v])->size;
+                    else if (t == NOVA_MEM_DICT) need = (size_t)((NovaDict*)g.obj[v])->size * 2;
+                }
+                if (need > kcap) {
+                    int32_t* nk = (int32_t*)realloc(kids, need * sizeof(int32_t));
+                    if (!nk) { g.oom = 1; break; }
+                    kids = nk; kcap = need;
+                }
+                kc.out = kids;
+                nova_cyc_slots(g.obj[v], nova_cyc_v_kids, &kc);
+                for (size_t k = 0; k < kc.n; k++) {
+                    g.color[kids[k]] = 2;
+                    if (!nova_cycg_push(&g, kids[k])) { g.oom = 1; break; }
+                }
+            }
+            if (g.oom) for (size_t i = 0; i < g.n; i++) if (g.color[i] == 0) g.color[i] = 2;
+            free(incnt); free(kids);
+        }
+        for (size_t i = 0; i < g.n; i++) if (g.color[i] == 0) NOVA_RC_COUNT(g.obj[i]) = 0;
+        for (size_t i = 0; i < g.n; i++) if (g.color[i] == 0) nova_cyc_slots(g.obj[i], nova_cyc_v_cut, &g);
+        nova_cyc_stw_release(); stw = 0;
+        for (size_t i = 0; i < g.n; i++) {
+            if (g.color[i] == 2) { g_cyc_st_resurrected++; nova_rc_dec_internal((int64_t)(uintptr_t)g.obj[i]); }
+            else if (g.color[i] == 0) { nova_rc_free(g.obj[i]); freed++; }
+        }
+    } else {
+        /* The world would not stop again: keep the group, record it as candidates (their
+           destructors are recorded as run), and let the holds go. A later slice frees it. */
+        for (size_t i = 0; i < g.n; i++) if (g.color[i] == 0) (void)nova_cyc_cand_add(g.obj[i]);
+        for (size_t i = 0; i < g.n; i++) if (g.color[i] == 0) nova_rc_dec_internal((int64_t)(uintptr_t)g.obj[i]);
+    }
+
+done:
+    if (stw) nova_cyc_stw_release();
+    /* Adapt: garbage found keeps slices frequent; little found spaces them out (up to the live
+       object count, so an acyclic program pays almost nothing). */
+    {
+        int64_t live = __atomic_load_n(&nova_mem_live, __ATOMIC_RELAXED);
+        int64_t cap = live > NOVA_CYC_MIN_TRIGGER ? live : NOVA_CYC_MIN_TRIGGER;
+        int64_t trig = g_cyc_trigger;
+        if (!g.oom && freed * 4 >= nroots) trig = NOVA_CYC_MIN_TRIGGER;
+        else trig = trig * 2 < cap ? trig * 2 : cap;   /* little garbage, or a subgraph too big */
+        __atomic_store_n(&g_cyc_trigger, trig, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&g_cyc_retry_at, 0, __ATOMIC_RELAXED);
+    g_cyc_st_slices++; g_cyc_st_roots += nroots; g_cyc_st_visited += (int64_t)g.n; g_cyc_st_freed += freed;
+    if (g_cyc_stats_on) { int64_t dt = nova_cyc_now_ns() - t0; if (dt > g_cyc_st_maxns) g_cyc_st_maxns = dt; }
+    nova_cycg_free(&g);
+    __atomic_store_n(&g_cyc_busy, 0, __ATOMIC_RELEASE);
+    return freed;
+}
+
+/* 1 when `p` holds at least one cycle-capable child now (or might: a long list or dict is not
+   read past its first NOVA_CYC_PEEK entries). An object with no such child cannot be on a cycle
+   at this moment, and if it becomes part of one later, the decrement that later leaves that cycle
+   unreachable lands on a member that has a child then (its successor on the cycle), which is
+   recorded instead -- so skipping it loses no cycle (Bacon & Rajan's argument, unchanged). */
+#define NOVA_CYC_PEEK 8
+static int nova_cyc_has_capable_child(void* p, NovaMemTag tag) {
+    if ((tag & 0x7) == NOVA_MEM_STRUCT) {
+        int64_t* slots = (int64_t*)p;
+        uint64_t mask = nova_struct_bitmap_for_hash(slots[0]);
+        int64_t nslots = NOVA_STRUCT_NSLOTS(p), lim = nslots < 64 ? nslots : 64;
+        for (int64_t i = 1; i < lim; i++)
+            if (((mask >> (uint64_t)i) & 1ull) && nova_cyc_capable(slots[i])) return 1;
+        return 0;
+    }
+    if (tag == NOVA_MEM_LIST) {
+        NovaList* l = (NovaList*)p;
+        int64_t n = l->size < NOVA_CYC_PEEK ? l->size : NOVA_CYC_PEEK;
+        for (int64_t i = 0; i < n; i++) if (nova_cyc_capable(l->data[i])) return 1;
+        return l->size > NOVA_CYC_PEEK;
+    }
+    NovaDict* d = (NovaDict*)p;
+    int64_t n = d->size < NOVA_CYC_PEEK ? d->size : NOVA_CYC_PEEK;
+    for (int64_t i = 0; i < n; i++)
+        if (nova_cyc_capable(d->vals[i]) || nova_cyc_capable(d->keys[i])) return 1;
+    return d->size > NOVA_CYC_PEEK;
+}
+
+/* nova_rc_dec_internal left `p` alive: record it when it can be part of a cycle. */
+static void nova_cyc_candidate(void* p, NovaMemTag tag) {
+    if ((tag & 0x7) == NOVA_MEM_STRUCT) {
+        if (!nova_cyc_type_may_cycle(((int64_t*)p)[0])) goto safepoint;
+    } else if (tag == NOVA_MEM_LIST) {
+        if (((NovaList*)p)->elem_kind != 0) goto safepoint;
+    }
+    if (!nova_cyc_has_capable_child(p, tag)) goto safepoint;
+    /* A shard holds 1/NOVA_CYC_SHARDS of the candidates, so the total is only summed when this
+       shard alone is past its share of the trigger. */
+    int64_t trig = __atomic_load_n(&g_cyc_trigger, __ATOMIC_RELAXED);
+    if (nova_cyc_cand_add(p) * NOVA_CYC_SHARDS >= trig) {
+        int64_t n = nova_cyc_cand_total();
+        if (n >= trig && n >= __atomic_load_n(&g_cyc_retry_at, __ATOMIC_RELAXED)) {
+            if (!__atomic_load_n(&g_cyc_busy, __ATOMIC_ACQUIRE)) { (void)nova_cyc_slice(NOVA_CYC_SLICE_ROOTS); return; }
+            /* Back-pressure: far behind while another thread's slice runs (several carriers
+               making garbage faster than one slice frees it): wait for that slice, so garbage
+               cannot outrun the collector without bound. */
+            if (n >= 4 * trig + 4 * NOVA_CYC_SLICE_ROOTS) {
+                while (__atomic_load_n(&g_cyc_busy, __ATOMIC_ACQUIRE) && !__atomic_load_n(&g_cyc_stw, __ATOMIC_RELAXED))
+                    nova_cyc_relax();
+            }
+        }
+    }
+safepoint:
+    if (__atomic_load_n(&g_cyc_stw, __ATOMIC_RELAXED)) nova_cyc_safepoint();
+}
+
+/* nova_rc_free is releasing `p`: forget it. Returns 1 when a slice already ran its destructor. */
+static int nova_cyc_forget(void* p, NovaMemTag tag) {
+    if (!((tag & 0x7) == NOVA_MEM_STRUCT || tag == NOVA_MEM_LIST || tag == NOVA_MEM_DICT)) return 0;
+    int fin = 0;
+    NovaCycShard* sh = nova_cyc_shard(p);
+    if (__atomic_load_n(&sh->n, __ATOMIC_RELAXED)) {
+        nova_cyc_lock_spin(&sh->spin);
+        if (nova_ps_remove(&sh->set, p)) __atomic_store_n(&sh->n, (int64_t)sh->set.used, __ATOMIC_RELAXED);
+        nova_cyc_unlock_spin(&sh->spin);
+    }
+    if (__atomic_load_n(&g_cyc_nfin, __ATOMIC_RELAXED)) {
+        nova_cyc_fin_lock();
+        fin = nova_ps_remove(&g_cyc_fin, p);
+        nova_cyc_fin_unlock();
+    }
+    return fin;
+}
+
+static void nova_cyc_auto_init(void) {
+    const char* e = getenv("NOVA_CYCLE_AUTO");
+    g_cyc_auto = (e && e[0] == '0') ? 0 : 1;
+    const char* s = getenv("NOVA_CYCLE_STATS");
+    g_cyc_stats_on = (s && s[0] && s[0] != '0') ? 1 : 0;
+}
+static void nova_cyc_auto_report(void) {
+    if (!g_cyc_stats_on) return;
+    fprintf(stderr, "=== NOVA cycle collector: %lld slice%s, %lld roots, %lld visited, %lld freed, "
+            "%lld finalized, %lld kept by a destructor, %lld skipped (world busy), longest slice %lld us ===\n",
+            (long long)g_cyc_st_slices, g_cyc_st_slices == 1 ? "" : "s", (long long)g_cyc_st_roots,
+            (long long)g_cyc_st_visited, (long long)g_cyc_st_freed, (long long)g_cyc_st_finalized,
+            (long long)g_cyc_st_resurrected, (long long)g_cyc_st_skipped, (long long)(g_cyc_st_maxns / 1000));
+}
+/* cycle_collect(): every buffered candidate, now. Objects freed, or -1 if it could not run. */
+static int64_t nova_cyc_collect_all(void) {
+    int64_t total = 0;
+    int guard = 0;
+    while (nova_cyc_cand_total() > 0 && guard++ < 100000) {
+        int64_t r = nova_cyc_slice(NOVA_CYC_SLICE_ROOTS);
+        if (r < 0) return total > 0 ? total : -1;
+        total += r;
+    }
+    return total;
+}
+#else
+static void nova_cyc_auto_init(void) {}
+static void nova_cyc_auto_report(void) {}
+static int64_t nova_cyc_collect_all(void) { return -1; }
+#endif /* NOVA_NO_CYCLE_COLLECT */
 
 void nova_rt_cleanup(void) {
 #ifndef NOVA_NO_SYSHEADERS
     /* 1.7: cycle report BEFORE the heap profile, so "held only by cycles = N" reads
        directly above the "still-live objects = N" line it explains. */
     nova_cyc_report();
+    nova_cyc_auto_report();   /* 4.5: NOVA_CYCLE_STATS=1 */
     /* #31 heap profiler: print the per-tag allocation breakdown at exit when requested. */
     if (getenv("NOVA_HEAP_PROFILE")) {
         const char* _hp_names[16] = {0};
@@ -28736,6 +29628,16 @@ static const char* nova_struct_meta_name(int64_t hash) {
 static int nova_struct_meta_is_variant(int64_t hash) {
     const NovaStructMeta* m = nova_struct_meta_for_hash(hash);
     return m ? (int)m->is_variant : 0;
+}
+
+/* 4.5: the hash of the struct type registered under `name` (the cycle collector reads field
+   types by name). Linear, like the lookups above; its answers are cached by the caller. */
+static int64_t nova_struct_meta_hash_by_name(const char* name, int* found) {
+    *found = 0;
+    if (!name) return 0;
+    for (int i = 0; i < g_struct_meta_count; i++)
+        if (g_struct_meta[i].name && strcmp(g_struct_meta[i].name, name) == 0) { *found = 1; return g_struct_meta[i].hash; }
+    return 0;
 }
 
 /* ── Face read-set registry (PRISM M3.4 §3's runtime bridge, PRISM_M3_4_REACTIVITY_DESIGN.md

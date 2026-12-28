@@ -1,0 +1,51 @@
+// Roadmap 4.5 with 4.6: every object the cycle collector frees has its destructor run exactly once.
+// 20000 two-object cycles with destructors are made and released (nova_rt_rc_drop_temp stands for
+// the compiler's drop of a dead local); cycle_collect() frees them. Each destructor logs its tag:
+// 40000 entries, no tag twice. The destructor of tag 7 stores self (resurrection): the collector
+// keeps tag 7 and the peer it reaches (tag 6, whose destructor also ran, as Python's gc does), and
+// when keep lets go of them a later collection frees both WITHOUT running either destructor again.
+extern fn nova_rt_rc_drop_temp(x: any) -> int
+let log = []
+let keep = []
+
+type Node
+    peer: Node
+    tag: int
+
+fn Node.drop(self)
+    push(log, self.tag)
+    if self.tag == 7
+        push(keep, self)
+
+fn make(i: int) -> int
+    let a = Node(null, 2 * i)
+    let b = Node(null, 2 * i + 1)
+    a.peer = b
+    b.peer = a
+    unsafe nova_rt_rc_drop_temp(a)
+    unsafe nova_rt_rc_drop_temp(b)
+    1
+
+fn main()
+    let n = 20000
+    let mut i = 0
+    while i < n
+        make(i)
+        i = i + 1
+    print(cycle_collect() >= 0)
+    print(len(log) == 2 * n)
+    let seen = {}
+    let dup = 0
+    for t in log
+        if contains(seen, str(t))
+            dup = dup + 1
+        seen[str(t)] = 1
+    print(dup)
+    print(len(seen) == 2 * n)
+    print(len(keep))
+    print(str(keep[0].tag) + " " + str(keep[0].peer.tag))
+    let before = live_count()
+    keep[0] = 0
+    print(cycle_collect())
+    print(before - live_count())
+    print(len(log) == 2 * n)
