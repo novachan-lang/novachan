@@ -28,6 +28,7 @@ which is reported but never counts as a pass):
                   service fail (e.g. the random source) so the program's handling of it is seen
   name.setup      one command (split like a shell line, no shell) run in the work dir before the
                   program, e.g. to make a throwaway certificate, so no key is ever committed
+  name.env        NOVA_X=V lines set for the row's compile (a compiler switch the row tests)
   name.memlimit   an address-space limit in MiB (RLIMIT_AS, as `ulimit -v` sets) for the program's
                   run, so a program that cannot start or allocate under a capped sandbox is seen
 A sidecar that cannot be built or run (runtime, sanitizer, shim, setup) is a FAIL even on an xfail row, so a
@@ -128,7 +129,16 @@ def check(name, kind, status, a, here, rt_obj):
             return None, "missing file " + os.path.basename(need)
     if not LINUX and any(os.path.exists(os.path.join(here, name + e)) for e in (".sanitize", ".preload.c", ".memlimit")):
         return "skip", "needs a Linux sanitizer, LD_PRELOAD or rlimit"
-    rc, out, err = run([a.compiler, src, ll], COMPILE_S, cwd=here,
+    # name.env: NOVA_X=V lines set for this row's compile (a compiler switch the row tests).
+    cenv = None
+    env_lines = [l.strip() for l in (sidecar(here, name, ".env") or "").splitlines() if l.strip()]
+    if env_lines:
+        cenv = dict(os.environ)
+        for l in env_lines:
+            k, _, v = l.partition("=")
+            cenv[k.strip()] = v.strip()
+        cenv["NOVA_NO_CACHE"] = "1"
+    rc, out, err = run([a.compiler, src, ll], COMPILE_S, cwd=here, env=cenv,
                        limit_mb=COMPILE_MEM_MB if LINUX else None)
     if rc != 0 or not os.path.isfile(ll):
         if kind == "err" and rc is not None and rc > 0:

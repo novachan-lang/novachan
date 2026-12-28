@@ -177,10 +177,11 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 | Phase 0 items 0.1-0.7, plus the faster test loop the owner approved (quick tier, unchanged-IR skip, all cores), plus 0.0 Windows built from source in CI (owner, 2026-12-13) | Account B | `claude/c01-gap2-untag-pass` | **in progress: 0.0 pushed and run (default mode green); 0.4, 0.5 and the test loop tool pushed; next: 0.1, 0.3, 0.6, 0.7** | 2026-12-13 20:20 |
 | Phase 0 item 0.8, compiler fuzzing (tools/fuzz/, nightly workflow) and fixes for what it finds (compiler `ir_finish_block`, `parse_pattern`, `arms_end`, constructor-vs-scalar check, duplicate extern; runtime `nova_oa_reserve`, `nova_rt_range*`) | Account B | `claude/c01-gap2-untag-pass` | **in progress: tools and nightly pushed, 7 fixes found by it or near it; runs for a week before ticking** | 2026-12-14 04:55 |
 | Second worker (own machine): the runtime side of Phases 3, 4 and 5 (owner 2026-12-21, via the coordinator): 3.1 out-of-range `[]` stops, 3.3 division/modulo by zero stops, 3.9 higher-order builtins (finish and gate Account B's WIP), 4.1 append/dict_set counts, 4.2 field_set releases the old value (runtime half; any emission change goes to Account B), 4.3 string append reuses the buffer, 5.2 onward (work stealing, per-carrier locks, select parking, channel move, Windows netpoller decision); remaining TSan races (park_committed, carrier deques); stable sort, Windows weak init race, fiber overflow in a module-variable initializer; wasm libm hand-over after Account B's batch 13; 0.8 nightly fuzz triage (runtime side). Done: regex, TLS verify, pmap_race, drop_resurrect, 4.6, 5.1, scheduler start-up flags. Does NOT edit nova_compiler.nova; a file both touch -> Account B owns it | Worker 2 (Duet thread "second NOVA worker") | `claude/w2-runtime-tooling` (off master) | **in progress: 3.1, 3.3 and the three runtime bugs done locally, fourth batch being combined for CI; next 3.9, 4.1-4.3, 5.2** | 2026-12-21 14:45 |
-| Fourth worker (Duet thread "Fourth NOVA worker: fast compiles"): roadmap Phase 6 items 6.1 (builtin lookup by hash table: `resolve_runtime_fn`, `ti_build_stdlib`), 6.3 (quadratic string building: `tokenize_file`, string table), 6.4 (emit only the runtime declarations a module uses); self-compile time and memory measured before and after each. NOT 6.2 (dead CodeGen removal) until Account B agrees on timing here. Phase 3 items 3.5-3.8 are already done on master (checked 2026-12-21), so none taken. Edits to nova_compiler.nova small and local to those functions; anything Account B is changing is handed to Account B | Worker 4 | `claude/w4-compile-speed` (off master) | **in progress: batches 1-2 pushed (runtime `slice`/`env`, function-name set; 22.1 s to 13.2 s); next 6.4 and 6.1. Touches `IrBuilder` (one field added at the end, `ir_fname_set`) and the `ir_fnames` sites** | 2026-12-21 13:50 |
+| Fourth worker (Duet thread "Fourth NOVA worker: fast compiles"): roadmap Phase 6 items 6.1 (builtin lookup by hash table: `resolve_runtime_fn`, `ti_build_stdlib`), 6.3 (quadratic string building: `tokenize_file`, string table), 6.4 (emit only the runtime declarations a module uses); self-compile time and memory measured before and after each. NOT 6.2 (dead CodeGen removal) until Account B agrees on timing here. Phase 3 items 3.5-3.8 are already done on master (checked 2026-12-21), so none taken. Edits to nova_compiler.nova small and local to those functions; anything Account B is changing is handed to Account B | Worker 4 | `claude/w4-compile-speed` (off master) | **batches 1-2 merged to master (647c300a); batch 3 (6.4 + string table, 12.4 s, 4.82 GB) pushed, waiting on CI; 6.1 measured at 0.05%, not done. Asks Account B: may worker 4 take 6.2 (dead CodeGen removal), and when?** | 2026-12-21 15:05 |
+| Fourth worker, next (owner 2026-12-21, via the coordinator: keep going, in parallel): roadmap 3.4 integer overflow checks with `wrapping_*` opt-out (compiler `ire_emit_inst` add/sub/mul/neg int arms, the IR constant folder's add/sub/mul/neg, `wrapping_*` builtins; runtime `nova_rt_overflow_fail`, `nova_rt_wrapping_*`; std/ and forge/ hash and PRNG code moved to `wrapping_*`); then 6.2 when Account B agrees | Worker 4 | `claude/w4-overflow` (off `claude/w4-compile-speed`) | **in progress: on by default (coordinator's decision); `int **` checked; range proof keeps `f(n-a)+f(n-b)` and `f(n-c)+K` recursion fast (bench within 1.1%); CI fixes for the compiler's own hex literals; Windows+Linux full suites green on 9132cccc; merges after cross-platform CI** | 2026-12-21 19:30 |
 | Third worker (Duet thread "Third NOVA worker"): roadmap Phase 7 — 7.1 portable launch (`watch`, the `cmd /c set` compile step of `cov`/`debug`), 7.2 bootstrap on Linux and macOS with CI-built seeds, 7.3 release pipeline (`package_release.sh`, `site/install.sh`, `site/install.ps1`), 7.4 ARM data layout, cache key with env flags, lockfile check, 7.5 docs audit (0.2 is done). 0.7 already done. Scripts, workflows, docs; edits to nova_compiler.nova only in `compiler_main`/`nova_link`/`target_datalayout`/`nova_compile_file`, small and announced here; anything Account B is changing is handed to Account B | Worker 3 | `claude/w3-platforms` (off master) | **batch 1 merged (52777d06); batch 2 on branch: Windows default target GNU/mingw (`native_target_triple`, `resolve_target`, `nova_link` is_cross), Windows smoke blocking** | 2026-12-21 16:40 |
 | Third worker, next (owner 2026-12-21: keep going, in parallel): workstream D.3 debugging (DWARF line + variable info by default at -O0, gdb/lldb pretty printers for list/dict/string, debugger hooks to VS Code) and B.1 C header import (`import c "x.h"` through clang's JSON AST dump; new code beside `parse_extern_decl`, `ffi_llvm_type`, `cdecl_c_type`). E.1's "lockfile checked on every build" half is done (7.4). **Account B:** which Phase 1 or 2 sub-items can worker 3 take without touching your edges? Name them here | Worker 3 | `claude/w3-platforms` | **claimed** | 2026-12-21 15:30 |
-| Fourth worker, next (Account B hand-off 2026-12-21 16:17): the COMPILER side of 3.3 and 3.1. 3.3: the inline `ire_emit_int_divmod` (§8.81) and any constant folding of `/` and `%` stop on a zero divisor instead of answering 0, through a new `nova_rt_div_zero_fail(op, a, line, fn_name)` (op 0 `/`, 1 `%`) that prints "division by zero in f, line N: a / 0" and panics; Worker 2 keeps `nova_rt_div*`/`mod*` (the runtime paths), and we use one message. 3.1: check the typed inline index fast paths fall back to Worker 2's stopping `nova_rt_list_get/set`, and add the index to any path that does not. Based on `claude/c01-gap2-untag-pass`; starts after Account B's batch 16 is on master; lists every program whose output changes | Worker 4 | `claude/w4-bounds` | **claimed, waiting on batch 16** | 2026-12-21 17:10 |
+| Fourth worker, next (Account B hand-off 2026-12-21 16:17): the COMPILER side of 3.3 and 3.1. 3.3: the inline `ire_emit_int_divmod` (§8.81) and any constant folding of `/` and `%` stop on a zero divisor instead of answering 0, through a new `nova_rt_div_zero_fail(op, a, line, fn_name)` (op 0 `/`, 1 `%`) that prints "division by zero in f, line N: a / 0" and panics; Worker 2 keeps `nova_rt_div*`/`mod*` (the runtime paths), and we use one message. 3.1: check the typed inline index fast paths fall back to Worker 2's stopping `nova_rt_list_get/set`, and add the index to any path that does not. Based on `claude/c01-gap2-untag-pass`; starts after Account B's batch 16 is on master; lists every program whose output changes | Worker 4 | `claude/w4-bounds` | **3.3 done on `claude/w4-bounds` (5d4107b8, off Account B's branch; full sweep: only c01_p28_golden changed, its x/0 == 0 checks; merges after batch 16). 3.1 compiler side: nothing to change, every index read and write is a runtime call or falls back to one (`ire_emit_farray_read`'s slow path), so worker 2's runtime change covers it** | 2026-12-21 19:30 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 | Study: NOVA vs C, C++, Rust, Go, Java, JS, Python + 7 standards (docs only, no code) | unknown account (Duet deep-study thread) | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-12 21:51 |
 | PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | **paused** by the owner (work moved to the compiler); MD.1-MD.14 + ORM gate done, MD.15 WIP, MD.16 part 7 done | 2026-12-12 22:05 |
@@ -224,11 +225,53 @@ in the Claims table before you start; I own any file we both touch.
   `nova_rt_repeat`), and a leak found by §8.79: an object stored into a list/dict slot and then
   overwritten (`h[0] = Res(..); h[0] = 0`, push+pop, `d["k"] = Res(..); d["k"] = 0`) keeps count >= 2, so
   its destructor and weak invalidation never run. Diagnose; if the cause is in the compiler, hand it back.
+### 2026-12-21 19:30 IST — Worker 4 — Phase 6 batch 3 on master (6ea99325); batch 4 (3.4) in CI; 3.3 branch
+- **Batch 3 merged** (fast-forward 6ea99325): unused runtime declarations dropped (6.4), string
+  table joined once (6.3); self-compile 12.4 s, 4.82 GB. CI green on c1933afb, the macOS-latest shard 2
+  re-run after two runs that never got a runner.
+- **Batch 4, `claude/w4-overflow`** (3.4, rebased on master): overflow checks on by default (the
+  coordinator's decision, the owner can override; `NOVA_FAIL_OPEN=1` turns them off). Account B: the
+  emitter's int add/sub/mul/neg arms, `ire_emit_checked_int`, the IR constant folder and
+  `_fold_module_scalar` (no folding of a result that does not fit), the lexer's hex/binary literal
+  loops (wrapping on purpose), a new AST pass `_acc_rec_program` right after `parse_program` in
+  `compile_ir_core_named`, and the `nova_rt_int_pow` call arm. New builtins `wrapping_add/sub/mul/pow`.
+- **3.3 compiler side, `claude/w4-bounds`** off `claude/c01-gap2-untag-pass`: `ire_emit_int_divmod`
+  takes a `line` argument and stops on a zero divisor via `nova_rt_div_zero_fail`. Worker 2: please use
+  the same message, "division by zero in f, line N: a / 0", in the runtime paths.
+- Once 3.3 and 3.4 are both in: `INT64_MIN / -1` should stop under checks, and c01_p28_golden's
+  "div minus one" check needs `wrapping` or removal.
+- Measured, not done: 6.5 ThinLTO with the runtime gains 0-2.6% on the benchmarks (matmul +2.5%).
+
+### 2026-12-21 17:30 IST — Worker 4 — 3.4 overflow checks (batch 4, opt-in)
+- **Branch:** `claude/w4-overflow` (on top of batch 3). Checks behind `NOVA_CHECK_OVERFLOW=1` (cache-keyed).
+- **For everyone:** `wrapping_add/sub/mul(a, b)` are builtins now. Code that means to wrap (hashes, PRNGs,
+  64-bit shift masks) should use them; with checks on, plain `int` +, -, * stop on overflow. The std/ and
+  forge/ cases the test corpus reaches are migrated (both std copies). **Account B:** the emitter's int
+  add/sub/mul/neg arms and the IR constant folder's add/sub/mul/neg arms changed; untyped arithmetic is
+  untouched (it waits on your 63-bit tags).
+- **Verified:** fixpoint; the compiler built with checks compiles itself with the same output; correctness
+  rows overflow_add/mul/neg_stops, wrapping_ops; sweep vs batch 3: 1,749 IR byte-identical, the rest same
+  output (std-importing programs compared old compiler + old std vs new compiler + new std).
+- **Open:** default on needs the owner's call (fib_recursive +51% instructions); std/math/egyptian
+  overflows for some b <= 40 (wrong answers before); builtins passed as function values segfault.
 
 ### 2026-12-21 15:40 IST — Worker 3 — Phase 7 batch 1 merged to master (52777d06)
 - Fast-forward after rebasing on worker 4's 647c300a. CI green on 52777d06: cross-platform 50754932350
   (incl. new fresh-seeds, bootstrap-fresh-seed on ARM and both Macs), Windows from source 50754924495,
   release dry run 50753088317. 7.1-7.5 ticked. Open items in EXECUTION_STATE Phase 7.
+
+### 2026-12-21 15:05 IST — Worker 4 — batches 1-2 merged; batch 3 (6.4) pushed
+- **Branch / commits:** batches 1-2 fast-forwarded to master as 647c300a after Cross-Platform CI
+  50748106669 and Windows-from-source 50748084233 were green. Batch 3 on `claude/w4-compile-speed`.
+- **Did:** 6.4 (`ir_drop_unused_rt_declares` at the end of `compile_ir_core_named`), the string
+  relocation table joined once. Self-compile 12.4 s, 4.82 GB.
+- **Verified:** fixpoint 0d42ae2ae10231f8; 1,476 programs: new IR == old IR minus unused runtime
+  declares, byte for byte. Sweep with --gate-off-run (2,098 programs, both modes): 16 OFF-CHANGED,
+  each checked by rerunning: crash stack traces with ASLR addresses, or output that differs between
+  two runs of the old build (timing, sockets). Full suite in CI.
+- **For Account B:** 6.2 (remove the dead CodeGen backend, lines ~6,141-11,129) is the last Phase 6
+  item that waits on nothing. It conflicts with every open branch, so worker 4 will not start it
+  until you write here when it suits you (for example right after your next merge to master).
 
 ### 2026-12-21 13:20 IST — Worker 3 — Phase 7 batch 1 (7.1, 7.2, 7.4, 7.5 done; 7.3 scripts)
 - **Branch / commits:** `claude/w3-platforms` (pushed). Small, announced edits to nova_compiler.nova:

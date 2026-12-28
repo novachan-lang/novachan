@@ -25,8 +25,7 @@ Decisions taken (owner's go-ahead on the roadmap, 2026-12-13): **Phase 0 runs fi
 work already in progress (scripts and CI only, no compiler code); **GPU kernels go through LLVM's own
 NVPTX/AMDGPU backends first, MLIR later** (C.2); **CPython 3.12 and newer** for in-process Python (B.3);
 **module-variable write rule = option 1** (owner, 2026-12-13: inside a function `x = 5` writes the
-top-level `x`, a local needs `let`; unblocks item 1.6). Still open: overflow model if checks cost over 3%
-(item 3.4).
+top-level `x`, a local needs `let`; unblocks item 1.6). Overflow model (item 3.4): checks always on, the coordinator's decision of 2026-12-21; the owner can override.
 
 **Safety contract, every commit, every phase** (miss one and the push is `WIP:` naming it): 1 fixpoint
 gen5 == gen6; 2 gate-off IR byte-identical on every test program; 3 gate-on differential, 0 broken;
@@ -633,6 +632,39 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     NO_FULLRC and gate-on, new row `try_from_variable` fails on the old runtime; `_branch_merge_test`
     now passes; instruction gate 1.000x; a 5M-iteration `?` loop runs in the same time. Open finding
     for Phase 4: that loop holds 0.23 GB, so each `step(i)?` Result wrapper appears to be kept.
+  - [~] 3.4 integer overflow (worker 4, 2026-12-21, branch `claude/w4-overflow`). **On by default
+    everywhere: the coordinator's decision of 2026-12-21 (option 1, checks always on, no release-mode
+    wrapping); the owner can still override it.** `NOVA_FAIL_OPEN=1` turns checks off (keyed in the .ll cache).
+    - A typed `int` (i64) +, -, * or unary - compiles to LLVM's `s{add,sub,mul}.with.overflow`, a branch
+      marked unlikely and `nova_rt_overflow_fail`, which stops with "integer overflow in grow, line 4: 10000 +
+      9223372036854775000 does not fit in an int (use wrapping_add if it is meant to wrap)". Sized ints
+      keep their own wrap rule; untyped (`any`) arithmetic goes through the runtime and waits on Phase 1's
+      63-bit tags. The constant folder does not fold an overflowing constant expression (it runs and
+      stops); its own arithmetic uses the exact `ir_*_overflows` tests.
+    - `wrapping_add`, `wrapping_sub`, `wrapping_mul` builtins: the plain instruction, marked so the
+      emitter leaves it unchecked. The compiler's own `type_name_hash` uses them, with fallback
+      definitions while the seeds predate the builtins.
+    - Range proof for `f(p - a) + f(p - b)` recursion (`_acc_rec_rewrite`): for that exact shape with a
+      base case `if p < K: return p or a literal >= 0`, results for p <= T provably fit (T = 63 for fib),
+      so f starts with `if p <= T: return __ar_f(p)`, an unchecked copy that LLVM turns back into its
+      accumulator loop. Past T the checked body runs and stops at the same add and line as before.
+    - Cost, instructions under valgrind against batch 3: all 6 benchmarks within 1.1% (fib_recursive
+      1.000, was 1.51 before the range proof). The compiler (2,607 checks) self-compiles in 12.8 s with
+      the same output; fixpoint fa37294a6ddea1c4.
+    - Full sweep with checks on (4,557 programs): 45 programs overflowed. 44 were hashes, random-number
+      generators and 64-bit shift helpers that mean to wrap; about 40 functions in 33 std files (and
+      their nova-compiler/std copies) and 3 Forge files now use `wrapping_*`, with identical results.
+      One was a real wrong answer: `std/math/egyptian.nova` greedy denominators passed 2^63 for 5/31
+      (1127619917796295 * 1127619917796295), and `forge_egyptian_test` printed "all passed" on wrapped
+      denominators that its own check summed with the same wrap. `eg_decompose` now returns [] when a
+      denominator would not fit, and the test expects that for 5/31. `probe_overflow` now passes.
+    - `int ** int` is checked too (`nova_rt_int_pow_checked`, same results when they fit; `wrapping_pow`
+      wraps). Programs using `**` (119) compared before and after: one changed, `c01_num_types_golden`,
+      whose check that `math_pow_int(3, 40) == 3 ** 40` relied on 3 ** 40 wrapping; it now compares
+      with `wrapping_pow(3, 40)`.
+    - Not yet: wider range analysis (LLVM already removes the `n - 1`, `n - 2` checks in fib), and
+      shifts. Found on the way: a builtin passed as a function value (`apply(max, 1, 2)`)
+      segfaults; not filed to a phase yet.
 - **Phase 4, correct and lean memory**: refcount fixes, `field_set` release, string append reuse,
   escape analysis, cycle collection, arena fixes. Gate: 0 LSan/ASan reports; peak memory within 1.5x of Rust.
 - **Phase 5, concurrency at Go's level**: work stealing, per-carrier locks, parking `select`,
@@ -712,6 +744,34 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     fixpoint 5c2abe9e4f059d31; old and new compiler give byte-identical IR on 575 programs (quick
     tier plus every program with closures, `spawn` or `extern`) in both memory modes; gate on same
     output (one program flagged noise, its gate-on IR checked byte-identical by hand).
+  - [x] 6.4 and the last 6.3 piece (worker 4, same day). 6.4: `ir_drop_unused_rt_declares` keeps a
+    one-line `declare` of a `@nova_rt_*` function only when another line of the module names it;
+    every other line is kept in order, so the module is the old one minus declarations nothing uses
+    (a name inside a string constant counts as a use, which can only keep one). The self-compile
+    keeps all 1,444 because its own string constants hold the declaration table. 6.3: the string
+    relocation table (`@.nova_strtab`, 8,023 entries for the self-compile) was built by appending
+    to one growing string; now pieces are joined once. Self-compile 13.2 s to 12.4 s and peak
+    memory 5.40 GB to 4.82 GB (the copies of the growing table were kept). Proof: fixpoint
+    0d42ae2ae10231f8; on every top-level test program that compiles standalone (1,476; 3,081 fail
+    standalone on both builds, mostly imports that need the library install), the new compiler's
+    IR equals the old compiler's IR with unused runtime declarations removed, byte for byte
+    (`declare` lines 2,131,742 to 58,345); the sweep with the library install runs the programs
+    whose IR changed, in both memory modes (see the commit). 6.4 matters most for 6.6, where
+    every module would otherwise carry the whole table. Two checks had passed only because every
+    module declared every runtime function, and failed on the first CI run: `nova self-test`
+    looked for the text `nova_rt_print_any`, which a typed `print` no longer calls (now it checks
+    the `call` to `nova_rt_print_int` / `nova_rt_print_str`), and `_unbox_readonly_gate.ps1` read the
+    `readonly` attribute from a program that no longer calls either unbox (now it reads the
+    emitter's declare line). Fixpoint after that fix 0aa51ab0e62c6447.
+  - 6.1 measured, not done (worker 4, same day): on the self-compile `resolve_runtime_fn` costs 70 M
+    instructions and `ti_build_stdlib` 25 M, together 0.05% of 119 G. A hash table would save
+    about 6 ms on a 2,666-line rewrite that every open branch touches; left as is unless a later
+    profile shows it.
+  - Where the self-compile stands after worker 4's batches (master 9218081 to this branch): 22.1 s
+    to 12.4 s, 5.39 GB to 4.82 GB, on a 4-core Linux box. What is left is mostly
+    `nova_mem_find_tag` (44% of instructions, from untyped `==`, `list_get`, `index_get` and string
+    checks), which item 1.9 removes from typed paths; memory is objects never freed (38.6 M of 43.4
+    M allocations still live at exit, `NOVA_HEAP_PROFILE=1`), Phase 4.
 - **Phase 7, every platform and honest numbers**: portable launch, bootstraps, release pipeline,
   ARM layout, docs audit. Gate: CI green on Linux, macOS and Windows; no uncited performance claim.
   - [x] 7.1, 7.2, 7.4 (2026-12-21, worker 3, branch `claude/w3-platforms`): `watch`/`cov`/`debug`
