@@ -12620,8 +12620,8 @@ typedef struct NovaSchedTask {
     int64_t  recv_last;            /* the current candidate (stashed by recv_next), so the wildcard `_ => __recv_defer()`
                                       arm can defer it without a binding. Per-task + sequential (one receive at a time). */
     /* Stage-2 `receive ... after N`: an absolute monotonic-ms deadline for the current timed receive.
-       recv_has_deadline=0 -> untimed (recv_next blocks/parks forever, as Stage-1). recv_next_timed polls
-       the mailbox + cooperatively yields until a message arrives OR now >= recv_deadline_ms (then src=3). */
+       recv_has_deadline=0 -> untimed (recv_next blocks/parks forever, as Stage-1). recv_next_timed parks
+       on the mailbox until a message arrives OR now >= recv_deadline_ms (then src=3). -1 = for ever. */
     int      recv_has_deadline;    /* 1 if the current receive has an `after` clause */
     int64_t  recv_deadline_ms;     /* absolute nova_sched_now_ms() deadline; only meaningful when recv_has_deadline */
     /* Generational slot-map reclaim (the task-struct leak fix): the spawn HANDLE is an ODD-encoded
@@ -13862,8 +13862,21 @@ static inline void nova_ch_unlock(NovaChannel* ch) {
    channel listed twice gets one node), because a waker that claimed it may hold that lock while it
    waits for the selector to finish parking. */
 #define NOVA_SEL_STACK_NODES 8
+/* A timeout this long (2^40 ms, about 35 years) or longer waits for ever: `receive ... after` /
+   select_timeout with a huge N must not overflow now + N into a deadline in the past. */
+#define NOVA_TIMEOUT_FOREVER_MS (((int64_t)1) << 40)
+/* Absolute nova_sched_now_ms() deadline for a relative timeout plus `slack` ms, or -1 (for ever) for
+   a negative or saturating timeout (fz8's nova_deadline_after_ms saturates the add itself). */
+static int64_t nova_deadline_or_forever(int64_t timeout_ms, int64_t slack) {
+    if (timeout_ms < 0 || timeout_ms >= NOVA_TIMEOUT_FOREVER_MS) return -1;
+    return nova_deadline_after_ms(timeout_ms, slack);
+}
+static int64_t nova_select_park_until(NovaChannel** chs, int64_t n, int64_t deadline, int64_t* out_value);
 static int64_t nova_select_park(NovaChannel** chs, int64_t n, int64_t timeout_ms, int64_t* out_value) {
-    int64_t deadline = (timeout_ms >= 0) ? nova_deadline_after_ms(timeout_ms, timeout_ms > 0 ? 1 : 0) : -1;   /* fz8: saturating */
+    return nova_select_park_until(chs, n, nova_deadline_or_forever(timeout_ms, timeout_ms > 0 ? 1 : 0), out_value);
+}
+/* The same with an absolute deadline (nova_sched_now_ms() clock; -1 = for ever). */
+static int64_t nova_select_park_until(NovaChannel** chs, int64_t n, int64_t deadline, int64_t* out_value) {
     NovaSelNode stack_nodes[NOVA_SEL_STACK_NODES];
     NovaSelNode* nodes = (n <= NOVA_SEL_STACK_NODES) ? stack_nodes : (NovaSelNode*)malloc((size_t)n * sizeof(NovaSelNode));
     int green = nova_sched_in_task();
@@ -13977,7 +13990,8 @@ static int64_t nova_select_park(NovaChannel** chs, int64_t n, int64_t timeout_ms
                             if (nova_sel_fire(&w)) { w.index = -1; w.os_done = 1; break; }
                             rem = 1;
                         }
-                        ms = (rem > 0x7FFFFFFFLL) ? (DWORD)0x7FFFFFFF : (DWORD)rem;   /* fz8: no DWORD wrap */
+                        if (rem > 86400000) rem = 86400000;   /* one wait at most a day; the loop re-checks */
+                        ms = (DWORD)rem;
                     }
                     SleepConditionVariableCS(&w.cv, &w.m, ms);
                 }
@@ -13991,6 +14005,7 @@ static int64_t nova_select_park(NovaChannel** chs, int64_t n, int64_t timeout_ms
                             if (nova_sel_fire(&w)) { w.index = -1; w.os_done = 1; break; }
                             rem = 1;
                         }
+                        if (rem > 86400000) rem = 86400000;   /* one wait at most a day; the loop re-checks */
                         struct timespec ts;
                         clock_gettime(CLOCK_REALTIME, &ts);
                         ts.tv_sec  += rem / 1000;
@@ -14998,10 +15013,12 @@ int64_t nova_rt_recv_defer(void) {
 /* ── Stage-2 `receive ... after N` (timeout) ───────────────────────────────────
    Desugars to: __recv_begin_timed(N); while true { let m = __recv_next_timed();
    if __recv_timed_out() { <after-body>; break } match m { <arm>: commit;body;break ; _ => defer } }.
-   recv_next_timed mirrors nova_rt_select_timeout: scan the save-queue first (instant), then POLL the
-   mailbox with channel_try_recv + cooperative yield until a message arrives OR the absolute deadline
-   passes (then src=3). Poll-yield (not a true park) is the established NOVA channel-or-timeout pattern
-   (select_timeout) -- sound on green tasks (yields the carrier, never starves siblings) at N=1. */
+   recv_next_timed scans the save-queue first (instant), then waits on the mailbox like a one-channel
+   select_timeout (5.4, nova_select_park_until): the task registers as a select waiter on its mailbox
+   and parks; a send hands it the message, or the deadline fires (green: the carrier's timer list;
+   an OS thread: a timed condition wait). One claim (nova_sel_fire) decides between the two, so a
+   message is never lost or delivered twice. A deadline of now+N persists across the re-scans of one
+   receive (every unmatched message is deferred, and the wait resumes with the time that is left). */
 int64_t nova_rt_recv_begin_timed(int64_t timeout_ms) {
     NovaSchedTask* t = NOVA_TLS(nova_sched_current);
     if (!t) return 0;
@@ -15010,9 +15027,10 @@ int64_t nova_rt_recv_begin_timed(int64_t timeout_ms) {
     t->recv_initial = nova_rt_list_len(t->save_queue);
     t->recv_src = 0;
     t->recv_has_deadline = 1;
-    /* negative timeout == wait forever (degenerates to the untimed path); else absolute deadline.
-       `after 0` -> deadline = now -> drains currently-available messages then times out immediately. */
-    t->recv_deadline_ms = (timeout_ms >= 0) ? nova_deadline_after_ms(timeout_ms, 0) : -1;   /* fz8: saturating */
+    /* negative (or >= ~35 years) timeout == wait forever (degenerates to the untimed path); else an
+       absolute deadline. `after 0` -> deadline = now -> drains currently-available messages then
+       times out immediately. */
+    t->recv_deadline_ms = nova_deadline_or_forever(timeout_ms, 0);
     return 0;
 }
 int64_t nova_rt_recv_next_timed(void) {
@@ -15027,36 +15045,16 @@ int64_t nova_rt_recv_next_timed(void) {
         return m;
     }
     NovaChannel* ch = (NovaChannel*)(uintptr_t)t->mailbox;
-    int64_t spins = 0;
-    while (1) {
-        int64_t v = 0;
-        if (ch && channel_try_recv(ch, &v)) {
-            t->recv_src = 2;
-            t->recv_last = v;
-            return v;
-        }
-        /* deadline reached (recv_deadline_ms < 0 means wait forever -> never times out here). */
-        if (t->recv_deadline_ms >= 0 && nova_sched_now_ms() >= t->recv_deadline_ms) {
-            t->recv_src = 3;
-            t->recv_last = 0;
-            return 0;
-        }
-        if (nova_sched_in_task()) {
-            nova_sched_yield_runnable();   /* green: re-enqueue self + yield so senders run (same as select_timeout) */
-        } else if (++spins < 64) {
-#ifdef _WIN32
-            SwitchToThread();
-#else
-            sched_yield();
-#endif
-        } else {
-#ifdef _WIN32
-            Sleep(1);
-#else
-            usleep(500);
-#endif
-        }
+    int64_t v = 0;
+    /* -1: the deadline passed, or the mailbox is closed and empty (no message can come) */
+    if (ch && nova_select_park_until(&ch, 1, t->recv_deadline_ms, &v) >= 0) {
+        t->recv_src = 2;
+        t->recv_last = v;
+        return v;
     }
+    t->recv_src = 3;
+    t->recv_last = 0;
+    return 0;
 }
 /* 1 iff the last __recv_next_timed timed out (src=3). The desugar branches on this BEFORE matching,
    so the timeout sentinel never has to live in the message value-space (no sentinel collision). */
