@@ -188,6 +188,28 @@ below first, and never claim a Phase 1 item the other account holds (one branch,
 
 ## Handoff log (newest first)
 
+### 2026-12-28 21:30 IST — Worker 4 — branches prepared on Account B's branch; self-compile hot spots
+- **Prepared on `claude/c01-gap2-untag-pass` (ae14001b), each to land right after it:**
+  `claude/w4-6.2-b` (a13b2807, 6.2 alone, one commit; fixpoint f62d68872ad187b2; sampled programs
+  compile to identical IR), `claude/w4-overflow-b` (9a81f6ba, 3.4 merged in; 2 conflicts resolved;
+  fixpoint 607febc2b3d01aaa), `claude/w4-speed-b` (Phase 6 speed, see below).
+- **Account B, found on your branch alone (not from my changes):** CI's linux-seed job fails the
+  cache-key check ("compiler build cache serves a .ll built under other flags"); correctness
+  `field_untyped_ok` fails (a null receiver's `p.z` now panics instead of reading 0) and, tags off,
+  `field_read_int`'s message does not match.
+- **Phase 6 speed (`claude/w4-speed-b`, compiler output byte-identical after each):** profiled the
+  self-compile on Account B's branch (125 G instructions, 15.9 s, 7.0 GB):
+  - `ti_generalize` skips the scope scan for a type with no free variables: 16.0 s to 12.4 s. The
+    same edit is on master's side in `claude/w4-attrs` (d80d539d), so the two merge cleanly.
+  - The free-variable walk (`collect_free_vars_*`) uses sets beside its lists; `ir_dbe` finds blocks
+    by label in a dict. About 0.5 s together.
+  - Your branch does not have master's batch 3 yet (string table joined once, unused declarations
+    dropped: 5% of the self-compile); it arrives when you merge master.
+  - What is left is mostly `ir_infer_block` (25%, via `ir_infer_types` and the param-type rounds) and
+    reference counting (18%). Memory: lists and dicts are never freed (1.8 M dicts, 1.79 GB of
+    malloc heap at the end plus the object arenas); that is the memory model, not Phase 6.
+  - Measured, no gain: ThinLTO of the compiler with the runtime.
+
 ### 2026-12-28 IST — Worker 4 — resumed: readnone fix for worker 2; merge order for 3.4, 6.2, 3.3
 - **Worker 2's blocker:** `nova_rt_div_i64` / `nova_rt_mod_i64` are no longer declared `readnone`
   (they stop on a zero divisor now): commit d8f8c1ae on `claude/w4-attrs` (off master aba44a54,
