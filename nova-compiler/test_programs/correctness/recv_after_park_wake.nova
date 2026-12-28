@@ -1,0 +1,95 @@
+// `receive ... after N` parks on the mailbox (like 5.4's select) and is woken by a message or by the
+// deadline. Each case checks which one won.
+fn late_send(box, ms, v)
+    sleep(ms)
+    send_msg(box, v)
+
+// (A) the message comes from another task 300 ms into a 5 s wait: the arm runs, not the after body
+fn wait_late(parent)
+    receive
+        42 => send_msg(parent, 1)
+    after 5000
+        send_msg(parent, -1)
+
+// (B) unmatched messages arrive first, then the match: the deadline is kept across the re-scans and
+// the deferred ones stay queued in order for the next receive
+fn selective(parent)
+    receive
+        7 => send_msg(parent, 7)
+    after 3000
+        send_msg(parent, -7)
+    let got = []
+    let more = true
+    while more
+        receive
+            n => push(got, n)
+        after 0
+            more = false
+    send_msg(parent, got)
+
+// (C) nothing comes: the after body runs, no earlier than the timeout
+fn times_out(parent)
+    let t0 = time_ms()
+    receive
+        99 => send_msg(parent, -99)
+    after 150
+        send_msg(parent, time_ms() - t0)
+
+// (D) a huge timeout saturates (no overflow into the past): it still waits for the message
+fn huge(parent)
+    receive
+        5 => send_msg(parent, 5)
+    after 9000000000000000000
+        send_msg(parent, -5)
+
+// (E) many timed receivers at once: the even ones get a message just before their deadline would
+// pass, the odd ones time out; no wakeup may be lost or doubled
+fn fan(parent, i)
+    receive
+        m => send_msg(parent, m)
+    after 400
+        send_msg(parent, 0 - i)
+
+fn main()
+    let me = self_pid()
+    let a = spawn wait_late(me)
+    spawn late_send(mailbox_of(a), 300, 42)
+    print("A " + str(recv_msg()))
+
+    let b = spawn selective(me)
+    let bb = mailbox_of(b)
+    send_msg(bb, 1)
+    send_msg(bb, 2)
+    spawn late_send(bb, 200, 7)
+    print("B " + str(recv_msg()))
+    print("B rest " + str(recv_msg()))
+
+    spawn times_out(me)
+    let el = recv_msg()
+    if el >= 150 and el < 3000
+        print("C timed out after >= 150 ms")
+    else
+        print("C wrong elapsed " + str(el))
+
+    let d = spawn huge(me)
+    spawn late_send(mailbox_of(d), 100, 5)
+    print("D " + str(recv_msg()))
+
+    let n = 40
+    let i = 0
+    while i < n
+        let w = spawn fan(me, i + 1)
+        if i % 2 == 0
+            spawn late_send(mailbox_of(w), 50 + (i * 5), i + 1)
+        i = i + 1
+    let got = 0
+    let timed = 0
+    let k = 0
+    while k < n
+        let r = recv_msg()
+        if r > 0
+            got = got + 1
+        else
+            timed = timed + 1
+        k = k + 1
+    print("E got " + str(got) + " timed out " + str(timed))
