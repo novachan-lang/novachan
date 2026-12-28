@@ -27975,7 +27975,11 @@ fn ire_intern_string(e: IrEmitter, s: string) -> string
     if contains(e.ire_smap, s)
         return e.ire_smap[s]
     let escaped = llvm_escape_string(s)
-    let name = "@.str." + str(e.ire_sc)
+    // Roadmap 6.6: named by its content, not by how many literals came before it, so adding a
+    // literal in one function leaves every other function's code as it was, and a module split
+    // into parts (nova_link_split) rebuilds only the parts whose code changed. 80 bits: two
+    // different literals with one name would be a duplicate definition, which clang rejects.
+    let name = "@.str." + slice(sha256(s), 0, 20)
     e.ire_sc = e.ire_sc + 1
     let byte_len = len(s) + 1
     push(e.ire_strs, strlit_decl(name, escaped, byte_len))
@@ -34420,14 +34424,12 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     // Relocation table -- same contract as the cg backend's (see emit_string_constants). ALWAYS
     // emitted, NULL-terminated: the prologue that calls nova_rt_lit_reloc_all is written before
     // the literals are interned, so the count is unknown there. Slot names come from e.ire_sc,
-    // which is exactly how many @.str.N were minted, so the table and the decls cannot disagree.
+    // which is exactly how many @.str.<hash> were minted, one per entry of e.ire_smap, which lists them.
     // Roadmap 6.3: pieces joined once. Appending to one growing string copied the whole table for
     // every literal (8,023 in the self-compile: about half a gigabyte copied for a 135 KB line).
     let _ntbl_parts = []
-    let _nti = 0
-    while _nti < e.ire_sc
-        push(_ntbl_parts, "ptr " + strlit_slot("@.str." + str(_nti)) + ", ")
-        _nti = _nti + 1
+    for _nts in keys(e.ire_smap)
+        push(_ntbl_parts, "ptr " + strlit_slot(e.ire_smap[_nts]) + ", ")
     let _ntbl = join(_ntbl_parts, "")
     ire_line(e, "@.nova_strtab = internal constant [" + str(e.ire_sc + 1) + " x ptr] [" + _ntbl + "ptr null], align 8")
     ire_line(e, "")
