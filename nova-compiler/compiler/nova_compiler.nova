@@ -11582,52 +11582,43 @@ fn collect_locals(stmts: list) -> list
 // is a top-level variable (write rule option 1; C01 §8.45, MODULE_STORAGE §11).
 fn _collect_locals_opt(stmts: list, seq: int) -> list
     let locals = []
+    _cl_into(stmts, seq, locals, {})
+    locals
+
+// Roadmap 6: one list and a set of what is in it, filled in first-occurrence order. The old walk built
+// a list per nested block and merged it with list scans; the result and its order are the same.
+fn _cl_add(name: string, locals: list, seen: dict)
+    if not contains(seen, name)
+        push(locals, name)
+        seen[name] = 1
+
+fn _cl_into(stmts: list, seq: int, locals: list, seen: dict)
     for s in stmts
         match s
             Stmt(tag, name, expr, body, params, else_body, annotations, sline) =>
                 if tag == "assign" and name != ""
-                    if seq == 1 and not list_contains(locals, name)
-                        push(locals, name)
+                    if seq == 1
+                        _cl_add(name, locals, seen)
                 else if tag == "assign" and len(annotations) > 0 and seq == 1
                     let lhs_name = expr_ident_name(annotations[0])
-                    if lhs_name != "" and not list_contains(locals, lhs_name)
-                        push(locals, lhs_name)
+                    if lhs_name != ""
+                        _cl_add(lhs_name, locals, seen)
                 else if tag == "spawn" and name != ""
-                    if not list_contains(locals, name)
-                        push(locals, name)
+                    _cl_add(name, locals, seen)
                 else if tag == "for"
-                    if not list_contains(locals, name)
-                        push(locals, name)
-                    let sub = _collect_locals_opt(body, seq)
-                    for l in sub
-                        if not list_contains(locals, l)
-                            push(locals, l)
-                    let sub_fe = _collect_locals_opt(else_body, seq)
-                    for l in sub_fe
-                        if not list_contains(locals, l)
-                            push(locals, l)
+                    _cl_add(name, locals, seen)
+                    _cl_into(body, seq, locals, seen)
+                    _cl_into(else_body, seq, locals, seen)
                 else if tag == "while" or tag == "if"
-                    let sub = _collect_locals_opt(body, seq)
-                    for l in sub
-                        if not list_contains(locals, l)
-                            push(locals, l)
-                    let sub2 = _collect_locals_opt(else_body, seq)
-                    for l in sub2
-                        if not list_contains(locals, l)
-                            push(locals, l)
+                    _cl_into(body, seq, locals, seen)
+                    _cl_into(else_body, seq, locals, seen)
                 else if tag == "match"
                     for arm in body
                         match arm
                             Stmt(at, an, pattern, arm_body, ap, ae, aa, _aln) =>
-                                let pat_names = extract_pattern_names(pattern)
-                                for pn in pat_names
-                                    if not list_contains(locals, pn)
-                                        push(locals, pn)
-                                let sub = _collect_locals_opt(arm_body, seq)
-                                for l in sub
-                                    if not list_contains(locals, l)
-                                        push(locals, l)
-    locals
+                                for pn in extract_pattern_names(pattern)
+                                    _cl_add(pn, locals, seen)
+                                _cl_into(arm_body, seq, locals, seen)
 
 fn stmts_has_yield(stmts: list) -> bool
     for s in stmts
