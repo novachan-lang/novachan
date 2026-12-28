@@ -26,3 +26,6 @@ long long cih_span_width(cih_span s) { return s.hi - s.lo + (s.label ? 1000 : 0)
 cih_span cih_span_make(long long lo, long long hi) { cih_span s = { lo, hi, "made" }; return s; }
 int cih_mixed_a(struct cih_mixed m) { return m.a; }
 int cih_apply(int (*f)(int), int v) { return f(v) + 1; }
+struct cih_mixed cih_mixed_make(int a, double b) { struct cih_mixed m = { a, b }; return m; }
+cih_rec cih_rec_make(short id, float w) { cih_rec r = { id, 3, w, "rec" }; return r; }
+float cih_rec_w2(cih_rec r) { return r.w * 2.0f + r.flags + r.id; }

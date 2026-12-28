@@ -34507,6 +34507,8 @@ fn _ci_nova_type(raw: string, typedefs: dict, is_ret: bool, structs: dict) -> st
         return ""
     if base == "double"
         return "float"
+    if base == "float" and stars == 0
+        return "f32"
     if base == "float" or contains(base, "long double") or contains(base, "_Complex")
         return "?"
     if starts_with(base, "struct ") or starts_with(base, "union ")
@@ -34627,6 +34629,192 @@ fn _ci_field_type(raw: string, typedefs: dict, win: bool) -> string
     if not win and (t == "long" or t == "long int" or t == "signed long" or t == "unsigned long" or t == "unsigned long int")
         return "int"
     "?"
+
+// B.2: kind of a C struct field for the generated C shim: "i8" a 64-bit integer, "i" a smaller
+// integer (char, short, int, enum, _Bool), "p" a pointer, "d" double, "f" float, "?" not supported
+// (arrays, nested structs or unions, long double, a const field).
+fn _ci_field_kind(raw: string, typedefs: dict, win: bool) -> string
+    if contains(raw, "(*") or contains(raw, "(^")
+        return "p"
+    if contains(raw, "[")
+        return "?"
+    if starts_with(trim(raw), "const ") and not contains(raw, "*")
+        return "?"
+    let t = _ci_strip_quals(raw)
+    let guard = 0
+    while guard < 32 and not ends_with(t, "*") and contains(typedefs, t)
+        let nt = typedefs[t]
+        if contains(nt, "(*") or contains(nt, "(^")
+            return "p"
+        if contains(nt, "[")
+            return "?"
+        let st = _ci_strip_quals(nt)
+        if st == t
+            break
+        t = st
+        guard = guard + 1
+    if ends_with(t, "*")
+        return "p"
+    if t == "double"
+        return "d"
+    if t == "float"
+        return "f"
+    if _ci_field_type(t, typedefs, win) == "int"
+        return "i8"
+    if starts_with(t, "enum ")
+        return "i"
+    for it in ["char", "signed char", "unsigned char", "short", "short int", "signed short", "unsigned short", "unsigned short int", "int", "signed int", "signed", "unsigned", "unsigned int", "_Bool", "bool", "long", "long int", "signed long", "unsigned long", "unsigned long int"]
+        if t == it
+            return "i"
+    "?"
+
+// B.2: C converters between a struct and NOVA's copy of it (8-byte slots, in field order).
+fn _ci_shim_conv(sn: string, ct: string, fields: list) -> string
+    let m = "typedef struct \{"
+    let cin = "static " + ct + " nova_in_" + sn + "(const void* v) \{ const nova_m_" + sn + "* m = (const nova_m_" + sn + "*)v; " + ct + " c; memset(&c, 0, sizeof c); "
+    let cout = "static void nova_out_" + sn + "(const " + ct + "* c, void* v) \{ nova_m_" + sn + "* m = (nova_m_" + sn + "*)v; "
+    for f in fields
+        let fname = f[0]
+        let kd = f[1]
+        if kd == "d" or kd == "f"
+            m = m + " double " + fname + ";"
+            cin = cin + "c." + fname + " = m->" + fname + "; "
+            cout = cout + "m->" + fname + " = (double)c->" + fname + "; "
+        else if kd == "p"
+            m = m + " int64_t " + fname + ";"
+            cin = cin + "c." + fname + " = (void*)(intptr_t)m->" + fname + "; "
+            cout = cout + "m->" + fname + " = (int64_t)(intptr_t)c->" + fname + "; "
+        else
+            m = m + " int64_t " + fname + ";"
+            cin = cin + "c." + fname + " = m->" + fname + "; "
+            cout = cout + "m->" + fname + " = (int64_t)c->" + fname + "; "
+    m = m + " } nova_m_" + sn + ";\n"
+    m + cin + "return c; }\n" + cout + "}\n"
+
+// B.2: one C shim function and its NOVA side ([C text, NOVA text]) for a function that takes or
+// returns float (32-bit) or a struct with fields under 8 bytes. NOVA calls nova_ci_<name> with
+// NOVA's types (int64, double, pointers to its struct copies); the shim converts and calls <name>.
+// The NOVA side keeps the C name: a wrapper fn around the shim's extern.
+fn _ci_shim_fn(name: string, ret: string, rt: string, ptypes: list, pnames: list, pcraw: list, typedefs: dict, struct_ctype: dict, shim_structs: dict, struct_fields: dict) -> list
+    let cps = []
+    let cargs = []
+    let nps = []
+    let wps = []
+    let wargs = []
+    let i = 0
+    while i < len(ptypes)
+        let pt = ptypes[i]
+        let cn = "p" + str(i)
+        let nn = pnames[i]
+        if pt == "f32" or pt == "float"
+            push(cps, "double " + cn)
+            push(cargs, cn)
+            push(nps, nn + ": float")
+            push(wps, nn + ": float")
+        else if starts_with(pt, "byval<")
+            let sn = slice(pt, 6, len(pt) - 1)
+            push(cps, "const void* " + cn)
+            if contains(shim_structs, sn)
+                push(cargs, "nova_in_" + sn + "(" + cn + ")")
+            else
+                push(cargs, "*(const " + struct_ctype[sn] + "*)" + cn)
+            push(nps, nn + ": " + sn)
+            push(wps, nn + ": " + sn)
+        else if pt == "string"
+            push(cps, "const char* " + cn)
+            push(cargs, "(void*)" + cn)
+            push(nps, nn + ": string")
+            push(wps, nn + ": string")
+        else if pt == "out<int>"
+            push(cps, "void* " + cn)
+            push(cargs, cn)
+            push(nps, nn + ": out<int>")
+            push(wps, nn + ": out<int>")
+        else if contains(struct_ctype, pt)
+            // a pointer to an exact struct: NOVA passes its data pointer
+            push(cps, "void* " + cn)
+            push(cargs, cn)
+            push(nps, nn + ": " + pt)
+            push(wps, nn + ": " + pt)
+        else
+            push(cps, "int64_t " + cn)
+            if _ci_is_ptr(pcraw[i], typedefs)
+                push(cargs, "(void*)(intptr_t)" + cn)
+            else
+                push(cargs, cn)
+            push(nps, nn + ": int")
+            push(wps, nn + ": int")
+        push(wargs, nn)
+        i = i + 1
+    let call = name + "(" + join(cargs, ", ") + ")"
+    let cret = "void"
+    let body = call + ";"
+    let nret = ""
+    let wret = ""
+    let wbody = []
+    if starts_with(ret, "byval<")
+        let sn = slice(ret, 6, len(ret) - 1)
+        push(cps, "void* r")
+        if contains(shim_structs, sn)
+            body = struct_ctype[sn] + " c = " + call + "; nova_out_" + sn + "(&c, r);"
+        else
+            body = "*(" + struct_ctype[sn] + "*)r = " + call + ";"
+        push(nps, "r: " + sn)
+        wret = " -> " + sn
+        let zs = []
+        for f in struct_fields[sn]
+            if f[1] == "d" or f[1] == "f"
+                push(zs, "0.0")
+            else
+                push(zs, "0")
+        push(wbody, "    let r = " + sn + "(" + join(zs, ", ") + ")")
+        push(wargs, "r")
+    else if ret == "f32" or ret == "float"
+        cret = "double"
+        body = "return (double)" + call + ";"
+        nret = " -> float"
+        wret = " -> float"
+    else if ret != ""
+        cret = "int64_t"
+        if _ci_is_ptr(rt, typedefs)
+            body = "return (int64_t)(intptr_t)" + call + ";"
+        else
+            body = "return (int64_t)" + call + ";"
+        nret = " -> int"
+        wret = " -> int"
+    if len(cps) == 0
+        push(cps, "void")
+    let ctext = cret + " nova_ci_" + name + "(" + join(cps, ", ") + ") \{ " + body + " }\n"
+    let ntext = "extern fn nova_ci_" + name + "(" + join(nps, ", ") + ")" + nret + "\n"
+    ntext = ntext + "fn " + name + "(" + join(wps, ", ") + ")" + wret + "\n"
+    if starts_with(ret, "byval<")
+        push(wbody, "    unsafe nova_ci_" + name + "(" + join(wargs, ", ") + ")")
+        push(wbody, "    r")
+    else
+        push(wbody, "    unsafe nova_ci_" + name + "(" + join(wargs, ", ") + ")")
+    [ctext, ntext + join(wbody, "\n") + "\n"]
+
+fn rec_name_or(rec_name: dict, rid: string) -> string
+    if contains(rec_name, rid)
+        return rec_name[rid]
+    ""
+
+// Is this C parameter or return type a pointer (after typedefs)? The shim passes it as an integer.
+fn _ci_is_ptr(raw: string, typedefs: dict) -> bool
+    if contains(raw, "(*") or contains(raw, "(^") or contains(raw, "[")
+        return true
+    let t = _ci_strip_quals(raw)
+    let guard = 0
+    while guard < 32 and not ends_with(t, "*") and contains(typedefs, t)
+        let nt = typedefs[t]
+        if contains(nt, "(*") or contains(nt, "(^") or contains(nt, "[")
+            return true
+        let st = _ci_strip_quals(nt)
+        if st == t
+            break
+        t = st
+        guard = guard + 1
+    ends_with(t, "*")
 
 fn cimport_generate(hdr: string, lib: string, base_dir: string, source: string, filename: string) -> string
     let clang = nova_find_clang()
@@ -34777,6 +34965,9 @@ fn cimport_generate(hdr: string, lib: string, base_dir: string, source: string, 
     let struct_decl = {}
     let struct_order = []
     let struct_ref = {}
+    let shim_structs = {}
+    let struct_ctype = {}
+    let struct_fields = {}
     for rid in rids
         let nm = ""
         for tn in typedef_order
@@ -34787,6 +34978,8 @@ fn cimport_generate(hdr: string, lib: string, base_dir: string, source: string, 
         if nm != "" and not starts_with(nm, "_") and not is_keyword(nm) and not contains(seen, nm) and resolve_runtime_fn(nm) == nm
             let rd = rec_by_id[rid]
             let fl = []
+            let fk = []
+            let exact = true
             let ok = contains(rd, "inner")
             if ok
                 for fd in rd["inner"]
@@ -34795,11 +34988,17 @@ fn cimport_generate(hdr: string, lib: string, base_dir: string, source: string, 
                         let fqt = str(fty["qualType"])
                         if contains(fty, "desugaredQualType")
                             fqt = str(fty["desugaredQualType"])
-                        let ft = _ci_field_type(fqt, typedefs, win)
-                        if ft == "?" or contains(fd, "isBitfield") or not contains(fd, "name")
+                        let kd = _ci_field_kind(fqt, typedefs, win)
+                        if kd == "?" or contains(fd, "isBitfield") or not contains(fd, "name")
                             ok = false
                         else
+                            let ft = "int"
+                            if kd == "d" or kd == "f"
+                                ft = "float"
+                            if kd == "i" or kd == "f"
+                                exact = false
                             push(fl, "    " + _ci_ident(str(fd["name"]), len(fl)) + ": " + ft)
+                            push(fk, [str(fd["name"]), kd])
                     else if ok and str(fd["kind"]) == "RecordDecl"
                         ok = false
             if ok and len(fl) > 0
@@ -34807,13 +35006,25 @@ fn cimport_generate(hdr: string, lib: string, base_dir: string, source: string, 
                 structs[nm] = nm
                 if contains(rec_name, rid)
                     structs["struct " + rec_name[rid]] = nm
+                if nm == rec_name_or(rec_name, rid) and not contains(typedef_rec, nm)
+                    struct_ctype[nm] = "struct " + nm
+                else
+                    struct_ctype[nm] = nm
+                struct_fields[nm] = fk
+                if not exact
+                    // B.2: smaller fields keep their C layout through a generated C shim: NOVA holds
+                    // a copy with 8-byte slots, and the shim converts at each call
+                    shim_structs[nm] = 1
                 struct_decl[nm] = "@repr(\"C\")\ntype " + nm + "\n" + join(fl, "\n")
                 push(struct_order, nm)
             else if contains(used, nm)
                 seen[nm] = 1
-                push(skipped, "type " + nm + " (a field is not 8 bytes: a NOVA @repr(\"C\") struct gives each field 8)")
+                push(skipped, "type " + nm + " (a field type NOVA cannot hold: an array, a nested struct or union, long double or a const field)")
     let fns = []
     let consts = []
+    let shim_c = []
+    let shim_used = {}
+    let nimported = 0
     let ci = 0
     while ci < len(chunks)
         let cf = chunk_files[ci]
@@ -34838,10 +35049,14 @@ fn cimport_generate(hdr: string, lib: string, base_dir: string, source: string, 
                     ok = false
                     why = "static inline"
                 let params = []
+                let ptypes = []
+                let pnames = []
+                let pcraw = []
                 let ret = ""
+                let rt = ""
                 if ok
                     let qt = str(d["type"]["qualType"])
-                    let rt = _ci_ret_type(qt)
+                    rt = _ci_ret_type(qt)
                     if contains(rt, "(")
                         ok = false
                         why = "returns a function pointer"
@@ -34865,6 +35080,9 @@ fn cimport_generate(hdr: string, lib: string, base_dir: string, source: string, 
                                 if contains(pts, "char") or not contains(dq, "char")
                                     pts = dq
                             let nt = _ci_nova_type(pts, typedefs, false, structs)
+                            // a pointer to a shimmed struct stays a handle: its C layout differs
+                            if contains(shim_structs, nt)
+                                nt = "int"
                             if nt == "?" or nt == ""
                                 ok = false
                                 why = "takes " + pts
@@ -34873,6 +35091,9 @@ fn cimport_generate(hdr: string, lib: string, base_dir: string, source: string, 
                                 if contains(p, "name")
                                     pn = str(p["name"])
                                 push(params, _ci_ident(pn, pi) + ": " + nt)
+                                push(ptypes, nt)
+                                push(pnames, _ci_ident(pn, pi))
+                                push(pcraw, pts)
                             pi = pi + 1
                 if ok
                     seen[name] = 1
@@ -34882,14 +35103,32 @@ fn cimport_generate(hdr: string, lib: string, base_dir: string, source: string, 
                         for pd in params
                             if ends_with(pd, ": " + sn) or ends_with(pd, "<" + sn + ">")
                                 struct_ref[sn] = 1
-                    let decl = "extern fn " + name + "(" + join(params, ", ") + ")"
-                    if ret != ""
-                        decl = decl + " -> " + ret
-                    if ends_with(lib, ".c")
-                        push(fns, "@link_source(\"" + lib + "\")")
-                    else if lib != ""
-                        push(fns, "@link(\"" + lib + "\")")
-                    push(fns, decl)
+                    let needs_shim = ret == "f32" or (starts_with(ret, "byval<") and contains(shim_structs, slice(ret, 6, len(ret) - 1)))
+                    for pt in ptypes
+                        if pt == "f32" or (starts_with(pt, "byval<") and contains(shim_structs, slice(pt, 6, len(pt) - 1)))
+                            needs_shim = true
+                    nimported = nimported + 1
+                    if needs_shim
+                        let sh = _ci_shim_fn(name, ret, rt, ptypes, pnames, pcraw, typedefs, struct_ctype, shim_structs, struct_fields)
+                        push(shim_c, sh[0])
+                        for sn in struct_order
+                            if contains(sh[0], "nova_in_" + sn + "(") or contains(sh[0], "nova_out_" + sn + "(")
+                                shim_used[sn] = 1
+                        if ends_with(lib, ".c")
+                            push(fns, "@link_source(\"" + lib + "\")")
+                        else if lib != ""
+                            push(fns, "@link(\"" + lib + "\")")
+                        push(fns, "@link_source(\"@@NOVA_CI_SHIM@@\")")
+                        push(fns, sh[1])
+                    else
+                        let decl = "extern fn " + name + "(" + join(params, ", ") + ")"
+                        if ret != ""
+                            decl = decl + " -> " + ret
+                        if ends_with(lib, ".c")
+                            push(fns, "@link_source(\"" + lib + "\")")
+                        else if lib != ""
+                            push(fns, "@link(\"" + lib + "\")")
+                        push(fns, decl)
                 else if why != "" and not contains(seen, name)
                     seen[name] = 1
                     push(skipped, name + " (" + why + ")")
@@ -34925,9 +35164,27 @@ fn cimport_generate(hdr: string, lib: string, base_dir: string, source: string, 
                     if dv != ""
                         seen[dn] = 1
                         push(consts, "const " + dn + " = " + dv)
-    let nfn = len(fns)
-    if lib != ""
-        nfn = nfn / 2
+    let nfn = nimported
+    if len(shim_c) > 0
+        // the shim sits in .nova-cache/, so it names the header by its full path
+        let hinc = _ci_norm(hdr_path)
+        if not starts_with(hinc, "/") and not (len(hinc) > 1 and hinc[1] == ":")
+            hinc = _ci_norm(path_join(cwd(), hinc))
+        let sc = "// generated by `import c \"" + hdr + "\"` (NOVA roadmap B.2): converts small fields and float\n#include <stdint.h>\n#include <string.h>\n#include \"" + hinc + "\"\n"
+        for sn in struct_order
+            if contains(shim_used, sn)
+                sc = sc + _ci_shim_conv(sn, struct_ctype[sn], struct_fields[sn])
+        sc = sc + join(shim_c, "")
+        let sdir = path_join(base_dir, ".nova-cache")
+        mkdir_p(sdir)
+        let spath = _ci_norm(path_join(sdir, "nova_ci_" + slice(sha256(sc), 0, 16) + ".c"))
+        if read_file(spath) != sc
+            write_file(spath, sc)
+        let fi2 = 0
+        while fi2 < len(fns)
+            if contains(fns[fi2], "@@NOVA_CI_SHIM@@")
+                fns[fi2] = replace(fns[fi2], "@@NOVA_CI_SHIM@@", spath)
+            fi2 = fi2 + 1
     let g = "\n// ---- generated by `import c \"" + hdr + "\"` (roadmap B.1): " + str(nfn) + " functions, " + str(len(consts)) + " constants ----\n"
     if len(skipped) > 0
         g = g + "// not imported: " + join(skipped, ", ") + "\n"
