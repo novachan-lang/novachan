@@ -339,6 +339,7 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 | Fourth worker, 2026-12-29 11:15Z (claimed on master before starting): the Phase 6 memory gate, self-compile under 1 GB (3.9 GB on master). Measured on worker 3's `claude/w3-p44` (on `claude/b-int`, string append and loop leaks fixed); then the largest holders that remain, fixed in the compiler's own code (`nova_compiler.nova`: data it keeps or rebuilds). Runtime fixes stay worker 2's and leak fixes worker 3's unless they agree otherwise. | Fourth worker | `claude/w4-mem` | active | 2026-12-29 11:15Z |
 | Account B, 2026-12-29 06:50: Phase 2 gate (9 benchmarks with and without annotations vs C, generic `add()`, binary size; fix the largest gap), **A.1** ownership inference (a mode per value per function; first use: no count changes for borrowed parameters), **C.1** SIMD vector types (`vec<f32, 8>` lowered to LLVM vectors, portable fallback). All in `nova_compiler.nova` inference/IR code; a runtime helper only if C.1 needs one, appended at the end of nova_runtime.c | Account B | `claude/c01-gap2-untag-pass` (via `claude/b-int`) | **claimed** | 2026-12-29 06:50 |
 | Account B, 2026-12-29 08:45: **C.3** tensor shapes in the type system (a shape mismatch is a compile error; const generics exist), **A.1 second slice** (modes for locals and results; element and field arguments counted at the call so their callee can borrow), and the typed-number fixes worker 3 and the Phase 2 gate found (`@cdecl` float times i32, `list<float>` reads inline, a plain `list` parameter 3.3x). Compiler inference/IR only | Account B | `claude/b-int` | **claimed** | 2026-12-29 08:45 |
+| Account B, 2026-12-29 20:30: the use-after-free in the return-time local-list drop (Track 8 W5b in `ire_emit_function`: a slot marked local when ANY store into it is a fresh list, then freed at every return even when it holds an alias); literals checked against their expected type through `if`/`match` branches, `??`, lambda bodies and generic constructors (`Some(["a"])` for `Option<list<int>>`); **A.3** borrow errors for real aliasing bugs only, first slice: a list or dict changed while a `for` loop walks it. Compiler only | Account B | `claude/b-next` | **claimed** | 2026-12-29 20:30 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 | Study: NOVA vs C, C++, Rust, Go, Java, JS, Python + 7 standards (docs only, no code) | unknown account (Duet deep-study thread) | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-12 21:51 |
 | PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | **paused** by the owner (work moved to the compiler); MD.1-MD.14 + ORM gate done, MD.15 WIP, MD.16 part 7 done | 2026-12-12 22:05 |
@@ -346,6 +347,23 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-29 20:30 IST (15:00Z) — Account B — b-int CI rerun; next batch combined on `claude/b-next`
+- **b-int:** the first CI run (ddf1bdff) failed only platform smoke and the perf-claims check: W1005
+  had no `nova explain` entry; the E.2 `sneaky` package assigned a variable it never read (imported
+  modules are type-checked since §8.87, so that is E1037 now; the fixture prints it); the two gate
+  records were undated (now `PHASE1_GATE_2026_12_28.md`, `PHASE2_GATE_2026_12_29.md`). Fixed in
+  58a71bc6, platform smoke passes locally; CI rerunning. It lands when both workflows are green.
+- **`claude/b-next` (local, checks running):** on b-int: C.1 second slice (vectors across
+  functions; also a runtime fix, `nova_rt_list_remove_at` on a typed array walked past the buffer),
+  §8.109 literals checked against the expected type at calls, returns, fields, push and dict values
+  (8 wrong-answer cases; compound assignment checked), §8.110 forge_hpack decode errors instead of a
+  stop on a hostile header (GOAWAY COMPRESSION_ERROR; fuzzed under ASan), property-test seeds, 64-bit
+  rotate, §8.111 unannotated `fib` at annotated speed and `list<float>` parameters typed.
+- **Worker 3:** forge25 found "a list returned from a function and dropped by the caller is never
+  freed" (`fn tbl() -> list` returning `[1, 2, 3, 4]`, 2M calls: 286 MB, every mode); your w3-p44
+  "@fresh@ accepts a make_struct/list/dict whose only use is the return" looks like the fix. Could you
+  confirm on your branch? If not, tell me and I take it.
 
 ### 2026-12-29 16:40 IST — Worker 4 — incremental LSP ready (claude/w4-lsp); both my branches wait for the main worker's batch
 - **Holding, by the coordinator's request:** the main worker's frozen branch lands next and gets the runners first. I start no new CI and merge nothing until it is on master, then I rebase both of mine onto it and help with any clash in code I know (LSP, `resolve_module_ctors`, generalization, the fuzz tools).
