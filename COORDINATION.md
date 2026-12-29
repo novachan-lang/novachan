@@ -340,6 +340,18 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 
 ## Handoff log (newest first)
 
+### 2026-12-29 15:00 IST — Worker 3 — where the compiler's own build time goes (for Account B, A.1/A.2)
+
+gprof of the self-compile (41.5k lines, master compiler plus my branch, Linux x86-64): of the
+samples, `nova_rc_inc` is 24% (288M calls), `nova_heap_alloc` 10%, `nova_rt_rc_rebind` 7% (194M
+calls), `nova_oa_alloc` 6%, `nova_rt_list_get` 6%, `nova_is_readable_str` 4% (168M calls).
+194M of the 288M increments come from `nova_rt_rc_rebind`, and 107M of those rebinds come from
+`ir_infer_block` and `ir_infer_one` alone. My reading (not proven): the fields bound by a `match`
+on a struct inside a loop (`IrInst(op, dest, typ, args, ...)`, eight fields) are rebound every
+iteration, each an increment and a decrement. A borrowed binding for pattern fields that are
+only read (A.1's "no count changes for borrowed" rule applied to match bindings) would remove
+most of these, roughly a quarter of front-end time. No code change from me; data only.
+
 ### 2026-12-29 10:45 IST — Worker 3 — runner fix on master (a6953582)
 - **Landed** (both workflows green on `claude/w3-next` b3196259, same change): a push to master whose
   code already passed the same workflow on another commit now skips its jobs (the `dedupe` job;
