@@ -299,3 +299,15 @@ cycle_weak              out  pass   a weak ref to a collected cycle reads as gon
 cycle_live_kept         out  pass   (ASan) control: cycles still reachable from a list, a dict, a struct in a variable and a list<->dict cycle are never collected while garbage cycles run many slices with them among the roots
 cycle_mt_tsan           out  pass   (TSan, 4 carriers) eight tasks make and drop cycles while slices stop the world; kept cycles read intact; a report in a collector, counting or scheduler frame fails
 cycle_mt_memory         out  pass   4 carriers, four tasks making 250k cycles each under 1 GiB: out of memory without the collector; slices stop the world (others park at a safepoint or sleep idle) and keep it at ~30 MB
+# Roadmap B.3/B.4 embedded CPython and zero-copy buffers (runtime half, Worker 2 helper, 2026-12-29).
+# libpython is loaded at run time; a row with a .mayskip sidecar exits 77 (SKIP) on a machine without
+# CPython 3.11+ (or numpy), so runners without Python do not fail. Design: NOVA_DESIGN/EMBEDDED_PYTHON.md.
+py_missing              out  pass   NOVA_PYTHON_LIB naming a missing library: every py builtin answers Err("nova: Python not found: ...") and py_available is 0; runs everywhere
+py_embed                out  pass   math.sqrt, kwargs, a dict round trip, a Python exception as Err("ValueError: math domain error"), handles (getattr/call/str/release), bytes; a handle passed 1000 times leaves sys.getrefcount unchanged
+py_zero_copy            out  pass   numpy reads a NOVA float list, int list, i32 array and 2x3 tensor without copying (writes show both ways); NOVA reads numpy memory (writable C-contiguous: borrowed; read-only/strided: copied); DLPack both ways; pins fall back when Python lets go
+py_view_guard           err  pass   growing a NOVA list while a numpy view of it is alive stops with a message (it would leave the view on freed memory)
+py_gil_carriers         out  pass   4 carriers, four tasks calling CPython at once: one initialises, the GIL is held per call, every sum and dict round trip matches
+spawn_100k_parked       out  pass   100k green tasks parked at once (default carriers): each fiber stack was two memory mappings, so past ~32k (vm.max_map_count) spawn failed silently and the run ended with status 0 and no output; stacks now come from pooled slabs (roadmap 5)
+spawn_100k_parked_n4    out  pass   spawn_100k_parked on 4 carriers (.runtime -DNOVA_DEFAULT_CARRIERS=4): tasks park on other carriers while main still spawns
+spawn_100k_mprotect     out  pass   spawn_100k_parked on 4 carriers with mprotect guard pages (the pre-6.13 / macOS fallback, .runtime -DNOVA_FIBER_GUARD_MPROTECT=1): guards are budgeted against vm.max_map_count, so 100k live tasks still fit
+spawn_burst_trim        out  pass   after 100k parked tasks finish, idle carriers return their stack pages (MADV_DONTNEED down to 1024 warm stacks): resident memory falls below half of what the burst left (finished stacks go back to the pool warm, so a spawn takes no system call)
