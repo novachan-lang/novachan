@@ -39934,3 +39934,112 @@ int64_t nova_rt_list_partition_even_odd(int64_t handle) {
     nova_rt_dict_set(out, nova_rt_create_string("odd"), odds);
     return out;
 }
+
+/* ── Roadmap E.3: drop_capabilities("net,process,fs") ─────────────────────────────────────────
+   A program gives up capabilities it will not need, as OpenBSD's pledge does, and the KERNEL then
+   refuses them, so C code reached through FFI is held to it too. Linux only for now:
+     net      seccomp: socket() for any family but AF_UNIX fails with EPERM
+     process  seccomp: execve()/execveat() fail with EPERM
+     fs       Landlock (kernel 5.13+): every file open, create, remove and exec fails with EACCES;
+              files already open (stdout, stderr) keep working
+   Irreversible for the process and its threads. Returns 1 when every capability named was
+   dropped; 0 with get_error() set otherwise (unknown name, another platform, an older kernel),
+   in which case nothing at all was dropped. env and ffi cannot be dropped yet. */
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <linux/audit.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <sys/socket.h>
+#include <stddef.h>
+#include <errno.h>
+#if defined(__x86_64__)
+#define NOVA_CAP_AUDIT_ARCH AUDIT_ARCH_X86_64
+#else
+#define NOVA_CAP_AUDIT_ARCH AUDIT_ARCH_AARCH64
+#endif
+struct nova_landlock_attr { uint64_t handled_access_fs; };
+#define NOVA_LANDLOCK_CREATE 444
+#define NOVA_LANDLOCK_RESTRICT 446
+#define NOVA_LANDLOCK_FS_V1 ((1ULL << 13) - 1)   /* every filesystem right of Landlock ABI 1 */
+
+static int nova_cap_seccomp(int net, int proc) {
+    struct sock_filter f[24];
+    int n = 0;
+#define NOVA_BPF(c_, t_, f_, v_) do { f[n].code = (c_); f[n].jt = (t_); f[n].jf = (f_); f[n].k = (v_); n++; } while (0)
+    NOVA_BPF(BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, arch));
+    NOVA_BPF(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, NOVA_CAP_AUDIT_ARCH);
+    NOVA_BPF(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
+    NOVA_BPF(BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, nr));
+    if (proc) {
+        NOVA_BPF(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, SYS_execve);
+        NOVA_BPF(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
+        NOVA_BPF(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, SYS_execveat);
+        NOVA_BPF(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
+    }
+    if (net) {
+        /* socket(domain, ...): allowed for AF_UNIX only (local pipes stay usable) */
+        NOVA_BPF(BPF_JMP | BPF_JEQ | BPF_K, 0, 4, SYS_socket);
+        NOVA_BPF(BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[0]));
+        NOVA_BPF(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, AF_UNIX);
+        NOVA_BPF(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
+        NOVA_BPF(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
+    }
+    NOVA_BPF(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
+#undef NOVA_BPF
+    struct sock_fprog prog = { (unsigned short)n, f };
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return 0;
+    /* TSYNC: the filter covers every thread already running (the scheduler's carriers) */
+    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &prog) != 0) return 0;
+    return 1;
+}
+#endif
+
+int64_t nova_rt_drop_capabilities(int64_t caps_ptr) {
+    const char* s = nova_str_safe(caps_ptr);
+    int net = 0, proc = 0, fs = 0;
+    char word[16];
+    size_t wl = 0;
+    for (const char* p = s ? s : ""; ; p++) {
+        if (*p == ',' || *p == ' ' || *p == '\0') {
+            if (wl > 0) {
+                word[wl] = '\0';
+                if (strcmp(word, "net") == 0) net = 1;
+                else if (strcmp(word, "process") == 0) proc = 1;
+                else if (strcmp(word, "fs") == 0) fs = 1;
+                else { nova_set_error("drop_capabilities: unknown or not droppable capability (net, process and fs can be dropped)"); return 0; }
+                wl = 0;
+            }
+            if (*p == '\0') break;
+        } else if (wl < sizeof(word) - 1) {
+            word[wl++] = *p;
+        } else {
+            nova_set_error("drop_capabilities: unknown capability"); return 0;
+        }
+    }
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+    int lfd = -1;
+    if (fs) {
+        /* create the Landlock ruleset first, so an older kernel fails before anything is dropped */
+        struct nova_landlock_attr attr = { NOVA_LANDLOCK_FS_V1 };
+        lfd = (int)syscall(NOVA_LANDLOCK_CREATE, &attr, sizeof(attr), 0);
+        if (lfd < 0) { nova_set_error("drop_capabilities: this kernel has no Landlock (needs Linux 5.13+), so fs cannot be dropped"); return 0; }
+    }
+    if ((net || proc || fs) && !nova_cap_seccomp(net, proc)) {
+        if (lfd >= 0) close(lfd);
+        nova_set_error("drop_capabilities: the kernel refused the seccomp filter");
+        return 0;
+    }
+    if (fs) {
+        int r = (int)syscall(NOVA_LANDLOCK_RESTRICT, lfd, 0);
+        close(lfd);
+        if (r != 0) { nova_set_error("drop_capabilities: Landlock restrict failed"); return 0; }
+    }
+    return 1;
+#else
+    (void)net; (void)proc; (void)fs;
+    nova_set_error("drop_capabilities: only supported on Linux (x86-64, arm64) so far");
+    return 0;
+#endif
+}

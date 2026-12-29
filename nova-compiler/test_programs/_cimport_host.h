@@ -33,6 +33,11 @@ void cih_pt_scale(cih_pt *p, double k);
 long long cih_span_width(cih_span s);
 cih_span cih_span_make(long long lo, long long hi);
 int cih_mixed_a(struct cih_mixed m);
+/* B.2: smaller fields and float go through a generated C shim */
+typedef struct { short id; unsigned char flags; float w; const char *name; } cih_rec;
+struct cih_mixed cih_mixed_make(int a, double b);
+cih_rec cih_rec_make(short id, float w);
+float cih_rec_w2(cih_rec r);
 /* B.2: a callback, given a @cdecl NOVA function through fn_ptr */
 int cih_apply(int (*f)(int), int v);
 #endif

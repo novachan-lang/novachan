@@ -12,10 +12,9 @@
 # timeout is reported as a FAIL with that diagnosis attached, rather than as an infrastructure
 # hiccup. A gate that hung here would train everyone to re-run it.
 #
-# The flag is set BY THIS GATE rather than assumed, and the default-off behaviour is checked
-# separately below: with absence as raw 0 the KAT must FAIL (a missing key is then == 0, not
-# == null). That negative half is what proves the gate has teeth -- without it, a build that
-# quietly ignored the flag would pass.
+# Since C-01 section 8.83 null is its own value in every build and NOVA_FIRSTCLASS_NULL is no
+# longer read; the gate still sets it for the first half (harmless) and checks the default build
+# separately below, which must pass too.
 param([string]$Compiler = ".\gen3_test.exe")
 
 Set-Location $PSScriptRoot
@@ -69,24 +68,25 @@ if ($r.TimedOut) {
     Write-Host "  FAIL kat (exit=$($r.ExitCode)): $line"; $fail++
 }
 
-# ---- TEETH: with the flag OFF the same KAT must NOT pass --------------------------------
-# Absence is raw 0 by default, so h["never_set"] == null is false and section 2 fails. If
-# this half ever reports PASS, the flag is being ignored and the positive half above proves
-# nothing.
+# ---- DEFAULT: with no flag set the same KAT passes too ------------------------------------
+# C-01 section 8.83 (Account B, null safety stage 0) made null its own value in every build: the
+# NOVA_FIRSTCLASS_NULL experiment switch is gone and no longer read. This half used to require
+# the KAT to FAIL without the flag (absence was raw 0 then); it now requires the default build to
+# pass, so a regression back to raw-0 absence is what fails here.
 Remove-Item Env:NOVA_FIRSTCLASS_NULL -ErrorAction SilentlyContinue
 Remove-Item -Force _kat_null_absence.exe -ErrorAction SilentlyContinue
 $b2 = Invoke-Timed -FilePath $exe.Path -Arguments "build _kat_null_absence.nova" -TimeoutMs 240000
 if ($b2.ExitCode -ne 0) {
-    Write-Host "  FAIL build kat with the flag off"; Write-Host $b2.StdErr; $fail++
+    Write-Host "  FAIL build kat with no flag set"; Write-Host $b2.StdErr; $fail++
 } else {
     $r2 = Invoke-Timed -FilePath (Resolve-Path ".\_kat_null_absence.exe").Path -Arguments "" -TimeoutMs 60000
     $out2 = $r2.StdOut + $r2.StdErr
     if ($r2.TimedOut) {
-        Write-Host "  FAIL flag-off run TIMED OUT -- raw-0 absence must still terminate"; $fail++
+        Write-Host "  FAIL default run TIMED OUT -- truthiness of null regressed"; $fail++
     } elseif ($out2 -like "*NULL_ABSENCE PASS*") {
-        Write-Host "  FAIL the KAT passes with the flag OFF -- the flag is being ignored"; $fail++
+        Write-Host "  ok   no flag: null is its own value by default (C-01 section 8.83)"
     } else {
-        Write-Host "  ok   flag off: absence stays raw 0 (the KAT correctly does not pass)"
+        Write-Host "  FAIL the KAT fails with no flag set -- null is raw 0 again"; $fail++
     }
 }
 

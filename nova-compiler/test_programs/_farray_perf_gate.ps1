@@ -27,7 +27,11 @@ Set-Location $PSScriptRoot
 $root = (Resolve-Path "..").Path
 $env:NOVA_NO_CACHE = "1"
 $env:NOVA_HOME = $root
-$nova = if (Test-Path "$PSScriptRoot\_gen4.exe") { (Resolve-Path "$PSScriptRoot\_gen4.exe").Path } else { (Resolve-Path "$PSScriptRoot\gen3_test.exe").Path }
+# gen3_test.exe first: CI copies the compiler built from this commit there (and the local
+# bootstrap installs it under that name). The committed _gen4.exe is an old build; preferring it
+# tested a stale compiler, which with tags on by default (C-01 1.8) emits untagged code against
+# a tagged runtime (_move_ok printed sum=7).
+$nova = if (Test-Path "$PSScriptRoot\gen3_test.exe") { (Resolve-Path "$PSScriptRoot\gen3_test.exe").Path } else { (Resolve-Path "$PSScriptRoot\_gen4.exe").Path }
 $fail = 0
 
 Remove-Item -Force _fa_bench.ll -ErrorAction SilentlyContinue
