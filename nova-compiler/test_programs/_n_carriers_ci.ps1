@@ -17,8 +17,15 @@ $tests = @(
     @{ name = "green_scale_test"; ok = "GREEN SCALE PASS" },
     @{ name = "_mn_stress_test";  ok = "MN_STRESS_OK" },
     @{ name = "_mn_churn";        ok = "MN CHURN OK" },  # sequential slot-reuse + reclaim-bounds-the-pool proof (default reclaim ON at N>1)
-    @{ name = "showcase_concurrency_test"; ok = "showcase_concurrency_test passed" }  # std/sync semaphore + channel-serialized counter: no lost updates + ceiling never exceeded under N>1
+    @{ name = "showcase_concurrency_test"; ok = "showcase_concurrency_test passed" },  # std/sync semaphore + channel-serialized counter: no lost updates + ceiling never exceeded under N>1
+    @{ name = "steal_spread_test"; ok = "steal_spread_test: total=50176128"; needSteals = $true }  # 5.2: 64 tasks homed on one carrier; the others must steal them
 )
+# 5.2 work stealing (on by default on Windows x86-64 since NOVA_TLS covers it): every test also runs at
+# NOVA_CARRIERS=4 with NOVA_STEAL=2 (steal without a backlog: as much migration as possible), and
+# NOVA_CARRIER_STATS=1 prints the steal count on stderr. A test marked needSteals must show steals > 0
+# in every NOVA_STEAL=2 run and in at least one default run, or stealing is not actually happening.
+$runs = @(@{ ncar = 4; steal = "" }, @{ ncar = 8; steal = "" }, @{ ncar = 4; steal = "2" })
+$env:NOVA_CARRIER_STATS = "1"
 
 $fail = 0
 foreach ($t in $tests) {
@@ -31,23 +38,41 @@ foreach ($t in $tests) {
     & $clang -O2 -o $exe $ll $runtimeSrc $lflags.Split(' ') *> $null
     Remove-Item $ll -ErrorAction SilentlyContinue
     if (-not (Test-Path $exe)) { Write-Host "  FAIL $($t.name): did not link"; $fail++; continue }
-    foreach ($ncar in 4, 8) {
+    $defaultSteals = 0
+    foreach ($r in $runs) {
+        $ncar = $r.ncar
         $env:NOVA_CARRIERS = "$ncar"
+        if ($r.steal) { $env:NOVA_STEAL = $r.steal } else { Remove-Item Env:NOVA_STEAL -ErrorAction SilentlyContinue }
+        $label = "N=$ncar" + $(if ($r.steal) { " NOVA_STEAL=$($r.steal)" } else { "" })
+        $stealList = @()
         for ($i = 1; $i -le $Iters; $i++) {
             & "$PSScriptRoot\_safe_scale_run.ps1" -Exe ".\$exe" -TimeoutSec $TimeoutSec *> $null
             $out = Get-Content "$exe.scaleout.txt" -Raw -ErrorAction SilentlyContinue
+            $err = Get-Content "$exe.scaleerr.txt" -Raw -ErrorAction SilentlyContinue
+            $steals = 0
+            if ($err -match 'steals=(\d+)') { $steals = [int64]$Matches[1] }
+            $stealList += $steals
+            if (-not $r.steal) { $defaultSteals += $steals }
             if ($out -match [regex]::Escape($t.ok)) {
-                # clean
+                if ($t.needSteals -and $r.steal -and $steals -le 0) {
+                    Write-Host "  FAIL $($t.name) @ $label iter $i (steals=0: work stealing did not happen)"
+                    $fail++
+                }
             } else {
-                Write-Host "  FAIL $($t.name) @ N=$ncar iter $i (hang / abort / wrong output)"
+                Write-Host "  FAIL $($t.name) @ $label iter $i (hang / abort / wrong output)"
                 $fail++
             }
         }
-        Write-Host "  $($t.name) @ N=$ncar : $Iters run(s) checked"
+        Write-Host "  $($t.name) @ $label : $Iters run(s) checked, steals per run: $($stealList -join ',')"
     }
-    Remove-Item Env:NOVA_CARRIERS -ErrorAction SilentlyContinue
+    if ($t.needSteals -and $defaultSteals -le 0) {
+        Write-Host "  FAIL $($t.name): no steals in any default (NOVA_STEAL unset) run -- stealing is off on this platform"
+        $fail++
+    }
+    Remove-Item Env:NOVA_CARRIERS, Env:NOVA_STEAL -ErrorAction SilentlyContinue
     Remove-Item $exe, "$exe.scaleout.txt", "$exe.scaleerr.txt" -ErrorAction SilentlyContinue
 }
+Remove-Item Env:NOVA_CARRIER_STATS -ErrorAction SilentlyContinue
 if ($fail -gt 0) { Write-Host "=== N>1 GATE FAILED: $fail problem(s) ==="; exit 1 }
-Write-Host "=== N>1 GATE PASSED: concurrency flagships clean at NOVA_CARRIERS=4 and 8 ==="
+Write-Host "=== N>1 GATE PASSED: concurrency flagships clean at NOVA_CARRIERS=4 and 8, and at 4 with NOVA_STEAL=2 (steals > 0) ==="
 exit 0
