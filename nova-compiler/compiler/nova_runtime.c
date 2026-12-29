@@ -36595,11 +36595,19 @@ int64_t nova_rt_py_getattr(int64_t obj, int64_t name) {
     return r;
 }
 
+/* An absent args/kwargs: NOVA's null literal is the int 0 (tagged under the tag gate), or the
+   null box. */
+static int npy_nullish(int64_t v) {
+    return v == 0 || v == g_null_box || (NOVA_TAGS_ACTIVE && (v & 1) && nova_rt_untag_int(v) == 0);
+}
+
 /* Build the positional tuple and keyword dict. 0 with a Python exception set on failure. */
 static int npy_build_args(int64_t args, int64_t kwargs, NPyObject** pt, NPyObject** pk) {
     *pt = NULL; *pk = NULL;
-    NovaList* l = (args && args != g_null_box) ? nova_as_list(args) : NULL;
-    if (args && args != g_null_box && !l) {
+    if (npy_nullish(args)) args = 0;
+    if (npy_nullish(kwargs)) kwargs = 0;
+    NovaList* l = args ? nova_as_list(args) : NULL;
+    if (args && !l) {
         g_npy.PyErr_SetString(g_npy.PyExc_TypeError, "positional arguments must be a NOVA list");
         return 0;
     }
@@ -36613,7 +36621,7 @@ static int npy_build_args(int64_t args, int64_t kwargs, NPyObject** pt, NPyObjec
         if (!x) { g_npy.Py_DecRef(t); return 0; }
         g_npy.PyTuple_SetItem(t, (npy_ssize_t)i, x);
     }
-    if (kwargs && kwargs != g_null_box) {
+    if (kwargs) {
         NovaDict* d = nova_as_dict(kwargs);
         if (!d) { g_npy.Py_DecRef(t); g_npy.PyErr_SetString(g_npy.PyExc_TypeError, "keyword arguments must be a NOVA dict"); return 0; }
         if (d->size > 0) {
@@ -36692,7 +36700,7 @@ int64_t nova_rt_py_invoke(int64_t module, int64_t path, int64_t args, int64_t kw
         if (*p == '.') p++;
     }
     if (!cur) r = npy_err_from_python("py_invoke failed");
-    else if (!args || args == g_null_box) { r = npy_ok_converted(cur); g_npy.Py_DecRef(cur); }
+    else if (npy_nullish(args)) { r = npy_ok_converted(cur); g_npy.Py_DecRef(cur); }
     else { r = npy_call_obj(cur, args, kwargs, 1); g_npy.Py_DecRef(cur); }
     npy_leave(st);
     return r;
