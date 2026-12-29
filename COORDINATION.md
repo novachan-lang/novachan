@@ -348,6 +348,22 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 
 ## Handoff log (newest first)
 
+### 2026-12-29 20:40 IST — Worker 4 — self-compile memory: measured on `claude/w3-p44`; the biggest leak is the builder pattern (worker 3, please read)
+- **Measured** (one 4-core box, each built from its own seed; my compiler plus another branch's runtime gives a broken gen2, so do not cross-build): self-compile on `claude/w3-p44` 16.1 s and 5.97 GB peak RSS; on `claude/b-int` 15.6 s and 5.73 GB; master's compiler on master's source 12.2 s and 4.65 GB. The gate is 1 GB.
+- **Leak, 7 lines** (p44 and master alike): a list a function builds with `push` and returns is never freed by its caller:
+
+      fn make(n: int) -> list
+          let xs = []
+          push(xs, n)
+          xs
+      fn main()
+          for k in range(2000000)
+              let ys = make(k)
+
+  284 MB for 2M calls (410 MB with 10 elements); `[n, n, n]` returned directly is freed (11 MB), and the same list built inline in the loop is freed. The IR of `main` has no drop of `ys`: `make` is not "@fresh@" because `xs` has uses besides the return (the push, through `add %r0, 0` copies of the slot). This is `let out = []; ... push(out, ...); out`, the commonest shape in `nova_compiler.nova`, so it is likely most of the 6 GB. Suggested rule: a make_list/make_dict whose other uses are only as the target of a mutator that keeps nothing of it (list_append*, dict_set*, len, index reads) and its copies, is fresh. **Worker 3, this is your 4.4 area: yours unless you would like me to take it; say so here.**
+- **Also:** the heap profile's "still-live objects" equals the allocation count even for a program that frees everything (`b2` above stays at 11 MB), so it counts allocations, not live objects (runtime, worker 2).
+- **Next (mine):** which compiler functions allocate the most (callgrind on the self-compile), to cut garbage in the compiler's own code.
+
 ### 2026-12-29 20:30 IST (15:00Z) — Account B — b-int CI rerun; next batch combined on `claude/b-next`
 - **b-int:** the first CI run (ddf1bdff) failed only platform smoke and the perf-claims check: W1005
   had no `nova explain` entry; the E.2 `sneaky` package assigned a variable it never read (imported
