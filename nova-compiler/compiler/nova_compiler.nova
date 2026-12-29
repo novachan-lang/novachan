@@ -38494,6 +38494,19 @@ fn nova_caps_granted(toml: string, pkg: string) -> dict
                         out[c] = 1
     out
 
+// E.2: does [capabilities] have an entry for `pkg` (an empty list counts: nothing granted)?
+fn nova_caps_has_entry(toml: string, pkg: string) -> bool
+    let in_sec = false
+    for raw in split(toml, "\n")
+        let t = trim(replace(raw, "\r", ""))
+        if starts_with(t, "[")
+            in_sec = t == "[capabilities]"
+        else if in_sec
+            let eq = find(t, "=")
+            if eq > 0 and trim(slice(t, 0, eq)) == pkg
+                return true
+    false
+
 // Roadmap E.2: before `nova build` / `nova run`, every installed package the program imports must
 // be granted each capability it reaches. Prints each problem with the line to add; returns how many.
 fn nova_caps_check_build(input_file: string) -> int
@@ -38525,6 +38538,33 @@ fn nova_caps_check_build(input_file: string) -> int
                 print("      [capabilities]")
                 print("      " + pkg + " = [" + join(all, ", ") + "]")
                 bad = bad + 1
+    // E.2, joined (worker 4): the program itself can be held to a list too. When [capabilities]
+    // has an entry for the program's own package name ([package] name), the program's own modules
+    // (the entry file and the files it imports from its folder, not std or installed packages)
+    // may reach only those. No entry: not checked, as before.
+    let root = nova_toml_scalar(toml, "name")
+    if root != "" and nova_caps_has_entry(toml, root)
+        let granted = nova_caps_granted(toml, root)
+        let own_dir = path_dir(replace(input_file, "\\", "/"))
+        let uses = {}
+        for m in mods
+            let mp = replace(m, "\\", "/")
+            if nova_caps_pkg_of(m) == "" and (own_dir == "" or starts_with(mp, own_dir)) and find(mp, "/std/") < 0
+                let d = nova_caps_direct(m)
+                for cap in ["net", "fs", "process", "env", "ffi"]
+                    if contains(d, cap) and not contains(uses, cap)
+                        uses[cap] = d[cap]
+        let missing = []
+        for cap in ["net", "fs", "process", "env", "ffi"]
+            if contains(uses, cap) and not contains(granted, cap)
+                push(missing, cap)
+        if len(missing) > 0
+            print("error: this program uses capabilities nova.toml does not list for '" + root + "': " + join(missing, ", "))
+            for cap in missing
+                let u = uses[cap]
+                print("  " + cap + ": " + u.what + " at " + u.file + ":" + str(u.line))
+            print("  = help: add them to " + root + " in [capabilities] if the program needs them")
+            bad = bad + 1
     bad
 
 // PkgFetchResult: nova_pkg_download used to return a bare int (ok/fail), which lost two things
@@ -42264,7 +42304,7 @@ fn compiler_main()
             print("error: installed packages do not match nova.lock; nothing was built")
             exit(1)
         if cmd != "compile" and nova_caps_check_build(input_file) > 0
-            print("error: a package uses capabilities it was not granted; nothing was built")
+            print("error: the program or a package uses capabilities it was not granted; nothing was built")
             exit(1)
         if cmd == "compile"
             let ll = if output_file != ""
