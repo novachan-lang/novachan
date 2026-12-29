@@ -10905,6 +10905,106 @@ fn own_call_guards(e: IrEmitter, callee: string, args: list) -> list
 // counts it when a release it makes (or a callee of it makes) can reach it while it is live.
 // A scalar (int/float/bool) value is never counted, so typed paths emit nothing. A slot whose
 // address is taken (slot_addr, an FFI out-param) is never counted: C writes it behind the count.
+// Roadmap 4.3 (compiler half; runtime: worker 2's nova_rt_str_append_owned). Marks each string
+// `add` that is `s = s + e`: the block reads `slot_load S -> a`, adds `add a, b -> c` (a string),
+// and stores `slot_store S, c`, with a and c each used once. append_owned consumes a (it grows a's
+// buffer in place when its count is 1, else copies and releases a), so the store must not release
+// the old value again: "@sapp@" + c -> S.
+// S qualifies only when nothing can hold its value WITHOUT a count, since the runtime's count test
+// protects every counted holder (a list that took s by push holds a count, so s is then copied):
+//   - S is not a parameter (the caller holds that value) and its address is never taken;
+//   - every store into S is a string literal (uncounted, never written), a fresh string (`+`
+//     result or a fresh-allocation call), or one of these appends;
+//   - every load of S is used only by `add` (concat reads its operands), as the first argument of a
+//     `nova_rt_` call that does not hand an argument back (not the spawn family), by a
+//     length or comparison, or by a return or branch. A copy into another slot, a field or element
+//     store, a container literal, a closure or a user function call disqualifies S.
+fn ire_mark_str_appends(e: IrEmitter, blocks: list, params: list)
+    let bad = {}
+    for prm in params
+        match prm
+            IrParam(pname, ptype) =>
+                bad[pname] = 1
+    let uses = {}
+    let defop = {}
+    let defval = {}
+    let loadof = {}
+    for blk in blocks
+        match blk
+            IrBlock(bl, insts, term) =>
+                for inst in insts
+                    match inst
+                        IrInst(o, d, t, a, v, n, ef, ln) =>
+                            if d != ""
+                                defop[d] = o
+                                defval[d] = v
+                            if o == "slot_load" and d != ""
+                                loadof[d] = v
+                            if o == "slot_addr"
+                                bad[v] = 1
+                            for r in a
+                                if contains(uses, r)
+                                    uses[r] = uses[r] + 1
+                                else
+                                    uses[r] = 1
+                match term
+                    IrInst(o2, d2, t2, a2, v2, n2, ef2, ln2) =>
+                        for r2 in a2
+                            if contains(uses, r2)
+                                uses[r2] = uses[r2] + 1
+                            else
+                                uses[r2] = 1
+    // the appends (pattern) and the per-slot checks
+    let cand = {}
+    for blk in blocks
+        match blk
+            IrBlock(bl, insts, term) =>
+                let addof = {}
+                let lhsof = {}
+                for inst in insts
+                    match inst
+                        IrInst(o, d, t, a, v, n, ef, ln) =>
+                            if o == "add" and len(a) == 2 and d != "" and contains(loadof, a[0])
+                                match t
+                                    IrType(tk, tn, tp, tid) =>
+                                        if tk == "str"
+                                            addof[d] = loadof[a[0]]
+                                            lhsof[d] = a[0]
+                            if o == "slot_store" and len(a) == 1
+                                let c = a[0]
+                                if contains(addof, c) and addof[c] == v and contains(uses, c) and uses[c] == 1 and contains(uses, lhsof[c]) and uses[lhsof[c]] == 1
+                                    cand[c] = v
+                                else
+                                    let ok_store = false
+                                    if contains(defop, c)
+                                        let so = defop[c]
+                                        if so == "const_str"
+                                            ok_store = true
+                                        else if so == "call" and _wb6_is_fresh_alloc(defval[c])
+                                            ok_store = true
+                                        else if so == "add" and contains(addof, c) == false
+                                            // a fresh concat result (not an alias of a slot)
+                                            ok_store = true
+                                    if not ok_store
+                                        bad[v] = 1
+                                    if contains(loadof, c)
+                                        bad[loadof[c]] = 1
+                            else
+                                // every use of a load of S
+                                let ai = 0
+                                while ai < len(a)
+                                    if contains(loadof, a[ai])
+                                        let sl = loadof[a[ai]]
+                                        let ro = o == "add" or o == "list_len" or o == "eq" or o == "ne" or o == "lt" or o == "le" or o == "gt" or o == "ge" or o == "not"
+                                        if o == "call" and ai == 0 and starts_with(v, "nova_rt_") and not contains(v, "spawn") and v != "nova_rt_fiber_create" and not _rb_call_may_return_arg(e, v)
+                                            ro = true
+                                        if not ro
+                                            bad[sl] = 1
+                                    ai = ai + 1
+    for c in keys(cand)
+        if not contains(bad, cand[c])
+            e.ire_fullrc_drop["@sapp@" + c] = cand[c]
+
 fn ire_mark_elem_slots(e: IrEmitter, fname: string, blocks: list, params: list)
     let bdef = {}
     let copyof = {}
@@ -32807,13 +32907,24 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                                 ire_indent(e, _wraw + " = add i64 " + args[0] + ", " + args[1])
                                 ire_emit_width_wrap(e, dest, _wraw, tn)
                         else if tk == "str"
-                            ire_indent(e, dest + " = call i64 @nova_rt_str_concat(i64 " + args[0] + ", i64 " + args[1] + ")")
-                            // Wave-B #6: drop a fresh owned temp this concat just consumed. str_concat
-                            // reads both args through nova_str_safe and allocates a NEW buffer — it
-                            // retains neither — so a temp used ONLY here is dead after this line.
-                            for _w6cd in args
-                                if contains(e.ire_fullrc_drop, "@tmpv@" + _w6cd)
-                                    ire_indent(e, "call i64 @nova_rt_rc_drop_temp(i64 " + _w6cd + ")")
+                            // Roadmap 4.3: when the left operand is given up -- `s = s + e` on a
+                            // droppable slot ("@sapp@") or a fresh temp used only here ("@tmpv@") --
+                            // append_owned consumes it and grows its buffer in place when its count
+                            // is 1, so a loop of appends is amortised O(1) per byte and leaves no
+                            // intermediate. The right operand stays borrowed.
+                            let _sa_own = contains(e.ire_fullrc_drop, "@sapp@" + dest) or contains(e.ire_fullrc_drop, "@tmpv@" + args[0])
+                            if _sa_own
+                                ire_indent(e, dest + " = call i64 @nova_rt_str_append_owned(i64 " + args[0] + ", i64 " + args[1] + ")")
+                                if args[1] != args[0] and contains(e.ire_fullrc_drop, "@tmpv@" + args[1])
+                                    ire_indent(e, "call i64 @nova_rt_rc_drop_temp(i64 " + args[1] + ")")
+                            else
+                                ire_indent(e, dest + " = call i64 @nova_rt_str_concat(i64 " + args[0] + ", i64 " + args[1] + ")")
+                                // Wave-B #6: drop a fresh owned temp this concat just consumed. str_concat
+                                // reads both args through nova_str_safe and allocates a NEW buffer — it
+                                // retains neither — so a temp used ONLY here is dead after this line.
+                                for _w6cd in args
+                                    if contains(e.ire_fullrc_drop, "@tmpv@" + _w6cd)
+                                        ire_indent(e, "call i64 @nova_rt_rc_drop_temp(i64 " + _w6cd + ")")
                         else
                             ire_indent(e, dest + " = call i64 @nova_rt_add(i64 " + args[0] + ", i64 " + args[1] + ")")
             else if op == "sub"
@@ -33373,7 +33484,9 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                 // C-01 §8.76: a counted slot takes a count of the stored value and gives back the old one's.
                 if contains(e.ire_fullrc_drop, "@elem@" + value)
                     ire_emit_elem_rebind(e, value, args[0])
-                if contains(e.ire_fullrc_drop, value)
+                // Roadmap 4.3: an `s = s + e` append already consumed the old value.
+                let _sa_done = contains(e.ire_fullrc_drop, "@sapp@" + args[0]) and e.ire_fullrc_drop["@sapp@" + args[0]] == value
+                if contains(e.ire_fullrc_drop, value) and not _sa_done
                     let _frc_old = ire_fresh_tmp(e, "frcold." + value)
                     ire_indent(e, _frc_old + " = load i64, ptr %slot." + value + ", align 8")
                     ire_indent(e, "call i64 @nova_rt_rc_drop_reassign(i64 " + _frc_old + ", i64 " + args[0] + ")")
@@ -34938,6 +35051,8 @@ fn ire_emit_function(e: IrEmitter, func: IrFunction)
                             e.ire_fullrc_drop["@tmpv@" + _w6reg] = 1
                 // C-01 §8.76: slots bound to a value a container may own the only count of.
                 ire_mark_elem_slots(e, name, blocks, params)
+                // Roadmap 4.3: `s = s + e` on a droppable slot grows s's buffer in place.
+                ire_mark_str_appends(e, blocks, params)
             // Roadmap 6: the counted ("@elem@") slots, listed once per function for the returns below
             // (each return walked every key of ire_fullrc_drop). Only ire_mark_elem_slots adds them.
             let _eh_elem_slots = []
@@ -36563,6 +36678,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     ire_line(e, "declare i64 @nova_rt_option_tag(i64) nounwind readonly")
     ire_line(e, "declare i64 @nova_rt_option_value(i64) nounwind readonly")
     ire_line(e, "declare i64 @nova_rt_str_concat(i64, i64) nounwind")
+    ire_line(e, "declare i64 @nova_rt_str_append_owned(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_int_to_str(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_bool_to_str(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_parse_int(i64) nounwind readonly")

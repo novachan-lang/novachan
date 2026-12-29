@@ -40539,3 +40539,101 @@ int64_t nova_rt_pledge(int64_t list_handle) {
     }
     return 0;
 }
+
+/* ── Roadmap 4.3: string append that reuses a uniquely owned buffer ──────────────────────────
+   Worker 2's runtime half (claude/w2-batch6, b7960cad), carried here by worker 3 with the compiler
+   half until that batch reaches master; when it does, keep worker 2's copy and drop this block
+   (the duplicate nova_rt_str_append_owned is the merge's reminder). Differences: the capacity-taking
+   concat is a separate nova_fat_str_concat_cap here, so the existing nova_fat_str_concat is untouched.
+
+   nova_rt_str_append_owned(a, b) returns a + b and CONSUMES the caller's reference to `a`: when its
+   count is exactly 1 (no other holder, not a literal or cache or arena string, no weak reference in
+   the process, not in global arena mode) its buffer is extended IN PLACE, with geometric slack, so a
+   loop of appends is amortised O(1) per byte; otherwise the result is a fresh copy and `a`'s
+   reference is released. `b` is borrowed and may point into `a`. The compiler emits it for
+   `s = s + e` on a slot that holds the only count of its value, and for a fresh temporary used only
+   as the left operand. */
+static char* nova_fat_str_concat_cap(const char* sa, size_t la, const char* sb, size_t lb, size_t cap) {
+    size_t total = la + lb;
+    if (cap < total) cap = total;
+    char* base = (char*)nova_oa_alloc(NOVA_FAT_HDR_SIZE + NOVA_RC_HDR_SIZE + cap + 1);
+    if (!base) return NULL;
+    char* str = base + NOVA_FAT_HDR_SIZE + NOVA_RC_HDR_SIZE;
+    uint64_t h = 14695981039346656037ULL;
+    memmove(str, sa, la);
+    memmove(str + la, sb, lb);
+    for (size_t i = 0; i < total; i++) { h ^= (uint64_t)(unsigned char)str[i]; h *= 1099511628211ULL; }
+    str[total] = '\0';
+    ((uint64_t*)base)[0] = h;
+    ((int64_t*)base)[1] = (int64_t)total;
+    ((int32_t*)(base + NOVA_FAT_HDR_SIZE))[0] = 1;
+    ((int32_t*)(base + NOVA_FAT_HDR_SIZE))[1] = NOVA_RC_ENCODE(NOVA_MEM_FAT_STR);
+    nova_track_heap_bounds((uintptr_t)base, (uintptr_t)base + NOVA_FAT_HDR_SIZE + NOVA_RC_HDR_SIZE + cap + 1);
+    NOVA_CTR_ADD(nova_mem_total, 1);
+    NOVA_MEM_LIVE_ADD(1);
+    return str;
+}
+
+#define NOVA_STR_APPEND_MIN_SLACK 32
+static size_t nova_str_append_room(const char* a) {
+#ifdef NOVA_FREESTANDING
+    (void)a;
+    return 0;
+#else
+    const size_t hdr = (size_t)(NOVA_FAT_HDR_SIZE + NOVA_RC_HDR_SIZE);
+    const char* blk = a - hdr;
+    if (!nova_oa_is_oa_ptr(blk)) return 0;
+    int cls = ((const int32_t*)blk)[-3];
+    size_t usable;
+    if (cls >= 0 && cls < NOVA_OA_CLASSES) {
+        usable = g_oa_class_size[cls];
+    } else if (cls == NOVA_OA_HUGE_CLASS) {
+        uintptr_t base = (uintptr_t)blk & ~(uintptr_t)(NOVA_OA_ARENA_SIZE - 1);
+        size_t bytes = (size_t)((const uint64_t*)blk)[-1];
+        if (bytes < NOVA_OA_ARENA_SIZE || (uintptr_t)blk >= base + bytes) return 0;
+        usable = (size_t)(base + bytes - (uintptr_t)blk);
+    } else {
+        return 0;
+    }
+    if (usable <= hdr + 1) return 0;
+    return usable - hdr - 1;
+#endif
+}
+
+int64_t nova_rt_str_append_owned(int64_t a, int64_t b) {
+    const char* sb = nova_str_safe(b);
+    size_t lb = strlen(sb);
+    int unique = 0;
+    if (a && !nova_arena_mode && __atomic_load_n(&g_weak_list, __ATOMIC_ACQUIRE) == NULL
+            && nova_mem_find_tag((void*)(uintptr_t)a) == NOVA_MEM_FAT_STR
+            && __atomic_load_n(&NOVA_RC_COUNT((void*)(uintptr_t)a), __ATOMIC_ACQUIRE) == 1)
+        unique = 1;
+    if (unique) {
+        char* sa = (char*)(uintptr_t)a;
+        size_t la = (size_t)NOVA_FAT_LEN(sa);
+        if (lb == 0) return a;
+        size_t room = nova_str_append_room(sa);
+        if (room >= la && lb <= room - la) {
+            memmove(sa + la, sb, lb);
+            sa[la + lb] = '\0';
+            uint64_t h = NOVA_FAT_HASH(sa);
+            for (size_t i = 0; i < lb; i++) { h ^= (uint64_t)(unsigned char)sa[la + i]; h *= 1099511628211ULL; }
+            ((uint64_t*)sa)[-3] = h;
+            ((int64_t*)sa)[-2] = (int64_t)(la + lb);
+            return a;
+        }
+    }
+    const char* sa = nova_str_safe(a);
+    size_t la = unique ? (size_t)NOVA_FAT_LEN(sa) : strlen(sa);
+    size_t total = la + lb;
+    size_t cap = total;
+    if (unique) {
+        size_t slack = total >> 1;
+        if (slack < NOVA_STR_APPEND_MIN_SLACK) slack = NOVA_STR_APPEND_MIN_SLACK;
+        cap = total + slack;
+    }
+    char* result = nova_fat_str_concat_cap(sa, la, sb, lb, cap);
+    nova_rc_dec(a);                                  /* only now: b may point into a; on every path */
+    if (!result) return 0;
+    return (int64_t)(uintptr_t)result;
+}
