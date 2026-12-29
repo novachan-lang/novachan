@@ -16,6 +16,7 @@
 #   doc, publish `nova doc` writes Markdown API docs; `nova publish` says no registry exists (D.2)
 #   explain      `nova explain` has an entry for every error and warning code the compiler prints (D.1)
 #   header       `nova header` declares @export/@cdecl functions; a C program links them through it (B.6, POSIX)
+#   import py    `import py "math"` calls Python: a dotted call, a keyword argument, a read, an error (B.3, POSIX, when the runtime has it)
 #   rust crate   `import c "h" link "crate/Cargo.toml"` builds a Rust crate with cargo and calls it (B.5, POSIX with cargo)
 #   caps         a package that opens a socket without nova.toml granting `net` does not build (E.2)
 #   reproducible the same program built in two folders gives byte-identical binaries (E.4, Linux)
@@ -166,6 +167,17 @@ if [ $win = 0 ]; then
     rt_src="$here/../nova-compiler/compiler/nova_runtime.c"
     out="$(cd "$work/hdr" && "$NOVA" header hl.nova > /dev/null && "$NOVA" hl.nova hl.ll > /dev/null && clang -w -c hl.ll -o hl.o && clang -w main.c hl.o "$rt_src" -lpthread -ldl -lm -o hlbin 2>&1 && ./hlbin 2>&1)"
     if [ "$out" = "42 3.0" ]; then ok "nova header: C calls @export and @cdecl functions"; else bad "nova header" "$out"; fi
+fi
+
+# `import py` (B.3): dotted calls on an imported Python module lower to py_invoke
+rt_src="$here/../nova-compiler/compiler/nova_runtime.c"
+if [ $win = 0 ] && grep -q "nova_rt_py_invoke" "$rt_src"; then
+    mkdir -p "$work/py"
+    printf 'import py "math"\nimport py "json" as js\n\nfn main()\n    if py_available() == 0\n        print("no python")\n        return\n    print(str(math.sqrt(16.0)?))\n    print(str(js.dumps({"b": 2, "a": 1}, sort_keys=true)?))\n    print(str(math.pi? > 3.0))\n    match math.nosuch(1)\n        Ok(x) => print("unexpected")\n        Err(e) => print("err")\n' > "$work/py/t.nova"
+    out="$(cd "$work/py" && "$NOVA" build t.nova -o pybin > /dev/null 2>&1 && ./pybin 2>&1 | tr '\n' ' ')"
+    if [ "$out" = "no python " ]; then ok "import py (no Python on this machine; not checked)"
+    elif [ "$out" = '4.0 {"a": 1, "b": 2} true err ' ]; then ok "import py: calls, keyword arguments, reads, errors"
+    else bad "import py" "$out"; fi
 fi
 
 # Rust crate with a C API (B.5): cargo builds it at link time
