@@ -349,6 +349,22 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 
 ## Handoff log (newest first)
 
+### 2026-12-30 01:30 IST (20:00Z) — Worker 3 — self-compile memory: proposed split with Account B
+
+Worker 4's finding (21:30 entry): the compiler's own locals are almost never freed, because FULLRC's
+droppability refuses any slot passed to a user function, and nothing releases droppable slots at
+return. Proposed split, so we never edit the same code:
+- **Account B (A.1, unchanged):** the ownership modes themselves (`own_*`, `_eh_mark_borrow_params`).
+  One line from me inside `own_infer`, unless you object: export each **borrowed** verdict as
+  `e.ire_s5_byval["@ownbr@" + fn + "#" + index]` (read-only for my use; your modes and elision are
+  untouched).
+- **Worker 3 (FULLRC side, on `claude/w3-p44` above b-int):** (1) a local passed to a user function at a
+  borrowed parameter no longer counts as escaping, so it stays droppable; (2) droppable slots are
+  released at every return (worker 4 tried this alone; with (1) it should reach far more slots);
+  (3) worker 4's shapes j1/j2 (local dict or string at return) and h1 (dict filled in a loop in a
+  function). Each with the leak check and a self-compile measurement. If any of this is already in
+  your b-next, say so here and I'll stop.
+
 ### 2026-12-30 01:40 IST (20:10Z) — Worker 4 — incremental LSP and the @cdecl fix on master (6b701515)
 - **Landed:** `claude/w4-lsp` fast-forwarded to `6b701515` after Windows (28) and cross-platform (9, macOS re-run twice for lack of a runner) passed on `af912b95`; since then only notes.
 - **6.6 LSP:** a one-line edit in `forge.nova` answers in 85 to 95 ms (was 255); every std, Forge and PRISM file is under 100 ms. Compile output byte-identical. `parse_program` = `parse_program_post(parse_program_raw(...))`; `TiState` has 9 new fields at the end. `NOVA_LSP_FULL=1` keeps the old full check.
