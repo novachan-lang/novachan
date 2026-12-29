@@ -30,12 +30,37 @@ env:
   JAVA_VERSION: '21'
 
 jobs:
+  # A fast-forward merge to master repeats code that already passed on its branch: skip it (see
+  # .github/scripts/already_tested.sh). Every other event runs in full.
+  dedupe:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      tested: ${{ steps.check.outputs.tested }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          WF: cross-platform.yml
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: bash .github/scripts/already_tested.sh
+
   # ─── Windows: retired 2026-12-14. windows-full-regression tested the committed gen3_test.exe
   # (2026-09-07), not the branch's compiler; windows-source.yml covers Windows from source on
   # master and claude/** in both memory modes. ───
 
   # ─── Linux: self-hosted compiler (the LIVE compiler, not Kotlin) ───
   linux-selfhosted:
+    needs: dedupe
+    if: needs.dedupe.outputs.tested != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -257,6 +282,8 @@ jobs:
         timeout-minutes: 30
 
   macos-selfhosted:
+    needs: dedupe
+    if: needs.dedupe.outputs.tested != 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -958,6 +985,8 @@ jobs:
   # selfhosted jobs; this job also bootstraps from the fresh Linux seed. A stale committed seed is reported, not failed:
   # it only has to be regenerated when a nova_rt_* symbol goes away (rule in RESUME/COORDINATION).
   fresh-seeds:
+    needs: dedupe
+    if: needs.dedupe.outputs.tested != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -1011,6 +1040,8 @@ jobs:
   # macos-15-intel is the sole exception: brand new, never built, so it reports without blocking
   # until it passes once -- exactly the discipline the other platforms just graduated from.
   posix-full-suite:
+    needs: dedupe
+    if: needs.dedupe.outputs.tested != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -1027,8 +1058,8 @@ jobs:
         # windows-source.yml's linux-regression runs the same Linux suite in both memory modes on
         # every push, so these were duplicates. Two shards per OS instead of four: fewer, longer
         # jobs wait less for the shared free runners (macOS allows only a few at once).
-        # macos-15-intel (non-blocking) runs on master and claude/integration only.
-        os: ${{ fromJSON((github.ref == 'refs/heads/master' || github.ref == 'refs/heads/claude/integration') && '["ubuntu-24.04-arm", "macos-latest", "macos-15-intel"]' || '["ubuntu-24.04-arm", "macos-latest"]') }}
+        # macos-15-intel (non-blocking) runs on master only (scarce runners).
+        os: ${{ fromJSON(github.ref == 'refs/heads/master' && '["ubuntu-24.04-arm", "macos-latest", "macos-15-intel"]' || '["ubuntu-24.04-arm", "macos-latest"]') }}
         shard: [0, 1]
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.os == 'macos-15-intel' }}
@@ -1084,6 +1115,8 @@ jobs:
   # ABI. NOW BLOCKING (2026-08-30): it passed on its FIRST run and has stayed green since, so the
   # "non-blocking until green" clause has been satisfied and is hereby collected.
   linux-arm64-selfhosted:
+    needs: dedupe
+    if: needs.dedupe.outputs.tested != 'true'
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4

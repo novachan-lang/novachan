@@ -360,6 +360,33 @@ static void nova_print_backtrace(void) {
 #endif
 }
 
+
+/* Roadmap E.3: a program can give up capabilities at start (`pledge(["fs"])` keeps only fs;
+   `drop_capability("net")` gives up one), as OpenBSD's pledge does. A dropped capability never comes
+   back. Each runtime entry point of a capability kind checks the dropped set first and stops the
+   program with a message naming the builtin. The kinds match the compile-time check of E.2. */
+#define NOVA_CAP_NET     1u
+#define NOVA_CAP_FS      2u
+#define NOVA_CAP_PROCESS 4u
+#define NOVA_CAP_ENV     8u
+#define NOVA_CAP_FFI    16u
+#define NOVA_CAP_ALL    31u
+static volatile uint32_t g_nova_caps_dropped = 0;
+static const char* nova_cap_name(uint32_t bit) {
+    return bit == NOVA_CAP_NET ? "net" : bit == NOVA_CAP_FS ? "fs" : bit == NOVA_CAP_PROCESS ? "process"
+         : bit == NOVA_CAP_ENV ? "env" : "ffi";
+}
+void nova_panic(const char* msg);
+static void nova_cap_denied(uint32_t bit, const char* fn) {
+    char msg[200];
+    snprintf(msg, sizeof msg, "%s needs the '%s' capability, which this program gave up (pledge or drop_capability)",
+             fn, nova_cap_name(bit));
+    fprintf(stderr, "NOVA panic: %s\n", msg);
+    fflush(stderr);
+    nova_panic(msg);
+}
+#define NOVA_CAP_CHECK(bit, fn) do { if (__builtin_expect((g_nova_caps_dropped & (bit)) != 0, 0)) nova_cap_denied((bit), (fn)); } while (0)
+
 void nova_panic(const char* msg) {
     if (msg && msg[0]) nova_set_error(msg);
     /* automatic structured crash report (logfmt) — machine-parseable, on every fault
@@ -7709,6 +7736,7 @@ int64_t nova_rt_exit(int64_t code) {
    code, or 128 + the signal number for a command killed by a signal. -1 (no shell, fork
    failure) is returned unchanged. */
 int64_t nova_rt_system(int64_t cmd_str) {
+    NOVA_CAP_CHECK(NOVA_CAP_PROCESS, "system");
     const char* cmd = (const char*)(uintptr_t)cmd_str;
     if (!cmd) return -1;
     int ret = system(cmd);
@@ -7722,6 +7750,7 @@ int64_t nova_rt_system(int64_t cmd_str) {
 }
 
 int64_t nova_rt_exec(int64_t cmd_str) {
+    NOVA_CAP_CHECK(NOVA_CAP_PROCESS, "exec");
     const char* cmd = (const char*)(uintptr_t)cmd_str;
     if (!cmd) return (int64_t)(uintptr_t)nova_fat_str_create("", 0);
 #ifdef _WIN32
@@ -7927,6 +7956,7 @@ int64_t nova_rt_proc_wait(int64_t handle) {
 /* ── Filesystem utilities ────────────────────────────────────────────────── */
 
 int64_t nova_rt_mkdir(int64_t path_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_FS, "mkdir");
     const char* path = nova_str_safe(path_val);
     if (!path || !path[0]) return 0;
 #ifdef _WIN32
@@ -7940,6 +7970,7 @@ int64_t nova_rt_mkdir(int64_t path_val) {
 }
 
 int64_t nova_rt_mkdir_p(int64_t path_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_FS, "mkdir_p");
     const char* path = (const char*)(uintptr_t)path_val;
     if (!path) return 0;
     size_t len = strlen(path);
@@ -7988,6 +8019,7 @@ int64_t nova_rt_path_join(int64_t base_val, int64_t child_val) {
 }
 
 int64_t nova_rt_path_exists(int64_t path_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_FS, "path_exists");
     const char* path = (const char*)(uintptr_t)path_val;
     if (!path) return 0;
 #ifdef _WIN32
@@ -8075,6 +8107,7 @@ int64_t nova_rt_write_raw(int64_t s_ptr) {
 }
 
 int64_t nova_rt_read_file(int64_t path) {
+    NOVA_CAP_CHECK(NOVA_CAP_FS, "read_file");
     const char* p = (const char*)(uintptr_t)path;
     FILE* f = fopen(p, "rb");
     if (!f) {
@@ -8176,6 +8209,7 @@ int64_t nova_rt_path_within(int64_t root_v, int64_t path_v) {
 }
 
 int64_t nova_rt_write_file(int64_t path, int64_t content) {
+    NOVA_CAP_CHECK(NOVA_CAP_FS, "write_file");
     const char* p = nova_str_safe(path);
     const char* c = nova_str_safe(content);
     FILE* f = fopen(p, "wb");
@@ -8192,6 +8226,7 @@ int64_t nova_rt_write_file(int64_t path, int64_t content) {
 }
 
 int64_t nova_rt_append_file(int64_t path, int64_t content) {
+    NOVA_CAP_CHECK(NOVA_CAP_FS, "append_file");
     const char* p = nova_str_safe(path);
     const char* c = nova_str_safe(content);
     FILE* f = fopen(p, "ab");
@@ -8208,6 +8243,7 @@ int64_t nova_rt_append_file(int64_t path, int64_t content) {
 }
 
 int64_t nova_rt_file_exists(int64_t path) {
+    NOVA_CAP_CHECK(NOVA_CAP_FS, "file_exists");
     const char* p = (const char*)(uintptr_t)path;
     FILE* f = fopen(p, "r");
     if (f) { fclose(f); return 1; }
@@ -15731,6 +15767,7 @@ static int64_t nova_env_value_copy(const char* val) {
 }
 
 int64_t nova_rt_env(int64_t name_ptr) {
+    NOVA_CAP_CHECK(NOVA_CAP_ENV, "env");
     const char* name = (const char*)(uintptr_t)name_ptr;
     if (!name) return NOVA_LIT("");
     uint64_t h = 14695981039346656037ULL;
@@ -15798,6 +15835,7 @@ int64_t nova_rt_cstr_to_string(int64_t ptr) {
    0=success convention would make `if set_env(...)` read backwards). ─ */
 static int64_t nova_set_env_locked(const char* name, const char* val);
 int64_t nova_rt_set_env(int64_t name_ptr, int64_t val_ptr) {
+    NOVA_CAP_CHECK(NOVA_CAP_ENV, "set_env");
     const char* name = (const char*)(uintptr_t)name_ptr;
     const char* val  = (const char*)(uintptr_t)val_ptr;
     if (!name || !*name) { nova_set_error("set_env: empty name"); return 0; }
@@ -15891,6 +15929,7 @@ int64_t nova_rt_path_ext(int64_t path_ptr) {
 
 /* ── shell(cmd) — execute command, return stdout as string ─────────────────── */
 int64_t nova_rt_shell(int64_t cmd_ptr) {
+    NOVA_CAP_CHECK(NOVA_CAP_PROCESS, "shell");
     const char* cmd = (const char*)(uintptr_t)cmd_ptr;
 #ifdef _WIN32
     FILE* fp = _popen(cmd, "r");
@@ -19150,11 +19189,13 @@ static int64_t http_request(const char* url, const char* method,
 }
 
 int64_t nova_rt_http_get(int64_t url) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "http_get");
     const char* u = (const char*)(uintptr_t)url;
     return http_request(u, "GET", NULL, 0, NULL);
 }
 
 int64_t nova_rt_http_post(int64_t url, int64_t body, int64_t content_type) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "http_post");
     const char* u = (const char*)(uintptr_t)url;
     const char* b = (const char*)(uintptr_t)body;
     const char* ct = (const char*)(uintptr_t)content_type;
@@ -19526,10 +19567,12 @@ cleanup:
 }
 
 int64_t nova_rt_http_get(int64_t url) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "http_get");
     return http_request((const char*)(uintptr_t)url, "GET", NULL, 0, NULL);
 }
 
 int64_t nova_rt_http_post(int64_t url, int64_t body, int64_t content_type) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "http_post");
     const char* b = (const char*)(uintptr_t)body;
     return http_request((const char*)(uintptr_t)url, "POST", b, b ? (int64_t)strlen(b) : 0,
                         (const char*)(uintptr_t)content_type);
@@ -20612,6 +20655,7 @@ static void nova_set_nodelay(NOVA_SOCKET s) {
 }
 
 int64_t nova_rt_tcp_connect(int64_t host_ptr, int64_t port_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "tcp_connect");
     nova_wsa_init();
     const char* host = (const char*)(uintptr_t)host_ptr;
     int port = (int)port_val;
@@ -20689,6 +20733,7 @@ int64_t nova_rt_tcp_connect(int64_t host_ptr, int64_t port_val) {
 }
 
 int64_t nova_rt_tcp_listen(int64_t port_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "tcp_listen");
     nova_wsa_init();
     int port = (int)port_val;
 #ifndef NOVA_NO_SYSHEADERS
@@ -21259,12 +21304,14 @@ static int nova_remote_io(int64_t sock_val, char* buf, int len, int writing) {
 /* Open a remote channel to a listening peer (client side). Returns a channel handle
    (the socket) or -1 on failure. */
 int64_t nova_rt_remote_connect(int64_t host_ptr, int64_t port_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "remote_connect");
     return nova_rt_tcp_connect(host_ptr, port_val);
 }
 
 /* Listen on a port and accept ONE peer, returning the connected channel (server side).
    Point-to-point; the listening socket is closed once the peer connects. */
 int64_t nova_rt_remote_listen(int64_t port_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "remote_listen");
     int64_t srv = nova_rt_tcp_listen(port_val);
     if (srv < 0) return -1;
     int64_t cli = nova_rt_tcp_accept(srv);
@@ -21368,6 +21415,7 @@ int64_t nova_rt_remote_close(int64_t sock_val) {
    isolated copy (process isolation holds across the network; the channel is the
    only shared boundary). Returns the channel, or -1 on send failure. */
 int64_t nova_rt_remote_spawn(int64_t conn, int64_t name_val, int64_t args_handle) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "remote_spawn");
     int64_t msg = nova_rt_list_create();
     if (!msg) return -1;
     nova_rt_list_append(msg, name_val);
@@ -21379,6 +21427,7 @@ int64_t nova_rt_remote_spawn(int64_t conn, int64_t name_val, int64_t args_handle
 }
 
 int64_t nova_rt_udp_bind(int64_t port_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "udp_bind");
     nova_wsa_init();
     int port = (int)port_val;
     NOVA_SOCKET sock = socket(AF_INET, SOCK_DGRAM, 0);
@@ -21400,6 +21449,7 @@ int64_t nova_rt_udp_bind(int64_t port_val) {
 }
 
 int64_t nova_rt_udp_send(int64_t sock_val, int64_t host_ptr, int64_t port_val, int64_t data_ptr) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "udp_send");
     NOVA_SOCKET sock = (NOVA_SOCKET)sock_val;
     const char* host = (const char*)(uintptr_t)host_ptr;
     int port = (int)port_val;
@@ -21420,6 +21470,7 @@ int64_t nova_rt_udp_send(int64_t sock_val, int64_t host_ptr, int64_t port_val, i
 }
 
 int64_t nova_rt_udp_recv(int64_t sock_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "udp_recv");
     NOVA_SOCKET sock = (NOVA_SOCKET)sock_val;
     char buf[4096];
     struct sockaddr_in from;
@@ -21452,6 +21503,7 @@ static int64_t nova_rt__list_str(int64_t list, const char* s) {
    unlike udp_recv which drops it. Empty list on error/no-data (falsy). NOTE: data is NUL-terminated like
    udp_recv — a binary-safe udp_recv_bytes (mirroring tcp_recv_bytes) is a documented follow-on. */
 int64_t nova_rt_udp_recv_from(int64_t sock_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "udp_recv_from");
     NOVA_SOCKET sock = (NOVA_SOCKET)sock_val;
     char buf[65536];
     struct sockaddr_in from;
@@ -21519,6 +21571,7 @@ int64_t nova_rt_socket_option(int64_t sock_val, int64_t name_val, int64_t value)
    host yields "", never a crash. IPv4 is forced, so localhost is always
    127.0.0.1 (never ::1). */
 int64_t nova_rt_dns_resolve(int64_t host_ptr) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "dns_resolve");
     const char* host = (const char*)(uintptr_t)host_ptr;
     if (!host || !*host) return (int64_t)(uintptr_t)nova_fat_str_create("", 0);
     nova_wsa_init();
@@ -21558,6 +21611,7 @@ int64_t nova_rt_hostname(void) {
 /* reverse_dns(ip): PTR lookup of a dotted-quad IPv4 address to its hostname, or ""
    if it cannot be resolved (deterministic-failure, never a crash). */
 int64_t nova_rt_reverse_dns(int64_t ip_ptr) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "reverse_dns");
     const char* ip = (const char*)(uintptr_t)ip_ptr;
     if (!ip || !*ip) return (int64_t)(uintptr_t)nova_fat_str_create("", 0);
     nova_wsa_init();
@@ -21578,6 +21632,7 @@ int64_t nova_rt_reverse_dns(int64_t ip_ptr) {
    strings (empty list on failure). Multi-record companion to dns_resolve, which
    returns only the first. */
 int64_t nova_rt_dns_resolve_all(int64_t host_ptr) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "dns_resolve_all");
     int64_t list = nova_rt_list_create();
     const char* host = (const char*)(uintptr_t)host_ptr;
     if (!host || !*host) return list;
@@ -21609,6 +21664,7 @@ int64_t nova_rt_dns_resolve_all(int64_t host_ptr) {
 /* ── HTTP Server (minimal, single-threaded) ────────────────────────────────── */
 
 int64_t nova_rt_http_listen(int64_t port_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "http_listen");
     return nova_rt_tcp_listen(port_val);
 }
 
@@ -22547,6 +22603,7 @@ int64_t nova_rt_self_exe_path(void) {
 
 /* chdir(path): change the process working directory. Returns 1 ok / 0 fail. */
 int64_t nova_rt_chdir(int64_t path_ptr) {
+    NOVA_CAP_CHECK(NOVA_CAP_FS, "chdir");
     const char* p = (const char*)(uintptr_t)path_ptr;
     if (!p) { nova_set_error("chdir: null path"); return 0; }
 #ifdef _WIN32
@@ -22614,6 +22671,7 @@ int64_t nova_rt_which(int64_t name_ptr) {
 }
 
 int64_t nova_rt_list_dir(int64_t path_ptr) {
+    NOVA_CAP_CHECK(NOVA_CAP_FS, "list_dir");
     const char* path = (const char*)(uintptr_t)path_ptr;
     int64_t list = nova_rt_list_create();
     if (!path) return list;
@@ -23500,6 +23558,7 @@ int64_t nova_rt_read_bytes(int64_t path) {
    to match write_file/append_file. Stat queries return -1 when the path is absent. */
 
 int64_t nova_rt_remove_file(int64_t path_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_FS, "remove_file");
     const char* p = (const char*)(uintptr_t)path_val;
     if (!p) { nova_set_error("remove_file: null path"); return 0; }
 #ifdef _WIN32
@@ -23514,6 +23573,7 @@ int64_t nova_rt_remove_file(int64_t path_val) {
 }
 
 int64_t nova_rt_remove_dir(int64_t path_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_FS, "remove_dir");
     const char* p = (const char*)(uintptr_t)path_val;
     if (!p) { nova_set_error("remove_dir: null path"); return 0; }
 #ifdef _WIN32
@@ -23528,6 +23588,7 @@ int64_t nova_rt_remove_dir(int64_t path_val) {
 }
 
 int64_t nova_rt_rename_path(int64_t src_val, int64_t dst_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_FS, "rename_path");
     const char* s = (const char*)(uintptr_t)src_val;
     const char* d = (const char*)(uintptr_t)dst_val;
     if (!s || !d) { nova_set_error("rename_path: null path"); return 0; }
@@ -23547,6 +23608,7 @@ int64_t nova_rt_rename_path(int64_t src_val, int64_t dst_val) {
 /* #18 file perms / symlinks. POSIX-primary. Windows: chmod maps to the read-only bit only, umask via
    _umask, symlink needs Developer Mode/admin, readlink reads the symlink reparse point. */
 int64_t nova_rt_chmod(int64_t path_val, int64_t mode) {
+    NOVA_CAP_CHECK(NOVA_CAP_FS, "chmod");
     const char* p = (const char*)(uintptr_t)path_val;
     if (!p) { nova_set_error("chmod: null path"); return 0; }
 #ifdef _WIN32
@@ -23570,6 +23632,7 @@ int64_t nova_rt_umask(int64_t mask) {   /* returns the PREVIOUS mask (POSIX + Wi
 #endif
 }
 int64_t nova_rt_symlink(int64_t target_val, int64_t link_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_FS, "symlink");
     const char* t = (const char*)(uintptr_t)target_val;
     const char* l = (const char*)(uintptr_t)link_val;
     if (!t || !l) { nova_set_error("symlink: null path"); return 0; }
@@ -23584,7 +23647,8 @@ int64_t nova_rt_symlink(int64_t target_val, int64_t link_val) {
 #endif
     return 1;
 }
-int64_t nova_rt_readlink(int64_t path_val) {   /* returns the link target as an RC-identity NOVA string ("" on error) */
+int64_t nova_rt_readlink(int64_t path_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_FS, "readlink");   /* returns the link target as an RC-identity NOVA string ("" on error) */
     const char* p = (const char*)(uintptr_t)path_val;
     if (!p) { nova_set_error("readlink: null path"); return NOVA_LIT(""); }
 #ifdef _WIN32
@@ -23644,6 +23708,7 @@ int64_t nova_rt_readlink(int64_t path_val) {   /* returns the link target as an 
 }
 
 int64_t nova_rt_copy_file(int64_t src_val, int64_t dst_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_FS, "copy_file");
     const char* s = (const char*)(uintptr_t)src_val;
     const char* d = (const char*)(uintptr_t)dst_val;
     if (!s || !d) { nova_set_error("copy_file: null path"); return 0; }
@@ -23709,6 +23774,7 @@ int64_t nova_rt_file_mtime(int64_t path_val) {
 }
 
 int64_t nova_rt_is_dir(int64_t path_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_FS, "is_dir");
     const char* p = (const char*)(uintptr_t)path_val;
     if (!p) return 0;
 #ifdef _WIN32
@@ -23722,6 +23788,7 @@ int64_t nova_rt_is_dir(int64_t path_val) {
 }
 
 int64_t nova_rt_is_file(int64_t path_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_FS, "is_file");
     const char* p = (const char*)(uintptr_t)path_val;
     if (!p) return 0;
 #ifdef _WIN32
@@ -23737,6 +23804,7 @@ int64_t nova_rt_is_file(int64_t path_val) {
 /* ── S4/S5 last-mile builtins: make_dir + file_chmod. NOTE: is_dir/remove_dir/rename_path/list_dir already
  * existed in this runtime + were registered in the compiler — do NOT re-add them. Platform-portable. ── */
 int64_t nova_rt_make_dir(int64_t path_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_FS, "make_dir");
     const char* p = nova_str_safe(path_val);
     if (!p) { nova_set_error("make_dir: null path"); return 0; }
 #ifdef _WIN32
@@ -23898,6 +23966,7 @@ static FILE* nova_file_get(int64_t h) {
 /* file_open(path, mode) -> handle (>=1), or 0 on error. mode is a C fopen mode
  * string ("r","w","a","rb","wb","ab","r+","w+",...). */
 int64_t nova_rt_file_open(int64_t path_val, int64_t mode_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_FS, "file_open");
     nova_file_ensure_init();
     const char* p = (const char*)(uintptr_t)path_val;
     const char* m = (const char*)(uintptr_t)mode_val;
@@ -26558,6 +26627,7 @@ typedef struct {
 } NovaMmap;
 
 int64_t nova_rt_mmap_open(int64_t path) {
+    NOVA_CAP_CHECK(NOVA_CAP_FS, "mmap_open");
     const char* p = (const char*)(uintptr_t)path;
     NovaMmap* m = (NovaMmap*)nova_heap_alloc(sizeof(NovaMmap), NOVA_MEM_RAW);
     if (!m) { nova_set_error("mmap_open: out of memory"); return 0; }
@@ -27238,6 +27308,7 @@ static int64_t nova_byname_result(int64_t r, int64_t abi) {
 #define NOVA_I15 NOVA_I14,int64_t
 #define NOVA_I16 NOVA_I15,int64_t
 int64_t nova_rt_call_by_name(int64_t name_val, int64_t args_handle) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "call_by_name");
     const char* name = (const char*)(uintptr_t)name_val;
     if (!name) { nova_set_error("call_by_name: null function name"); return 0; }
     nova_list_deopt(args_handle);  /* S4.2: reflection reads args raw via nova_rt_unbox -> a kind=2 raw-double list would collide with a box pointer; deopt to boxed first (no-op for kind=0/1) */
@@ -27824,6 +27895,7 @@ static int nova_is_dot_entry(const char* n) {
 }
 
 int64_t nova_rt_dir_walk(int64_t path_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_FS, "dir_walk");
     const char* path = (const char*)(uintptr_t)path_val;
     int64_t result = nova_rt_list_create();
     if (!path || !*path) return result;
@@ -28194,6 +28266,7 @@ int64_t nova_rt_semver_format(int64_t ver_str) {
 /* ── Lock File Operations ─────────────────────────────────────────────── */
 
 int64_t nova_rt_lockfile_read(int64_t path_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_FS, "lockfile_read");
     const char* path = (const char*)(uintptr_t)path_val;
     FILE* f = fopen(path, "r");
     if (!f) return 0;
@@ -28235,6 +28308,7 @@ int64_t nova_rt_lockfile_read(int64_t path_val) {
 }
 
 int64_t nova_rt_lockfile_write(int64_t path_val, int64_t deps_dict) {
+    NOVA_CAP_CHECK(NOVA_CAP_FS, "lockfile_write");
     const char* path = (const char*)(uintptr_t)path_val;
     FILE* f = fopen(path, "w");
     if (!f) return 0;
@@ -29977,6 +30051,7 @@ int64_t nova_rt_sizeof_ptr(void) { return (int64_t)sizeof(void*); }
 
 /* nova_rt_alloc_raw: Raw malloc for FFI-compatible memory */
 int64_t nova_rt_alloc_raw(int64_t size) {
+    NOVA_CAP_CHECK(NOVA_CAP_FFI, "alloc_raw");
     if (size <= 0) return 0;
     void* p = malloc((size_t)size);
     return p ? (int64_t)(uintptr_t)p : 0;
@@ -31032,6 +31107,7 @@ static int nova_tls_handshake(NovaTlsConn* c) {
 
 /* nova_rt_tls_connect: real TLS handshake to host:port. Returns handle ptr, 0 on failure. */
 int64_t nova_rt_tls_connect(int64_t host_val, int64_t port_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "tls_connect");
     const char* host = (const char*)(uintptr_t)host_val;
     if (!host) return 0;
     int64_t tcp = nova_rt_tcp_connect(host_val, port_val);
@@ -31062,6 +31138,7 @@ int64_t nova_rt_tls_connect(int64_t host_val, int64_t port_val) {
    (SCH_CRED_MANUAL_CRED_VALIDATION) — the `curl -k` equivalent for self-signed / internal / dev
    TLS servers. Insecure by design; use only on trusted networks or for testing. */
 int64_t nova_rt_tls_connect_insecure(int64_t host_val, int64_t port_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "tls_connect_insecure");
     const char* host = (const char*)(uintptr_t)host_val;
     if (!host) return 0;
     int64_t tcp = nova_rt_tcp_connect(host_val, port_val);
@@ -31085,6 +31162,7 @@ int64_t nova_rt_tls_connect_insecure(int64_t host_val, int64_t port_val) {
    "h2,http/1.1"). Query the negotiated protocol with nova_rt_tls_alpn. A malformed offer falls
    back to a plain (no-ALPN) handshake. This is the enabling primitive for h2/gRPC over TLS. */
 int64_t nova_rt_tls_connect_alpn(int64_t host_val, int64_t port_val, int64_t protos_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "tls_connect_alpn");
     const char* host = (const char*)(uintptr_t)host_val;
     const char* protos = (const char*)(uintptr_t)protos_val;
     if (!host) return 0;
@@ -31178,6 +31256,7 @@ static PCCERT_CONTEXT nova_load_server_cert(const char* pfx_path, const char* pa
 }
 
 int64_t nova_rt_tls_listen(int64_t port_val, int64_t cert_path_val, int64_t key_path_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "tls_listen");
     const char* pfx = (const char*)(uintptr_t)cert_path_val;
     const char* pass = (const char*)(uintptr_t)key_path_val;
     if (!pfx) { nova_set_error("tls_listen: null cert path"); return 0; }
@@ -31216,6 +31295,7 @@ int64_t nova_rt_tls_listen(int64_t port_val, int64_t cert_path_val, int64_t key_
    list is malformed or too long (in which case ALPN stays off and connections still serve — a bad
    ALPN string must not take the listener down). Mirrors the client-side offer API. */
 int64_t nova_rt_tls_listen_alpn(int64_t listen_handle, int64_t protos_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "tls_listen_alpn");
     NovaTlsServer* srv = (NovaTlsServer*)(uintptr_t)listen_handle;
     if (!srv) return 0;
     const char* csv = nova_str_safe(protos_val);
@@ -31563,6 +31643,7 @@ static void nova_ssl_init_once(void) {
 }
 
 int64_t nova_rt_tls_listen(int64_t port_val, int64_t cert_path_val, int64_t key_path_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "tls_listen");
     nova_ssl_init_once();
     const char* cert = (const char*)(uintptr_t)cert_path_val;
     const char* key  = (const char*)(uintptr_t)key_path_val;
@@ -31581,6 +31662,7 @@ int64_t nova_rt_tls_listen(int64_t port_val, int64_t cert_path_val, int64_t key_
 /* nova_rt_tls_listen_alpn (OpenSSL): see the SChannel twin for the contract. Stores the wire
    list on the listener and installs the select callback on its CTX. */
 int64_t nova_rt_tls_listen_alpn(int64_t listen_handle, int64_t protos_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "tls_listen_alpn");
     NovaTls* L = (NovaTls*)(uintptr_t)listen_handle;
     if (!L || !L->ctx) return 0;
     const char* csv = nova_str_safe(protos_val);
@@ -31676,18 +31758,21 @@ static int64_t nova_tls_client_open(int64_t host_val, int64_t port_val, const ch
 
 /* tls_connect verifies the server's certificate and name (stdlib gate: TLS verifies by default). */
 int64_t nova_rt_tls_connect(int64_t host_val, int64_t port_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "tls_connect");
     return nova_tls_client_open(host_val, port_val, NULL, 1, "tls_connect");
 }
 
 /* tls_connect_insecure: the explicit opt-out -- NO certificate or name check. Only for self-signed
    or local test servers on a trusted network. */
 int64_t nova_rt_tls_connect_insecure(int64_t host_val, int64_t port_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "tls_connect_insecure");
     return nova_tls_client_open(host_val, port_val, NULL, 0, "tls_connect_insecure");
 }
 
 /* nova_rt_tls_connect_alpn (OpenSSL): like tls_connect (verifying) but offers ALPN protocols
    (comma-separated, e.g. "h2,http/1.1"); query the result with nova_rt_tls_alpn. */
 int64_t nova_rt_tls_connect_alpn(int64_t host_val, int64_t port_val, int64_t protos_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "tls_connect_alpn");
     return nova_tls_client_open(host_val, port_val, (const char*)(uintptr_t)protos_val, 1, "tls_connect_alpn");
 }
 
@@ -31801,14 +31886,19 @@ int64_t nova_rt_tls_upgrade(int64_t sock_val, int64_t host_val, int64_t verify_v
 }
 #else
 /* Non-Windows without OpenSSL: TLS unavailable (build with -DNOVA_HAVE_OPENSSL). */
-int64_t nova_rt_tls_connect(int64_t host_val, int64_t port_val) { (void)host_val;(void)port_val; nova_set_error("tls: needs the OpenSSL build (-DNOVA_HAVE_OPENSSL)"); return 0; }
-int64_t nova_rt_tls_connect_alpn(int64_t a, int64_t b, int64_t c) { (void)a;(void)b;(void)c; nova_set_error("tls: needs the OpenSSL build (-DNOVA_HAVE_OPENSSL)"); return 0; }
+int64_t nova_rt_tls_connect(int64_t host_val, int64_t port_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "tls_connect"); (void)host_val;(void)port_val; nova_set_error("tls: needs the OpenSSL build (-DNOVA_HAVE_OPENSSL)"); return 0; }
+int64_t nova_rt_tls_connect_alpn(int64_t a, int64_t b, int64_t c) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "tls_connect_alpn"); (void)a;(void)b;(void)c; nova_set_error("tls: needs the OpenSSL build (-DNOVA_HAVE_OPENSSL)"); return 0; }
 /* C-01 §8.46: tls_connect_insecure was the one TLS entry point missing from this list, so a build
    without OpenSSL (and every wasm build) had no definition for a symbol the compiler declares. */
-int64_t nova_rt_tls_connect_insecure(int64_t host_val, int64_t port_val) { (void)host_val;(void)port_val; nova_set_error("tls: needs the OpenSSL build (-DNOVA_HAVE_OPENSSL)"); return 0; }
+int64_t nova_rt_tls_connect_insecure(int64_t host_val, int64_t port_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "tls_connect_insecure"); (void)host_val;(void)port_val; nova_set_error("tls: needs the OpenSSL build (-DNOVA_HAVE_OPENSSL)"); return 0; }
 int64_t nova_rt_tls_alpn(int64_t a) { (void)a; return nova_rt_create_string((void*)""); }
-int64_t nova_rt_tls_listen(int64_t a, int64_t b, int64_t c) { (void)a;(void)b;(void)c; nova_set_error("tls: needs the OpenSSL build (-DNOVA_HAVE_OPENSSL)"); return 0; }
-int64_t nova_rt_tls_listen_alpn(int64_t a, int64_t b) { (void)a;(void)b; nova_set_error("tls: needs the OpenSSL build (-DNOVA_HAVE_OPENSSL)"); return 0; }
+int64_t nova_rt_tls_listen(int64_t a, int64_t b, int64_t c) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "tls_listen"); (void)a;(void)b;(void)c; nova_set_error("tls: needs the OpenSSL build (-DNOVA_HAVE_OPENSSL)"); return 0; }
+int64_t nova_rt_tls_listen_alpn(int64_t a, int64_t b) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "tls_listen_alpn"); (void)a;(void)b; nova_set_error("tls: needs the OpenSSL build (-DNOVA_HAVE_OPENSSL)"); return 0; }
 int64_t nova_rt_tls_accept(int64_t a) { (void)a; return 0; }
 int64_t nova_rt_tls_send(int64_t a, int64_t b) { (void)a;(void)b; return 0; }
 int64_t nova_rt_tls_recv(int64_t a, int64_t b) { (void)a;(void)b; return nova_rt_create_string((void*)""); }
@@ -32104,6 +32194,7 @@ int64_t nova_rt_ws_close(int64_t ws_fd) {
 /* nova_rt_node_connect: Connect to a remote NOVA node at host:port.
    Returns a node handle (TCP fd treated as node handle). */
 int64_t nova_rt_node_connect(int64_t host_val, int64_t port_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "node_connect");
     return nova_rt_tcp_connect(host_val, port_val);
 }
 
@@ -32170,6 +32261,7 @@ int64_t nova_rt_node_close(int64_t node_handle) {
 /* nova_rt_node_listen: Create a NOVA node server listening on port.
    Returns a listen fd. */
 int64_t nova_rt_node_listen(int64_t port_val) {
+    NOVA_CAP_CHECK(NOVA_CAP_NET, "node_listen");
     return nova_rt_tcp_listen(port_val);
 }
 
@@ -40332,6 +40424,36 @@ static int nova_cap_seccomp(int net, int proc) {
 }
 #endif
 
+/* E.3: the kernel half shared by drop_capabilities and pledge/drop_capability (worker 4's
+   in-process checks). Returns 1 when net/process/fs (as asked) are now refused by the kernel; 0
+   with *why set when nothing was dropped (another platform, an older kernel). */
+static int nova_cap_kernel(int net, int proc, int fs, const char** why) {
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+    int lfd = -1;
+    if (fs) {
+        /* create the Landlock ruleset first, so an older kernel fails before anything is dropped */
+        struct nova_landlock_attr attr = { NOVA_LANDLOCK_FS_V1 };
+        lfd = (int)syscall(NOVA_LANDLOCK_CREATE, &attr, sizeof(attr), 0);
+        if (lfd < 0) { *why = "drop_capabilities: this kernel has no Landlock (needs Linux 5.13+), so fs cannot be dropped"; return 0; }
+    }
+    if ((net || proc || fs) && !nova_cap_seccomp(net, proc)) {
+        if (lfd >= 0) close(lfd);
+        *why = "drop_capabilities: the kernel refused the seccomp filter";
+        return 0;
+    }
+    if (fs) {
+        int r = (int)syscall(NOVA_LANDLOCK_RESTRICT, lfd, 0);
+        close(lfd);
+        if (r != 0) { *why = "drop_capabilities: Landlock restrict failed"; return 0; }
+    }
+    return 1;
+#else
+    (void)net; (void)proc; (void)fs;
+    *why = "drop_capabilities: only supported on Linux (x86-64, arm64) so far";
+    return 0;
+#endif
+}
+
 int64_t nova_rt_drop_capabilities(int64_t caps_ptr) {
     const char* s = nova_str_safe(caps_ptr);
     int net = 0, proc = 0, fs = 0;
@@ -40354,28 +40476,66 @@ int64_t nova_rt_drop_capabilities(int64_t caps_ptr) {
             nova_set_error("drop_capabilities: unknown capability"); return 0;
         }
     }
-#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-    int lfd = -1;
-    if (fs) {
-        /* create the Landlock ruleset first, so an older kernel fails before anything is dropped */
-        struct nova_landlock_attr attr = { NOVA_LANDLOCK_FS_V1 };
-        lfd = (int)syscall(NOVA_LANDLOCK_CREATE, &attr, sizeof(attr), 0);
-        if (lfd < 0) { nova_set_error("drop_capabilities: this kernel has no Landlock (needs Linux 5.13+), so fs cannot be dropped"); return 0; }
-    }
-    if ((net || proc || fs) && !nova_cap_seccomp(net, proc)) {
-        if (lfd >= 0) close(lfd);
-        nova_set_error("drop_capabilities: the kernel refused the seccomp filter");
+    const char* why = NULL;
+    if (!nova_cap_kernel(net, proc, fs, &why)) { nova_set_error(why); return 0; }
+    return 1;
+}
+
+/* Roadmap E.3: give up one capability for the rest of the run. */
+static uint32_t nova_cap_bit(const char* s) {
+    if (!s) return 0;
+    if (strcmp(s, "net") == 0) return NOVA_CAP_NET;
+    if (strcmp(s, "fs") == 0) return NOVA_CAP_FS;
+    if (strcmp(s, "process") == 0) return NOVA_CAP_PROCESS;
+    if (strcmp(s, "env") == 0) return NOVA_CAP_ENV;
+    if (strcmp(s, "ffi") == 0) return NOVA_CAP_FFI;
+    return 0;
+}
+int64_t nova_rt_drop_capability(int64_t name) {
+    const char* s = nova_str_safe(name);
+    uint32_t bit = nova_cap_bit(s);
+    if (!bit) {
+        char msg[160];
+        snprintf(msg, sizeof msg, "drop_capability: unknown capability '%.60s' (known: net, fs, process, env, ffi)", s);
+        fprintf(stderr, "NOVA panic: %s\n", msg); fflush(stderr);
+        nova_panic(msg);
         return 0;
     }
-    if (fs) {
-        int r = (int)syscall(NOVA_LANDLOCK_RESTRICT, lfd, 0);
-        close(lfd);
-        if (r != 0) { nova_set_error("drop_capabilities: Landlock restrict failed"); return 0; }
+    __atomic_fetch_or(&g_nova_caps_dropped, bit, __ATOMIC_SEQ_CST);
+    /* E.3 joined: where the kernel can refuse it too (Linux: net, process, fs), it does, so C code
+       reached through FFI is held to it as well. Elsewhere the in-process check above is the whole
+       answer; that is not an error. */
+    if (bit == NOVA_CAP_NET || bit == NOVA_CAP_PROCESS || bit == NOVA_CAP_FS) {
+        const char* why = NULL;
+        (void)nova_cap_kernel(bit == NOVA_CAP_NET, bit == NOVA_CAP_PROCESS, bit == NOVA_CAP_FS, &why);
     }
-    return 1;
-#else
-    (void)net; (void)proc; (void)fs;
-    nova_set_error("drop_capabilities: only supported on Linux (x86-64, arm64) so far");
     return 0;
-#endif
+}
+/* Roadmap E.3: keep only the capabilities listed; every other one is given up. */
+int64_t nova_rt_pledge(int64_t list_handle) {
+    uint32_t keep = 0;
+    if (nova_mem_find_tag((void*)(uintptr_t)list_handle) == NOVA_MEM_LIST) {
+        nova_list_deopt(list_handle);
+        NovaList* l = (NovaList*)(uintptr_t)list_handle;
+        for (int64_t i = 0; i < l->size; i++) {
+            const char* s = nova_str_safe(l->data[i]);
+            uint32_t bit = nova_cap_bit(s);
+            if (!bit) {
+                char msg[160];
+                snprintf(msg, sizeof msg, "pledge: unknown capability '%.60s' (known: net, fs, process, env, ffi)", s);
+                fprintf(stderr, "NOVA panic: %s\n", msg); fflush(stderr);
+                nova_panic(msg);
+                return 0;
+            }
+            keep |= bit;
+        }
+    }
+    uint32_t drop = NOVA_CAP_ALL & ~keep;
+    __atomic_fetch_or(&g_nova_caps_dropped, drop, __ATOMIC_SEQ_CST);
+    /* E.3 joined: the kernel refuses net, process and fs too where it can (see drop_capability). */
+    if (drop & (NOVA_CAP_NET | NOVA_CAP_PROCESS | NOVA_CAP_FS)) {
+        const char* why = NULL;
+        (void)nova_cap_kernel((drop & NOVA_CAP_NET) != 0, (drop & NOVA_CAP_PROCESS) != 0, (drop & NOVA_CAP_FS) != 0, &why);
+    }
+    return 0;
 }

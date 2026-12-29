@@ -17,7 +17,8 @@
 #   explain      `nova explain` has an entry for every error and warning code the compiler prints (D.1)
 #   header       `nova header` declares @export/@cdecl functions; a C program links them through it (B.6, POSIX)
 #   rust crate   `import c "h" link "crate/Cargo.toml"` builds a Rust crate with cargo and calls it (B.5, POSIX with cargo)
-#   caps         a package that opens a socket without nova.toml granting `net` does not build (E.2)
+#   caps         a package that opens a socket without nova.toml granting `net` does not build, and a
+#                program listed in [capabilities] may use only its list (E.2)
 #   reproducible the same program built in two folders gives byte-identical binaries (E.4, Linux)
 #   drop caps    drop_capabilities("process,fs") makes the kernel refuse exec and file opens (E.3, Linux)
 #   debugging    -O0 builds carry variable info; gdb's and lldb's NOVA printers show lists, dicts, strings (D.3)
@@ -205,6 +206,14 @@ out="$(cd "$work/caps" && "$NOVA" build main.nova -o capsbin 2>&1)"; rc=$?
 printf '[package]\nname = "caps"\n\n[capabilities]\nsneaky = ["net"]\n' > "$work/caps/nova.toml"
 out2="$(cd "$work/caps" && "$NOVA" build main.nova -o capsbin 2>&1)"; rc2=$?
 if [ $rc -ne 0 ] && echo "$out" | grep -q "sneaky.*net" && [ $rc2 -eq 0 ]; then ok "capabilities: undeclared net refused, granted net builds"; else bad "capabilities" "rc=$rc rc2=$rc2 $out $out2"; fi
+# the program itself, when [capabilities] has an entry for its [package] name (E.2, joined)
+mkdir -p "$work/capsp"
+printf 'fn main()\n    let s = tcp_connect("127.0.0.1", 9)\n    print(str(s))\n' > "$work/capsp/main.nova"
+printf '[package]\nname = "app"\n\n[capabilities]\napp = ["fs"]\n' > "$work/capsp/nova.toml"
+out="$(cd "$work/capsp" && "$NOVA" build main.nova -o capsbin 2>&1)"; rc=$?
+printf '[package]\nname = "app"\n\n[capabilities]\napp = ["net"]\n' > "$work/capsp/nova.toml"
+out2="$(cd "$work/capsp" && "$NOVA" build main.nova -o capsbin 2>&1)"; rc2=$?
+if [ $rc -ne 0 ] && echo "$out" | grep -q "program uses capabilities.*net" && [ $rc2 -eq 0 ]; then ok "capabilities: the program's own list is checked"; else bad "program capabilities" "rc=$rc rc2=$rc2 $out $out2"; fi
 
 # reproducible builds (E.4): same source, two folders, -O2 and -O0, identical binaries. Linux only
 # for now: macOS's debug map names object files by path, and a PE header carries a link time.
