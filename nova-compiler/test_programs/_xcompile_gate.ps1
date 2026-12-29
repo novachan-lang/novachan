@@ -40,7 +40,9 @@ $targets = @(
     @("linux-arm64",  "aarch64-unknown-linux-gnu", "e-m:e"),
     @("macos",        "x86_64-apple-darwin",       "e-m:o"),
     @("macos-arm64",  "aarch64-apple-darwin",      "e-m:o"),
-    @("windows",      "x86_64-pc-windows-msvc",    "e-m:w"),
+    # Roadmap 7: `windows` is windows-gnu, the native default; windows-msvc is asked for by name.
+    @("windows",      "x86_64-pc-windows-gnu",     "e-m:w"),
+    @("windows-msvc", "x86_64-pc-windows-msvc",    "e-m:w"),
     @("wasm",         "wasm32-unknown-unknown",    "e-m:e")
 )
 
