@@ -10492,6 +10492,11 @@ fn own_infer(e: IrEmitter, sums: list, osums: list, refs: dict)
                                 modes[key] = [modes[dk][0], "passed to " + dp[0] + " parameter " + str(dp[1]) + ", which is " + modes[dk][0]]
                                 changed = true
                 i = i + 1
+    // Phase 4 (worker 3, agreed in COORDINATION): each BORROWED parameter, for FULLRC: a local passed
+    // there is only read by the callee, so it does not escape. Read-only; the modes stay A.1's.
+    for mkey in keys(modes)
+        if modes[mkey][0] == "borrowed"
+            e.ire_s5_byval["@ownbr@" + mkey] = 1
     let called = {}
     for sm in sums
         for c in sm[6]
@@ -35145,7 +35150,13 @@ fn ire_emit_function(e: IrEmitter, func: IrFunction)
                                                     // print(y.name)) wrongly pinned the struct as non-droppable -> it AND
                                                     // its heap fields leaked on loop-rebind: the 0.8 headline symptom.
                                                     let _fc_call_esc = _fco == "call" and (not starts_with(_fcv, "nova_rt_") or _fc_ai > 0 or contains(_fcv, "spawn") or _fcv == "nova_rt_fiber_create")
-                                                    let _fc_stores = _fco == "make_struct" or _fco == "make_list" or _fco == "make_dict" or _fco == "make_closure" or _fco == "field_set" or _fco == "index_set" or _fco == "call_by_name" or _fco == "dyn_call" or _fc_call_esc
+                                                    // Phase 4 (worker 3): a user function's BORROWED parameter only reads it (A.1)
+                                                    if _fco == "call" and not starts_with(_fcv, "nova_rt_") and contains(e.ire_s5_byval, "@ownbr@" + _fcv + "#" + str(_fc_ai))
+                                                        _fc_call_esc = false
+                                                    // Phase 4 (worker 3): the TARGET of a field or element write (`d[k] = v`, arg 0) is
+                                                    // written into, not stored anywhere: only the key and the value escape.
+                                                    let _fc_wr_tgt = (_fco == "field_set" or _fco == "index_set") and _fc_ai == 0
+                                                    let _fc_stores = _fco == "make_struct" or _fco == "make_list" or _fco == "make_dict" or _fco == "make_closure" or ((_fco == "field_set" or _fco == "index_set") and not _fc_wr_tgt) or _fco == "call_by_name" or _fco == "dyn_call" or _fc_call_esc
                                                     if _fc_stores
                                                         _frc_bad[_frc_loadof[_fca[_fc_ai]]] = 1
                                                 if contains(_frc_reg2slot, _fca[_fc_ai])
@@ -35163,6 +35174,9 @@ fn ire_emit_function(e: IrEmitter, func: IrFunction)
                                                     // is then merely over-conservative, a missed drop, never a UAF.)
                                                     let _fc_retains = _fco == "call" and (contains(_fcv, "spawn") or _fcv == "nova_rt_fiber_create")
                                                     let _fc_esc = _fc_ai > 0 or (_fco == "call" and not starts_with(_fcv, "nova_rt_")) or _fc_retains or _fco == "call_by_name" or _fco == "make_struct" or _fco == "make_list" or _fco == "make_dict" or _fco == "make_closure"
+                                                    // Phase 4 (worker 3): passed to a BORROWED parameter of a user function (A.1)
+                                                    if _fco == "call" and not starts_with(_fcv, "nova_rt_") and contains(e.ire_s5_byval, "@ownbr@" + _fcv + "#" + str(_fc_ai))
+                                                        _fc_esc = false
                                                     if _fc_esc
                                                         _frc_bad[_frc_reg2slot[_fca[_fc_ai]]] = 1
                                                 _fc_ai = _fc_ai + 1
@@ -35683,6 +35697,20 @@ fn ire_emit_function(e: IrEmitter, func: IrFunction)
                                                         ire_indent(e, dl_reg + " = load i64, ptr %slot." + slot_n + ", align 8")
                                                         ire_indent(e, "call i64 @" + drop_fn + "(i64 " + dl_reg + ")")
                                                         e.ire_dropped[slot_n] = 1
+                        // Phase 4 (worker 3): a return releases each FULLRC-droppable slot's value (the
+                        // slot holds its only count and nothing kept it). rc_drop_reassign skips the
+                        // value being returned (same pointer), whatever path forwarded it.
+                        match terminator
+                            IrInst(_p4_top, _, _, _p4_ta, _, _, _, _) =>
+                                if _p4_top == "return" and env("NOVA_NO_RET_DROP") != "1"
+                                    let _p4_ret = "0"
+                                    if len(_p4_ta) > 0
+                                        _p4_ret = _p4_ta[0]
+                                    for _p4_s in keys(e.ire_fullrc_drop)
+                                        if not starts_with(_p4_s, "@") and not contains(e.ire_dropped, _p4_s)
+                                            let _p4_r = ire_fresh_tmp(e, "rd." + _p4_s)
+                                            ire_indent(e, _p4_r + " = load i64, ptr %slot." + _p4_s + ", align 8")
+                                            ire_indent(e, "call i64 @nova_rt_rc_drop_reassign(i64 " + _p4_r + ", i64 " + _p4_ret + ")")
                         // C-01 §8.76: a return gives back every counted slot's count.
                         match terminator
                             IrInst(_eh_top, _, _, _, _, _, _, _) =>
@@ -39388,6 +39416,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     // run on the TYPED form — otherwise `return "item-" + str(i)` looks like a plain add and the
     // function is (silently, safely) rejected. Same typing the emit loop applies.
     let _rb_need = {}
+    let _ff_needs = {}
     let _eh_sums = []
     let _own_sums = []
     let _eh_refs = {}
@@ -39397,6 +39426,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
             IrFunction(_fr_name, _fr_params, _fr_ret, _fr_blocks, _fr_tp, _fr_ext) =>
                 if _fr_ext == 0
                     let _fr_defs = {}
+                    let _fr_uc = {}
                     let _fr_mk = {}
                     let _fr_uses = {}
                     for _fr_b in _fr_blocks
@@ -39412,6 +39442,9 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                                             // is fresh too, when the return is its only use.
                                             if (_fro == "make_struct" or _fro == "make_list" or _fro == "make_dict") and _frd != ""
                                                 _fr_mk[_frd] = 1
+                                            // a user function's result: fresh once that function is (fixpoint below)
+                                            if _fro == "call" and _frd != "" and not starts_with(_frv, "nova_rt_")
+                                                _fr_uc[_frd] = _frv
                                             if _fro == "add" and _frd != ""
                                                 match _frty
                                                     IrType(_frtk, _frtn, _frtp, _frtid) =>
@@ -39457,11 +39490,57 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                                                 _fr_ok = 0
                     if _fr_ok == 1 and _fr_n > 0
                         e.ire_s5_byval["@fresh@" + _fr_name] = 1
+                    else if _fr_n > 0
+                        // Phase 4 (worker 3): every return is fresh, or the result of a user function
+                        // used only there (`return mk(n)`), or a builder slot holding such results:
+                        // fresh once those functions are, a least fixpoint like @fresh_result@'s.
+                        let _ff_need = "|"
+                        let _ff_ok = true
+                        let _ff_mk2 = {}
+                        for _ffk in keys(_fr_defs)
+                            _ff_mk2[_ffk] = 1
+                        for _ffu in keys(_fr_uc)
+                            if contains(_fr_uses, _ffu) and _fr_uses[_ffu] == 1
+                                _ff_mk2[_ffu] = 1
+                        let _ff_bl = _fr_builder_regs(_fr_blocks, _fr_params, _ff_mk2)
+                        for _fr_b3 in _fr_blocks
+                            match _fr_b3
+                                IrBlock(_fr_l3, _fr_in3, _fr_t3) =>
+                                    match _fr_t3
+                                        IrInst(_f3o, _f3d, _f3ty, _f3a, _f3v, _f3n, _f3e, _f3l) =>
+                                            if _f3o == "return"
+                                                if len(_f3a) == 0
+                                                    _ff_ok = false
+                                                else if contains(_fr_defs, _f3a[0]) or contains(_ff_bl, _f3a[0])
+                                                    _ff_ok = _ff_ok
+                                                else if contains(_fr_uc, _f3a[0]) and contains(_fr_uses, _f3a[0]) and _fr_uses[_f3a[0]] == 1
+                                                    _ff_need = _ff_need + _fr_uc[_f3a[0]] + "|"
+                                                else
+                                                    _ff_ok = false
+                        if _ff_ok
+                            // builder slots that hold user results need those functions too
+                            for _ffu2 in keys(_fr_uc)
+                                if contains(_ff_mk2, _ffu2) and not contains(_fr_defs, _ffu2)
+                                    _ff_need = _ff_need + _fr_uc[_ffu2] + "|"
+                            _ff_needs[_fr_name] = _ff_need
                     let _rb_n = _rb_return_needs(_fr_blocks)
                     if _rb_n != ""
                         _rb_need[_fr_name] = _rb_n
                     push(_eh_sums, _eh_fn_summary(_fr_name, _fr_params, _fr_blocks, _eh_refs))
                     push(_own_sums, own_fn_summary(e, _fr_name, _fr_params, _fr_blocks, frt))
+    // Phase 4 (worker 3): the @fresh@ fixpoint over `return mk(n)` and builder slots of such results.
+    let _ff_more = true
+    while _ff_more
+        _ff_more = false
+        for _fff in keys(_ff_needs)
+            if not contains(e.ire_s5_byval, "@fresh@" + _fff)
+                let _ff_all = true
+                for _ffn in split(_ff_needs[_fff], "|")
+                    if _ffn != "" and not contains(e.ire_s5_byval, "@fresh@" + _ffn)
+                        _ff_all = false
+                if _ff_all
+                    e.ire_s5_byval["@fresh@" + _fff] = 1
+                    _ff_more = true
     // C-01 §8.75: user fns that return a fresh Result/Option box on every path (@fresh_result@), so a
     // caller may release one. Least fixpoint over the callees each relies on: a fn joins once all of
     // them have (a recursive fn never does, which is only a missed release).
