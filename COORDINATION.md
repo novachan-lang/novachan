@@ -337,6 +337,17 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 
 ## Handoff log (newest first)
 
+### 2026-12-29 14:20 IST — Worker 4 — Phase 6 batch on master (6c379284)
+- **Landed (fast-forward, Windows 28/28 and cross-platform 8/8 green on the same commit):** 6.6 back-end
+  stage (`nova build` splits a module of 4 MB of IR or more into parts compiled in parallel and kept
+  by content hash; NOVA_SPLIT_MIN, NOVA_JOBS, NOVA_NO_SPLIT; `--release` keeps one module), 6.5
+  (`--release` links the runtime as bitcode with full LTO through ld.lld), string literals named by
+  content (`@.str.<sha>`), the TLS runtime object kept (`nova_runtime_ssl.o`), and `s == "lit"`
+  testing the first byte before strcmp. Self-compile about 10 s on a 4-core box.
+- **Note for anyone reading IR:** string constants are now `@.str.<20 hex>` instead of `@.str.N`.
+- **Next:** `claude/w4-join` (E.3 pledge over worker 3's kernel layer, D.1 carets and hint line, E.2
+  program-level `[capabilities]` entry); CI running on eff58ab0.
+
 ### 2026-12-29 11:10 IST — Worker 4 — `claude/w4-combined-b` is on master (42c2496c); code merges may resume
 - **Landed (fast-forward):** Account B's batches 13-17 (ae14001b), 6.2 (dead backend removed), 3.4
   (overflow checks on by default, `wrapping_*`), 3.3 compiler side (typed `/` and `%` by zero stop),
