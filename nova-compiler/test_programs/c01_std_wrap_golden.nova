@@ -1,0 +1,93 @@
+// Golden for the standard library under roadmap 3.4 (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.108).
+// 3.4 made a typed int + - * stop on overflow; typed IR (2.1-2.3) now types most library code,
+// so arithmetic that is MEANT to wrap (hashes, PRNG seeding, LCGs, low-w-bit masks) stopped the
+// program on ordinary inputs: a skiplist key of 10^12, a 26-character feature-flag user id, a
+// 64-bit seed, a 63-bit mask. Those spots now use wrapping_*; every expected value below is the
+// value the old source computes when compiled without overflow checks (NOVA_FAIL_OPEN=1), so the
+// wrap is bit-for-bit the one the algorithm was written for. The runtime's tensor element count
+// is checked too: a shape whose product does not fit in an int is a bad shape (null tensor),
+// where it used to wrap and could pass as a 1-element or 0-element tensor.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+import std/hash/hashcombine
+import std/hash/xxh32
+import std/collections/skiplist
+import std/collections/skipmap
+import std/collections/treap
+import std/game/maze_prims
+import std/util/backoff
+import std/util/retry
+import std/automata/markov
+import std/audio/osc_noise
+import std/random/pcg32
+import std/bits/bitscan
+import std/bits/rankselect
+import std/bits/bitpack
+import std/combinatorics/nextperm
+import forge_feature_flag
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 22
+let MAX = 9223372036854775807
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+fn main()
+    // Hash mixers: the multiply / add is mod 2^64 by definition.
+    check("combine fnv", str(h_combine_fnv(1 << 40, 3)), "481586092967193")
+    check("combine boost", str(h_combine_boost(MAX, MAX)), "-2305843011868129656")
+    // xxHash32 takes a u32 seed; a 64-bit seed is reduced mod 2^32 (the adds wrap, then _m32).
+    check("xxh32 seed short", str(h_xxh32(str_to_bytes("abc"), MAX)), "2989167648")
+    check("xxh32 seed long", str(h_xxh32(str_to_bytes("abcdefghijklmnopqrstuvwxyz0123456789"), MAX)), "4113478708")
+    check("xxh32 plain", str(h_xxh32(str_to_bytes("a"), 7)), "3666002600")
+    // Knuth multiplicative hash of the key (mod 2^32): any key above 3.47e9 overflowed.
+    let sl = sk_new()
+    sk_insert(sl, 1000000000000)
+    sk_insert(sl, MAX)
+    sk_insert(sl, 5)
+    check("skiplist big keys", str(sk_to_list(sl)), "[5, 1000000000000, 9223372036854775807]")
+    let sm = sm_new()
+    sm_insert(sm, 1000000000000, 5)
+    check("skipmap big key", str(sm_lookup(sm, 1000000000000)), "5")
+    let tp = tr_new()
+    tr_insert(tp, 1000000000000)
+    tr_insert(tp, 7)
+    check("treap big key", str(tr_inorder(tp)), "[7, 1000000000000]")
+    // 31/32-bit LCGs seeded with a 64-bit seed: mod 2^31 / 2^32 is exact under a 64-bit wrap.
+    check("maze seed", str(gen(3, 3, MAX)), "[[3, 1], [0, 2], [1], [0, 4, 6], [3, 5], [4], [3, 7], [6, 8], [7]]")
+    check("backoff seed", str(bo_delay_jittered(3, 100, 10000, MAX)), "779")
+    check("retry seed", str(rt_jittered([100, 200, 400], MAX)), "[107, 160, 203]")
+    let mk = mkv_new()
+    mkv_add(mk, "a", "b", 1)
+    mkv_add(mk, "a", "c", 2)
+    check("markov seed", mkv_next(mk, "a", MAX), "b")
+    check("noise seed", str(noise_next(MAX)), "[-1.0, -3282727598]")
+    // PCG32 seeding: state += initstate is a u64 add.
+    check("pcg32 seed", str(pcg_next(pcg_seed(MAX, 54))), "1719079250")
+    // Low-w-bit masks: (1 << 63) - 1 is the 63-bit mask (wrapping_sub gives exactly MAX).
+    check("clz width 64", str(bs_clz(5, 64)), "60")
+    check("rank 63", str(rk_rank(12345, 63)), "6")
+    check("pack 63-bit field", str(pk_unpack(pk_pack([[5, 63]]), [63])), "[5]")
+    check("subset mask n=63", str(np_next_subset_mask(3, 63)), "4")
+    // DJB2-style user-id hash for percentage rollouts: a 26-character id overflowed.
+    let fs = ff_store()
+    ff_define_rollout(fs, "f", 50)
+    check("flag rollout long id", str(ff_is_enabled_for(fs, "f", "user-abcdefghijklmnop")), "true")
+    // Tensor element count: 3 * -6148914691236517205 wraps to exactly 1 in 64 bits.
+    let bad = tensor_from_list([1.0], [3, -6148914691236517205])
+    check("tensor wrapped count", str(tensor_shape(bad)), "[]")
+    let ok = tensor_from_list([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3])
+    check("tensor reshape overflow", str(tensor_shape(tensor_reshape(ok, [4294967296, 4294967296, 2]))), "[]")
+    check("tensor ok", str(tensor_shape(ok)), "[2, 3]")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

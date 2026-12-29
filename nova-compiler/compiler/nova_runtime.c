@@ -22756,10 +22756,16 @@ typedef struct {
     int64_t  size;      /* total element count */
 } NovaTensor;
 
+/* Element count of a shape. C-01 §8.108: the product of the dimensions is checked; a shape
+   whose element count does not fit in int64 returns -1 (signed overflow in C is UB and a
+   wrapped count could match a short data list or under-allocate). Every caller already
+   treats a negative count as a bad shape and returns the null tensor (0). */
 static int64_t nova_tensor_size_from_shape(NovaList* shape) {
     if (!shape || shape->size == 0) return 0;
     int64_t s = 1;
-    for (int64_t i = 0; i < shape->size; i++) s *= nova_list_int_at(shape, i);   /* §8.19: a shape list is uniform */
+    for (int64_t i = 0; i < shape->size; i++) {
+        if (__builtin_mul_overflow(s, nova_list_int_at(shape, i), &s)) return -1;   /* §8.19: a shape list is uniform */
+    }
     return s;
 }
 
