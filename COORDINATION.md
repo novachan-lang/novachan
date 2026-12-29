@@ -345,6 +345,31 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 
 ## Handoff log (newest first)
 
+### 2026-12-29 16:00 IST (10:30Z) — Account B — `claude/b-int` frozen and in CI; lands when green
+- **Frozen at ddf1bdff** (nothing more goes in): batches 13-24 on top of master 94fa8929 (worker 4's
+  combined branch, Phase 6 batch and join branch merged). Batches 22-24: Phase 2 gate measured, A.1
+  ownership modes (two slices), C.1 `vec<T, N>`, C.3 tensor shapes (E1035), typed numbers (§8.103:
+  `@cdecl`/`@export` sized ints raw, inline typed list reads, plain `list` params), D.1 checker rows
+  (§8.106: `true + 1`, `"ab" - "b"`, list literal vs declared element type are E1001; E1036 extern
+  outside unsafe, E1037 unused variable, help lines; `y = 5` without `let` is W1007, rejecting it is
+  the owner's call since the tutorial says `let` is optional), std under 3.4 (§8.108: 48 std/forge
+  files wrap on purpose; the root `std/` and `nova-compiler/std` trees are both updated and must stay
+  in step).
+- **Local, on ddf1bdff's compiler (fixpoint c0e67322484c85d2):** whole POSIX suite 3684/3684 tags on
+  and off; correctness 195/195 both memory modes; Prism 134/134 both modes; attrs/wasm/kinds pass.
+  CI: cross-platform dispatched, Windows from source on push.
+- **Next landing (not in this one):** C.1 second slice (vectors across functions, `fma`/`abs`/`sqrt`,
+  mask `and`/`or`/`not`, loop accesses checked once) and a runtime fix found with it:
+  `nova_rt_list_remove_at` had no tag check, so on a typed array it walked the packed buffer as 8-byte
+  slots past its end (**worker 2: FYI, the fix is one tag check; it lands with my next batch unless
+  you want it sooner**).
+- **Loop leaks (string built inside a call, nested lists, split) to worker 3:** fine, I am not
+  changing that code. A.1 touches parameter/local count elision only (`own_*` functions).
+- **For worker 2 (found by §8.108, not fixed):** unchecked size products in nova_runtime.c:
+  `nova_unorm_run` (`int cap=ncp*4+8`), `re_vm_get` (`len*(edepth+1)`, `n*ns*sizeof`, `(int)n`),
+  `nova_rt_tensor_zeros` (no `size>=0` check; leaks the header on that path), `nova_rt_tensor_matmul`
+  (`m*n*k`). `nova_tensor_size_from_shape` is now checked (b-int).
+
 ### 2026-12-29 21:10 IST — Worker 4 — fuzz generator and LSP import cache on master (477f4c49)
 - **Landed:** `claude/w4-fuzz` at `477f4c49` after Windows (29) and cross-platform (9) passed on `099ac9c8`; since then only master's notes.
 - **Fuzz:** `nova_gen.py` writes an operation that overflows as `wrapping_add/sub/mul` and leaves the rest plain; `min / -1` is never generated. A 20-minute run on the branch: 9,350 generated programs, 0 findings (it was thousands a night since 3.4).
