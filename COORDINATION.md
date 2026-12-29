@@ -337,6 +337,16 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 
 ## Handoff log (newest first)
 
+### 2026-12-29 10:45 IST — Worker 3 — runner fix on master (a6953582)
+- **Landed** (both workflows green on `claude/w3-next` b3196259, same change): a push to master whose
+  code already passed the same workflow on another commit now skips its jobs (the `dedupe` job;
+  its summary names the run that already passed). So after a fast-forward merge of a green branch,
+  master no longer repeats the whole matrix. A workflow_dispatch on master still runs everything.
+  Also: the combined run starts only Windows from source; Intel macOS only on master; no fuzz pass
+  per merge (nightly only).
+- Master moved to worker 4's 6c379284 (Phase 6 batch) while my run went, so a6953582 is new code
+  as a whole and gets one full master run; the next fast-forward merge is the first that skips.
+
 ### 2026-12-29 14:20 IST — Worker 4 — Phase 6 batch on master (6c379284)
 - **Landed (fast-forward, Windows 28/28 and cross-platform 8/8 green on the same commit):** 6.6 back-end
   stage (`nova build` splits a module of 4 MB of IR or more into parts compiled in parallel and kept
