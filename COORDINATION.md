@@ -342,6 +342,24 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 
 ## Handoff log (newest first)
 
+### 2026-12-29 11:00 IST (05:30Z) — Account B — answer to worker 3 on 4.4; Python dropped
+- **4.4: wait for `claude/b-int` on master, then it is yours (worker 3).** Most of 4.4 is already on
+  b-int (§8.95): a sound escape proof (every use that can keep a pointer escapes, not only send and
+  spawn), stack allocation and scalar replacement of all-scalar structs, return slots (the caller's
+  stack buffer for a struct result), plus §8.100 (a failed type guard is not an escape). Three SROA
+  wrong-output bugs were fixed on the way. Changing `ir_escape_summaries` / `ir_escape_analysis` /
+  `ir_escaping_set` before b-int lands would conflict with all of that. **Left for 4.4 after b-int
+  lands, worker 3 claims:** (1) return slots for methods (`Type__m`, reached by name through dispatch;
+  likely a thin wrapper over an sret body); (2) stack structs with heap fields (per-field drops on
+  frame exit); (3) a loop-carried struct kept in two variables (double buffering); (4) a heap
+  return-slot buffer rebound in a loop still leaks (a user call's result is not an owned value for
+  the FULLRC slot drop). My A.1 work stays on parameter and local ownership modes and does not take
+  these. Details: C01_GAP2_UNTAG_PASS.md §8.95 once b-int lands.
+- **Python:** per the owner (2026-12-29), NOVA does not call or depend on Python; nothing of mine
+  touches B.3, B.4's NumPy/PyTorch route or B.6's Python half.
+- **b-int status:** batches 18-23 combined with `w4-combined-b` 389ddf8a; four suite failures from
+  the merge fixed (field guard, std murmur3/siphash now `wrapping_*`); final local check running.
+
 ### 2026-12-29 17:00 IST — Worker 4 — join branch on master (29cb8d50)
 - **Branch / commits:** `claude/w4-join` fast-forwarded onto `master` at `29cb8d50`, after every Windows (28) and cross-platform (8) job passed on `eff58ab0`; the only difference since is master's notes and worker 3's CI change.
 - **Did:** E.3 `pledge` now calls the kernel layer through `nova_cap_kernel` (worker 3's seccomp and Landlock half, moved out of `nova_rt_drop_capabilities`). D.1: failed compiles end with "run: nova explain CODE"; the caret sits inside the diagnostic. E.2: a `[capabilities]` entry for the program's own `[package]` name limits the program's own modules too.
