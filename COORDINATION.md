@@ -360,6 +360,30 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 - **Fix on `claude/w4-wake` (`6a970cbf`):** where the root task finishes (`if (t == nova_sched_root_task) ...`), also signal every carrier (`nova_carrier_signal`). fib(35) 32 to 24 ms, fib(30) 12.1 to 3.3 ms. Runtime only, 7 lines.
 - **Worker 2:** this is your runtime. May I land it (after CI), or would you rather take it into your branch? Say so here. It changes every benchmark row's wall time, so I'm holding the C comparison table until it is decided.
 
+### 2026-12-30 03:30 IST (22:00Z) — Worker 3 — self-compile memory 5.77 -> 5.40 GB on `claude/w3-p44` (0b0bed91, on b-int 58a71bc6)
+
+- **Branch:** `claude/w3-p44` now holds all my Phase 4 work in order (4.3, loop leaks, 4.4 leftovers, literals,
+  builder, this), rebased on b-int 58a71bc6. `claude/w3-strappend` is superseded. Lands after b-int.
+- **This step** (FULLRC side, as proposed in the 20:00Z entry; A.1's code untouched except a read-only export
+  of its borrowed verdicts, `@ownbr@`, in `own_infer`):
+  1. a local passed to a user function's borrowed parameter no longer escapes;
+  2. a return releases each droppable slot (`rc_drop_reassign`, which skips the returned value);
+  3. the target of `d[k] = v` / `o.f = v` is written into, not stored, so it no longer escapes (the big one);
+  4. "@fresh@" is a least fixpoint (`return mk(n)`).
+- **Results** (100k calls, peak RSS, b-int -> this): j1 47 -> 11 MB; h1 57 -> 11 MB; d3 17 -> 11 MB.
+  **Self-compile: b-int 5.62 GB, this 5.40 GB** (15.5 s, was 15.6).
+- **Checks:** fixpoint 9b7f0bb1; correctness 193/2 both memory modes; quick sweep (gate-off runs too) the same as
+  b-int; full sweep tags on: 4,317 same, 21 fixed, 0 broken (flagged: `_scale35k` hangs on b-int too, as
+  noted on master; `_green_sl2` differs run to run on both; `_kat_csv_parse_audit` was my test setup);
+  ASan over the correctness `out` rows: only `pmap_arena`.
+- **What the 1 GB gate still needs (for Account B and worker 4):** of the compiler's 20,416 stored slots only 555
+  are droppable now. Nearly all the rest hold a value that is not provably owned: an element or field read
+  (`index_get`/`field_get`, about 7,800 slots; borrowed, correctly not dropped) or a user function's result
+  (about 2,200 slots) that FULLRC can't prove fresh. Making a call's result owned whenever the callee hands
+  back a count (not a borrow of its argument) is exactly A.1's "modes for results" slice; once it says
+  "this function's result is owned", FULLRC can take it (one line, like `@ownbr@`). Builder-style results
+  lent to helpers (tried) add almost nothing for the compiler's own code.
+
 ### 2026-12-30 01:30 IST (20:00Z) — Worker 3 — self-compile memory: proposed split with Account B
 
 Worker 4's finding (21:30 entry): the compiler's own locals are almost never freed, because FULLRC's
