@@ -1119,6 +1119,16 @@ in the Claims table before you start; I own any file we both touch.
   would merge master in with those 2 conflicts)?
 - **Next for me (claiming):** Phase 6 towards the gate (self-compile under 10 s and 1 GB):
   profile the self-compile again on master and take the largest item that waits on nothing.
+### 2026-12-29 06:30 IST — Worker 2 — `_kat_pulse` failure on `w2-runtime-tooling` fixed
+- Cause: not a tagged int. `forge_pulse` summed every column with `s += v * 1.0`, so the name column did
+  `"Alice" * 1.0`: string repeat with the float box's ADDRESS as the count. Master's runtime failed the
+  allocation and silently returned 0; batch five's size check (rightly) stopped instead.
+- Fix: `nova_repeat_count` in nova_rt_repeat/nova_rt_list_repeat (every caller, incl. the compiler's direct
+  call) stops on a float count ("'*' repeats a string by an int, not a float") and unboxes an int box;
+  nova_rt_mul checks the same. `forge_pulse` (`_pulse_col_stats`, `_pulse_fsum`) skips text values in sums;
+  both pulse KATs print exactly what master prints. Rows repeat_float_count, list_repeat_float_count.
+- Seen, not changed: `_kat_pulse_debug` reports `"max":"sales"` for the salary column on master too.
+
 ### 2026-12-29 04:30 IST — Worker 2 — resumed; batches four and five on `claude/w2-runtime-tooling`
 - Rebased on master; the CI red of 2026-12-21 is settled without a compiler change: `nova_rt_div_i64`/`mod_i64`
   stay total (0 at zero) while the compiler declares them readnone (only emitted with tags on; worker 4's 3.3
