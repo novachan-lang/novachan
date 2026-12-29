@@ -20,8 +20,8 @@ Semantics were probed on the current compiler (rc_e61) and read from the lowerin
 
 | Construct | NOVA rule the oracle applies |
 | --- | --- |
-| `+ - *` | int64, wraps (two's complement) |
-| `/` `%` | C truncation (`-7/2 = -3`, `-7%3 = -1`); `min / -1 = min`, `min % -1 = 0`; divisor never 0 (generated as `nz(b)`) |
+| `+ - *` | int64; since roadmap 3.4 a plain operator panics on overflow, so an operation that overflows while the kept units run is written `wrapping_add/sub/mul` (two's complement) and the rest stay plain |
+| `/` `%` | C truncation (`-7/2 = -3`, `-7%3 = -1`); `min / -1` panics (3.4), so the generator never emits it; `min % -1 = 0`; divisor never 0 (generated as `nz(b)`) |
 | `& \| ^` | bitwise on int64 |
 | `<< >>` | count read as unsigned; count >= 64 (or negative) gives 0 for `<<`, the sign (0 or -1) for `>>` |
 | comparisons, `and or not` | short-circuit, result 0/1 when folded |
@@ -34,7 +34,7 @@ Semantics were probed on the current compiler (rc_e61) and read from the lowerin
 
 Each **unit** is one `fn uN() -> int`. All its locals are declared on its first lines and never deleted,
 so removing any later statement keeps the program valid. Every assignment folds the new value into
-`ck = ck * 1000003 + v` (wrap is defined, so the fold needs no modulo), and the unit returns `ck`. A file
+`ck = wrapping_add(wrapping_mul(ck, 1000003), v)` (it wraps, so the fold needs no modulo), and the unit returns `ck`. A file
 holds K units (default 25) and `main` prints `uN=` and the value for each, so a wrong number names its unit.
 **A unit is the counted "program"** for the 1M/week gate: it is independent, it has its own checksum, and
 the reducer can cut a file to one unit. Batching amortises the compile and link cost (measured: compile

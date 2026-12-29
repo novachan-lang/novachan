@@ -42,7 +42,7 @@ def c_div(a, b):
     if b == 0:
         raise Undefined("div by zero")
     if a == I64_MIN and b == -1:
-        return I64_MIN
+        raise Undefined("min / -1 overflows")   # roadmap 3.4: a checked `/` panics here
     q = abs(a) // abs(b)
     return wrap(q if (a < 0) == (b < 0) else -q)
 
@@ -52,7 +52,7 @@ def c_mod(a, b):
         raise Undefined("mod by zero")
     if a == I64_MIN and b == -1:
         return 0
-    return wrap(a - b * c_div(a, b))
+    return a - b * c_div(a, b)
 
 
 def shl(a, n):
@@ -65,6 +65,24 @@ def shr(a, n):
     if n >= 64:
         return -1 if a < 0 else 0
     return a >> n                # Python >> on a negative int is arithmetic, like ashr
+
+
+# Roadmap 3.4: `+ - *` panic on overflow, `wrapping_add/sub/mul` wrap. The oracle notes every
+# `bin` node that overflowed while the kept units ran (OVERFLOWED, by node id) and render() writes
+# those as wrapping_* calls, the rest as plain operators, so a file exercises both the checked
+# and the wrapping forms and never panics.
+EXACT = {"+": lambda a, b: a + b, "-": lambda a, b: a - b, "*": lambda a, b: a * b}
+WRAPPING = {"+": "wrapping_add", "-": "wrapping_sub", "*": "wrapping_mul"}
+OVERFLOWED = set()
+
+
+def bin_node(e, a, b):
+    if e[1] in EXACT:
+        r = EXACT[e[1]](a, b)
+        if not I64_MIN <= r <= I64_MAX:
+            OVERFLOWED.add(id(e))
+        return wrap(r)
+    return BINOPS[e[1]](a, b)
 
 
 BINOPS = {
@@ -242,7 +260,7 @@ def ev(e, st, env, helpers):
     if k == "var":
         return env[e[1]] if e[1] in env else st.ints[e[1]]
     if k == "bin":
-        return BINOPS[e[1]](ev(e[2], st, env, helpers), ev(e[3], st, env, helpers))
+        return bin_node(e, ev(e[2], st, env, helpers), ev(e[3], st, env, helpers))
     if k == "nz":
         v = ev(e[1], st, env, helpers)
         return 1 if v == 0 else v
@@ -358,6 +376,8 @@ def src(e):
     if k == "var":
         return e[1]
     if k == "bin":
+        if e[1] in WRAPPING and id(e) in OVERFLOWED:
+            return "%s(%s, %s)" % (WRAPPING[e[1]], src(e[2]), src(e[3]))
         return "(%s %s %s)" % (src(e[2]), e[1], src(e[3]))
     if k == "nz":
         return "nz(%s)" % src(e[1])
@@ -375,7 +395,8 @@ def src(e):
     if k == "call":
         return "%s(%s, %s)" % (e[1], src(e[2]), src(e[3]))
     if k == "reduce":
-        return "list_reduce(%s, %s, fn(acc, x) acc %s x)" % (e[1], src(e[3]), e[2])
+        body = "%s(acc, x)" % WRAPPING[e[2]] if e[2] in WRAPPING else "acc %s x" % e[2]
+        return "list_reduce(%s, %s, fn(acc, x) %s)" % (e[1], src(e[3]), body)
     raise AssertionError(k)
 
 
@@ -394,7 +415,7 @@ def render_block(stmts, ind, out):
 
 
 def fold_line(ind, v):
-    return "%sck = ck * %d + %s" % (ind, FOLD, v)
+    return "%sck = wrapping_add(wrapping_mul(ck, %d), %s)" % (ind, FOLD, v)
 
 
 def render_stmt(s, ind, out):
@@ -409,7 +430,7 @@ def render_stmt(s, ind, out):
         out += ["%st = %s" % (ind, at), "%s%s[t] = %s" % (ind, s[1], src(s[3])),
                 fold_line(ind, "%s[t]" % s[1])]
     elif k == "map":
-        out += ["%s%s = map(%s, fn(x) x * %s + %s)" % (ind, s[1], s[2], lit_src(s[3][1]),
+        out += ["%s%s = map(%s, fn(x) wrapping_add(wrapping_mul(x, %s), %s))" % (ind, s[1], s[2], lit_src(s[3][1]),
                                                          lit_src(s[4][1])),
                 fold_line(ind, "len(%s)" % s[1])]
     elif k == "filter":
@@ -451,6 +472,12 @@ fn nz(b: int) -> int
 def render(prog, names=None):
     """Source text. names: the unit numbers to keep (all when None); a reduced file keeps its
     original unit number so the finding still reads u17=..."""
+    OVERFLOWED.clear()                  # which `bin` nodes overflow, in exactly the units kept
+    for n in (names if names is not None else range(len(prog["units"]))):
+        try:
+            eval_unit(prog["units"][n], prog["helpers"])
+        except Undefined:
+            pass
     out = [PRELUDE]
     for i, h in enumerate(prog["helpers"]):
         out.append("fn h%d(a: int, b: int) -> int\n    return %s\n" % (i, src(h[1])))
