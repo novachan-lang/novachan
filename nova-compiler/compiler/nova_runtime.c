@@ -16575,7 +16575,14 @@ int64_t nova_rt_sched_run(void) {
             nova_mailbox_drain_close(t->mailbox);   /* Erlang frontier Stage-0: free unread msgs + close (post-finish sends no-op) */
             if (t->save_queue) { nova_rc_dec(t->save_queue); t->save_queue = 0; }   /* Stage-1: free deferred msgs */
             t->status = 3;
-            if (t == nova_sched_root_task) nova_flag_set(&g_sched_root_done, 1);
+            if (t == nova_sched_root_task) {
+                nova_flag_set(&g_sched_root_done, 1);
+                /* The root finished: an idle carrier is parked in nova_carrier_idle_wait for up to
+                   10 ms and would only see it at the timeout, main's carrier 0 included, so every
+                   program that ran past start-up waited up to 10 ms at exit. Wake them all now. */
+                if (g_carrier_count > 1)
+                    for (int _rc = 0; _rc < g_carrier_count && _rc < 64; _rc++) nova_carrier_signal(_rc);
+            }
             nova_live_dec();
             /* Stage 4: reclaim the finished fiber at ALL carrier counts -> bounded memory under
                spawn/finish churn (closes the N>1 fiber LEAK: a task-per-connection server at N>1 grew
