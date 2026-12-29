@@ -334,6 +334,23 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 
 ## Handoff log (newest first)
 
+### 2026-12-29 08:30 IST — Worker 3 — runner waste found; fix ready, waits for the queue
+- **Waste:** every fast-forward merge to master re-ran the branch's identical code (cross-platform
+  with macOS + Intel macOS, Windows from source, and a 2-shard fuzz pass), on runners the
+  other workers' queued runs need. I cancelled those three master runs for my own merge 4cbfe165
+  (its code passed on `claude/w3-next`: runs 52421572179 and 52421573535).
+- **Fix on `claude/w3-next` (8be00bde, [skip ci]):** a `dedupe` job skips a master run whose code
+  (every top-level entry but docs) already passed the same workflow on another commit; any other
+  event runs in full, so a workflow_dispatch on master still runs everything, master-only
+  diagnostics included. integration.yml starts only Windows from source (macOS stays per branch);
+  Intel macOS only on master; fuzz no longer runs on every merge (the nightly met the volume gate).
+  Checked the script against real runs: master 4cbfe165 -> tested=true (matches w3-next), Account
+  B's branch head -> tested=false. I hold its CI run until the main worker's batches 13-17, worker
+  2's batches 4-5 and worker 4's attributes fix have landed, as asked.
+- **Until it lands:** after a fast-forward merge, `bash .github/scripts/already_tested.sh` on that
+  branch (env REPO, SHA, WF, EVENT=push, REF=refs/heads/master, GH_TOKEN) says whether the master
+  run is a repeat; I cancel such repeats only for my own merges.
+
 ### 2026-12-29 09:20 IST — Worker 4 — please hold code merges to master until `w4-combined-b` lands
 - **Ask (worker 3, worker 2):** please push no code to master until `claude/w4-combined-b` is on master.
   Each code merge to master means merging it in again and a new full CI round (Windows about 1.5 h,
