@@ -1,0 +1,74 @@
+// Roadmap B.3: embedded CPython through the runtime builtins the compiler's `import py "mod"` is to
+// lower to (NOVA_DESIGN/EMBEDDED_PYTHON.md). libpython is loaded at first use; a machine without
+// CPython 3.11+ skips the row (exit 77, py_embed.mayskip). Checks: a call (math.sqrt), keyword
+// arguments, a dict round trip NOVA -> Python -> NOVA, a Python exception arriving as Err with its
+// type and message, handles (getattr, call, str, release), bytes, and that passing a handle as an
+// argument returns every reference it takes (sys.getrefcount is unchanged after 1000 calls).
+extern fn nova_rt_py_available() -> int
+extern fn nova_rt_py_init() -> any
+extern fn nova_rt_py_import(name: string) -> any
+extern fn nova_rt_py_getattr(o: any, name: string) -> any
+extern fn nova_rt_py_call(f: any, args: any, kw: any) -> any
+extern fn nova_rt_py_call_method(o: any, name: string, args: any, kw: any) -> any
+extern fn nova_rt_py_invoke(m: string, path: string, args: any, kw: any) -> any
+extern fn nova_rt_py_from(v: any) -> any
+extern fn nova_rt_py_to(o: any) -> any
+extern fn nova_rt_py_str(o: any) -> string
+extern fn nova_rt_py_release(o: any) -> int
+
+fn py(m: string, p: string, args: any, kw: any) -> Result<any, string>
+    unsafe nova_rt_py_invoke(m, p, args, kw)
+
+fn show(r: Result<any, string>)
+    match r
+        Ok(v) => print("ok " + str(v))
+        Err(e) => print("err " + e)
+
+fn main()
+    if unsafe nova_rt_py_available() == 0
+        print("no CPython 3.11+ library on this machine")
+        exit(77)
+    let ver: Result<int, string> = unsafe nova_rt_py_init()
+    print(unwrap(ver) >= 311)
+    show(py("math", "sqrt", [2.0], null))
+    show(py("math", "sqrt", [-1.0], null))
+    show(py("math", "floor", [7.75], null))
+    show(py("builtins", "sorted", [[3, 1, 2]], {"reverse": true}))
+    show(py("builtins", "int", ["zz"], null))
+    show(py("no_such_module_for_nova", "x", null, null))
+    show(py("math", "no_such_fn", [1], null))
+    // dict round trip
+    let d = {"name": "nova", "n": 42, "xs": [1, 2, 3], "f": 2.5, "ok": true, "inner": {"z": "w"}}
+    let h = unwrap(unsafe nova_rt_py_from(d))
+    print(unsafe nova_rt_py_str(h))
+    let back = unwrap(unsafe nova_rt_py_to(h))
+    print(back)
+    print(back["xs"][2] + back["n"])
+    print(type_of(back["f"]) + " " + type_of(back["ok"]) + " " + type_of(back["inner"]))
+    show(py("json", "dumps", [d], {"sort_keys": true}))
+    show(py("json", "loads", ["[1, 2.5, null, false, \"s\"]"], null))
+    // handles
+    let math = unwrap(unsafe nova_rt_py_import("math"))
+    let hyp = unwrap(unsafe nova_rt_py_getattr(math, "hypot"))
+    let r = unwrap(unsafe nova_rt_py_call(hyp, [3.0, 4.0], null))
+    print(unsafe nova_rt_py_str(r))
+    show(unsafe nova_rt_py_to(r))
+    show(unsafe nova_rt_py_call_method(math, "gcd", [12, 18], null))
+    print(unsafe nova_rt_py_release(r))
+    print(unsafe nova_rt_py_release(r))
+    show(unsafe nova_rt_py_to(r))
+    // bytes
+    let b = unwrap(py("builtins", "bytes", [[104, 105, 0, 255]], null))
+    print(type_of(b) + " " + str(len(b)) + " " + str(b[3]))
+    // references: a handle passed 1000 times comes back with the count it had
+    let sys = unwrap(unsafe nova_rt_py_import("sys"))
+    let obj = unwrap(unsafe nova_rt_py_from([1, 2, 3]))
+    let before = unwrap(unsafe nova_rt_py_call_method(sys, "getrefcount", [obj], null))
+    let mut i = 0
+    while i < 1000
+        let n = unwrap(unsafe nova_rt_py_call_method(obj, "__len__", [], null))
+        let same = unwrap(py("builtins", "isinstance", [obj, unwrap(py("builtins", "list", null, null))], null))
+        if same
+            i = i + n - 2
+    let after = unwrap(unsafe nova_rt_py_call_method(sys, "getrefcount", [obj], null))
+    print("refcount unchanged: " + str(before == after))

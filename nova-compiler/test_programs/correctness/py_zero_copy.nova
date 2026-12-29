@@ -1,0 +1,101 @@
+// Roadmap B.4: NOVA memory and NumPy memory shared without copying, both ways, through the buffer
+// protocol (PEP 3118) and DLPack. "No copy" is asserted by writing on one side and reading on the
+// other. Needs numpy for the loaded libpython; without it the row skips (py_zero_copy.mayskip).
+// At the end every view is released and nova_rt_py_pins (live shares) is back to 0.
+extern fn nova_rt_py_available() -> int
+extern fn nova_rt_py_import(name: string) -> any
+extern fn nova_rt_py_call_method(o: any, name: string, args: any, kw: any) -> any
+extern fn nova_rt_py_view(v: any) -> any
+extern fn nova_rt_py_buffer(o: any) -> any
+extern fn nova_rt_py_from_dlpack(o: any) -> any
+extern fn nova_rt_py_is_borrowed(a: any) -> int
+extern fn nova_rt_py_pins() -> int
+extern fn nova_rt_py_str(o: any) -> string
+extern fn nova_rt_py_release(o: any) -> int
+extern fn nova_rt_rc_drop_temp(x: any) -> int
+
+fn floats(n: int) -> list
+    let mut xs = []
+    let mut i = 0
+    while i < n
+        xs.push(float(i) * 0.5)
+        i = i + 1
+    xs
+
+fn call(o: any, m: string, args: any) -> any
+    let r: Result<any, string> = unsafe nova_rt_py_call_method(o, m, args, null)
+    match r
+        Ok(v) => v
+        Err(e) =>
+            print("error " + m + ": " + e)
+            0
+
+fn main()
+    if unsafe nova_rt_py_available() == 0
+        print("no CPython 3.11+ library on this machine")
+        exit(77)
+    let npr: Result<any, string> = unsafe nova_rt_py_import("numpy")
+    if is_err(npr)
+        print("numpy is not installed for the loaded CPython")
+        exit(77)
+    let np = unwrap(npr)
+
+    // NOVA float list -> numpy, no copy
+    let xs = floats(5)
+    let v1 = unwrap(unsafe nova_rt_py_view(xs))
+    let a1 = call(np, "asarray", [v1])
+    print(unsafe nova_rt_py_str(a1) + " " + str(call(a1, "sum", [])))
+    xs[0] = 100.0
+    print("numpy sees NOVA write: " + str(call(a1, "sum", [])))
+    call(a1, "__setitem__", [4, -2.0])
+    print("NOVA sees numpy write: " + str(xs[4]))
+    print(xs)
+
+    // NOVA int list and i32 typed array -> numpy
+    let ys = [3, 4, 5]
+    let a2 = call(np, "asarray", [unwrap(unsafe nova_rt_py_view(ys))])
+    print(unsafe nova_rt_py_str(call(a2, "__getattribute__", ["dtype"])) + " " + str(call(a2, "sum", [])))
+    let t32 = tarray_new(4, 3)
+    t32[1] = 7
+    let a3 = call(np, "asarray", [unwrap(unsafe nova_rt_py_view(t32))])
+    t32[2] = 9
+    print(unsafe nova_rt_py_str(call(a3, "__getattribute__", ["dtype"])) + " " + unsafe nova_rt_py_str(a3))
+
+    // numpy -> NOVA typed array, no copy
+    let n1 = call(np, "arange", [4.0])
+    let ta = unwrap(unsafe nova_rt_py_buffer(n1))
+    print("borrowed " + str(unsafe nova_rt_py_is_borrowed(ta)) + " len " + str(tarray_len(ta)) + " last " + str(tarray_getf(ta, 3)))
+    call(n1, "__setitem__", [1, 42.0])
+    ta[2] = 7.5
+    print(str(tarray_getf(ta, 1)) + " " + unsafe nova_rt_py_str(n1))
+    // read-only and strided buffers are copied, and say so
+    let ro = call(np, "arange", [3.0])
+    call(ro, "setflags", [false])
+    let tro = unwrap(unsafe nova_rt_py_buffer(ro))
+    let every2: Result<any, string> = unsafe nova_rt_py_call_method(unwrap(unsafe nova_rt_py_import("builtins")), "slice", [0, 6, 2], null)
+    let st = call(call(np, "arange", [6]), "__getitem__", [unwrap(every2)])
+    let tst = unwrap(unsafe nova_rt_py_buffer(st))
+    print("read-only copy " + str(unsafe nova_rt_py_is_borrowed(tro)) + " " + str(tarray_getf(tro, 2)) + "; strided copy " + str(unsafe nova_rt_py_is_borrowed(tst)) + " " + str(tarray_get(tst, 2)))
+
+    // DLPack both ways
+    let f64 = tarray_new(9, 3)
+    f64[0] = 1.25
+    let d1 = call(np, "from_dlpack", [unwrap(unsafe nova_rt_py_view(f64))])
+    f64[1] = 2.5
+    print("from_dlpack " + unsafe nova_rt_py_str(d1))
+    let n2 = call(np, "arange", [3])
+    let t2 = unwrap(unsafe nova_rt_py_from_dlpack(n2))
+    call(n2, "__setitem__", [0, 11])
+    print("dlpack import borrowed " + str(unsafe nova_rt_py_is_borrowed(t2)) + " " + str(tarray_get(t2, 0)) + " " + str(tarray_get(t2, 2)))
+
+    // release everything Python holds of NOVA memory, and everything NOVA borrows
+    print("pins while shared " + str(unsafe nova_rt_py_pins()))
+    unsafe nova_rt_py_release(a1)
+    unsafe nova_rt_py_release(v1)
+    unsafe nova_rt_py_release(a2)
+    unsafe nova_rt_py_release(a3)
+    unsafe nova_rt_py_release(d1)
+    print("pins after Python lets go " + str(unsafe nova_rt_py_pins()))
+    xs.push(3.0)
+    ys.push(6)
+    print("the lists grow again: " + str(len(xs)) + " " + str(len(ys)))

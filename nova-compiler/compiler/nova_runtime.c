@@ -3756,6 +3756,21 @@ static inline NovaBytes* nova_as_bytes(int64_t h) {
          ? (NovaBytes*)(uintptr_t)h : NULL;
 }
 
+/* Roadmap B.3/B.4 (embedded CPython, zero-copy buffers): the bridge is defined beside the OpenCL
+   loader. These hooks let it pin NOVA memory a Python view points at (no grow, no deopt) and give
+   back Python memory a NOVA typed array borrows. g_npy_guard_n counts pins: 0 in every program
+   that never shares memory with Python, so each hook is one relaxed load there. */
+static volatile int64_t g_npy_guard_n = 0;
+static int64_t g_npy_obj_hash = 0;                      /* struct hash of "py.Object", 0 until init */
+static void nova_py_guard_resize(void* obj, const char* what);
+static int  nova_py_guard_list_set(void* list, int64_t index, int64_t value);
+static int  nova_py_tarray_release(void* ta);
+#if defined(__GNUC__) || defined(__clang__)
+#define NOVA_PY_GUARDED() __builtin_expect(__atomic_load_n(&g_npy_guard_n, __ATOMIC_RELAXED) != 0, 0)
+#else
+#define NOVA_PY_GUARDED() (g_npy_guard_n != 0)
+#endif
+
 /* ── LOCK-4 inc3d: PACKED TYPED ARRAYS ────────────────────────────────────────
    A u8[]/i32[]/f32[] stored PACKED at its element width -- 1 MB for a million u8, not 8 MB.
 
@@ -3906,6 +3921,7 @@ int64_t nova_rt_tarray_push(int64_t h, int64_t v) {
     if (!a) return 0;
     int64_t w = nova_ta_elem_size(a->kind);
     if (a->size >= a->cap) {
+        if (NOVA_PY_GUARDED()) nova_py_guard_resize(a, "grow this typed array");
         int64_t ncap = a->cap ? a->cap * 2 : 8;
         if (ncap > (int64_t)((1LL << 40) / w)) return a->size;
         uint8_t* nd = (uint8_t*)realloc(a->data, (size_t)ncap * (size_t)w);
@@ -3980,6 +3996,7 @@ static void* nova_back_calloc(size_t bytes) {
     return a ? nova_arena_bump(a, bytes) : calloc(1, bytes);
 }
 static void* nova_back_grow(void* obj, size_t oldbytes, size_t newbytes, void* oldptr) {
+    if (NOVA_PY_GUARDED()) nova_py_guard_resize(obj, "grow this list or bytes");
     if (NOVA_RC_COUNT(obj) & NOVA_RC_ARENA_BIT) {
         NovaArena* a = nova_cur()->active_arena;
         if (a) {
@@ -4014,6 +4031,8 @@ static void nova_list_deopt(int64_t handle) {
        would corrupt it. find_tag confirms the object kind before we touch any list field. */
     if (nova_mem_find_tag((void*)(uintptr_t)handle) != NOVA_MEM_LIST) return;
     NovaList* l = (NovaList*)(uintptr_t)handle;
+    if (NOVA_PY_GUARDED() && (l->elem_kind == 2 || (NOVA_TAGS_ACTIVE && l->elem_kind == 1)))
+        nova_py_guard_resize(l, "change this list's element representation");
     /* C-01 gap 2 M2 (C01_GAP2_UNTAG_PASS.md §7): under the gate, kind 1 = raw int64 storage.
        Deopting it to the uniform kind 0 TAGS every element in place (a raw odd int is
        bit-identical to a tagged one, so kind 0 may never hold a raw int). Inert while
@@ -4200,6 +4219,7 @@ int64_t nova_rt_list_free_local(int64_t handle) {
        they are freed wholesale on scope exit. free()'ing the bump-allocated data
        here would corrupt the arena -> no-op. */
     if (NOVA_RC_COUNT((void*)list) & NOVA_RC_ARENA_BIT) return 0;
+    if (NOVA_PY_GUARDED()) nova_py_guard_resize(list, "free this list");
     if (list->data) { free(list->data); list->data = NULL; }
     list->size = 0;
     list->cap = 0;
@@ -4465,6 +4485,7 @@ int64_t nova_rt_list_set_i(int64_t handle, int64_t index, int64_t n) {
 int64_t nova_rt_list_set(int64_t handle, int64_t index, int64_t value) {
     void* p0 = (void*)(uintptr_t)handle;
     if (!p0 || nova_mem_find_tag(p0) != NOVA_MEM_LIST) return 0;  /* R-08: don't deref a non-list */
+    if (NOVA_PY_GUARDED() && nova_py_guard_list_set(p0, index, value)) return 0;   /* B.4: shared with Python */
     nova_list_deopt(handle);  /* S4.2: index-set runs the boxed path (v1; raw in-place is a follow-on) */
     NovaList* list = (NovaList*)(uintptr_t)handle;
     int64_t i = index < 0 ? index + list->size : index;
@@ -7880,6 +7901,12 @@ static int64_t nova_deep_copy_rec(int64_t v, NovaCopyMap* m, int depth) {
         return dst;
     }
     if (tag == NOVA_MEM_STRUCT) {
+        /* B.3: a py.Object handle is immutable and owns one Python reference; a copy would own it
+           twice. Share the handle instead (its count is atomic once threads run). */
+        if (g_npy_obj_hash && NOVA_STRUCT_HASHED(p) && NOVA_STRUCT_NSLOTS(p) >= 2 && ((int64_t*)p)[0] == g_npy_obj_hash) {
+            nova_rc_inc(v);
+            return v;
+        }
         int64_t hit = nova_copymap_find(m, v);
         if (hit) { nova_rc_inc(hit); return hit; }
         int64_t nslots = NOVA_STRUCT_NSLOTS(p);
@@ -19439,7 +19466,9 @@ static void nova_rc_free(void* ptr) {
                rc_dec, only the one malloc'd buffer. Without this case the buffer leaks on every
                array death, which for a million-element array is a megabyte a time. */
             NovaTypedArray* ta = (NovaTypedArray*)ptr;
-            if (ta->data) { free(ta->data); ta->data = NULL; }
+            /* B.4: a typed array over Python memory gives that buffer back instead */
+            if (ta->data && !(NOVA_PY_GUARDED() && nova_py_tarray_release(ta))) free(ta->data);
+            ta->data = NULL;
             ta->size = 0;
             ta->cap = 0;
             break;
@@ -35775,6 +35804,1302 @@ int64_t nova_rt_gpu_vadd_floats(int64_t a_handle, int64_t b_handle) {
     }
     free(ha); free(hb); free(hc);
     return out;
+}
+
+/* ── Embedded CPython (roadmap B.3) and zero-copy buffers (roadmap B.4) ───────────────────────
+   NOVA_DESIGN/EMBEDDED_PYTHON.md is the design; this is the runtime half.
+
+   LOADING. Like the OpenCL loader above: libpython is opened at FIRST USE with dlopen (Windows:
+   LoadLibrary) and every Py* function is resolved by name, so NOVA needs no Python headers and no
+   libpython at build time, and a program that never calls a nova_rt_py_* builtin never touches
+   Python at all. Search order: $NOVA_PYTHON_LIB (a path or a soname), then the usual sonames from
+   newest to oldest (3.14 ... 3.11), then the free-threaded ("t") builds. No subprocess is ever
+   started to ask a python3 where its library is. RTLD_GLOBAL on purpose: extension modules
+   (numpy's _multiarray_umath.so) are not linked against libpython and resolve Py* from the global
+   namespace.
+   Every function used is in the stable ABI (abi3) of 3.11, except PyObject_GetTypeData (3.12),
+   which is optional (see npy_type_data). The data symbols PyLong_Type, _Py_NoneStruct ... are
+   abi3 too.
+
+   GIL. Py_InitializeEx(0) runs once (no signal handlers installed), then the initialising thread
+   releases the GIL (PyEval_SaveThread). Every builtin takes it with PyGILState_Ensure for exactly
+   one call or conversion and gives it back before returning, so any carrier may call in, and no
+   GIL is held across a NOVA yield. On a free-threaded build (PEP 703, abiflags "t",
+   sys._is_gil_enabled() false) the same two calls attach and detach the thread state, which the C
+   API still requires there; they no longer serialise anything, and NOVA adds no lock of its own.
+
+   ERRORS. A Python exception (and "Python not found", an unconvertible value, ...) comes back as
+   Err("TypeName: message") of a Result, the same path as the other recoverable foreign failures
+   (parse_int_safe, file and socket builtins); nothing here panics except the buffer guards below,
+   which stop a program that would otherwise corrupt memory (Python's BufferError case).
+
+   OBJECTS. A Python object held by NOVA is a hashed 2-slot struct {type hash, PyObject*} of the
+   registered type "py.Object". Its drop function (L10 Drop) does Py_DecRef under the GIL, so the
+   object lives exactly as long as the NOVA value; deep copy shares it instead of duplicating the
+   pointer (nova_deep_copy_rec), so a channel send cannot release it twice. */
+
+typedef intptr_t npy_ssize_t;
+typedef struct NPyObject NPyObject;           /* opaque: never dereferenced */
+typedef struct {                              /* Py_buffer, abi3 since 3.11 */
+    void* buf; NPyObject* obj; npy_ssize_t len; npy_ssize_t itemsize; int readonly; int ndim;
+    char* format; npy_ssize_t* shape; npy_ssize_t* strides; npy_ssize_t* suboffsets; void* internal;
+} NPyBuffer;
+typedef struct { int slot; void* pfunc; } NPyTypeSlot;
+typedef struct { const char* name; int basicsize; int itemsize; unsigned int flags; NPyTypeSlot* slots; } NPyTypeSpec;
+typedef struct { const char* ml_name; void* ml_meth; int ml_flags; const char* ml_doc; } NPyMethodDef;
+
+#define NPY_BUF_WRITABLE 0x0001
+#define NPY_BUF_FORMAT   0x0004
+#define NPY_BUF_ND       0x0008
+#define NPY_BUF_STRIDES  (0x0010 | NPY_BUF_ND)
+#define NPY_BUF_C_CONTIG (0x0020 | NPY_BUF_STRIDES)
+#define NPY_BUF_FULL_RO  (0x0100 | NPY_BUF_STRIDES | NPY_BUF_FORMAT)
+#define NPY_SLOT_BF_GETBUFFER     1
+#define NPY_SLOT_BF_RELEASEBUFFER 2
+#define NPY_SLOT_TP_DEALLOC       52
+#define NPY_SLOT_TP_METHODS       64
+#define NPY_SLOT_TP_FREE          74
+#define NPY_TPFLAGS_DEFAULT       (1UL << 18)
+#define NPY_TPFLAGS_DISALLOW_INST (1UL << 7)
+#define NPY_METH_VARARGS 0x0001
+#define NPY_METH_KEYWORDS 0x0002
+#define NPY_METH_NOARGS  0x0004
+
+/* DLPack 0.x/1.x legacy (unversioned) tensor: the "dltensor" capsule every consumer accepts. */
+typedef struct { int32_t device_type; int32_t device_id; } NDLDevice;
+typedef struct { uint8_t code; uint8_t bits; uint16_t lanes; } NDLDataType;
+typedef struct { void* data; NDLDevice device; int32_t ndim; NDLDataType dtype; int64_t* shape;
+                 int64_t* strides; uint64_t byte_offset; } NDLTensor;
+typedef struct NDLManagedTensor { NDLTensor dl_tensor; void* manager_ctx;
+                                  void (*deleter)(struct NDLManagedTensor*); } NDLManagedTensor;
+#define NDL_INT 0
+#define NDL_UINT 1
+#define NDL_FLOAT 2
+#define NDL_CPU 1
+
+#define NPY_FUNCS(X) \
+    X(void, Py_InitializeEx, (int)) \
+    X(int, Py_IsInitialized, (void)) \
+    X(const char*, Py_GetVersion, (void)) \
+    X(void*, PyEval_SaveThread, (void)) \
+    X(int, PyGILState_Ensure, (void)) \
+    X(void, PyGILState_Release, (int)) \
+    X(void, Py_IncRef, (NPyObject*)) \
+    X(void, Py_DecRef, (NPyObject*)) \
+    X(NPyObject*, PyImport_ImportModule, (const char*)) \
+    X(NPyObject*, PyObject_GetAttrString, (NPyObject*, const char*)) \
+    X(NPyObject*, PyObject_Call, (NPyObject*, NPyObject*, NPyObject*)) \
+    X(NPyObject*, PyObject_Str, (NPyObject*)) \
+    X(int, PyObject_IsInstance, (NPyObject*, NPyObject*)) \
+    X(NPyObject*, PyErr_Occurred, (void)) \
+    X(void, PyErr_Fetch, (NPyObject**, NPyObject**, NPyObject**)) \
+    X(void, PyErr_NormalizeException, (NPyObject**, NPyObject**, NPyObject**)) \
+    X(void, PyErr_Clear, (void)) \
+    X(void, PyErr_SetString, (NPyObject*, const char*)) \
+    X(NPyObject*, PyLong_FromLongLong, (long long)) \
+    X(long long, PyLong_AsLongLongAndOverflow, (NPyObject*, int*)) \
+    X(NPyObject*, PyFloat_FromDouble, (double)) \
+    X(double, PyFloat_AsDouble, (NPyObject*)) \
+    X(NPyObject*, PyBool_FromLong, (long)) \
+    X(NPyObject*, PyUnicode_FromStringAndSize, (const char*, npy_ssize_t)) \
+    X(const char*, PyUnicode_AsUTF8AndSize, (NPyObject*, npy_ssize_t*)) \
+    X(NPyObject*, PyBytes_FromStringAndSize, (const char*, npy_ssize_t)) \
+    X(int, PyBytes_AsStringAndSize, (NPyObject*, char**, npy_ssize_t*)) \
+    X(NPyObject*, PyList_New, (npy_ssize_t)) \
+    X(int, PyList_SetItem, (NPyObject*, npy_ssize_t, NPyObject*)) \
+    X(npy_ssize_t, PySequence_Size, (NPyObject*)) \
+    X(NPyObject*, PySequence_GetItem, (NPyObject*, npy_ssize_t)) \
+    X(NPyObject*, PyTuple_New, (npy_ssize_t)) \
+    X(int, PyTuple_SetItem, (NPyObject*, npy_ssize_t, NPyObject*)) \
+    X(NPyObject*, PyDict_New, (void)) \
+    X(int, PyDict_SetItem, (NPyObject*, NPyObject*, NPyObject*)) \
+    X(int, PyDict_Next, (NPyObject*, npy_ssize_t*, NPyObject**, NPyObject**)) \
+    X(int, PyIndex_Check, (NPyObject*)) \
+    X(NPyObject*, PyNumber_Index, (NPyObject*)) \
+    X(NPyObject*, PySys_GetObject, (const char*)) \
+    X(NPyObject*, PyType_FromSpec, (NPyTypeSpec*)) \
+    X(void*, PyType_GetSlot, (NPyObject*, int)) \
+    X(NPyObject*, PyType_GenericAlloc, (NPyObject*, npy_ssize_t)) \
+    X(int, PyObject_GetBuffer, (NPyObject*, NPyBuffer*, int)) \
+    X(void, PyBuffer_Release, (NPyBuffer*)) \
+    X(int, PyBuffer_ToContiguous, (void*, const NPyBuffer*, npy_ssize_t, char)) \
+    X(NPyObject*, PyCapsule_New, (void*, const char*, void (*)(NPyObject*))) \
+    X(void*, PyCapsule_GetPointer, (NPyObject*, const char*)) \
+    X(int, PyCapsule_IsValid, (NPyObject*, const char*)) \
+    X(int, PyCapsule_SetName, (NPyObject*, const char*))
+
+#define NPY_DATA(X) \
+    X(_Py_NoneStruct) X(_Py_TrueStruct) X(PyBool_Type) X(PyLong_Type) X(PyFloat_Type) \
+    X(PyUnicode_Type) X(PyBytes_Type) X(PyByteArray_Type) X(PyList_Type) X(PyTuple_Type) \
+    X(PyDict_Type) X(PyExc_BufferError) X(PyExc_TypeError)
+
+static struct {
+#define NPY_FIELD(ret, name, args) ret (*name) args;
+    NPY_FUNCS(NPY_FIELD)
+#undef NPY_FIELD
+#define NPY_DFIELD(name) void* name;
+    NPY_DATA(NPY_DFIELD)
+#undef NPY_DFIELD
+    void* (*PyObject_GetTypeData)(NPyObject*, NPyObject*);   /* 3.12+, optional */
+    void* dll;
+    int   minor;                 /* 3.<minor> */
+    int   free_threaded;         /* abiflags contains 't' (PEP 703 build) */
+    int   gil_enabled;           /* sys._is_gil_enabled(), 1 when that does not exist */
+    const char* soname;
+    NPyObject* buf_type;         /* nova.Buffer: the zero-copy exporter */
+    char  err[384];
+} g_npy;
+/* 0 = not tried, 1 = someone is initialising, 2 = ready, 3 = failed (g_npy.err says why) */
+static volatile int g_npy_state = 0;
+
+#ifdef _WIN32
+static void* npy_dlopen(const char* n) { return (void*)LoadLibraryA(n); }
+static void* npy_dlsym(void* h, const char* s) { return (void*)GetProcAddress((HMODULE)h, s); }
+#else
+static void* npy_dlopen(const char* n) { return dlopen(n, RTLD_NOW | RTLD_GLOBAL); }
+static void* npy_dlsym(void* h, const char* s) { return dlsym(h, s); }
+#endif
+
+static const char* const g_npy_sonames[] = {
+#if defined(_WIN32)
+    "python314.dll", "python313.dll", "python312.dll", "python311.dll",
+    "python314t.dll", "python313t.dll",
+#elif defined(__APPLE__)
+    "libpython3.14.dylib", "libpython3.13.dylib", "libpython3.12.dylib", "libpython3.11.dylib",
+    "/opt/homebrew/opt/python@3.14/Frameworks/Python.framework/Versions/3.14/Python",
+    "/opt/homebrew/opt/python@3.13/Frameworks/Python.framework/Versions/3.13/Python",
+    "/opt/homebrew/opt/python@3.12/Frameworks/Python.framework/Versions/3.12/Python",
+    "/opt/homebrew/opt/python@3.11/Frameworks/Python.framework/Versions/3.11/Python",
+    "/usr/local/opt/python@3.13/Frameworks/Python.framework/Versions/3.13/Python",
+    "/usr/local/opt/python@3.12/Frameworks/Python.framework/Versions/3.12/Python",
+    "/Library/Frameworks/Python.framework/Versions/3.14/Python",
+    "/Library/Frameworks/Python.framework/Versions/3.13/Python",
+    "/Library/Frameworks/Python.framework/Versions/3.12/Python",
+    "/Library/Frameworks/Python.framework/Versions/3.11/Python",
+    "libpython3.14t.dylib", "libpython3.13t.dylib",
+#else
+    "libpython3.14.so.1.0", "libpython3.13.so.1.0", "libpython3.12.so.1.0", "libpython3.11.so.1.0",
+    "libpython3.14.so", "libpython3.13.so", "libpython3.12.so", "libpython3.11.so",
+    "libpython3.14t.so.1.0", "libpython3.13t.so.1.0",
+#endif
+    NULL
+};
+
+static void npy_fail(const char* msg) {
+    snprintf(g_npy.err, sizeof(g_npy.err), "%s", msg);
+}
+
+/* Open and resolve. 1 when every required symbol is there; else g_npy.err says why. */
+static int npy_load(void) {
+    const char* env = getenv("NOVA_PYTHON_LIB");
+    if (env && *env) {
+        g_npy.dll = npy_dlopen(env);
+        g_npy.soname = env;
+        if (!g_npy.dll) {
+            snprintf(g_npy.err, sizeof(g_npy.err),
+                     "nova: Python not found: NOVA_PYTHON_LIB=%s could not be loaded", env);
+            return 0;
+        }
+    } else {
+        for (int i = 0; g_npy_sonames[i]; i++) {
+            g_npy.dll = npy_dlopen(g_npy_sonames[i]);
+            if (g_npy.dll) { g_npy.soname = g_npy_sonames[i]; break; }
+        }
+        if (!g_npy.dll) {
+            npy_fail("nova: Python not found: set NOVA_PYTHON_LIB=/path/to/libpython3.X.so "
+                     "(CPython 3.11 or newer)");
+            return 0;
+        }
+    }
+#define NPY_RESOLVE(ret, name, args) \
+    g_npy.name = (ret (*) args)npy_dlsym(g_npy.dll, #name); \
+    if (!g_npy.name) { snprintf(g_npy.err, sizeof(g_npy.err), \
+        "nova: %s is not a usable libpython (no %s); NOVA needs CPython 3.11 or newer", g_npy.soname, #name); return 0; }
+    NPY_FUNCS(NPY_RESOLVE)
+#undef NPY_RESOLVE
+#define NPY_DRESOLVE(name) \
+    g_npy.name = npy_dlsym(g_npy.dll, #name); \
+    if (!g_npy.name) { snprintf(g_npy.err, sizeof(g_npy.err), \
+        "nova: %s is not a usable libpython (no %s)", g_npy.soname, #name); return 0; }
+    NPY_DATA(NPY_DRESOLVE)
+#undef NPY_DRESOLVE
+    /* PyExc_* are `PyObject*` variables, not objects: load the pointer they hold. */
+    g_npy.PyExc_BufferError = *(void**)g_npy.PyExc_BufferError;
+    g_npy.PyExc_TypeError = *(void**)g_npy.PyExc_TypeError;
+    g_npy.PyObject_GetTypeData = (void* (*)(NPyObject*, NPyObject*))npy_dlsym(g_npy.dll, "PyObject_GetTypeData");
+    const char* v = g_npy.Py_GetVersion();
+    int major = 0, minor = 0;
+    if (v) {
+        while (*v >= '0' && *v <= '9') major = major * 10 + (*v++ - '0');
+        if (*v == '.') { v++; while (*v >= '0' && *v <= '9') minor = minor * 10 + (*v++ - '0'); }
+    }
+    g_npy.minor = minor;
+    if (major != 3 || minor < 11) {
+        snprintf(g_npy.err, sizeof(g_npy.err),
+                 "nova: %s is CPython %d.%d; NOVA needs CPython 3.11 or newer (set NOVA_PYTHON_LIB)",
+                 g_npy.soname, major, minor);
+        return 0;
+    }
+    return 1;
+}
+
+#define NPY_NONE  ((NPyObject*)g_npy._Py_NoneStruct)
+#define NPY_TRUE  ((NPyObject*)g_npy._Py_TrueStruct)
+
+static int  npy_make_buffer_type(void);
+static void npy_drop_obj(int64_t self);
+static __thread int g_npy_tl_attached;
+static const char g_npy_obj_name[] = "py.Object";
+static const char g_npy_field_ptr[] = "ptr";
+static const char g_npy_field_int[] = "int";
+
+static void npy_init_once(void) {
+    if (!npy_load()) return;
+    if (!g_npy.Py_IsInitialized()) {
+        g_npy.Py_InitializeEx(0);
+        if (!g_npy.Py_IsInitialized()) { npy_fail("nova: Py_InitializeEx failed"); return; }
+        g_npy.PyEval_SaveThread();          /* hand the GIL back: every call takes it itself */
+        g_npy_tl_attached = 1;              /* this thread keeps the main thread state */
+    }
+    int st = g_npy.PyGILState_Ensure();
+    NPyObject* ab = g_npy.PySys_GetObject("abiflags");          /* borrowed */
+    if (ab) {
+        const char* s = g_npy.PyUnicode_AsUTF8AndSize(ab, NULL);
+        g_npy.free_threaded = s && strchr(s, 't') != NULL;
+    }
+    g_npy.PyErr_Clear();
+    g_npy.gil_enabled = 1;
+    NPyObject* ige = g_npy.PySys_GetObject("_is_gil_enabled");  /* 3.13+, borrowed */
+    if (ige) {
+        NPyObject* args = g_npy.PyTuple_New(0);
+        NPyObject* r = args ? g_npy.PyObject_Call(ige, args, NULL) : NULL;
+        if (r) { g_npy.gil_enabled = (r == NPY_TRUE); g_npy.Py_DecRef(r); }
+        if (args) g_npy.Py_DecRef(args);
+    }
+    g_npy.PyErr_Clear();
+    int ok = npy_make_buffer_type();
+    g_npy.PyGILState_Release(st);
+    if (!ok) return;
+    /* "py.Object": DJB2 of a name no NOVA struct can have (it has a dot). */
+    uint64_t h = 5381;
+    for (const char* p = g_npy_obj_name; *p; p++) h = h * 33 + (unsigned char)*p;
+    nova_rt_register_struct_meta((int64_t)h, (int64_t)(uintptr_t)g_npy_obj_name, 1);
+    nova_rt_register_struct_field((int64_t)h, 0, (int64_t)(uintptr_t)g_npy_field_ptr,
+                                  (int64_t)(uintptr_t)g_npy_field_int);
+    nova_rt_register_struct_drop((int64_t)h, (int64_t)(uintptr_t)&npy_drop_obj);
+    __atomic_store_n(&g_npy_obj_hash, (int64_t)h, __ATOMIC_RELEASE);
+    g_npy.err[0] = 0;
+}
+
+/* 1 when Python is ready. Safe from any carrier: one initialises, the others wait. */
+static int npy_ready(void) {
+    int s = __atomic_load_n(&g_npy_state, __ATOMIC_ACQUIRE);
+    if (s == 2) return 1;
+    if (s == 3) return 0;
+    int expect = 0;
+    if (__atomic_compare_exchange_n(&g_npy_state, &expect, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        npy_init_once();
+        __atomic_store_n(&g_npy_state, g_npy.err[0] ? 3 : 2, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(&g_npy_state, __ATOMIC_ACQUIRE) == 1) {
+#ifdef _WIN32
+            Sleep(0);
+#else
+            sched_yield();
+#endif
+        }
+    }
+    return __atomic_load_n(&g_npy_state, __ATOMIC_ACQUIRE) == 2;
+}
+
+/* ── NOVA values whose release Python asked for ─────────────────────────────────────────────
+   Python may drop its last reference to an exporter (and so to the NOVA object it pins) on any
+   thread holding the GIL, including threads NOVA did not start. NOVA counts are not touched
+   there: the value is queued and released by the next nova_rt_py_* builtin after it has given
+   the GIL back (npy_leave), on a NOVA carrier. */
+static int64_t* g_npy_pending = NULL;
+static int64_t  g_npy_pending_n = 0, g_npy_pending_cap = 0;
+static volatile long g_npy_lock = 0;   /* guards g_npy_pending and g_npy_pins */
+static void npy_lock(void) {
+    while (__atomic_exchange_n(&g_npy_lock, 1L, __ATOMIC_ACQUIRE)) {
+#ifdef _WIN32
+        Sleep(0);
+#else
+        sched_yield();
+#endif
+    }
+}
+static void npy_unlock(void) { __atomic_store_n(&g_npy_lock, 0L, __ATOMIC_RELEASE); }
+
+static void npy_defer_release(int64_t v) {
+    npy_lock();
+    if (g_npy_pending_n == g_npy_pending_cap) {
+        int64_t nc = g_npy_pending_cap ? g_npy_pending_cap * 2 : 16;
+        int64_t* nt = (int64_t*)realloc(g_npy_pending, (size_t)nc * sizeof(int64_t));
+        if (nt) { g_npy_pending = nt; g_npy_pending_cap = nc; }
+    }
+    if (g_npy_pending_n < g_npy_pending_cap) g_npy_pending[g_npy_pending_n++] = v;   /* else: leak, never a UAF */
+    npy_unlock();
+}
+static void npy_drain(void) {
+    for (;;) {
+        int64_t v = 0;
+        npy_lock();
+        if (g_npy_pending_n > 0) v = g_npy_pending[--g_npy_pending_n];
+        npy_unlock();
+        if (!v) return;
+        nova_rc_dec(v);
+    }
+}
+
+/* Each carrier keeps ONE Python thread state for its whole life: the first call on a thread
+   takes an outer PyGILState_Ensure that is never released and gives the GIL straight back
+   (PyEval_SaveThread). Every later Ensure/Release pair then only takes and drops the GIL, instead
+   of creating and destroying a thread state per call. The initialising thread already has one. */
+static int npy_enter(void) {
+    if (!g_npy_tl_attached) {
+        g_npy_tl_attached = 1;
+        g_npy.PyGILState_Ensure();
+        g_npy.PyEval_SaveThread();
+    }
+    return g_npy.PyGILState_Ensure();
+}
+static void npy_leave(int st) {
+    g_npy.PyGILState_Release(st);
+    if (__atomic_load_n(&g_npy_pending_n, __ATOMIC_RELAXED)) npy_drain();
+}
+
+/* ── Pins: NOVA memory Python can see, and NOVA arrays that see Python memory ────────────────
+   kind 0 (EXPORT): a NOVA list / typed array / bytes whose buffer a live Python view points at.
+   It may not grow (a realloc would leave the view dangling) or change representation (a deopt
+   rewrites the raw doubles as box pointers in place): nova_py_guard_resize stops the program
+   with a message instead, as Python raises BufferError for a resize of an exported bytearray.
+   kind 1 (BORROW): a NOVA typed array whose data IS a Python buffer (nova_rt_py_buffer,
+   nova_rt_py_from_dlpack). It may not grow either, and its death releases the Python buffer
+   instead of free()ing memory NOVA never allocated. g_npy_guard_n counts entries, so the hooks
+   cost one load in a program that never shares memory with Python. */
+typedef struct {
+    void* obj; int kind; int64_t count;  /* obj NULL: empty slot; (void*)1: deleted */
+    NPyBuffer* view;                 /* BORROW from the buffer protocol */
+    NDLManagedTensor* dl;            /* BORROW from DLPack */
+} NPyPin;
+/* Open-addressed set keyed by the object's address, so a guarded hook stays O(1) however many
+   shares are alive. An object is pinned at most once (exports of one object share an entry and
+   count). */
+static NPyPin* g_npy_pins = NULL;
+static int64_t g_npy_pins_n = 0, g_npy_pins_used = 0, g_npy_pins_cap = 0;
+#define NPY_PIN_DEAD ((void*)1)
+
+static int64_t npy_pin_slot(void* obj) {   /* the slot holding obj, or -1. Lock held. */
+    if (!g_npy_pins_cap) return -1;
+    uint64_t h = ((uint64_t)(uintptr_t)obj >> 4) * 0x9E3779B97F4A7C15ULL;
+    int64_t mask = g_npy_pins_cap - 1;
+    for (int64_t i = (int64_t)(h & (uint64_t)mask), k = 0; k < g_npy_pins_cap; i = (i + 1) & mask, k++) {
+        if (g_npy_pins[i].obj == NULL) return -1;
+        if (g_npy_pins[i].obj == obj) return i;
+    }
+    return -1;
+}
+static int npy_pin_insert_raw(NPyPin* tab, int64_t cap, const NPyPin* e) {
+    uint64_t h = ((uint64_t)(uintptr_t)e->obj >> 4) * 0x9E3779B97F4A7C15ULL;
+    int64_t mask = cap - 1;
+    for (int64_t i = (int64_t)(h & (uint64_t)mask), k = 0; k < cap; i = (i + 1) & mask, k++)
+        if (tab[i].obj == NULL || tab[i].obj == NPY_PIN_DEAD) { tab[i] = *e; return 1; }
+    return 0;
+}
+static int npy_pin_add(void* obj, int kind, NPyBuffer* view, NDLManagedTensor* dl) {
+    int ok = 1;
+    npy_lock();
+    int64_t at = npy_pin_slot(obj);
+    if (at >= 0 && kind == 0 && g_npy_pins[at].kind == 0) g_npy_pins[at].count++;
+    else if (at >= 0) ok = 0;   /* a borrowed array is never exported as a pin of its own (cannot happen) */
+    else {
+        if ((g_npy_pins_used + 1) * 2 > g_npy_pins_cap) {   /* keep load (live + deleted) under 1/2 */
+            int64_t nc = g_npy_pins_cap ? g_npy_pins_cap : 16;
+            while ((g_npy_pins_n + 1) * 4 > nc) nc *= 2;
+            NPyPin* nt = (NPyPin*)calloc((size_t)nc, sizeof(NPyPin));
+            if (!nt) ok = 0;
+            else {
+                for (int64_t i = 0; i < g_npy_pins_cap; i++)
+                    if (g_npy_pins[i].obj && g_npy_pins[i].obj != NPY_PIN_DEAD) npy_pin_insert_raw(nt, nc, &g_npy_pins[i]);
+                free(g_npy_pins);
+                g_npy_pins = nt; g_npy_pins_cap = nc; g_npy_pins_used = g_npy_pins_n;
+            }
+        }
+        if (ok) {
+            NPyPin e; e.obj = obj; e.kind = kind; e.count = 1; e.view = view; e.dl = dl;
+            ok = npy_pin_insert_raw(g_npy_pins, g_npy_pins_cap, &e);
+            if (ok) {
+                g_npy_pins_n++; g_npy_pins_used++;
+                __atomic_store_n(&g_npy_guard_n, g_npy_pins_n, __ATOMIC_RELEASE);
+            }
+        }
+    }
+    npy_unlock();
+    return ok;
+}
+/* Remove one export count of obj (kind 0), or the borrow entry of obj (kind 1, filling *out). */
+static int npy_pin_remove(void* obj, int kind, NPyPin* out) {
+    int found = 0;
+    npy_lock();
+    int64_t at = npy_pin_slot(obj);
+    if (at >= 0 && g_npy_pins[at].kind == kind) {
+        found = 1;
+        if (out) *out = g_npy_pins[at];
+        if (--g_npy_pins[at].count <= 0) {
+            g_npy_pins[at].obj = NPY_PIN_DEAD;
+            g_npy_pins_n--;
+            __atomic_store_n(&g_npy_guard_n, g_npy_pins_n, __ATOMIC_RELEASE);
+        }
+    }
+    npy_unlock();
+    return found;
+}
+static int npy_pin_kind(void* obj) {   /* -1: none, 0: exported, 1: borrowed */
+    npy_lock();
+    int64_t at = npy_pin_slot(obj);
+    int k = at >= 0 ? g_npy_pins[at].kind : -1;
+    npy_unlock();
+    return k;
+}
+
+static void nova_py_guard_resize(void* obj, const char* what) {
+    int k = npy_pin_kind(obj);
+    if (k == 0) {
+        char m[256];
+        snprintf(m, sizeof(m), "nova: cannot %s: its memory is shared with Python (a buffer view "
+                 "of it is alive); release the view first", what);
+        nova_panic(m);
+    }
+    if (k == 1) {
+        char m[256];
+        snprintf(m, sizeof(m), "nova: cannot %s: it is a view of Python memory "
+                 "(nova_rt_py_buffer); copy it first", what);
+        nova_panic(m);
+    }
+}
+
+/* list_set on an exported list stores in place, keeping the representation Python reads: a float
+   into a raw-double list (kind 2), an int into a raw-int list (kind 1, or a kind-0 list of plain
+   ints with tags off). Returns 1 when it stored; 0 sends the caller down its usual path (whose
+   deopt then stops the program if the list is exported). */
+static int nova_py_guard_list_set(void* p, int64_t index, int64_t value) {
+    if (npy_pin_kind(p) != 0) return 0;
+    NovaList* l = (NovaList*)p;
+    int64_t i = index < 0 ? index + l->size : index;
+    if (i < 0 || i >= l->size) return 0;
+    if (l->elem_kind == 2) {
+        if (nova_is_box(value) && ((NovaBox*)(uintptr_t)value)->kind == NOVA_BOX_FLOAT) {
+            l->data[i] = ((NovaBox*)(uintptr_t)value)->payload;
+            return 1;
+        }
+        return 0;
+    }
+    int is_int = NOVA_TAGS_ACTIVE ? nova_uniform_is_int(value)
+                                  : (strcmp((const char*)(uintptr_t)nova_rt_type_of(value), "int") == 0);
+    if (!is_int) return 0;
+    if (l->elem_kind == 1) { l->data[i] = nova_uniform_to_int(value); return 1; }
+    if (l->elem_kind == 0 && !NOVA_TAGS_ACTIVE) { l->data[i] = value; return 1; }
+    return 0;
+}
+
+static void npy_release_borrow(NPyPin* pin) {
+    if (!npy_ready()) return;
+    int st = npy_enter();
+    if (pin->view) { g_npy.PyBuffer_Release(pin->view); }
+    if (pin->dl && pin->dl->deleter) pin->dl->deleter(pin->dl);
+    g_npy.PyGILState_Release(st);
+    free(pin->view);
+}
+
+/* rc_free of a typed array: 1 when its data was Python's (now released), so it is not freed. */
+static int nova_py_tarray_release(void* ta) {
+    NPyPin pin;
+    if (!npy_pin_remove(ta, 1, &pin)) return 0;
+    npy_release_borrow(&pin);
+    return 1;
+}
+
+/* ── Errors and handles ─────────────────────────────────────────────────────────────────── */
+static int64_t npy_err_str(const char* msg) {
+    return nova_rt_err((int64_t)(uintptr_t)nova_fat_str_create(msg, strlen(msg)));
+}
+static int64_t npy_not_ready(void) { return npy_err_str(g_npy.err[0] ? g_npy.err : "nova: Python not initialised"); }
+
+/* The pending Python exception as "TypeName: message" (cleared). GIL held. */
+static int64_t npy_err_from_python(const char* ctx) {
+    NPyObject *t = NULL, *v = NULL, *tb = NULL;
+    g_npy.PyErr_Fetch(&t, &v, &tb);
+    if (!t) return npy_err_str(ctx ? ctx : "Python call failed");
+    g_npy.PyErr_NormalizeException(&t, &v, &tb);
+    char buf[1024];
+    const char* tn = "Exception";
+    NPyObject* name = g_npy.PyObject_GetAttrString(t, "__name__");
+    if (name) { const char* s = g_npy.PyUnicode_AsUTF8AndSize(name, NULL); if (s) tn = s; }
+    const char* ms = NULL;
+    NPyObject* msg = v ? g_npy.PyObject_Str(v) : NULL;
+    if (msg) ms = g_npy.PyUnicode_AsUTF8AndSize(msg, NULL);
+    if (ms && *ms) snprintf(buf, sizeof(buf), "%s: %s", tn, ms);
+    else snprintf(buf, sizeof(buf), "%s", tn);
+    g_npy.PyErr_Clear();
+    if (msg) g_npy.Py_DecRef(msg);
+    if (name) g_npy.Py_DecRef(name);
+    g_npy.Py_DecRef(t);
+    if (v) g_npy.Py_DecRef(v);
+    if (tb) g_npy.Py_DecRef(tb);
+    return npy_err_str(buf);
+}
+
+/* The PyObject* behind a NOVA value when it is a py.Object handle, else NULL. */
+static NPyObject* npy_handle_ptr(int64_t v) {
+    int64_t h = __atomic_load_n(&g_npy_obj_hash, __ATOMIC_ACQUIRE);
+    if (!h || (uint64_t)v < 0x10000ULL || (v & 7)) return NULL;
+    void* p = (void*)(uintptr_t)v;
+    NovaMemTag t = nova_mem_find_tag(p);
+    if ((t & 0x7) != NOVA_MEM_STRUCT || !NOVA_STRUCT_HASHED(p) || NOVA_STRUCT_NSLOTS(p) < 2) return NULL;
+    if (((int64_t*)p)[0] != h) return NULL;
+    return (NPyObject*)(uintptr_t)((int64_t*)p)[1];
+}
+static int npy_is_handle(int64_t v) {
+    int64_t h = __atomic_load_n(&g_npy_obj_hash, __ATOMIC_ACQUIRE);
+    if (!h || (uint64_t)v < 0x10000ULL || (v & 7)) return 0;
+    void* p = (void*)(uintptr_t)v;
+    NovaMemTag t = nova_mem_find_tag(p);
+    return (t & 0x7) == NOVA_MEM_STRUCT && NOVA_STRUCT_HASHED(p) && NOVA_STRUCT_NSLOTS(p) >= 2
+        && ((int64_t*)p)[0] == h;
+}
+
+/* Wrap a NEW reference as a NOVA handle (the handle owns it). */
+static int64_t npy_wrap(NPyObject* o) {
+    int64_t* s = (int64_t*)nova_rt_hashed_struct_alloc(16);
+    if (!s) { g_npy.Py_DecRef(o); return 0; }
+    s[0] = __atomic_load_n(&g_npy_obj_hash, __ATOMIC_ACQUIRE);
+    s[1] = (int64_t)(uintptr_t)o;
+    return (int64_t)(uintptr_t)s;
+}
+
+/* L10 Drop of a py.Object: give Python its reference back, under the GIL. */
+static void npy_drop_obj(int64_t self) {
+    int64_t* s = (int64_t*)(uintptr_t)self;
+    NPyObject* o = (NPyObject*)(uintptr_t)__atomic_exchange_n(&s[1], (int64_t)0, __ATOMIC_ACQ_REL);
+    if (!o || __atomic_load_n(&g_npy_state, __ATOMIC_ACQUIRE) != 2) return;
+    int st = npy_enter();
+    g_npy.Py_DecRef(o);
+    npy_leave(st);
+}
+
+/* ── Conversions ─────────────────────────────────────────────────────────────────────────── */
+#define NPY_MAX_DEPTH 200
+
+/* NOVA value -> NEW Python reference, or NULL with a Python exception set. GIL held. */
+static NPyObject* npy_from_nova(int64_t v, int depth) {
+    if (depth > NPY_MAX_DEPTH) { g_npy.PyErr_SetString(g_npy.PyExc_TypeError, "value nested too deeply"); return NULL; }
+    if (NOVA_TAGS_ACTIVE && (v & 1)) return g_npy.PyLong_FromLongLong(nova_rt_untag_int(v));
+    NPyObject* ho = npy_handle_ptr(v);
+    if (ho) { g_npy.Py_IncRef(ho); return ho; }
+    if (npy_is_handle(v)) { g_npy.PyErr_SetString(g_npy.PyExc_TypeError, "py.Object was released"); return NULL; }
+    if (v != 0 && v == g_null_box) { g_npy.Py_IncRef(NPY_NONE); return NPY_NONE; }
+    NovaTypedArray* ta = nova_ta_of(v);
+    if (ta) {
+        NPyObject* l = g_npy.PyList_New((npy_ssize_t)ta->size);
+        if (!l) return NULL;
+        for (int64_t i = 0; i < ta->size; i++) {
+            int64_t e = nova_rt_tarray_get(v, i);
+            NPyObject* x = nova_ta_is_float(ta->kind) ? g_npy.PyFloat_FromDouble(i2f(e))
+                         : g_npy.PyLong_FromLongLong(e);   /* u64 above 2^63 reads negative, as in NOVA */
+            if (!x) { g_npy.Py_DecRef(l); return NULL; }
+            g_npy.PyList_SetItem(l, (npy_ssize_t)i, x);
+        }
+        return l;
+    }
+    const char* t = (const char*)(uintptr_t)nova_rt_type_of(v);
+    if (!strcmp(t, "int")) return g_npy.PyLong_FromLongLong(nova_uniform_to_int(nova_int_box_val(v)));
+    if (!strcmp(t, "float")) return g_npy.PyFloat_FromDouble(i2f(((NovaBox*)(uintptr_t)v)->payload));
+    if (!strcmp(t, "bool")) return g_npy.PyBool_FromLong((long)(((NovaBox*)(uintptr_t)v)->payload != 0));
+    if (!strcmp(t, "null")) { g_npy.Py_IncRef(NPY_NONE); return NPY_NONE; }
+    if (!strcmp(t, "string")) {
+        const char* s = (const char*)(uintptr_t)v;
+        return g_npy.PyUnicode_FromStringAndSize(s, (npy_ssize_t)strlen(s));
+    }
+    if (!strcmp(t, "bytes")) {
+        NovaBytes* b = (NovaBytes*)(uintptr_t)v;
+        return g_npy.PyBytes_FromStringAndSize((const char*)b->data, (npy_ssize_t)b->size);
+    }
+    if (!strcmp(t, "list")) {
+        NovaList* l = (NovaList*)(uintptr_t)v;
+        NPyObject* out = g_npy.PyList_New((npy_ssize_t)l->size);
+        if (!out) return NULL;
+        for (int64_t i = 0; i < l->size; i++) {
+            NPyObject* x = l->elem_kind == 2 ? g_npy.PyFloat_FromDouble(i2f(l->data[i]))
+                         : l->elem_kind == 1 ? g_npy.PyLong_FromLongLong(l->data[i])
+                         : npy_from_nova(l->data[i], depth + 1);
+            if (!x) { g_npy.Py_DecRef(out); return NULL; }
+            g_npy.PyList_SetItem(out, (npy_ssize_t)i, x);
+        }
+        return out;
+    }
+    if (!strcmp(t, "dict")) {
+        NovaDict* d = (NovaDict*)(uintptr_t)v;
+        NPyObject* out = g_npy.PyDict_New();
+        if (!out) return NULL;
+        for (int64_t i = 0; i < d->size; i++) {
+            NPyObject* k = npy_from_nova(d->keys[i], depth + 1);
+            NPyObject* x = k ? npy_from_nova(d->vals[i], depth + 1) : NULL;
+            int rc = (k && x) ? g_npy.PyDict_SetItem(out, k, x) : -1;
+            if (k) g_npy.Py_DecRef(k);
+            if (x) g_npy.Py_DecRef(x);
+            if (rc != 0) { g_npy.Py_DecRef(out); return NULL; }
+        }
+        return out;
+    }
+    char m[96];
+    snprintf(m, sizeof(m), "cannot pass a NOVA %s to Python", t);
+    g_npy.PyErr_SetString(g_npy.PyExc_TypeError, m);
+    return NULL;
+}
+
+/* Python object (borrowed) -> NOVA value the caller owns, as a uniform value. A type with no
+   NOVA counterpart comes back as a py.Object handle. 0 with *bad set (and a Python exception) on
+   failure. GIL held. */
+static int64_t npy_to_nova(NPyObject* o, int depth, int* bad) {
+    if (depth > NPY_MAX_DEPTH) { g_npy.PyErr_SetString(g_npy.PyExc_TypeError, "value nested too deeply"); *bad = 1; return 0; }
+    if (o == NPY_NONE) return nova_rt_null();
+    if (g_npy.PyObject_IsInstance(o, (NPyObject*)g_npy.PyBool_Type) == 1) return nova_rt_bool(o == NPY_TRUE);
+    int is_int = g_npy.PyObject_IsInstance(o, (NPyObject*)g_npy.PyLong_Type) == 1;
+    if (is_int || g_npy.PyIndex_Check(o)) {
+        /* An exact int, or an integer scalar that is not one (numpy.int64). Other types with
+           __index__ (an ndarray has one that raises) stay Python objects. */
+        NPyObject* ix = g_npy.PyNumber_Index(o);
+        if (!ix && !is_int) { g_npy.PyErr_Clear(); g_npy.Py_IncRef(o); return npy_wrap(o); }
+        if (!ix) { *bad = 1; return 0; }
+        int ovf = 0;
+        long long n = g_npy.PyLong_AsLongLongAndOverflow(ix, &ovf);
+        g_npy.Py_DecRef(ix);
+        if (ovf) { g_npy.PyErr_SetString(g_npy.PyExc_TypeError, "int does not fit a NOVA int (64-bit)"); *bad = 1; return 0; }
+        if (n == -1 && g_npy.PyErr_Occurred()) { *bad = 1; return 0; }
+        return nova_int_to_uniform((int64_t)n);
+    }
+    if (g_npy.PyObject_IsInstance(o, (NPyObject*)g_npy.PyFloat_Type) == 1) {
+        double d = g_npy.PyFloat_AsDouble(o);
+        if (d == -1.0 && g_npy.PyErr_Occurred()) { *bad = 1; return 0; }
+        return nova_rt_box_float_new(f2i(d));
+    }
+    if (g_npy.PyObject_IsInstance(o, (NPyObject*)g_npy.PyUnicode_Type) == 1) {
+        npy_ssize_t n = 0;
+        const char* s = g_npy.PyUnicode_AsUTF8AndSize(o, &n);
+        if (!s) { *bad = 1; return 0; }
+        return (int64_t)(uintptr_t)nova_fat_str_create(s, (size_t)n);
+    }
+    if (g_npy.PyObject_IsInstance(o, (NPyObject*)g_npy.PyBytes_Type) == 1) {
+        char* s = NULL; npy_ssize_t n = 0;
+        if (g_npy.PyBytes_AsStringAndSize(o, &s, &n) != 0) { *bad = 1; return 0; }
+        int64_t b = nova_rt_bytes_create((int64_t)n);
+        NovaBytes* nb = nova_as_bytes(b);
+        if (nb && nb->data && n > 0) memcpy(nb->data, s, (size_t)n);
+        return b;
+    }
+    int is_list = g_npy.PyObject_IsInstance(o, (NPyObject*)g_npy.PyList_Type) == 1;
+    if (is_list || g_npy.PyObject_IsInstance(o, (NPyObject*)g_npy.PyTuple_Type) == 1) {
+        npy_ssize_t n = g_npy.PySequence_Size(o);
+        if (n < 0) { *bad = 1; return 0; }
+        int64_t out = nova_rt_list_create();
+        for (npy_ssize_t i = 0; i < n; i++) {
+            NPyObject* e = g_npy.PySequence_GetItem(o, i);
+            if (!e) { nova_rc_dec(out); *bad = 1; return 0; }
+            int64_t x = npy_to_nova(e, depth + 1, bad);
+            g_npy.Py_DecRef(e);
+            if (*bad) { nova_rc_dec(out); return 0; }
+            nova_rt_list_append_owned(out, x);
+        }
+        return out;
+    }
+    if (g_npy.PyObject_IsInstance(o, (NPyObject*)g_npy.PyDict_Type) == 1) {
+        int64_t out = nova_rt_dict_create();
+        npy_ssize_t pos = 0;
+        NPyObject *k, *val;
+        while (g_npy.PyDict_Next(o, &pos, &k, &val)) {          /* borrowed */
+            int64_t nk = npy_to_nova(k, depth + 1, bad);
+            if (*bad) { nova_rc_dec(out); return 0; }
+            int64_t nv = npy_to_nova(val, depth + 1, bad);
+            if (*bad) { nova_rc_dec(nk); nova_rc_dec(out); return 0; }
+            nova_rt_dict_set_owned_kv(out, nk, nv);
+        }
+        return out;
+    }
+    if (g_npy.PyObject_IsInstance(o, (NPyObject*)g_npy.PyByteArray_Type) == 1) {
+        /* a bytearray converts as its bytes (copy) */
+        NPyBuffer vw;
+        if (g_npy.PyObject_GetBuffer(o, &vw, 0) != 0) { *bad = 1; return 0; }
+        int64_t b = nova_rt_bytes_create((int64_t)vw.len);
+        NovaBytes* nb = nova_as_bytes(b);
+        if (nb && nb->data && vw.len > 0) memcpy(nb->data, vw.buf, (size_t)vw.len);
+        g_npy.PyBuffer_Release(&vw);
+        return b;
+    }
+    g_npy.Py_IncRef(o);
+    return npy_wrap(o);
+}
+
+/* A Result Ok carrying the conversion of o (borrowed), or the Python error. GIL held. */
+static int64_t npy_ok_converted(NPyObject* o) {
+    int bad = 0;
+    int64_t v = npy_to_nova(o, 0, &bad);
+    if (bad) return npy_err_from_python("conversion failed");
+    return nova_rt_ok(v);
+}
+
+/* ── Builtins ───────────────────────────────────────────────────────────────────────────── */
+
+/* 1 when a CPython 3.11+ library loads and initialises (does the initialisation). */
+int64_t nova_rt_py_available(void) { return npy_ready() ? 1 : 0; }
+
+/* Ok(3XX) (major*100+minor) once Python is up, or Err with the reason. */
+int64_t nova_rt_py_init(void) {
+    if (!npy_ready()) return npy_not_ready();
+    return nova_rt_ok(nova_int_to_uniform(300 + g_npy.minor));
+}
+
+/* "CPython 3.13.1 (...) lib=libpython3.13.so.1.0 free-threaded=no gil=yes", or the load error. */
+int64_t nova_rt_py_info(void) {
+    char buf[512];
+    if (!npy_ready()) snprintf(buf, sizeof(buf), "%s", g_npy.err);
+    else {
+        const char* v = g_npy.Py_GetVersion();
+        int n = 0;
+        while (v && v[n] && v[n] != ' ') n++;
+        snprintf(buf, sizeof(buf), "CPython %.*s lib=%s free-threaded=%s gil=%s", n, v ? v : "",
+                 g_npy.soname, g_npy.free_threaded ? "yes" : "no", g_npy.gil_enabled ? "yes" : "no");
+    }
+    return (int64_t)(uintptr_t)nova_fat_str_create(buf, strlen(buf));
+}
+
+int64_t nova_rt_py_import(int64_t name) {
+    if (!npy_ready()) return npy_not_ready();
+    if ((uint64_t)name < 0x10000ULL) return npy_err_str("py_import: module name must be a string");
+    int st = npy_enter();
+    NPyObject* m = g_npy.PyImport_ImportModule((const char*)(uintptr_t)name);
+    int64_t r = m ? nova_rt_ok(npy_wrap(m)) : npy_err_from_python("import failed");
+    npy_leave(st);
+    return r;
+}
+
+int64_t nova_rt_py_getattr(int64_t obj, int64_t name) {
+    if (!npy_ready()) return npy_not_ready();
+    NPyObject* o = npy_handle_ptr(obj);
+    if (!o) return npy_err_str("py_getattr: not a live py.Object");
+    if ((uint64_t)name < 0x10000ULL) return npy_err_str("py_getattr: attribute name must be a string");
+    int st = npy_enter();
+    NPyObject* a = g_npy.PyObject_GetAttrString(o, (const char*)(uintptr_t)name);
+    int64_t r = a ? nova_rt_ok(npy_wrap(a)) : npy_err_from_python("getattr failed");
+    npy_leave(st);
+    return r;
+}
+
+/* Build the positional tuple and keyword dict. 0 with a Python exception set on failure. */
+static int npy_build_args(int64_t args, int64_t kwargs, NPyObject** pt, NPyObject** pk) {
+    *pt = NULL; *pk = NULL;
+    NovaList* l = (args && args != g_null_box) ? nova_as_list(args) : NULL;
+    if (args && args != g_null_box && !l) {
+        g_npy.PyErr_SetString(g_npy.PyExc_TypeError, "positional arguments must be a NOVA list");
+        return 0;
+    }
+    int64_t n = l ? l->size : 0;
+    NPyObject* t = g_npy.PyTuple_New((npy_ssize_t)n);
+    if (!t) return 0;
+    for (int64_t i = 0; i < n; i++) {
+        NPyObject* x = l->elem_kind == 2 ? g_npy.PyFloat_FromDouble(i2f(l->data[i]))
+                     : l->elem_kind == 1 ? g_npy.PyLong_FromLongLong(l->data[i])
+                     : npy_from_nova(l->data[i], 0);
+        if (!x) { g_npy.Py_DecRef(t); return 0; }
+        g_npy.PyTuple_SetItem(t, (npy_ssize_t)i, x);
+    }
+    if (kwargs && kwargs != g_null_box) {
+        NovaDict* d = nova_as_dict(kwargs);
+        if (!d) { g_npy.Py_DecRef(t); g_npy.PyErr_SetString(g_npy.PyExc_TypeError, "keyword arguments must be a NOVA dict"); return 0; }
+        if (d->size > 0) {
+            NPyObject* k = npy_from_nova(kwargs, 0);
+            if (!k) { g_npy.Py_DecRef(t); return 0; }
+            *pk = k;
+        }
+    }
+    *pt = t;
+    return 1;
+}
+
+static int64_t npy_call_obj(NPyObject* f, int64_t args, int64_t kwargs, int convert) {
+    NPyObject *t, *k;
+    if (!npy_build_args(args, kwargs, &t, &k)) return npy_err_from_python("bad arguments");
+    NPyObject* r = g_npy.PyObject_Call(f, t, k);
+    g_npy.Py_DecRef(t);
+    if (k) g_npy.Py_DecRef(k);
+    if (!r) return npy_err_from_python("call failed");
+    if (!convert) return nova_rt_ok(npy_wrap(r));
+    int64_t out = npy_ok_converted(r);
+    g_npy.Py_DecRef(r);
+    return out;
+}
+
+/* Call a py.Object with a NOVA list of positional arguments and a NOVA dict of keyword arguments
+   (either may be null). Ok(py.Object result) — not converted, so a result can be called on. */
+int64_t nova_rt_py_call(int64_t fn, int64_t args, int64_t kwargs) {
+    if (!npy_ready()) return npy_not_ready();
+    NPyObject* f = npy_handle_ptr(fn);
+    if (!f) return npy_err_str("py_call: not a live py.Object");
+    int st = npy_enter();
+    int64_t r = npy_call_obj(f, args, kwargs, 0);
+    npy_leave(st);
+    return r;
+}
+
+/* obj.name(*args, **kwargs) with the result converted (py.Object where there is no NOVA type). */
+int64_t nova_rt_py_call_method(int64_t obj, int64_t name, int64_t args, int64_t kwargs) {
+    if (!npy_ready()) return npy_not_ready();
+    NPyObject* o = npy_handle_ptr(obj);
+    if (!o) return npy_err_str("py_call_method: not a live py.Object");
+    if ((uint64_t)name < 0x10000ULL) return npy_err_str("py_call_method: method name must be a string");
+    int st = npy_enter();
+    int64_t r;
+    NPyObject* f = g_npy.PyObject_GetAttrString(o, (const char*)(uintptr_t)name);
+    if (!f) r = npy_err_from_python("getattr failed");
+    else { r = npy_call_obj(f, args, kwargs, 1); g_npy.Py_DecRef(f); }
+    npy_leave(st);
+    return r;
+}
+
+/* The compiler's lowering target for `import py "mod"` ... `mod.a.b(args)`: import `module`
+   (Python caches it in sys.modules), walk the dotted `path`, call it with args/kwargs and convert
+   the result. With args null the attribute is read, not called (`py.math.pi`); an empty path
+   names the module itself. */
+int64_t nova_rt_py_invoke(int64_t module, int64_t path, int64_t args, int64_t kwargs) {
+    if (!npy_ready()) return npy_not_ready();
+    if ((uint64_t)module < 0x10000ULL || (uint64_t)path < 0x10000ULL)
+        return npy_err_str("py_invoke: module and path must be strings");
+    int st = npy_enter();
+    int64_t r;
+    NPyObject* cur = g_npy.PyImport_ImportModule((const char*)(uintptr_t)module);
+    const char* p = (const char*)(uintptr_t)path;
+    char part[256];
+    while (cur && *p) {
+        size_t n = 0;
+        while (p[n] && p[n] != '.') n++;
+        if (n == 0 || n >= sizeof(part)) { g_npy.Py_DecRef(cur); cur = NULL;
+            g_npy.PyErr_SetString(g_npy.PyExc_TypeError, "py_invoke: bad attribute path"); break; }
+        memcpy(part, p, n); part[n] = 0;
+        NPyObject* nx = g_npy.PyObject_GetAttrString(cur, part);
+        g_npy.Py_DecRef(cur);
+        cur = nx;
+        p += n;
+        if (*p == '.') p++;
+    }
+    if (!cur) r = npy_err_from_python("py_invoke failed");
+    else if (!args || args == g_null_box) { r = npy_ok_converted(cur); g_npy.Py_DecRef(cur); }
+    else { r = npy_call_obj(cur, args, kwargs, 1); g_npy.Py_DecRef(cur); }
+    npy_leave(st);
+    return r;
+}
+
+/* NOVA value -> Ok(py.Object) (a copy for containers; a py.Object passes through). */
+int64_t nova_rt_py_from(int64_t v) {
+    if (!npy_ready()) return npy_not_ready();
+    int st = npy_enter();
+    NPyObject* o = npy_from_nova(v, 0);
+    int64_t r = o ? nova_rt_ok(npy_wrap(o)) : npy_err_from_python("conversion failed");
+    npy_leave(st);
+    return r;
+}
+
+/* py.Object -> Ok(NOVA value): int, float, bool, None->null, str, bytes/bytearray, list/tuple,
+   dict, recursively; anything else stays a py.Object. */
+int64_t nova_rt_py_to(int64_t obj) {
+    if (!npy_ready()) return npy_not_ready();
+    NPyObject* o = npy_handle_ptr(obj);
+    if (!o) return npy_err_str("py_to: not a live py.Object");
+    int st = npy_enter();
+    int64_t r = npy_ok_converted(o);
+    npy_leave(st);
+    return r;
+}
+
+/* str(obj) as a NOVA string (the error text when str() raises). */
+int64_t nova_rt_py_str(int64_t obj) {
+    const char* fallback = "<released py.Object>";
+    if (!npy_ready()) return (int64_t)(uintptr_t)nova_fat_str_create(g_npy.err, strlen(g_npy.err));
+    NPyObject* o = npy_handle_ptr(obj);
+    if (!o) return (int64_t)(uintptr_t)nova_fat_str_create(fallback, strlen(fallback));
+    int st = npy_enter();
+    int64_t r;
+    NPyObject* s = g_npy.PyObject_Str(o);
+    const char* c = s ? g_npy.PyUnicode_AsUTF8AndSize(s, NULL) : NULL;
+    if (c) r = (int64_t)(uintptr_t)nova_fat_str_create(c, strlen(c));
+    else { int64_t e = npy_err_from_python("str failed"); r = ((NovaResult*)(uintptr_t)e)->value; }
+    if (s) g_npy.Py_DecRef(s);
+    npy_leave(st);
+    return r;
+}
+
+/* Give the object back to Python now instead of when the handle dies. Idempotent; 1 when this
+   call released it. */
+int64_t nova_rt_py_release(int64_t obj) {
+    if (!npy_is_handle(obj)) return 0;
+    int had = ((int64_t*)(uintptr_t)obj)[1] != 0;
+    npy_drop_obj(obj);
+    return had ? 1 : 0;
+}
+
+/* ── B.4 export: nova.Buffer, a Python object exposing NOVA memory (PEP 3118 + DLPack) ─────── */
+typedef struct { int64_t nova; int64_t exports; } NPyExp;
+static npy_ssize_t g_npy_hdr = 16;       /* PyObject header when PyObject_GetTypeData is absent (3.11) */
+
+static NPyExp* npy_exp(NPyObject* self) {
+    if (g_npy.PyObject_GetTypeData) return (NPyExp*)g_npy.PyObject_GetTypeData(self, g_npy.buf_type);
+    return (NPyExp*)(void*)((char*)self + g_npy_hdr);
+}
+
+/* What NOVA memory `v` currently is, as one flat C array. 0 when it cannot be shared as is. */
+static int npy_nova_layout(int64_t v, void** data, int64_t* n, int64_t* itemsize, const char** fmt,
+                           NDLDataType* dt, const char** why) {
+    static const char* tafmt[NOVA_TA_KINDS] = { "b", "B", "h", "H", "i", "I", "q", "Q", "f", "d" };
+    static const uint8_t tacode[NOVA_TA_KINDS] = { NDL_INT, NDL_UINT, NDL_INT, NDL_UINT, NDL_INT, NDL_UINT,
+                                                   NDL_INT, NDL_UINT, NDL_FLOAT, NDL_FLOAT };
+    *why = NULL;
+    NovaTypedArray* ta = nova_ta_of(v);
+    if (ta) {
+        *data = ta->data; *n = ta->size; *itemsize = nova_ta_elem_size(ta->kind);
+        *fmt = tafmt[ta->kind];
+        dt->code = tacode[ta->kind]; dt->bits = (uint8_t)(8 * *itemsize); dt->lanes = 1;
+        return 1;
+    }
+    NovaBytes* b = nova_as_bytes(v);
+    if (b) {
+        *data = b->data; *n = b->size; *itemsize = 1; *fmt = "B";
+        dt->code = NDL_UINT; dt->bits = 8; dt->lanes = 1;
+        return 1;
+    }
+    NovaList* l = nova_as_list(v);
+    if (l) {
+        *data = l->data; *n = l->size; *itemsize = 8; dt->bits = 64; dt->lanes = 1;
+        if (l->elem_kind == 2) { *fmt = "d"; dt->code = NDL_FLOAT; return 1; }
+        if (l->elem_kind == 1) { *fmt = "q"; dt->code = NDL_INT; return 1; }
+        if (l->elem_kind == 0 && !NOVA_TAGS_ACTIVE) {
+            /* tags off: a list of plain ints stores them raw, exactly an int64 array */
+            for (int64_t i = 0; i < l->size; i++)
+                if (strcmp((const char*)(uintptr_t)nova_rt_type_of(l->data[i]), "int") != 0) {
+                    *why = "the list holds boxed or non-int values; build a float list by push, or use a typed array (f64[], i64[])";
+                    return 0;
+                }
+            if (l->size == 0) { *fmt = "q"; dt->code = NDL_INT; return 1; }
+            *fmt = "q"; dt->code = NDL_INT;
+            return 1;
+        }
+        *why = "the list holds boxed values; build a float list by push, or use a typed array (f64[], i64[])";
+        return 0;
+    }
+    *why = "only a typed list, a typed array or bytes can be shared without copying";
+    return 0;
+}
+
+typedef struct { npy_ssize_t shape, stride; char fmt[4]; } NPyViewInfo;
+
+static int npy_bf_getbuffer(NPyObject* self, NPyBuffer* view, int flags) {
+    NPyExp* e = npy_exp(self);
+    void* data; int64_t n, isz; const char* fmt; NDLDataType dt; const char* why = NULL;
+    if (!e || !e->nova || !npy_nova_layout(e->nova, &data, &n, &isz, &fmt, &dt, &why)) {
+        g_npy.PyErr_SetString(g_npy.PyExc_BufferError, why ? why : "NOVA value is gone");
+        return -1;
+    }
+    NPyViewInfo* vi = (NPyViewInfo*)malloc(sizeof(NPyViewInfo));
+    if (!vi || !npy_pin_add((void*)(uintptr_t)e->nova, 0, NULL, NULL)) {
+        free(vi);
+        g_npy.PyErr_SetString(g_npy.PyExc_BufferError, "out of memory");
+        return -1;
+    }
+    vi->shape = (npy_ssize_t)n; vi->stride = (npy_ssize_t)isz;
+    snprintf(vi->fmt, sizeof(vi->fmt), "%s", fmt);
+    view->buf = data;
+    g_npy.Py_IncRef(self);
+    view->obj = self;
+    view->len = (npy_ssize_t)(n * isz);
+    view->itemsize = (npy_ssize_t)isz;
+    view->readonly = 0;
+    view->ndim = 1;
+    view->format = (flags & NPY_BUF_FORMAT) ? vi->fmt : NULL;
+    view->shape = (flags & NPY_BUF_ND) == NPY_BUF_ND ? &vi->shape : NULL;
+    view->strides = (flags & NPY_BUF_STRIDES) == NPY_BUF_STRIDES ? &vi->stride : NULL;
+    view->suboffsets = NULL;
+    view->internal = vi;
+    e->exports++;
+    return 0;
+}
+
+static void npy_bf_releasebuffer(NPyObject* self, NPyBuffer* view) {
+    NPyExp* e = npy_exp(self);
+    free(view->internal);
+    view->internal = NULL;
+    if (e && e->nova) { npy_pin_remove((void*)(uintptr_t)e->nova, 0, NULL); e->exports--; }
+}
+
+static void npy_tp_dealloc(NPyObject* self) {
+    NPyExp* e = npy_exp(self);
+    if (e && e->nova) { npy_defer_release(e->nova); e->nova = 0; }
+    void (*fr)(void*) = (void (*)(void*))g_npy.PyType_GetSlot(g_npy.buf_type, NPY_SLOT_TP_FREE);
+    if (fr) fr(self);
+    g_npy.Py_DecRef(g_npy.buf_type);       /* a heap type's instances own a reference to it */
+}
+
+/* DLPack export: the deleter runs when the consumer (numpy, torch) is done with the tensor. */
+typedef struct { NDLManagedTensor mt; int64_t shape, stride; NPyObject* owner; } NPyDL;
+static void npy_dl_deleter(NDLManagedTensor* mt) {
+    NPyDL* d = (NPyDL*)mt;
+    int st = g_npy.PyGILState_Ensure();
+    NPyExp* e = npy_exp(d->owner);
+    if (e && e->nova) { npy_pin_remove((void*)(uintptr_t)e->nova, 0, NULL); e->exports--; }
+    g_npy.Py_DecRef(d->owner);
+    g_npy.PyGILState_Release(st);
+    free(d);
+}
+static void npy_dl_capsule_dtor(NPyObject* cap) {
+    /* Never consumed (still named "dltensor"): the producer frees it, per the DLPack protocol. */
+    if (g_npy.PyCapsule_IsValid(cap, "dltensor")) {
+        NDLManagedTensor* mt = (NDLManagedTensor*)g_npy.PyCapsule_GetPointer(cap, "dltensor");
+        if (mt && mt->deleter) mt->deleter(mt);
+    }
+    g_npy.PyErr_Clear();
+}
+static NPyObject* npy_m_dlpack(NPyObject* self, NPyObject* args, NPyObject* kwargs) {
+    (void)args; (void)kwargs;   /* stream / max_version / dl_device / copy: CPU memory, legacy capsule */
+    NPyExp* e = npy_exp(self);
+    void* data; int64_t n, isz; const char* fmt; NDLDataType dt; const char* why = NULL;
+    if (!e || !e->nova || !npy_nova_layout(e->nova, &data, &n, &isz, &fmt, &dt, &why)) {
+        g_npy.PyErr_SetString(g_npy.PyExc_BufferError, why ? why : "NOVA value is gone");
+        return NULL;
+    }
+    NPyDL* d = (NPyDL*)calloc(1, sizeof(NPyDL));
+    if (!d || !npy_pin_add((void*)(uintptr_t)e->nova, 0, NULL, NULL)) {
+        free(d); g_npy.PyErr_SetString(g_npy.PyExc_BufferError, "out of memory"); return NULL;
+    }
+    e->exports++;
+    d->shape = n; d->stride = 1;
+    d->mt.dl_tensor.data = data;
+    d->mt.dl_tensor.device.device_type = NDL_CPU;
+    d->mt.dl_tensor.device.device_id = 0;
+    d->mt.dl_tensor.ndim = 1;
+    d->mt.dl_tensor.dtype = dt;
+    d->mt.dl_tensor.shape = &d->shape;
+    d->mt.dl_tensor.strides = &d->stride;
+    d->mt.dl_tensor.byte_offset = 0;
+    d->mt.manager_ctx = d;
+    d->mt.deleter = npy_dl_deleter;
+    g_npy.Py_IncRef(self);
+    d->owner = self;
+    NPyObject* cap = g_npy.PyCapsule_New(&d->mt, "dltensor", npy_dl_capsule_dtor);
+    if (!cap) { npy_dl_deleter(&d->mt); return NULL; }
+    return cap;
+}
+static NPyObject* npy_m_dlpack_device(NPyObject* self, NPyObject* unused) {
+    (void)self; (void)unused;
+    NPyObject* t = g_npy.PyTuple_New(2);
+    if (!t) return NULL;
+    g_npy.PyTuple_SetItem(t, 0, g_npy.PyLong_FromLongLong(NDL_CPU));
+    g_npy.PyTuple_SetItem(t, 1, g_npy.PyLong_FromLongLong(0));
+    return t;
+}
+
+static NPyMethodDef g_npy_methods[] = {
+    { "__dlpack__", (void*)npy_m_dlpack, NPY_METH_VARARGS | NPY_METH_KEYWORDS, "DLPack capsule over NOVA memory" },
+    { "__dlpack_device__", (void*)npy_m_dlpack_device, NPY_METH_NOARGS, "(kDLCPU, 0)" },
+    { NULL, NULL, 0, NULL }
+};
+
+static int npy_make_buffer_type(void) {
+    static NPyTypeSlot slots[] = {
+        { NPY_SLOT_BF_GETBUFFER, (void*)npy_bf_getbuffer },
+        { NPY_SLOT_BF_RELEASEBUFFER, (void*)npy_bf_releasebuffer },
+        { NPY_SLOT_TP_DEALLOC, (void*)npy_tp_dealloc },
+        { NPY_SLOT_TP_METHODS, (void*)g_npy_methods },
+        { 0, NULL }
+    };
+    static NPyTypeSpec spec = { "nova.Buffer", 0, 0, NPY_TPFLAGS_DEFAULT | NPY_TPFLAGS_DISALLOW_INST, slots };
+    /* 3.12+: a negative basicsize asks for sizeof(NPyExp) bytes AFTER the base object, whatever
+       its header is (PEP 697) -- the free-threaded header is 32 bytes, not 16. 3.11 has neither
+       that nor a free-threaded build, so its 16-byte header is exact. */
+    if (g_npy.PyObject_GetTypeData) spec.basicsize = -(int)sizeof(NPyExp);
+    else spec.basicsize = (int)(g_npy_hdr + (npy_ssize_t)sizeof(NPyExp));
+    g_npy.buf_type = g_npy.PyType_FromSpec(&spec);
+    if (!g_npy.buf_type) {
+        g_npy.PyErr_Clear();
+        npy_fail("nova: could not create the nova.Buffer type");
+        return 0;
+    }
+    return 1;
+}
+
+/* Share NOVA memory with Python without copying: Ok(nova.Buffer) for a typed array, bytes, a
+   raw-double (kind 2) or raw-int list, which supports the buffer protocol (memoryview,
+   numpy.asarray, numpy.frombuffer) and DLPack (numpy.from_dlpack, torch.from_dlpack). The
+   buffer object holds a count on the NOVA value; while a view of it is alive the value may be
+   read and written in place from both sides but not grown (see the pins above). */
+int64_t nova_rt_py_view(int64_t v) {
+    if (!npy_ready()) return npy_not_ready();
+    void* data; int64_t n, isz; const char* fmt; NDLDataType dt; const char* why = NULL;
+    if (!npy_nova_layout(v, &data, &n, &isz, &fmt, &dt, &why)) {
+        char m[256];
+        snprintf(m, sizeof(m), "py_view: %s", why);
+        return npy_err_str(m);
+    }
+    if (NOVA_RC_COUNT((void*)(uintptr_t)v) & NOVA_RC_ARENA_BIT)
+        return npy_err_str("py_view: an arena value cannot be shared with Python (the arena frees it at scope exit)");
+    int st = npy_enter();
+    int64_t r;
+    NPyObject* o = g_npy.PyType_GenericAlloc(g_npy.buf_type, 0);
+    if (!o) r = npy_err_from_python("py_view failed");
+    else {
+        NPyExp* e = npy_exp(o);
+        nova_rc_inc(v);
+        e->nova = v;
+        e->exports = 0;
+        r = nova_rt_ok(npy_wrap(o));
+    }
+    npy_leave(st);
+    return r;
+}
+
+/* ── B.4 import: Python memory as a NOVA typed array ──────────────────────────────────────── */
+static int npy_kind_of_format(const char* f, npy_ssize_t itemsize) {
+    if (!f) return NOVA_TA_U8;
+    if (*f == '@' || *f == '=') f++;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    if (*f == '<') f++;
+#endif
+    if (f[0] == 0 || f[1] != 0) return -1;
+    int sgn;
+    switch (f[0]) {
+        case 'd': return itemsize == 8 ? NOVA_TA_F64 : -1;
+        case 'f': return itemsize == 4 ? NOVA_TA_F32 : -1;
+        case 'b': case 'h': case 'i': case 'l': case 'q': case 'n': sgn = 1; break;
+        case 'B': case 'H': case 'I': case 'L': case 'Q': case 'N': case '?': case 'c': sgn = 0; break;
+        default: return -1;
+    }
+    switch (itemsize) {
+        case 1: return sgn ? NOVA_TA_I8 : NOVA_TA_U8;
+        case 2: return sgn ? NOVA_TA_I16 : NOVA_TA_U16;
+        case 4: return sgn ? NOVA_TA_I32 : NOVA_TA_U32;
+        case 8: return sgn ? NOVA_TA_I64 : NOVA_TA_U64;
+    }
+    return -1;
+}
+
+/* A NOVA typed array over obj's buffer. Writable and C-contiguous: zero-copy, the array IS the
+   Python memory (writes show on both sides) and holds the buffer until it dies. Read-only or
+   strided: a copy (nova_rt_py_is_borrowed says which). Formats: d f q l i h b B H I L Q ?. */
+int64_t nova_rt_py_buffer(int64_t obj) {
+    if (!npy_ready()) return npy_not_ready();
+    NPyObject* o = npy_handle_ptr(obj);
+    if (!o) return npy_err_str("py_buffer: not a live py.Object");
+    int st = npy_enter();
+    int64_t r;
+    NPyBuffer* vw = (NPyBuffer*)calloc(1, sizeof(NPyBuffer));
+    if (!vw) { npy_leave(st); return npy_err_str("py_buffer: out of memory"); }
+    if (g_npy.PyObject_GetBuffer(o, vw, NPY_BUF_C_CONTIG | NPY_BUF_FORMAT | NPY_BUF_WRITABLE) == 0) {
+        int k = npy_kind_of_format(vw->format, vw->itemsize);
+        if (k < 0) {
+            g_npy.PyBuffer_Release(vw); free(vw);
+            r = npy_err_str("py_buffer: unsupported element format (use d f q i h b B and their unsigned forms)");
+        } else {
+            int64_t h = nova_rt_tarray_new(k, 0);
+            NovaTypedArray* ta = nova_ta_of(h);
+            if (!ta || !npy_pin_add(ta, 1, vw, NULL)) {
+                g_npy.PyBuffer_Release(vw); free(vw);
+                if (h) nova_rc_dec(h);
+                r = npy_err_str("py_buffer: out of memory");
+            } else {
+                ta->data = (uint8_t*)vw->buf;
+                ta->size = ta->cap = (int64_t)(vw->len / vw->itemsize);
+                r = nova_rt_ok(h);
+            }
+        }
+    } else {
+        g_npy.PyErr_Clear();
+        if (g_npy.PyObject_GetBuffer(o, vw, NPY_BUF_FULL_RO) != 0) { free(vw); r = npy_err_from_python("py_buffer failed"); }
+        else {
+            int k = npy_kind_of_format(vw->format, vw->itemsize);
+            int64_t h = k < 0 ? 0 : nova_rt_tarray_new(k, (int64_t)(vw->len / vw->itemsize));
+            NovaTypedArray* ta = nova_ta_of(h);
+            if (k < 0) r = npy_err_str("py_buffer: unsupported element format (use d f q i h b B and their unsigned forms)");
+            else if (!ta || (vw->len > 0 && !ta->data)) r = npy_err_str("py_buffer: out of memory");
+            else if (vw->len > 0 && g_npy.PyBuffer_ToContiguous(ta->data, vw, vw->len, 'C') != 0) {
+                nova_rc_dec(h); r = npy_err_from_python("py_buffer copy failed");
+            } else r = nova_rt_ok(h);
+            g_npy.PyBuffer_Release(vw);
+            free(vw);
+        }
+    }
+    npy_leave(st);
+    return r;
+}
+
+/* Live pins (NOVA values a Python view points at, plus typed arrays over Python memory): 0 once
+   every view is released. For tests and leak checks. */
+int64_t nova_rt_py_pins(void) { return __atomic_load_n(&g_npy_guard_n, __ATOMIC_ACQUIRE); }
+
+/* 1 when the typed array is a zero-copy view of Python memory. */
+int64_t nova_rt_py_is_borrowed(int64_t a) {
+    NovaTypedArray* ta = nova_ta_of(a);
+    return (ta && __atomic_load_n(&g_npy_guard_n, __ATOMIC_RELAXED) && npy_pin_kind(ta) == 1) ? 1 : 0;
+}
+
+/* DLPack import: obj.__dlpack__() on a CPU, C-contiguous, 1-D-or-flattened tensor, as a NOVA typed
+   array over the producer's memory (zero-copy; the tensor's deleter runs when the array dies). */
+int64_t nova_rt_py_from_dlpack(int64_t obj) {
+    if (!npy_ready()) return npy_not_ready();
+    NPyObject* o = npy_handle_ptr(obj);
+    if (!o) return npy_err_str("py_from_dlpack: not a live py.Object");
+    int st = npy_enter();
+    int64_t r = 0;
+    NPyObject* m = g_npy.PyObject_GetAttrString(o, "__dlpack__");
+    NPyObject* args = m ? g_npy.PyTuple_New(0) : NULL;
+    NPyObject* cap = args ? g_npy.PyObject_Call(m, args, NULL) : NULL;
+    if (args) g_npy.Py_DecRef(args);
+    if (m) g_npy.Py_DecRef(m);
+    if (!cap) { r = npy_err_from_python("__dlpack__ failed"); npy_leave(st); return r; }
+    NDLManagedTensor* mt = (NDLManagedTensor*)g_npy.PyCapsule_GetPointer(cap, "dltensor");
+    if (!mt) { g_npy.Py_DecRef(cap); r = npy_err_from_python("not a dltensor capsule"); npy_leave(st); return r; }
+    NDLTensor* t = &mt->dl_tensor;
+    int64_t n = 1;
+    int contiguous = 1;
+    for (int32_t i = 0; i < t->ndim; i++) n *= t->shape[i];
+    if (t->strides) {
+        int64_t want = 1;
+        for (int32_t i = t->ndim - 1; i >= 0; i--) {
+            if (t->shape[i] != 1 && t->strides[i] != want) contiguous = 0;
+            want *= t->shape[i];
+        }
+    }
+    int k = -1;
+    if (t->dtype.lanes == 1) {
+        if (t->dtype.code == NDL_FLOAT) k = t->dtype.bits == 64 ? NOVA_TA_F64 : t->dtype.bits == 32 ? NOVA_TA_F32 : -1;
+        else if (t->dtype.code == NDL_INT || t->dtype.code == NDL_UINT) {
+            int s = t->dtype.code == NDL_INT;
+            k = t->dtype.bits == 8 ? (s ? NOVA_TA_I8 : NOVA_TA_U8) : t->dtype.bits == 16 ? (s ? NOVA_TA_I16 : NOVA_TA_U16)
+              : t->dtype.bits == 32 ? (s ? NOVA_TA_I32 : NOVA_TA_U32) : t->dtype.bits == 64 ? (s ? NOVA_TA_I64 : NOVA_TA_U64) : -1;
+        }
+    }
+    if (t->device.device_type != NDL_CPU) r = npy_err_str("py_from_dlpack: tensor is not in CPU memory");
+    else if (!contiguous) r = npy_err_str("py_from_dlpack: tensor is not C-contiguous");
+    else if (k < 0) r = npy_err_str("py_from_dlpack: unsupported dtype");
+    else {
+        int64_t h = nova_rt_tarray_new(k, 0);
+        NovaTypedArray* ta = nova_ta_of(h);
+        if (!ta || !npy_pin_add(ta, 1, NULL, mt)) { if (h) nova_rc_dec(h); r = npy_err_str("py_from_dlpack: out of memory"); }
+        else {
+            ta->data = (uint8_t*)t->data + t->byte_offset;
+            ta->size = ta->cap = n;
+            g_npy.PyCapsule_SetName(cap, "used_dltensor");   /* consumed: we own the deleter now */
+            r = nova_rt_ok(h);
+        }
+    }
+    g_npy.Py_DecRef(cap);
+    npy_leave(st);
+    return r;
 }
 
 /* ── FFI out<T> test helper ────────────────────────────────────────────────

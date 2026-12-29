@@ -1,0 +1,51 @@
+// Roadmap B.3 on four carriers (py_gil_carriers.runtime builds the runtime with
+// -DNOVA_DEFAULT_CARRIERS=4): four tasks call into CPython at the same time. The first call
+// initialises Python once while the others wait; every call holds the GIL only for itself, so the
+// tasks interleave instead of deadlocking, and each carrier keeps one Python thread state.
+// Each task sums math.sqrt over 2000 values and round-trips a dict; the totals must match the
+// NOVA computation. Skips without CPython (py_gil_carriers.mayskip).
+extern fn nova_rt_py_available() -> int
+extern fn nova_rt_py_invoke(m: string, path: string, args: any, kw: any) -> any
+extern fn nova_rt_py_from(v: any) -> any
+extern fn nova_rt_py_to(o: any) -> any
+
+fn work(id: int, n: int, out)
+    let mut s = 0.0
+    let mut ok = 0
+    let mut i = 0
+    while i < n
+        let r: Result<float, string> = unsafe nova_rt_py_invoke("math", "sqrt", [float(i + id)], null)
+        s = s + unwrap(r)
+        if i % 100 == 0
+            let d = {"id": id, "i": i, "tag": "t" + str(id)}
+            let back = unwrap(unsafe nova_rt_py_to(unwrap(unsafe nova_rt_py_from(d))))
+            if back["id"] == id and back["i"] == i and back["tag"] == "t" + str(id)
+                ok = ok + 1
+        i = i + 1
+    send(out, [id, s, ok])
+
+fn main()
+    if unsafe nova_rt_py_available() == 0
+        print("no CPython 3.11+ library on this machine")
+        exit(77)
+    let out = channel()
+    let mut t = 0
+    while t < 4
+        spawn work(t, 2000, out)
+        t = t + 1
+    let mut got = 0
+    let mut bad = 0
+    let mut oks = 0
+    while got < 4
+        let r = receive(out)
+        let id = r[0]
+        let mut want = 0.0
+        let mut i = 0
+        while i < 2000
+            want = want + sqrt(float(i + id))
+            i = i + 1
+        if abs(r[1] - want) > 0.000001
+            bad = bad + 1
+        oks = oks + r[2]
+        got = got + 1
+    print("tasks " + str(got) + " mismatches " + str(bad) + " dict round trips " + str(oks))

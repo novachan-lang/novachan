@@ -30,6 +30,10 @@ which is reported but never counts as a pass):
                   program, e.g. to make a throwaway certificate, so no key is ever committed
   name.memlimit   an address-space limit in MiB (RLIMIT_AS, as `ulimit -v` sets) for the program's
                   run, so a program that cannot start or allocate under a capped sandbox is seen
+  name.mayskip    the reason a row may not be able to run on every machine (e.g. it needs a
+                  CPython library or numpy). With this sidecar, and only then, a program that exits
+                  with status 77 (the automake SKIP code) after checking for what it needs is SKIP,
+                  with the program's output as the detail. 77 from any other row is an ordinary status
 A sidecar that cannot be built or run (runtime, sanitizer, shim, setup) is a FAIL even on an xfail row, so a
 missing tool can never pass as the known bug. Rows with a sanitizer or extra runtime flags build
 their own runtime from source: --runtime when it
@@ -180,6 +184,9 @@ def check(name, kind, status, a, here, rt_obj):
         env = dict(env or os.environ, ASAN_OPTIONS="detect_leaks=0", TSAN_OPTIONS="halt_on_error=0 exitcode=0")
     limit = sidecar(here, name, ".memlimit")
     rc, out, err = run([exe], RUN_S, cwd=a.work, env=env, limit_mb=int(limit) if limit else None)
+    mayskip = sidecar(here, name, ".mayskip")
+    if rc == 77 and mayskip is not None:
+        return "skip", (mayskip.strip() + ": " + norm(out or err)[-160:]).strip()
     if san:
         found = san_reports(err, san_pat)
         if found:
