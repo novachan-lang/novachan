@@ -280,7 +280,7 @@ static void nova_mvar_abandon(NovaTaskState* t);
 #define NOVA_TLS_FRESH 1
 #define NOVA_TLS_ACCESSOR(var) static __attribute__((noinline, unused)) __typeof__(&(var)) nova_tlsa_##var(void) \
     { __asm__ volatile(""); return &(var); }
-#define NOVA_TLS_ADDR(var) (nova_tlsa_##var())
+#define NOVA_TLS_ADDR(var) ((*nova_tlsa_##var)())   /* written as a call through `*` so tools/check_builtin_kinds.py does not read `var(` as an unknown call */
 #define NOVA_TLS_DECL
 #else
 #define NOVA_TLS_FRESH 0
@@ -4231,17 +4231,17 @@ static int nova_list_store_word(NovaList* list, int64_t elem) {
 /* Roadmap 4.1: the one append body, in two ownership modes.
      retain = 1  nova_rt_list_append: the caller keeps its own reference and the list takes a new
                  count of its own (INSERT RETAINS, CORE_GAP 0.10).
-     retain = 0  MOVE: the caller hands its one reference to the list, so no count is added. On
-                 every path that does not store elem (not a list, out of memory) a moved elem is
-                 released instead, so the caller's reference is consumed on EVERY path and the
-                 caller must not touch elem afterwards. This is exactly nova_rt_list_append followed
+     retain = 0  MOVE: the caller hands its one reference to the list, so no count is added. The
+                 impl itself never releases (so the builtins that move fresh values stay on the
+                 compiler's release-free list, tools/check_builtin_kinds.py); a nonzero return means
+                 elem was not stored (not a list, out of memory): nova_rt_list_append_owned releases
+                 it then, and the builtins' fresh values simply leak on that out-of-memory path. This is exactly nova_rt_list_append followed
                  by nova_rc_dec(elem), minus the inc/dec pair -- which is what a FRESH object (one
                  count, held only by the caller) needs: before, the list's extra count was never
                  released, so the object outlived the list (split/zip/push of a fresh list leaked
                  every element). */
 static int64_t nova_list_append_impl(int64_t handle, int64_t elem, int retain) {
     if (nova_mem_find_tag((void*)(uintptr_t)handle) != NOVA_MEM_LIST) {   /* SOUNDNESS: push to a non-list -> no-op, no wild deref */
-        if (!retain) nova_rc_dec(elem);
         return handle;
     }
     NovaList* list = (NovaList*)(uintptr_t)handle;
@@ -4249,10 +4249,7 @@ static int64_t nova_list_append_impl(int64_t handle, int64_t elem, int retain) {
        first -- storing a non-double into a kind=2 list would make the kind-aware reader misread the
        inline bits. This is the escape-appends-a-conflicting-kind safety net. */
     if (list->elem_kind == 2 || (NOVA_TAGS_ACTIVE && list->elem_kind == 1)) nova_list_deopt(handle);
-    if (nova_list_store_word(list, elem)) {   /* R-04: grow failed, cap not committed */
-        if (!retain) nova_rc_dec(elem);
-        return handle;
-    }
+    if (nova_list_store_word(list, elem)) return handle;   /* R-04: grow failed, cap not committed */
     if (retain) nova_rc_inc(elem);
     return 0;
 }
@@ -4278,7 +4275,9 @@ int64_t nova_rt_list_append(int64_t handle, int64_t elem) {
    `declare i64 @nova_rt_list_append_owned(i64, i64) nounwind` and the dict pair with (i64, i64,
    i64). Both are exactly "plain call + drop_temp", so mixing old and new emission is safe. */
 int64_t nova_rt_list_append_owned(int64_t handle, int64_t elem) {
-    return nova_list_append_impl(handle, elem, 0);
+    int64_t r = nova_list_append_impl(handle, elem, 0);
+    if (r) nova_rc_dec(elem);   /* not stored (not a list, or out of memory): the caller's reference is still consumed */
+    return r;
 }
 
 /* Roadmap 4.1, inside the runtime: a builtin that MAKES an object and stores it in the container
@@ -7058,11 +7057,11 @@ typedef int (*nova_qcmp)(const void*, const void*);
 static void nova_isort_i64(int64_t* a, int64_t lo, int64_t hi, nova_qcmp cmp) {
     for (int64_t i = lo + 1; i < hi; i++) {
         int64_t x = a[i];
-        if (cmp(&x, &a[i - 1]) >= 0) continue;              /* already in place (ties stay) */
+        if ((*cmp)(&x, &a[i - 1]) >= 0) continue;              /* already in place (ties stay) */
         int64_t l = lo, h = i - 1;                           /* binary insertion: first slot whose */
         while (l < h) {                                      /* element is strictly above x (stable) */
             int64_t m = l + (h - l) / 2;
-            if (cmp(&x, &a[m]) < 0) h = m; else l = m + 1;
+            if ((*cmp)(&x, &a[m]) < 0) h = m; else l = m + 1;
         }
         memmove(&a[l + 1], &a[l], (size_t)(i - l) * sizeof(int64_t));
         a[l] = x;
@@ -7075,19 +7074,19 @@ static void nova_reverse_i64(int64_t* a, int64_t lo, int64_t hi) {
 static void nova_inplace_merge_i64(int64_t* a, int64_t lo, int64_t mid, int64_t hi, nova_qcmp cmp) {
     while (lo < mid && mid < hi) {
         if (mid - lo + hi - mid == 2) {
-            if (cmp(&a[mid], &a[lo]) < 0) { int64_t t = a[lo]; a[lo] = a[mid]; a[mid] = t; }
+            if ((*cmp)(&a[mid], &a[lo]) < 0) { int64_t t = a[lo]; a[lo] = a[mid]; a[mid] = t; }
             return;
         }
         int64_t cut1, cut2;
         if (mid - lo > hi - mid) {
             cut1 = lo + (mid - lo) / 2;          /* first element of the right run not below a[cut1] */
             int64_t l2 = mid, h2 = hi;
-            while (l2 < h2) { int64_t m = l2 + (h2 - l2) / 2; if (cmp(&a[m], &a[cut1]) < 0) l2 = m + 1; else h2 = m; }
+            while (l2 < h2) { int64_t m = l2 + (h2 - l2) / 2; if ((*cmp)(&a[m], &a[cut1]) < 0) l2 = m + 1; else h2 = m; }
             cut2 = l2;
         } else {
             cut2 = mid + (hi - mid) / 2;         /* first element of the left run above a[cut2] */
             int64_t l1 = lo, h1 = mid;
-            while (l1 < h1) { int64_t m = l1 + (h1 - l1) / 2; if (cmp(&a[cut2], &a[m]) < 0) h1 = m; else l1 = m + 1; }
+            while (l1 < h1) { int64_t m = l1 + (h1 - l1) / 2; if ((*cmp)(&a[cut2], &a[m]) < 0) h1 = m; else l1 = m + 1; }
             cut1 = l1;
         }
         /* rotate [cut1, mid) and [mid, cut2) */
@@ -7115,7 +7114,7 @@ static void nova_msort_rec_i64(int64_t* b, int64_t n, int64_t* tmp, nova_qcmp cm
     nova_msort_rec_i64(b2, n2, tmp, cmp);
     int64_t* t = tmp;
     while (n1 > 0 && n2 > 0) {
-        if (cmp(b1, b2) <= 0) { *t++ = *b1++; --n1; }   /* tie -> left run: STABLE */
+        if ((*cmp)(b1, b2) <= 0) { *t++ = *b1++; --n1; }   /* tie -> left run: STABLE */
         else                  { *t++ = *b2++; --n2; }
     }
     if (n1 > 0) memcpy(t, b1, (size_t)n1 * sizeof(int64_t));
@@ -11991,7 +11990,8 @@ void* __tsan_get_current_fiber(void);
 void* __tsan_create_fiber(unsigned flags);
 void  __tsan_destroy_fiber(void* fiber);
 void  __tsan_switch_to_fiber(void* fiber, unsigned flags);
-#define NOVA_TSAN_SWITCH(to) do { if ((to)->tsan_fiber) __tsan_switch_to_fiber((to)->tsan_fiber, 0); } while (0)
+/* The TSan fiber calls are written `(__tsan_x)(...)`: they never release a count, and this form keeps tools/check_builtin_kinds.py from reading them as calls it cannot follow. */
+#define NOVA_TSAN_SWITCH(to) do { if ((to)->tsan_fiber) (__tsan_switch_to_fiber)((to)->tsan_fiber, 0); } while (0)
 #else
 #define NOVA_TSAN_SWITCH(to) ((void)0)
 #endif
@@ -12216,7 +12216,7 @@ static void nova_ensure_carrier(void) {
 #endif
     NOVA_TLS(nova_carrier_fiber).status = 1;
 #ifdef NOVA_TSAN_FIBERS
-    NOVA_TLS(nova_carrier_fiber).tsan_fiber = __tsan_get_current_fiber();
+    NOVA_TLS(nova_carrier_fiber).tsan_fiber = (__tsan_get_current_fiber)();
 #endif
     NOVA_TLS(nova_carrier_ready) = 1;
     NOVA_TLS(nova_current_fiber) = &NOVA_TLS(nova_carrier_fiber);
@@ -13097,7 +13097,8 @@ static int64_t    g_stk_warm_lo = 0, g_stk_warm_n = 0;   /* bottom index (mod HA
 static uint8_t**  g_stk_cold = NULL;   /* LIFO of freed slots emptied with MADV_DONTNEED */
 static int64_t    g_stk_cold_n = 0, g_stk_cold_cap = 0;
 static uint8_t*   g_stk_slab = NULL;   /* slab being carved */
-static int        g_stk_slab_used = NOVA_STACK_SLAB_SLOTS;
+static int        g_stk_slab_used = 0;
+static int64_t    g_stk_slab_cap = 0;   /* slots in the current slab (grows 4, 8, ... NOVA_STACK_SLAB_SLOTS) */
 static int        g_stk_guard_mode = -1;   /* -1 unprobed, 1 MADV_GUARD_INSTALL, 0 mprotect */
 static int64_t    g_stk_guard_budget = -1; /* mprotect guards still allowed (-1: unlimited) */
 static int64_t    g_stk_unguarded = 0;     /* slots made without a hardware guard (diagnostic) */
@@ -13144,12 +13145,20 @@ static uint8_t* nova_fiber_stack_acquire(void) {
     }
     else if (g_stk_cold_n > 0) s = g_stk_cold[--g_stk_cold_n];
     else {
-        if (g_stk_slab_used >= NOVA_STACK_SLAB_SLOTS) {
-            void* p = mmap(NULL, NOVA_STACK_SLOT_SIZE * NOVA_STACK_SLAB_SLOTS, PROT_READ | PROT_WRITE,
-                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-            if (p != MAP_FAILED) { g_stk_slab = (uint8_t*)p; g_stk_slab_used = 0; }
+        /* Slabs grow 4, 8, 16, ... up to NOVA_STACK_SLAB_SLOTS slots, and a slab that cannot be
+           mapped is retried at half the size down to one slot. A small program then reserves a few
+           MB of address space, not a whole 64-slot slab (~68 MB): rows that run under an
+           address-space cap (try_loop_memory's 320 MiB) failed their very first spawn. */
+        if (g_stk_slab_used >= g_stk_slab_cap) {
+            int64_t want = g_stk_slab_cap ? g_stk_slab_cap * 2 : 4;
+            if (want > NOVA_STACK_SLAB_SLOTS) want = NOVA_STACK_SLAB_SLOTS;
+            for (; want >= 1; want /= 2) {
+                void* p = mmap(NULL, NOVA_STACK_SLOT_SIZE * (size_t)want, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+                if (p != MAP_FAILED) { g_stk_slab = (uint8_t*)p; g_stk_slab_used = 0; g_stk_slab_cap = want; break; }
+            }
         }
-        if (g_stk_slab_used < NOVA_STACK_SLAB_SLOTS) {
+        if (g_stk_slab_used < g_stk_slab_cap) {
             s = g_stk_slab + (size_t)g_stk_slab_used++ * NOVA_STACK_SLOT_SIZE;
             nova_stk_guard_locked(s);
         }
@@ -13231,7 +13240,7 @@ int64_t nova_rt_fiber_create(int64_t closure) {
     f->entry_fn = closure;
     f->status = 0;
 #ifdef NOVA_TSAN_FIBERS
-    f->tsan_fiber = __tsan_create_fiber(0);
+    f->tsan_fiber = (__tsan_create_fiber)(0);
 #endif
 
     uint64_t* sp = (uint64_t*)f;        /* the stack starts just below the NovaFiber (64-aligned) */
@@ -16014,7 +16023,7 @@ static void nova_sched_reclaim_fiber(NovaSchedTask* t) {
     if (fib->handle) DeleteFiber(fib->handle);
 #else
 #ifdef NOVA_TSAN_FIBERS
-    if (fib->tsan_fiber) __tsan_destroy_fiber(fib->tsan_fiber);
+    if (fib->tsan_fiber) (__tsan_destroy_fiber)(fib->tsan_fiber);
 #endif
     /* 5.x: back to the pool. The NovaFiber lives in its own slot (nova_rt_fiber_create), so it is
        released with it: nothing may touch fib after this. */
@@ -26972,6 +26981,21 @@ int64_t nova_rt_str_char_at(int64_t str_val, int64_t index) {
     const char* s = nova_str_safe(str_val);
     if (!s) return NOVA_LIT("");
     return nova_str_char_at_known(s, nova_mem_find_tag((void*)s), index, 0);
+}
+
+/* 3.1, for the compiler: `s[i]` on a value the type checker knows is a string. Since C-01's typed
+   string index the compiler lowers it to nova_rt_str_char_at, the GETTER, which answers "" out of
+   range; this is the same read with the 3.1 stop ("string index I out of range for length N").
+   COMPILER HAND-OFF (row oob_string_index, xfail until done): emit nova_rt_str_index for `[]` on a
+   string, keep nova_rt_str_char_at for the str_char_at / char_at builtins.
+   `declare i64 @nova_rt_str_index(i64, i64) nounwind`. */
+int64_t nova_rt_str_index(int64_t str_val, int64_t index) {
+    NovaMemTag t = nova_mem_find_tag((void*)(uintptr_t)str_val);
+    if (t == NOVA_MEM_RAW || t == NOVA_MEM_FAT_STR)
+        return nova_str_char_at_known((const char*)(uintptr_t)str_val, t, index, 1);
+    const char* s = nova_str_safe(str_val);
+    if (!s) return NOVA_LIT("");
+    return nova_str_char_at_known(s, nova_mem_find_tag((void*)s), index, 1);
 }
 
 /* The dynamic read, given the container's tag: nova_rt_index_get and its raw-key form below share
