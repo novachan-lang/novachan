@@ -3395,6 +3395,11 @@ alone was sufficient.
 
 ## Worker 2 log (second worker, branch `claude/w2-runtime-tooling`; Claims row in COORDINATION.md)
 
+### 2026-12-29 — combined batch (four to seven) ready for master (CI on the final commit pending)
+- Runtime halves of 3.1, 3.3, 4.1, 4.2, 4.3, 4.5 and 5.5; 3.9; 5.2 stealing (Linux, macOS, Windows clang); 5.3; 5.4; 5.6 AFD (opt-in); fuzz overflow fixes; float repeat count stops; Phase 5 spawn work (stack slabs that start small, runnext); local measurements against Go are in bench/go_compare/README.md (not CI numbers); many-to-many channels are the gap left (next).
+- No Python bridge (owner's decision): parked unmerged on `claude/w2-wip-python`.
+- CI: Windows from source green on 3611bc03; cross-platform green on bc6fdb33 and on 3611bc03 except one macOS arm job GitHub never started. Rebased onto 4412371e (LSP change and seeds, no runtime overlap) and re-gated locally: FIXPOINT OK, correctness 230 rows (214 pass, 16 xfail) in both memory modes, wasm/IR/builtin checks pass.
+
 ### 2026-12-29 — resumed; batch five
 - Saturating timer deadlines; repeat size overflow stops; `receive ... after` parks (idle CPU 160 -> a few ticks); 5.5 runtime half; 4.2 runtime half; json/regex/term/TOML fresh-value leaks moved, `*_owned` HOFs. Rows sleep_huge_deadline, repeat_*_size, recv_after_*, send_move_*, field_set_*_memory, fresh_builtins_memory, store_overwrite_*.
 - Combined gate (batch four + five): FIXPOINT OK 51bd8bec768f098c; correctness 148 (135 pass, 13 xfail) plain and NO_FULLRC; with tags on only probe_div_zero and div_mod_zero_variants fail (div_i64 stays total until worker 4's compiler half); Prism 134/134 both modes; wasm, IR attrs and builtin kinds checks pass.
