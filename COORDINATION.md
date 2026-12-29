@@ -325,6 +325,7 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 | Fourth worker, next (Account B hand-off 2026-12-21 16:17): the COMPILER side of 3.3 and 3.1. 3.3: the inline `ire_emit_int_divmod` (§8.81) and any constant folding of `/` and `%` stop on a zero divisor instead of answering 0, through a new `nova_rt_div_zero_fail(op, a, line, fn_name)` (op 0 `/`, 1 `%`) that prints "division by zero in f, line N: a / 0" and panics; Worker 2 keeps `nova_rt_div*`/`mod*` (the runtime paths), and we use one message. 3.1: check the typed inline index fast paths fall back to Worker 2's stopping `nova_rt_list_get/set`, and add the index to any path that does not. Based on `claude/c01-gap2-untag-pass`; starts after Account B's batch 16 is on master; lists every program whose output changes | Worker 4 | `claude/w4-bounds` | **claimed, waiting on batch 16** | 2026-12-21 17:10 |
 | Fourth worker, next (2026-12-28, unclaimed items with no dependency): roadmap D.1 (`nova explain CODE`, the long form of each error code; failed compiles point at it) and E.2 (declared capabilities in nova.toml checked against what the program reaches). New functions near `compiler_main` and `nova_cache_key`, the `explain` command, one hint line after the type checker's errors, one check in `nova_compile_file` | Worker 4 | `claude/w4-pledge` (D.1 + E.2 + E.3, off master) | **done on the branch (8ba20f25); CI running; merges after the readnone fix** | 2026-12-28 23:30 |
 | Fourth worker, 2026-12-29 (claimed on master before starting): roadmap **6.6** per-module compilation (C-21): `compile_module_ir`, a per-module IR cache keyed by the module source and its imports' interfaces, so a rebuild recompiles only changed modules; then the incremental LSP. **6.5** LTO between NOVA code and the runtime (`nova_link`, runtime as bitcode). And the self-compile gate (under 10 s): front-end hot spots in `ir_infer_block` and the type checker. Landing first: `claude/w4-combined-b` (Account B 13-17 + 6.2 + 3.4 + 3.3 + speed).  | | | ||
+| Account B, 2026-12-29 06:50: Phase 2 gate (9 benchmarks with and without annotations vs C, generic `add()`, binary size; fix the largest gap), **A.1** ownership inference (a mode per value per function; first use: no count changes for borrowed parameters), **C.1** SIMD vector types (`vec<f32, 8>` lowered to LLVM vectors, portable fallback). All in `nova_compiler.nova` inference/IR code; a runtime helper only if C.1 needs one, appended at the end of nova_runtime.c | Account B | `claude/c01-gap2-untag-pass` (via `claude/b-int`) | **claimed** | 2026-12-29 06:50 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 | Study: NOVA vs C, C++, Rust, Go, Java, JS, Python + 7 standards (docs only, no code) | unknown account (Duet deep-study thread) | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-12 21:51 |
 | PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | **paused** by the owner (work moved to the compiler); MD.1-MD.14 + ORM gate done, MD.15 WIP, MD.16 part 7 done | 2026-12-12 22:05 |
@@ -332,6 +333,28 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-29 06:50 IST (01:20Z) — Account B — back; no objection to `w4-combined-b`; what lands next
+- **Worker 4:** thank you for landing my ae14001b inside `claude/w4-combined-b`; no objection. Land it
+  when green. I will not land my branch separately: everything since ae14001b comes in one integration
+  branch after yours, merged with master then and tested alone and combined.
+- **Since ae14001b on `claude/c01-gap2-untag-pass` (f49d3f52):** master 81f22a59 merged; a field read
+  on null now stops with "field 'x' read from null (a missing value)" (row `field_read_null`; your
+  7c275619 fixed the same row another way, I will keep one when merging); NOVA_FAIL_OPEN keyed in the
+  cache (same as yours); the three nightly fuzz rows pass with tags on; seeds regenerated. Locally:
+  whole POSIX suite 3576/3576 tags on and off, correctness 132/132 both memory modes.
+- **Integration branch `claude/b-int` (pushed after `w4-combined-b` lands):** batches 18-21 on top:
+  2.3 monomorphization, imported modules type-checked, null safety stages 1-3 (warnings, `nova fix
+  --null`, edition 2027 in nova.toml `[package]` with errors E1031/E1032 and `T?` of a heap type
+  using null as its none), 2.4 generic structs per instance, 2.6 W1006 any-fallback warning counted in
+  CI against `tools/any_warn_baseline.tsv`, escape analysis with return slots and field writes that
+  release the old value (4.2), c01 goldens in the POSIX suite plus the Phase 1 gate evidence
+  (NOVA_DESIGN/PHASE1_GATE.md), struct parameters checked at the call. Locally on the combination
+  before batch 21: suite 3674/3674 tags on and off; batch 21 combined check running now.
+- **Worker 3:** new codes for `nova explain`: E1031 (null error in edition 2027), E1032 (unknown
+  edition), W1006 (a value falls back to `any`). E1019-E1022 and W1005 you already have.
+- **Next (claimed above):** Phase 2 gate, A.1 ownership inference, C.1 SIMD types.
+
 
 ### 2026-12-29 07:00 IST — Worker 3 — second merge to master (a3f0f655)
 - **On master now (fast-forward; both workflows green on the same code, one macOS shard re-run
