@@ -9581,6 +9581,89 @@ static inline int64_t nova_from_double(double d) {
    read as a double: sqrt of a list element 9 gave 6.7e-162. */
 int64_t nova_rt_uniform_to_float(int64_t v) { return nova_from_double(nova_to_double(v)); }
 
+/* ── C-01 §8.102 (roadmap C.1): vec<T, N> ─────────────────────────────────────────────────────
+   Vectors are LLVM vector values in compiled code; the runtime only checks their array accesses
+   and reports failures.
+
+   A load or store of N lanes at `pos` is checked ONCE, not per lane: nova_rt_vec_view returns the
+   typed array `h` if it is one of element kind `kind`, else a static empty view, and the compiled
+   code tests pos >= 0 && pos <= view->size - N (size <= 2^40, so the subtraction cannot overflow)
+   before one vector access to data + pos. The view writes nothing and always returns, which is what
+   lets LLVM hoist it (and the size/data loads after it) out of a loop that stores nothing; it is
+   declared readonly for that, listed in tools/ir_attrs_debt.txt because find_tag hides it from
+   clang. Thread safety: it reads an array header like every other typed-array read; the sentinel
+   is never written. */
+static const NovaTypedArray nova_vec_empty_view = { NULL, 0, 0, -1 };
+
+int64_t nova_rt_vec_view(int64_t h, int64_t kind) {
+    NovaTypedArray* a = nova_ta_of(h);
+    if (!a || a->kind != kind || !a->data) return (int64_t)(uintptr_t)&nova_vec_empty_view;
+    return (int64_t)(uintptr_t)a;
+}
+
+static const char* nova_vec_kind_name(int64_t k) {
+    static const char* const names[NOVA_TA_KINDS] = { "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "f32", "f64" };
+    return (k >= 0 && k < NOVA_TA_KINDS) ? names[k] : "?";
+}
+
+static void nova_vec_fail(const char* msg) {
+    fprintf(stderr, "nova: panic: %s\n", msg);
+    nova_panic(msg);                          /* contained if spawned, fatal in main */
+    abort();                                  /* not reached: nova_panic exits or longjmps */
+}
+
+/* A failed check of nova_rt_vec_view's caller, named: not a typed array, the wrong element kind,
+   or the lanes past either end. Never returns. */
+void nova_rt_vec_oob(int64_t h, int64_t pos, int64_t lanes, int64_t kind, int64_t line) {
+    char msg[256];
+    NovaTypedArray* a = nova_ta_of(h);
+    const char* want = nova_vec_kind_name(kind);
+    if (!a)
+        snprintf(msg, sizeof msg, "line %lld: vec<%s, %lld> load/store needs a %s[] typed array, and this value is not a typed array",
+                 (long long)line, want, (long long)lanes, want);
+    else if (a->kind != kind)
+        snprintf(msg, sizeof msg, "line %lld: vec<%s, %lld> load/store needs a %s[] typed array, and this one is %s[]",
+                 (long long)line, want, (long long)lanes, want, nova_vec_kind_name(a->kind));
+    else
+        snprintf(msg, sizeof msg, "line %lld: vec<%s, %lld> load/store at index %lld needs %lld elements from there, and the %s[] has length %lld",
+                 (long long)line, want, (long long)lanes, (long long)pos, (long long)lanes, want, (long long)a->size);
+    nova_vec_fail(msg);
+}
+
+void nova_rt_vec_lane_oob(int64_t idx, int64_t lanes, int64_t line) {
+    char msg[160];
+    snprintf(msg, sizeof msg, "line %lld: lane index %lld is out of range for a vec of %lld lanes (0 to %lld)",
+             (long long)line, (long long)idx, (long long)lanes, (long long)(lanes - 1));
+    nova_vec_fail(msg);
+}
+
+/* Lane `i` of `vec<T, n>.of(lst)` for a list that is not a literal (a literal's elements are
+   lowered one by one): the list must have exactly n elements. A float lane (kind f32/f64) comes
+   back as raw double bits, an int lane as the int. Reads every storage kind of NovaList in place,
+   without deopting it: kind 2 holds raw doubles, kind 1 raw ints, kind 0 uniform values. */
+int64_t nova_rt_vec_list_lane(int64_t lst, int64_t i, int64_t n, int64_t kind, int64_t line) {
+    char msg[200];
+    const char* want = nova_vec_kind_name(kind);
+    NovaList* l = (lst && nova_mem_find_tag((void*)(uintptr_t)lst) == NOVA_MEM_LIST) ? (NovaList*)(uintptr_t)lst : NULL;
+    if (!l || l->size != n || i < 0 || i >= n) {
+        snprintf(msg, sizeof msg, "line %lld: vec<%s, %lld>.of needs a list of %lld elements, and this %s",
+                 (long long)line, want, (long long)n, (long long)n, l ? "list has a different length" : "value is not a list");
+        nova_vec_fail(msg);
+    }
+    int64_t v = l->data[i];
+    int is_float = (kind == NOVA_TA_F32 || kind == NOVA_TA_F64);
+    if (l->elem_kind == 1)
+        return is_float ? nova_from_double((double)v) : v;
+    if (is_float)
+        return l->elem_kind == 2 ? v : nova_from_double(nova_to_double(v));
+    if (l->elem_kind == 2 || (nova_is_box(v) && ((NovaBox*)(uintptr_t)v)->kind == NOVA_BOX_FLOAT)) {
+        snprintf(msg, sizeof msg, "line %lld: element %lld of vec<%s, %lld>.of is a float; int lanes take ints (convert with int(x))",
+                 (long long)line, (long long)i, want, (long long)n);
+        nova_vec_fail(msg);
+    }
+    return nova_rt_unbox(v);
+}
+
 /* C-01 §8.52: `a ** b` where an operand is a uniform value (`any`), answered by the operands'
    kinds as the typed forms answer: two ints give the exact int nova_rt_int_pow gives (uniform:
    tagged with the gate on), anything with a float gives a float box of pow(). The compiler sends

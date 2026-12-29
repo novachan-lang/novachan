@@ -1447,6 +1447,8 @@ fn parse_prefix(tokens: list, pos: int, pe: list) -> ParseResult
     else if kind == "KW" and val == "null"
         ParseResult(Expr("null", "", 0, [], [], ln), pos + 1)
     else if kind == "IDENT"
+        if val == "vec" and _vec_ctor_at(tokens, pos)
+            return parse_vec_ctor(tokens, pos, pe)
         ParseResult(Expr("ident", val, 0, [], [], ln), pos + 1)
     else if kind == "ATOM"
         // `:name` interned-symbol literal — lowered to the canonical string ":name"
@@ -2126,6 +2128,33 @@ fn parse_call_args(tokens: list, pos: int, callee: Expr, pe: list) -> ParseResul
                 ParseResult(Expr("method_call", value, 0, all_args, [], ln), p)
             else
                 ParseResult(Expr("dyn_call", "", 0, [callee] + cargs, [], ln), p)
+
+// C-01 §8.102: does `vec<T, N>.name(` start at `pos`? Only this whole token pattern is a vector
+// constructor, so a variable named `vec` (`vec < limit`) still parses as before.
+fn _vec_ctor_at(tokens: list, pos: int) -> bool
+    if not (tk(tokens, pos + 1) == "OP" and tv(tokens, pos + 1) == "<")
+        return false
+    if tk(tokens, pos + 2) != "IDENT" or tk(tokens, pos + 3) != "COMMA" or tk(tokens, pos + 4) != "INT"
+        return false
+    if not (tk(tokens, pos + 5) == "OP" and tv(tokens, pos + 5) == ">")
+        return false
+    tk(tokens, pos + 6) == "DOT" and tk(tokens, pos + 8) == "DELIM" and tv(tokens, pos + 8) == "("
+
+// `vec<f32, 8>.splat(x)` -> Expr("vec_new", "splat:f32", 8, [x]). The constructor name, element
+// type and lane count are checked by the type checker (E1033), which names the bad part.
+fn parse_vec_ctor(tokens: list, pos: int, pe: list) -> ParseResult
+    let ln = tl(tokens, pos)
+    let elem = tv(tokens, pos + 2)
+    let lanes_tok = tv(tokens, pos + 4)
+    let lanes = 0
+    if find(lanes_tok, "#") < 0 and len(lanes_tok) <= 3
+        lanes = int(lanes_tok)
+    let ctor = tv(tokens, pos + 7)
+    let call_r = parse_call_args(tokens, pos + 8, Expr("ident", ctor, 0, [], [], ln), pe)
+    match call_r.expr
+        Expr(_vt, _vv, _vn, vargs, _vf, _vl) =>
+            return ParseResult(Expr("vec_new", ctor + ":" + elem, lanes, vargs, [], ln), call_r.pos)
+    call_r
 
 fn parse_index(tokens: list, pos: int, target: Expr, pe: list) -> ParseResult
     let ln = tl(tokens, pos)
@@ -13921,11 +13950,242 @@ fn ir_resolve_method_overload(b: IrBuilder, recv_expr: Expr, method: string) -> 
             return ""
     candidate
 
+// ── C-01 §8.102: vec<T, N> in the IR ──────────────────────────────────────────────────────────
+// A vector is an SSA value of the LLVM vector type <N x T>, typed IrType("vec", T, [], N). It never
+// enters an i64 slot, so it never meets boxes, tags or reference counts: a vector local lives in a
+// stack slot of its own type (vslot_store / vslot_load, promoted to a register by mem2reg), and
+// every other place a vector could go (a parameter, a return, a container, a field, a capture, a
+// print) is refused here with E1034. Those places all lower their value through ir_lower_expr, so
+// refusing a vector there (ir_lower_vec_scalar) covers them; ops that take vectors lower their
+// operands through ir_lower_vec instead. The shapes agree with the checker's types by construction:
+// every vector starts at a constructor that spells its shape, or at a local one assigned.
+fn ir_vec_fatal(b: IrBuilder, code: string, msg: string, help: string)
+    print("error[" + code + "]: " + msg)
+    print("  --> " + b.ir_filename + ":" + str(b.ir_cur_line))
+    if help != ""
+        print("  = help: " + help)
+    print("compilation failed: 1 error(s)")
+    exit(1)
+
+fn ir_vec_refuse(b: IrBuilder, what: string)
+    ir_vec_fatal(b, "E1034", what, "a vec value can be bound with let, combined lane by lane, stored to a typed array with .store, read with v[i], or reduced with .sum(), .min(), .max(); parameters, returns, containers, fields, captures and printing take single values")
+
+// The shape ("f32:8") of the vector local `name` in the function being lowered, or "".
+// ir_locals is saved and reset per function and lambda, so these entries are too; "@vec@" alone
+// marks a function that has any.
+fn ir_vec_local(b: IrBuilder, name: string) -> string
+    if not contains(b.ir_locals, "@vec@")
+        return ""
+    let k = "@vec@" + name
+    if contains(b.ir_locals, k)
+        return b.ir_locals[k]
+    ""
+
+fn ir_vec_type(shape: string) -> IrType
+    IrType("vec", _vec_shape_elem(shape), [], _vec_shape_lanes(shape))
+
+fn ir_vec_lane_type(elem: string) -> IrType
+    if elem == "f32"
+        return ir_type_float_w("f32")
+    if elem == "f64"
+        return ir_type_float()
+    if elem == "i32"
+        return ir_type_int_w("i32")
+    if elem == "bool"
+        return ir_type_bool()
+    ir_type_int()
+
+fn ir_vec_is_cmp(op: string) -> bool
+    op == "<" or op == "<=" or op == ">" or op == ">=" or op == "==" or op == "!="
+
+// The shape of a vector-valued expression, or "" when it is not one.
+fn ir_vec_shape(b: IrBuilder, expr: Expr) -> string
+    match expr
+        Expr(tag, value, num, children, fields, eline) =>
+            if tag == "vec_new"
+                return slice(value, find(value, ":") + 1, len(value)) + ":" + str(num)
+            if tag == "ident"
+                return ir_vec_local(b, value)
+            if tag == "binop" and len(children) == 2
+                let ls = ir_vec_shape(b, children[0])
+                if ls != "" and ir_vec_is_cmp(value)
+                    return "bool:" + str(_vec_shape_lanes(ls))
+                return ls
+            if tag == "method_call" and value == "select" and len(children) == 3
+                if ir_vec_shape(b, children[0]) != ""
+                    return ir_vec_shape(b, children[1])
+    ""
+
+// Lowers a vector-valued expression to a register of vector type.
+fn ir_lower_vec(b: IrBuilder, expr: Expr) -> string
+    let sh = ir_vec_shape(b, expr)
+    if sh == ""
+        ir_vec_refuse(b, "a vec operation needs a vector here; this value is not one")
+    let vt = ir_vec_type(sh)
+    let dest = ir_fresh_reg(b)
+    match expr
+        Expr(tag, value, num, children, fields, eline) =>
+            if eline > 0
+                b.ir_cur_line = eline
+            if tag == "ident"
+                ir_emit_inst(b, "vslot_load", dest, vt, [], value, 0)
+                return dest
+            if tag == "binop"
+                let l = ir_lower_vec(b, children[0])
+                let r = ir_lower_vec(b, children[1])
+                ir_emit_inst(b, "vec_bin", dest, vt, [l, r], value + ":" + ir_vec_shape(b, children[0]), 0)
+                return dest
+            if tag == "method_call"
+                let m = ir_lower_vec(b, children[0])
+                let x = ir_lower_vec(b, children[1])
+                let y = ir_lower_vec(b, children[2])
+                ir_emit_inst(b, "vec_select", dest, vt, [m, x, y], "", 0)
+                return dest
+            let ctor = slice(value, 0, find(value, ":"))
+            if ctor == "splat"
+                ir_emit_inst(b, "vec_splat", dest, vt, [ir_lower_expr(b, children[0])], "", 0)
+                return dest
+            if ctor == "load"
+                let arr = ir_lower_expr(b, children[0])
+                let pos = ir_lower_expr(b, children[1])
+                ir_emit_side(b, "vec_load", dest, vt, [arr, pos], "", b.ir_cur_line)
+                return dest
+            match children[0]
+                Expr(lt, lv, ln, lch, lf, ll) =>
+                    if lt == "list"
+                        let regs = []
+                        for le in lch
+                            push(regs, ir_lower_expr(b, le))
+                        ir_emit_inst(b, "vec_build", dest, vt, regs, "", 0)
+                        return dest
+            ir_emit_side(b, "vec_from_list", dest, vt, [ir_lower_expr(b, children[0])], "", b.ir_cur_line)
+    dest
+
+// A scalar-valued use of a vector (`v.sum()`, `v[i]`, `len(v)`, `v.store(a, i)`), lowered; a vector
+// where a single value belongs, refused; "" for any expression that involves no vector.
+fn ir_lower_vec_scalar(b: IrBuilder, expr: Expr) -> string
+    match expr
+        Expr(tag, value, num, children, fields, eline) =>
+            if tag == "vec_new"
+                ir_vec_refuse(b, "a vec value is used where a single value is expected")
+            if tag == "ident"
+                if ir_vec_local(b, value) != ""
+                    ir_vec_refuse(b, "the vec '" + value + "' is used where a single value is expected")
+                return ""
+            if len(children) == 0
+                return ""
+            if tag == "call" and value == "len" and len(children) == 1
+                let ls = ir_vec_shape(b, children[0])
+                if ls == ""
+                    return ""
+                // The lane count is part of the type: a constant, and the vector is not evaluated.
+                let lr = ir_fresh_reg(b)
+                ir_emit_inst(b, "const_int", lr, ir_type_int(), [], str(_vec_shape_lanes(ls)), _vec_shape_lanes(ls))
+                return lr
+            if tag == "index" and len(children) == 2
+                let xs = ir_vec_shape(b, children[0])
+                if xs == ""
+                    return ""
+                let xv = ir_lower_vec(b, children[0])
+                let xi = ir_lower_expr(b, children[1])
+                let xr = ir_fresh_reg(b)
+                ir_emit_side(b, "vec_extract", xr, ir_vec_lane_type(_vec_shape_elem(xs)), [xv, xi], xs, b.ir_cur_line)
+                return xr
+            if tag == "method_call" and ti_vec_method(value)
+                let ms = ir_vec_shape(b, children[0])
+                if ms == ""
+                    return ""
+                if value == "select"
+                    ir_vec_refuse(b, "a vec value is used where a single value is expected")
+                let mv = ir_lower_vec(b, children[0])
+                let mr = ir_fresh_reg(b)
+                if value == "store"
+                    let sa = ir_lower_expr(b, children[1])
+                    let si = ir_lower_expr(b, children[2])
+                    ir_emit_side(b, "vec_store", "", ir_vec_type(ms), [mv, sa, si], "", b.ir_cur_line)
+                    ir_emit_inst(b, "const_int", mr, ir_type_int(), [], "0", 0)
+                    return mr
+                // A mask's lane type is bool, so any/all give a bool and sum/min/max one lane value.
+                ir_emit_inst(b, "vec_reduce", mr, ir_vec_lane_type(_vec_shape_elem(ms)), [mv], value + ":" + ms, 0)
+                return mr
+    ""
+
+// `let v = <vector>` / `v = <vector>` / `let v: vec<T, N> = ...`: true when the statement was a
+// vector store and has been lowered.
+fn ir_vec_assign(b: IrBuilder, name: string, expr: Expr, params: list, annotations: list) -> bool
+    if name != ""
+        let sh = ir_vec_shape(b, expr)
+        let ann = ""
+        if len(params) > 0
+            match params[0]
+                Param(pn, pt, pd) =>
+                    ann = _vec_ann_shape(pt)
+        if sh == "" and ann == ""
+            if ir_vec_local(b, name) != ""
+                ir_vec_refuse(b, "'" + name + "' is a " + _vec_shape_name(ir_vec_local(b, name)) + " in this function; a later let cannot bind it to another kind of value")
+            return false
+        if sh == ""
+            ir_vec_refuse(b, "'" + name + "' is declared " + _vec_shape_name(ann) + " but its value is not a vector")
+        if b.ir_top == 1 and ir_is_mvar(b, name)
+            ir_vec_refuse(b, "the vec '" + name + "' would be a module variable; declare it inside a function")
+        if contains(b.ir_locals, name) and ir_vec_local(b, name) == ""
+            ir_vec_refuse(b, "'" + name + "' already names a value that is not a vector in this function; use another name")
+        ir_vec_bind(b, name, sh, expr)
+        return true
+    if len(annotations) == 0
+        return false
+    match annotations[0]
+        Expr(at, av, an, ac, af, al) =>
+            if at == "ident" and ir_vec_local(b, av) != ""
+                ir_vec_bind(b, av, ir_vec_shape(b, expr), expr)
+                return true
+            if at == "index" and len(ac) == 2 and ir_vec_shape(b, ac[0]) != ""
+                ir_vec_refuse(b, "vec lanes cannot be assigned one at a time; build a new vector (.of, .splat, select)")
+    false
+
+// Stores the vector `expr` (shape `sh`) into the vector local `name`.
+fn ir_vec_bind(b: IrBuilder, name: string, sh: string, expr: Expr)
+    let cur = ir_vec_local(b, name)
+    if sh == ""
+        ir_vec_refuse(b, "the vec '" + name + "' can only be assigned another vector of its shape")
+    if cur != "" and cur != sh
+        ir_vec_fatal(b, "E1033", "vec shape mismatch: '" + name + "' is a " + _vec_shape_name(cur) + ", the value is a " + _vec_shape_name(sh), "")
+    let r = ir_lower_vec(b, expr)
+    ir_emit_side(b, "vslot_store", "", ir_vec_type(sh), [r], name, 0)
+    b.ir_locals[name] = 1
+    b.ir_locals["@vec@"] = 1
+    b.ir_locals["@vec@" + name] = sh
+
+// `acc += x` on a vector local.
+fn ir_vec_compound(b: IrBuilder, op: string, expr: Expr, annotations: list) -> bool
+    if len(annotations) == 0
+        return false
+    match annotations[0]
+        Expr(at, av, an, ac, af, al) =>
+            if at == "ident" and ir_vec_local(b, av) != ""
+                if op != "+=" and op != "-=" and op != "*=" and op != "/="
+                    ir_vec_fatal(b, "E1033", "'" + op + "' is not a vec operation", "vectors support += -= *= /=")
+                let bin = Expr("binop", slice(op, 0, 1), 0, [annotations[0], expr], [], al)
+                ir_vec_bind(b, av, ir_vec_shape(b, bin), bin)
+                return true
+    false
+
+// A closure or spawned process copies its captures into i64 cells, which cannot hold a vector.
+fn ir_vec_no_capture(b: IrBuilder, caps: list)
+    for c in caps
+        if ir_vec_local(b, c) != ""
+            ir_vec_refuse(b, "a closure or spawn cannot capture the vec '" + c + "'")
+
 fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
     match expr
         Expr(tag, value, num, children, fields, eline) =>
             if eline > 0
                 b.ir_cur_line = eline
+            // C-01 §8.102: a use of a vector that gives one value, or a vector where one value belongs.
+            if tag == "vec_new" or tag == "ident" or tag == "index" or tag == "method_call" or (tag == "call" and value == "len")
+                let _vsr = ir_lower_vec_scalar(b, expr)
+                if _vsr != ""
+                    return _vsr
             if tag == "int"
                 let dest = ir_fresh_reg(b)
                 // LOCK-4 inc3b: a sized suffix literal carries its width in the VALUE string as
@@ -14604,6 +14864,7 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                 let free = []
                 collect_free_vars_inner(body_expr, bound, free)
                 let captures = filter_captures(free, b.ir_fname_set, b.ir_sdefs, b.ir_const_baked, b.ir_locals, b.ir_mvars, b.ir_builtin_names)
+                ir_vec_no_capture(b, captures)
                 let tramp_name = ir_lift_lambda(b, lam_params, body_expr, captures)
                 let capture_regs = []
                 for cap in captures
@@ -15207,6 +15468,7 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                     for sp_s in sp_call_body
                         collect_free_vars_stmt(sp_s, sp_bound, sp_free)
                     let sp_caps = filter_captures(sp_free, b.ir_fname_set, b.ir_sdefs, b.ir_const_baked, b.ir_locals, b.ir_mvars, b.ir_builtin_names)
+                    ir_vec_no_capture(b, sp_caps)
                     let sp_tramp = ir_lift_nested_fn(b, "__spawn_call", [], sp_call_body, sp_caps)
                     let sp_cap_regs = []
                     for sp_cap in sp_caps
@@ -16506,6 +16768,10 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                                             else if b.ir_list_elem_stype[_pe_lv] != _pe_elem
                                                 b.ir_list_elem_stype[_pe_lv] = "!"        // differing struct -> heterogeneous, poison
                 ir_lower_expr(b, expr)
+            else if tag == "assign" and ir_vec_assign(b, name, expr, params, annotations)
+                b.ir_cur_line = sline   // C-01 §8.102: a vector local's store, lowered by ir_vec_assign
+            else if tag == "compound_assign" and ir_vec_compound(b, name, expr, annotations)
+                b.ir_cur_line = sline   // C-01 §8.102: `acc += x` on a vector local
             else if tag == "let" and b.ir_top == 1 and ir_is_mvar(b, name)
                 ir_mvar_store(b, name, ir_lower_expr(b, expr))
             else if tag == "let"
@@ -17242,6 +17508,7 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                 for sp_s in body
                     collect_free_vars_stmt(sp_s, sp_bound, sp_free)
                 let sp_caps = filter_captures(sp_free, b.ir_fname_set, b.ir_sdefs, b.ir_const_baked, b.ir_locals, b.ir_mvars, b.ir_builtin_names)
+                ir_vec_no_capture(b, sp_caps)
                 let sp_tramp = ir_lift_nested_fn(b, "__spawn", params, body, sp_caps)
                 let sp_cap_regs = []
                 for sp_cap in sp_caps
@@ -17280,6 +17547,7 @@ fn ir_lower_stmt(b: IrBuilder, stmt: Stmt)
                 for s in body
                     collect_free_vars_stmt(s, fn_bound, free)
                 let captures = filter_captures(free, b.ir_fname_set, b.ir_sdefs, b.ir_const_baked, b.ir_locals, b.ir_mvars, b.ir_builtin_names)
+                ir_vec_no_capture(b, captures)
                 let tramp_name = ir_lift_nested_fn(b, name, params, body, captures)
                 let capture_regs = []
                 for cap in captures
@@ -18388,6 +18656,9 @@ fn _ir_lower_function_body(b: IrBuilder, stmt: Stmt) -> IrFunction
             for p in params
                 match p
                     Param(pname, ptype, pdefault) =>
+                        if _vec_ann_shape(ptype) != ""
+                            b.ir_cur_line = sline
+                            ir_vec_refuse(b, "the parameter '" + pname + "' of '" + name + "' is a vec; a function takes single values")
                         push(ir_params, IrParam(pname, source_type_to_ir(ptype)))
                         // C-01 §8.90: also a parameter declared as a generic struct (`b: Box<int>`,
                         // `b: Box<T>`): a clone keyed by the instance its callers pass reads it raw.
@@ -18699,6 +18970,91 @@ fn _ta_elem_of_ann(ann: string) -> string
         return ""
     slice(ann, 0, n - 2)
 
+// ── C-01 §8.102 (roadmap C.1): SIMD vector types `vec<T, N>` ─────────────────────────────────
+// One spelling, in annotations and constructors alike: `vec<f32, 8>.splat(x)`, `.of(list)`,
+// `.load(arr, i)`. The checker types a vector as NType("vec", T, [], N); the IR and the emitter
+// carry the same pair as a SHAPE string "T:N" and an IrType("vec", T, [], N), and lower it to the
+// LLVM vector type <N x T>, which LLVM legalizes for any target (split into native registers, or
+// scalarized where the target has none). T is f32, f64, i32 or i64; a comparison gives a mask,
+// `vec<bool, N>`. N is a power of two from 2 to 64.
+fn _vec_elem_ok(t: string) -> bool
+    t == "f32" or t == "f64" or t == "i32" or t == "i64"
+
+fn _vec_lanes_ok(n: int) -> bool
+    n == 2 or n == 4 or n == 8 or n == 16 or n == 32 or n == 64
+
+fn _vec_shape_elem(s: string) -> string
+    slice(s, 0, find(s, ":"))
+
+fn _vec_shape_lanes(s: string) -> int
+    int(slice(s, find(s, ":") + 1, len(s)))
+
+// "vec<f32, 8>", for messages.
+fn _vec_shape_name(s: string) -> string
+    "vec<" + _vec_shape_elem(s) + ", " + str(_vec_shape_lanes(s)) + ">"
+
+// "vec<f32,8>" (an annotation as parse_type_args_tail spells it) -> "f32:8"; "" for any other
+// annotation. Element and lane count are checked later (E1033); a lane count of more than three
+// digits is kept as 0 so that check names it instead of int() overflowing.
+fn _vec_ann_shape(ann: string) -> string
+    let n = len(ann)
+    if n < 8 or slice(ann, 0, 4) != "vec<" or slice(ann, n - 1, n) != ">"
+        return ""
+    let inner = slice(ann, 4, n - 1)
+    let c = find(inner, ",")
+    if c <= 0
+        return ""
+    let lanes = slice(inner, c + 1, len(inner))
+    if not _is_const_generic_arg(lanes)
+        return ""
+    if len(lanes) > 3
+        lanes = "0"
+    slice(inner, 0, c) + ":" + lanes
+
+// LLVM element type, its size in bytes, and the typed-array kind (nova_rt_tarray_new) of a lane type.
+fn _vec_llvm_elem(t: string) -> string
+    if t == "f32"
+        return "float"
+    if t == "f64"
+        return "double"
+    if t == "i32"
+        return "i32"
+    if t == "i64"
+        return "i64"
+    "i1"
+
+fn _vec_elem_bytes(t: string) -> int
+    if t == "f32" or t == "i32"
+        return 4
+    if t == "f64" or t == "i64"
+        return 8
+    1
+
+fn _vec_ta_kind(t: string) -> int
+    if t == "f32"
+        return 8
+    if t == "f64"
+        return 9
+    if t == "i32"
+        return 4
+    6
+
+fn _vec_is_float(t: string) -> bool
+    t == "f32" or t == "f64"
+
+// "<8 x float>"
+fn _vec_llvm_ty(elem: string, lanes: int) -> string
+    "<" + str(lanes) + " x " + _vec_llvm_elem(elem) + ">"
+
+// The alignment of a whole vector in a stack slot: its size, at most 64 (a mask: 1).
+fn _vec_slot_align(elem: string, lanes: int) -> int
+    if elem == "bool"
+        return 1
+    let a = lanes * _vec_elem_bytes(elem)
+    if a > 64
+        return 64
+    a
+
 // Is `w` a known sized-int width name (used to recognize sized annotations)?
 fn _is_sized_int_name(w: string) -> bool
     w == "u8" or w == "u16" or w == "u32" or w == "u64" or w == "i8" or w == "i16" or w == "i32" or w == "i64" or w == "usize" or w == "isize"
@@ -18764,6 +19120,10 @@ fn nt_struct(sname: string) -> NType
 fn nt_const(n: int) -> NType
     NType("const", str(n), [], n)
 
+// C-01 §8.102: `vec<elem, lanes>`; the lane count rides in `id`, as a const generic's value does.
+fn nt_vec(elem: string, lanes: int) -> NType
+    NType("vec", elem, [], lanes)
+
 // Is this annotation token an integer literal (a const-generic argument rather than a type name)?
 fn _is_const_generic_arg(t: string) -> bool
     if len(t) == 0
@@ -18790,6 +19150,24 @@ fn nt_get_kind(t: NType) -> string
         NType(k, n, p, i) =>
             return k
     return ""
+
+fn nt_get_name(t: NType) -> string
+    match t
+        NType(k, n, p, i) =>
+            return n
+    return ""
+
+fn nt_get_params(t: NType) -> list
+    match t
+        NType(k, n, p, i) =>
+            return p
+    return []
+
+fn nt_get_id(t: NType) -> int
+    match t
+        NType(k, n, p, i) =>
+            return i
+    return 0
 
 // ── TiState: inference state ─────────────────────────────────────────────────
 
@@ -19255,6 +19633,8 @@ fn ti_type_str_k(t: NType, show_null: bool) -> string
                 return "null"
             if kind == "const"
                 return name
+            if kind == "vec"
+                return "vec<" + name + ", " + str(id) + ">"
             if kind == "list" and len(params) > 0
                 return "List<" + ti_type_str_k(params[0], show_null) + ">"
             if kind == "dict" and len(params) >= 2
@@ -19454,6 +19834,11 @@ fn ti_unify_d(st: TiState, a: NType, b: NType, line: int, depth: int)
                                 ti_error(st, "numeric width mismatch: " + wan + " vs " + wbn + " (convert explicitly, e.g. " + wbn + "(x))", line)
                             return
                         if wak == "string" or wak == "bool" or wak == "unit" or wak == "nothing" or wak == "any" or wak == "range"
+                            return
+                        if wak == "vec"
+                            // C-01 §8.102: two vectors meet only with the same lane type and count.
+                            if wan != wbn or wai != wbi
+                                ti_error_full(st, "E1033", "vec shape mismatch: " + ti_type_str(wa) + " vs " + ti_type_str(wb), line, "both sides must have the same element type and lane count; build the other side as " + ti_type_str(wa))
                             return
                         if wak == "var"
                             if wai == wbi
@@ -21437,6 +21822,185 @@ fn ti_infer_struct_init(st: TiState, sname: string, items: list, line: int) -> N
 
 // ── Source type annotation to NType ──────────────────────────────────────────
 
+// ── C-01 §8.102: type rules of `vec<T, N>` ────────────────────────────────────────────────────
+fn ti_vec_ann_type(ann: string) -> NType
+    let sh = _vec_ann_shape(ann)
+    nt_vec(_vec_shape_elem(sh), _vec_shape_lanes(sh))
+
+// The scalar type of one lane: what `v[i]`, `v.sum()`, `v.min()` and `v.max()` give.
+fn ti_vec_lane_type(elem: string) -> NType
+    if elem == "f32"
+        return nt_float_w("f32")
+    if elem == "f64"
+        return nt_float()
+    if elem == "i32"
+        return nt_int_w("i32")
+    if elem == "bool"
+        return nt_bool()
+    nt_int()
+
+fn ti_vec_err(st: TiState, msg: string, line: int, help: string) -> NType
+    ti_error_full(st, "E1033", msg, line, help)
+    nt_any()
+
+// A scalar that fills `elem` lanes (a splat value, an element of `.of`). Float lanes take a float
+// or an int (converted); int lanes take an int. An explicit width other than the lane's is refused,
+// as for scalars (convert with f32(x) / i32(x)). A value the checker cannot see yet passes and is
+// converted at run time.
+fn ti_vec_check_scalar(st: TiState, elem: string, t: NType, line: int, what: string)
+    let w = ti_walk(st, t)
+    let k = nt_get_kind(w)
+    if k == "var" or k == "any" or k == "nothing"
+        return
+    let ok = k == "int" or (k == "float" and _vec_is_float(elem))
+    if ok
+        let wn = nt_get_name(w)
+        if wn == "" or wn == elem or (k == "int" and _vec_is_float(elem))
+            return
+        ti_vec_err(st, what + " is " + ti_type_str(w) + ", but the lanes are " + elem, line, "convert it first: " + elem + "(x)")
+        return
+    ti_vec_err(st, what + " is " + ti_type_str(w) + ", which cannot fill " + elem + " lanes", line, "a vec<" + elem + ", N> holds " + elem + " values")
+
+// A lane index or array position: an int.
+fn ti_vec_check_index(st: TiState, t: NType, line: int, what: string)
+    let k = nt_get_kind(ti_walk(st, t))
+    if k == "var" or k == "any" or k == "nothing" or k == "int"
+        return
+    ti_vec_err(st, what + " must be an int, not " + ti_type_str(ti_walk(st, t)), line, "")
+
+// `vec<T, N>.splat(x)` / `.of(list)` / `.load(arr, i)`.
+fn ti_infer_vec_new(st: TiState, value: string, lanes: int, args: list, line: int) -> NType
+    let c = find(value, ":")
+    let ctor = slice(value, 0, c)
+    let elem = slice(value, c + 1, len(value))
+    let ats = []
+    for a in args
+        push(ats, ti_infer_expr(st, a))
+    if not _vec_elem_ok(elem)
+        return ti_vec_err(st, "vec element type must be f32, f64, i32 or i64, not '" + elem + "'", line, "write vec<f32, 8>, vec<f64, 4>, vec<i32, 8> or vec<i64, 4>")
+    if not _vec_lanes_ok(lanes)
+        return ti_vec_err(st, "vec lane count must be a power of two from 2 to 64, not " + str(lanes), line, "")
+    let vt = nt_vec(elem, lanes)
+    let name = ti_type_str(vt)
+    if ctor == "splat"
+        if len(args) != 1
+            return ti_vec_err(st, name + ".splat takes 1 argument, got " + str(len(args)), line, "")
+        ti_vec_check_scalar(st, elem, ats[0], line, "the splat value")
+        return vt
+    if ctor == "of"
+        if len(args) != 1
+            return ti_vec_err(st, name + ".of takes 1 list, got " + str(len(args)) + " arguments", line, "")
+        match args[0]
+            Expr(lt, lv, ln, lch, lf, ll) =>
+                if lt == "list"
+                    if len(lch) != lanes
+                        return ti_vec_err(st, name + ".of needs " + str(lanes) + " elements, the list has " + str(len(lch)), line, "")
+                    let li = 0
+                    while li < len(lch)
+                        ti_vec_check_scalar(st, elem, ti_infer_expr(st, lch[li]), line, "element " + str(li))
+                        li = li + 1
+                    return vt
+        let lw = ti_walk(st, ats[0])
+        let lk = nt_get_kind(lw)
+        if lk == "list" and len(nt_get_params(lw)) > 0
+            ti_vec_check_scalar(st, elem, nt_get_params(lw)[0], line, "the list's element")
+        else if lk != "var" and lk != "any" and lk != "nothing"
+            return ti_vec_err(st, name + ".of takes a list, not " + ti_type_str(lw), line, "")
+        return vt
+    if ctor == "load"
+        if len(args) != 2
+            return ti_vec_err(st, name + ".load takes (array, index), got " + str(len(args)) + " arguments", line, "")
+        ti_vec_check_index(st, ats[1], line, "the load position")
+        return vt
+    ti_vec_err(st, name + " has no constructor '" + ctor + "'", line, "use " + name + ".splat(x), .of(list) or .load(array, i)")
+
+// `a op b` where a or b is a vec: both sides vectors of one shape; + - * / give that shape, a
+// comparison gives the mask vec<bool, N>.
+fn ti_infer_vec_binop(st: TiState, op: string, l: NType, r: NType, line: int) -> NType
+    let lk = nt_get_kind(l)
+    let rk = nt_get_kind(r)
+    if lk != "vec" or rk != "vec"
+        if lk == "var" or rk == "var"
+            ti_unify(st, l, r, line)
+        else
+            let vs = l
+            let os = r
+            if lk != "vec"
+                vs = r
+                os = l
+            return ti_vec_err(st, "'" + op + "' mixes a " + ti_type_str(vs) + " with a " + ti_type_str(os), line, "make the scalar a vector first: " + ti_type_str(vs) + ".splat(x)")
+        if lk == "vec"
+            return ti_infer_vec_binop_shape(st, op, l, line)
+        return ti_infer_vec_binop_shape(st, op, r, line)
+    if nt_get_name(l) == "bool" or nt_get_name(r) == "bool"
+        return ti_vec_err(st, "'" + op + "' is not defined on a vec<bool, N> mask", line, "use mask.select(a, b), mask.any() or mask.all()")
+    ti_unify(st, l, r, line)
+    ti_infer_vec_binop_shape(st, op, l, line)
+
+fn ti_infer_vec_binop_shape(st: TiState, op: string, v: NType, line: int) -> NType
+    if op == "+" or op == "-" or op == "*" or op == "/"
+        return v
+    if op == "<" or op == "<=" or op == ">" or op == ">=" or op == "==" or op == "!="
+        return nt_vec("bool", nt_get_id(v))
+    ti_vec_err(st, "'" + op + "' is not a vec operation", line, "vectors support + - * / and the comparisons < <= > >= == != (lane by lane)")
+
+// Methods on a vector receiver: sum/min/max (one lane value), any/all (masks), select (masks),
+// store(arr, i).
+fn ti_vec_method(m: string) -> bool
+    m == "sum" or m == "min" or m == "max" or m == "any" or m == "all" or m == "select" or m == "store"
+
+// Receivers worth inferring early to see whether they are vectors: those that can be one.
+fn ti_vec_recv_cand(e: Expr) -> bool
+    match e
+        Expr(t, v, n, c, f, l) =>
+            return t == "ident" or t == "vec_new" or t == "binop" or (t == "method_call" and v == "select")
+    false
+
+fn ti_infer_vec_method(st: TiState, m: string, vt: NType, args: list, line: int) -> NType
+    let elem = nt_get_name(vt)
+    let lanes = nt_get_id(vt)
+    let name = ti_type_str(vt)
+    let ats = []
+    let ai = 1
+    while ai < len(args)
+        push(ats, ti_infer_expr(st, args[ai]))
+        ai = ai + 1
+    if m == "any" or m == "all" or m == "select"
+        if elem != "bool"
+            return ti_vec_err(st, "." + m + "() needs a vec<bool, N> mask (from a comparison), not " + name, line, "compare two vectors to get a mask: a < b")
+        if m == "select"
+            if len(ats) != 2
+                return ti_vec_err(st, "mask.select takes (a, b), got " + str(len(ats)) + " arguments", line, "")
+            let aw = ti_walk(st, ats[0])
+            if nt_get_kind(aw) == "vec" and nt_get_id(aw) != lanes
+                return ti_vec_err(st, "a " + name + " mask cannot select between " + ti_type_str(aw) + " values", line, "the mask and both vectors need the same lane count")
+            if nt_get_kind(aw) != "vec" and nt_get_kind(aw) != "var"
+                return ti_vec_err(st, "mask.select picks between two vectors, not " + ti_type_str(aw), line, "")
+            ti_unify(st, ats[0], ats[1], line)
+            return ats[0]
+        if len(ats) != 0
+            return ti_vec_err(st, "." + m + "() takes no arguments", line, "")
+        return nt_bool()
+    if elem == "bool"
+        return ti_vec_err(st, "." + m + "() is not defined on a mask", line, "use mask.select(a, b) first")
+    if m == "store"
+        if len(ats) != 2
+            return ti_vec_err(st, name + ".store takes (array, index), got " + str(len(ats)) + " arguments", line, "")
+        ti_vec_check_index(st, ats[1], line, "the store position")
+        return nt_unit()
+    if len(ats) != 0
+        return ti_vec_err(st, "." + m + "() takes no arguments", line, "")
+    ti_vec_lane_type(elem)
+
+// `v[i]`: one lane. A literal index is checked here; any other one at run time.
+fn ti_infer_vec_index(st: TiState, vt: NType, kt: NType, key: Expr, line: int) -> NType
+    ti_vec_check_index(st, kt, line, "a lane index")
+    match key
+        Expr(kt2, kv, kn, kc, kf, kl) =>
+            if kt2 == "int" and (kn < 0 or kn >= nt_get_id(vt))
+                return ti_vec_err(st, "lane index " + str(kn) + " is out of range for " + ti_type_str(vt) + " (0 to " + str(nt_get_id(vt) - 1) + ")", line, "")
+    ti_vec_lane_type(nt_get_name(vt))
+
 fn ti_ann_to_type(ann: string) -> NType
     if ann == "int" or ann == "Int"
         return nt_int()
@@ -21465,6 +22029,8 @@ fn ti_ann_to_type(ann: string) -> NType
     // width-carrying list would have. Typed `any` so the existing tarray_* builtins accept it.
     if _ta_elem_of_ann(ann) != "" and _ta_kind_of(_ta_elem_of_ann(ann)) >= 0
         return nt_any()
+    if _vec_ann_shape(ann) != ""
+        return ti_vec_ann_type(ann)
     if ann == "float" or ann == "Float"
         return nt_float()
     // BOTH float widths are EXPLICIT. Mapping f64 to the width-less default would make
@@ -21538,6 +22104,8 @@ fn ti_ann_to_type_g(st: TiState, ann: string, gmap: dict) -> NType
     // be a generic parameter name or an alias.
     if _is_const_generic_arg(ann)
         return nt_const(parse_int(ann))
+    if _vec_ann_shape(ann) != ""
+        return ti_vec_ann_type(ann)
     if contains(gmap, ann)
         return gmap[ann]
     // Resolve transparent type aliases (type Name = Target) before any
@@ -21847,6 +22415,8 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                 if len(children) > 0
                     return ti_infer_expr(st, children[0])
                 return nt_any()
+            if tag == "vec_new"
+                return ti_infer_vec_new(st, value, num, children, eline)
             if tag == "ident"
                 let _hv_t = ti_unit_ctor_value(st, value, ti_lookup(st, value, eline))
                 // C-01 §8.77: a builtin named bare is a function value, except the few that cannot be.
@@ -22188,6 +22758,11 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                                 else
                                     ti_error(st, "module '" + rval + "' has no exported function '" + value + "'", eline)
                                     return nt_any()
+                // C-01 §8.102: sum/min/max/any/all/select/store on a vector receiver.
+                if ti_vec_method(value) and len(children) > 0 and ti_vec_recv_cand(children[0])
+                    let _vm_rt = ti_walk(st, ti_infer_expr(st, children[0]))
+                    if nt_get_kind(_vm_rt) == "vec"
+                        return ti_infer_vec_method(st, value, _vm_rt, children, eline)
                 let _mc_sole = ""
                 let _mc_multi = 0
                 let _mc_tkeys = keys(st.ti_type_methods)
@@ -22253,6 +22828,9 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
             if tag == "binop"
                 let left = ti_infer_expr(st, children[0])
                 let right = ti_infer_expr(st, children[1])
+                // C-01 §8.102: an operator with a vector on either side is lane by lane.
+                if nt_get_kind(ti_walk(st, left)) == "vec" or nt_get_kind(ti_walk(st, right)) == "vec"
+                    return ti_infer_vec_binop(st, value, ti_walk(st, left), ti_walk(st, right), eline)
                 if value == "+" or value == "-" or value == "/" or value == "%" or value == "**"
                     ti_constrain(st, left, right, eline)
                     if value != "+"
@@ -22296,6 +22874,8 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                 return left
             if tag == "unary"
                 let operand = ti_infer_expr(st, children[0])
+                if nt_get_kind(ti_walk(st, operand)) == "vec"
+                    return ti_vec_err(st, "unary '" + value + "' is not a vec operation", eline, "write vec<T, N>.splat(0) - v to negate")
                 if value == "not"
                     ti_constrain(st, operand, nt_bool(), eline)
                     return nt_bool()
@@ -22351,6 +22931,8 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                 let idx_subj = ti_infer_expr(st, children[0])
                 let idx_key = ti_infer_expr(st, children[1])
                 let idx_w = ti_walk(st, idx_subj)
+                if nt_get_kind(idx_w) == "vec"
+                    return ti_infer_vec_index(st, idx_w, idx_key, children[1], eline)
                 // C-01 §8.91: a container whose type is still a variable here is usually bound by a
                 // deferred constraint (`let lines = split(...)`), so resolve them first, as a field
                 // read does (§8.67) -- the read then has the element type instead of `any`. §8.85 left
@@ -27450,6 +28032,13 @@ fn ir_infer_one(rt: dict, st: dict, frt: dict, inst: IrInst) -> IrInst
             else if op == "fn_ptr_of"
                 rt[dest] = "int"
                 return IrInst(op, dest, ir_type_int(), args, value, num, effect, line)
+            else if op == "vec_reduce" or op == "vec_extract"
+                // C-01 §8.102: one lane's value, raw -- a float (an f32 one rounded to f32), an int
+                // (an i32 one sign-extended) or a bool 0/1 -- so it is typed like any such register.
+                rt[dest] = typ.kind
+                if typ.name != ""
+                    rt["@w@" + dest] = typ.name
+                return inst
             else if op == "inline_asm"
                 // 7.1: always i64. Without this the result register has no recorded type and
                 // downstream consumers guess -- the exact "missing type-tracking entry" class
@@ -29107,6 +29696,28 @@ fn ir_builtin_dict_key_param(name: string, idx: int) -> bool
         return find("|nova_rt_dict_set|nova_rt_dict_get_default|nova_rt_dict_get_or|nova_rt_dict_has_key|nova_rt_dict_update_value|nova_rt_dict_delete|nova_rt_dict_del|nova_rt_dict_swap|nova_rt_dict_rename_key|", "|" + name + "|") != -1
     idx == 2 and (name == "nova_rt_dict_swap" or name == "nova_rt_dict_rename_key")
 
+// C-01 §8.102: the scalar operands of a vector op, as the raw value the op reads: a lane value
+// for float lanes is a double (an int or a uniform value converted, as a float destination
+// converts it), and for int lanes, like an array position or lane index, a raw int (a uniform
+// one decoded). The vector operands are vector registers and pass unchanged.
+fn ir_vec_conv_args(rt: dict, new_insts: list, ti: IrInst) -> IrInst
+    match ti
+        IrInst(op, dest, typ, args, value, num, effect, line) =>
+            let lane_args = op == "vec_splat" or op == "vec_build"
+            let na = []
+            let i = 0
+            while i < len(args)
+                let a = args[i]
+                let pos = (op == "vec_load" and i == 1) or (op == "vec_store" and i == 2) or (op == "vec_extract" and i == 1)
+                if lane_args and _vec_is_float(typ.name)
+                    a = ir_float_dest_conv(rt, new_insts, a, line)
+                else if (lane_args or pos) and contains(rt, a) and (rt[a] == "any" or rt[a] == "val")
+                    a = ir_untag_int_reg(rt, new_insts, a, line)
+                push(na, a)
+                i = i + 1
+            return IrInst(op, dest, typ, na, value, num, effect, line)
+    ti
+
 fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> IrBlock
     match block
         IrBlock(label, insts, terminator) =>
@@ -29141,7 +29752,10 @@ fn ir_infer_block(rt: dict, st: dict, frt: dict, fpt: dict, block: IrBlock) -> I
                 let handled = false
                 match ti
                     IrInst(op, dest, typ, args, value, num, effect, line) =>
-                        if op == "call" and value == "nova_rt_is_null" and len(args) == 1 and nova_emit_tags_active() and contains(rt, args[0]) and (rt[args[0]] == "any" or rt[args[0]] == "val")
+                        if op == "vec_splat" or op == "vec_build" or op == "vec_load" or op == "vec_store" or op == "vec_extract"
+                            push(new_insts, ir_vec_conv_args(rt, new_insts, ti))
+                            handled = true
+                        else if op == "call" and value == "nova_rt_is_null" and len(args) == 1 and nova_emit_tags_active() and contains(rt, args[0]) and (rt[args[0]] == "any" or rt[args[0]] == "val")
                             // C-01 §8.41c: is_null of a UNIFORM value. Gate off null is the int 0, so
                             // is_null(0) is true; a uniform 0 is the tag pattern 1, which the raw-address
                             // test in nova_rt_is_null reports as not null (std validate's v_required(0) and
@@ -32244,6 +32858,278 @@ fn ire_emit_farray_read(e: IrEmitter, dest: string, harg: string, iarg: string)
     // different call per element. Measured 120 ms with the unbox vs 99 ms without.
     ire_mark_float(e, dest)
 
+// ── C-01 §8.102: vec<T, N> to LLVM vector IR ──────────────────────────────────────────────────
+// A NOVA scalar (an i64 register) as one lane of type `elem`.
+fn ire_vec_lane_in(e: IrEmitter, x: string, elem: string) -> string
+    if elem == "i64"
+        return x
+    let t = ire_fresh_tmp(e, "vli")
+    if elem == "i32"
+        ire_indent(e, t + " = trunc i64 " + x + " to i32")
+        return t
+    ire_float_load(e, t, x)
+    if elem == "f64"
+        return t
+    let f = ire_fresh_tmp(e, "vlf")
+    ire_indent(e, f + " = fptrunc double " + t + " to float")
+    f
+
+// One lane `s` back as a NOVA scalar in `dest`: a double's bits (an f32 widened exactly), an
+// int sign-extended, a bool 0/1.
+fn ire_vec_lane_out(e: IrEmitter, dest: string, s: string, elem: string)
+    if elem == "f32"
+        ire_indent(e, dest + ".d = fpext float " + s + " to double")
+        ire_indent(e, dest + " = bitcast double " + dest + ".d to i64")
+        ire_mark_float(e, dest)
+    else if elem == "f64"
+        ire_indent(e, dest + " = bitcast double " + s + " to i64")
+        ire_mark_float(e, dest)
+    else if elem == "i32"
+        ire_indent(e, dest + " = sext i32 " + s + " to i64")
+    else if elem == "bool"
+        ire_indent(e, dest + " = zext i1 " + s + " to i64")
+    else
+        ire_indent(e, dest + " = add i64 " + s + ", 0")
+
+// The address of elements [pos, pos + lanes) of the typed array `arr`, checked ONCE for the whole
+// access: nova_rt_vec_view gives the array if `arr` is a typed array of this element kind (and an
+// empty one otherwise), so one signed compare pair against its length decides; a failure stops
+// in nova_rt_vec_oob, which names what was wrong. The view call is readonly, so in a loop that
+// stores nothing LLVM hoists it, and the length and data loads with it, leaving one compare per
+// access (the dot product's inner loop is the two loads, the multiply and the add).
+fn ire_vec_span(e: IrEmitter, arr: string, pos: string, elem: string, lanes: int, line: int) -> string
+    let k = _vec_ta_kind(elem)
+    let n = str(e.ire_tc)
+    e.ire_tc = e.ire_tc + 1
+    let vw = "%vw" + n
+    ire_indent(e, vw + " = call i64 @nova_rt_vec_view(i64 " + arr + ", i64 " + str(k) + ")")
+    ire_indent(e, vw + ".p = inttoptr i64 " + vw + " to ptr")
+    ire_indent(e, vw + ".szp = getelementptr inbounds i8, ptr " + vw + ".p, i64 8")
+    ire_indent(e, vw + ".sz = load i64, ptr " + vw + ".szp, align 8")
+    ire_indent(e, vw + ".lim = sub i64 " + vw + ".sz, " + str(lanes))
+    ire_indent(e, vw + ".c1 = icmp sge i64 " + pos + ", 0")
+    ire_indent(e, vw + ".c2 = icmp sle i64 " + pos + ", " + vw + ".lim")
+    ire_indent(e, vw + ".ok = and i1 " + vw + ".c1, " + vw + ".c2")
+    ire_indent(e, "br i1 " + vw + ".ok, label %vok" + n + ", label %voob" + n + ", !prof !90")
+    ire_line(e, "voob" + n + ":")
+    ire_indent(e, "call void @nova_rt_vec_oob(i64 " + arr + ", i64 " + pos + ", i64 " + str(lanes) + ", i64 " + str(k) + ", i64 " + str(line) + ")")
+    ire_indent(e, "unreachable")
+    ire_line(e, "vok" + n + ":")
+    ire_indent(e, vw + ".dp = load ptr, ptr " + vw + ".p, align 8")
+    ire_indent(e, vw + ".ep = getelementptr inbounds " + _vec_llvm_elem(elem) + ", ptr " + vw + ".dp, i64 " + pos)
+    vw + ".ep"
+
+// One step of a reduction or a lane-wise op on two values of type `ty`.
+fn ire_vec_combine(e: IrEmitter, d: string, kind: string, elem: string, ty: string, a: string, c: string)
+    let fl = _vec_is_float(elem)
+    if kind == "sum"
+        if fl
+            ire_indent(e, d + " = fadd " + ty + " " + a + ", " + c)
+        else
+            ire_indent(e, d + " = add " + ty + " " + a + ", " + c)
+    else if kind == "any"
+        ire_indent(e, d + " = or " + ty + " " + a + ", " + c)
+    else if kind == "all"
+        ire_indent(e, d + " = and " + ty + " " + a + ", " + c)
+    else
+        // min/max keep `a` when it wins; a NaN in `c` never wins (minnum/maxnum), a NaN in `a` loses.
+        let pick = d + ".k"
+        if fl
+            let pr = "olt"
+            if kind == "max"
+                pr = "ogt"
+            ire_indent(e, d + ".c = fcmp " + pr + " " + ty + " " + a + ", " + c)
+            ire_indent(e, d + ".n = fcmp uno " + ty + " " + c + ", " + c)
+            ire_indent(e, pick + " = or " + _vec_mask_ty(ty) + " " + d + ".c, " + d + ".n")
+        else
+            let pr = "slt"
+            if kind == "max"
+                pr = "sgt"
+            ire_indent(e, pick + " = icmp " + pr + " " + ty + " " + a + ", " + c)
+        ire_indent(e, d + " = select " + _vec_mask_ty(ty) + " " + pick + ", " + ty + " " + a + ", " + ty + " " + c)
+
+// The i1 mask type matching a vector type ("<4 x float>" -> "<4 x i1>"), or i1 for a scalar.
+fn _vec_mask_ty(ty: string) -> string
+    if slice(ty, 0, 1) != "<"
+        return "i1"
+    "<" + slice(ty, 1, find(ty, " x ")) + " x i1>"
+
+// A shufflevector mask selecting lanes [from, from + n).
+fn _vec_lane_range(from: int, n: int) -> string
+    let parts = []
+    let i = 0
+    while i < n
+        push(parts, "i32 " + str(from + i))
+        i = i + 1
+    "<" + join(parts, ", ") + ">"
+
+fn ire_emit_vec(e: IrEmitter, op: string, dest: string, typ: IrType, args: list, value: string, line: int)
+    let elem = typ.name
+    let lanes = typ.id
+    let ty = _vec_llvm_ty(elem, lanes)
+    if op == "vslot_store"
+        ire_indent(e, "store " + ty + " " + args[0] + ", ptr %vslot." + value + ", align " + str(_vec_slot_align(elem, lanes)))
+    else if op == "vslot_load"
+        ire_indent(e, dest + " = load " + ty + ", ptr %vslot." + value + ", align " + str(_vec_slot_align(elem, lanes)))
+    else if op == "vec_splat"
+        let s = ire_vec_lane_in(e, args[0], elem)
+        ire_indent(e, dest + ".i = insertelement " + ty + " poison, " + _vec_llvm_elem(elem) + " " + s + ", i64 0")
+        ire_indent(e, dest + " = shufflevector " + ty + " " + dest + ".i, " + ty + " poison, <" + str(lanes) + " x i32> zeroinitializer")
+    else if op == "vec_build" or op == "vec_from_list"
+        let cur = "poison"
+        let i = 0
+        while i < lanes
+            let lv = ""
+            if op == "vec_build"
+                lv = ire_vec_lane_in(e, args[i], elem)
+            else
+                let raw = ire_fresh_tmp(e, "vlr")
+                ire_indent(e, raw + " = call i64 @nova_rt_vec_list_lane(i64 " + args[0] + ", i64 " + str(i) + ", i64 " + str(lanes) + ", i64 " + str(_vec_ta_kind(elem)) + ", i64 " + str(line) + ")")
+                // nova_rt_vec_list_lane gives a float lane as raw double bits, an int lane as the int.
+                if _vec_is_float(elem)
+                    ire_mark_float(e, raw)
+                lv = ire_vec_lane_in(e, raw, elem)
+            let nx = dest + ".b" + str(i)
+            if i == lanes - 1
+                nx = dest
+            ire_indent(e, nx + " = insertelement " + ty + " " + cur + ", " + _vec_llvm_elem(elem) + " " + lv + ", i64 " + str(i))
+            cur = nx
+            i = i + 1
+    else if op == "vec_load"
+        let ep = ire_vec_span(e, args[0], args[1], elem, lanes, line)
+        ire_indent(e, dest + " = load " + ty + ", ptr " + ep + ", align " + str(_vec_elem_bytes(elem)))
+    else if op == "vec_store"
+        let ep = ire_vec_span(e, args[1], args[2], elem, lanes, line)
+        ire_indent(e, "store " + ty + " " + args[0] + ", ptr " + ep + ", align " + str(_vec_elem_bytes(elem)))
+    else if op == "vec_select"
+        ire_indent(e, dest + " = select " + _vec_mask_ty(ty) + " " + args[0] + ", " + ty + " " + args[1] + ", " + ty + " " + args[2])
+    else if op == "vec_bin"
+        ire_emit_vec_bin(e, dest, args[0], args[1], value)
+    else if op == "vec_reduce"
+        let c = find(value, ":")
+        let kind = slice(value, 0, c)
+        let sh = slice(value, c + 1, len(value))
+        let ve = _vec_shape_elem(sh)
+        let n = _vec_shape_lanes(sh)
+        let cur = args[0]
+        let step = 0
+        while n > 1
+            let h = n / 2
+            let hty = _vec_llvm_ty(ve, h)
+            let nty = _vec_llvm_ty(ve, n)
+            let lo = dest + ".lo" + str(step)
+            let hi = dest + ".hi" + str(step)
+            ire_indent(e, lo + " = shufflevector " + nty + " " + cur + ", " + nty + " poison, <" + str(h) + " x i32> " + _vec_lane_range(0, h))
+            ire_indent(e, hi + " = shufflevector " + nty + " " + cur + ", " + nty + " poison, <" + str(h) + " x i32> " + _vec_lane_range(h, h))
+            let nx = dest + ".r" + str(step)
+            ire_vec_combine(e, nx, kind, ve, hty, lo, hi)
+            cur = nx
+            n = h
+            step = step + 1
+        ire_indent(e, dest + ".s = extractelement " + _vec_llvm_ty(ve, 1) + " " + cur + ", i64 0")
+        ire_vec_lane_out(e, dest, dest + ".s", ve)
+    else if op == "vec_extract"
+        let ve = _vec_shape_elem(value)
+        let n = _vec_shape_lanes(value)
+        let vty = _vec_llvm_ty(ve, n)
+        let k = str(e.ire_tc)
+        e.ire_tc = e.ire_tc + 1
+        ire_indent(e, dest + ".ok = icmp ult i64 " + args[1] + ", " + str(n))
+        ire_indent(e, "br i1 " + dest + ".ok, label %vxok" + k + ", label %vxoob" + k + ", !prof !90")
+        ire_line(e, "vxoob" + k + ":")
+        ire_indent(e, "call void @nova_rt_vec_lane_oob(i64 " + args[1] + ", i64 " + str(n) + ", i64 " + str(line) + ")")
+        ire_indent(e, "unreachable")
+        ire_line(e, "vxok" + k + ":")
+        ire_indent(e, dest + ".s = extractelement " + vty + " " + args[0] + ", i64 " + args[1])
+        ire_vec_lane_out(e, dest, dest + ".s", ve)
+
+// Lane-wise `a op b`; `value` is "<op>:<operand shape>". Integer lanes wrap (no nsw), and divide as
+// NOVA's scalar ints do (ire_emit_int_divmod): x / 0 is 0 and x / -1 is the wrapped negation, so no
+// lane can reach LLVM's undefined sdiv cases. Float == is ordered, != unordered, as for scalars.
+// C-01 §8.102: one stack slot of vector type per vector local, zeroed (a local first stored on one
+// path and read after the join reads zeros, never undefined bits), in the entry block so mem2reg
+// promotes it. A local has one shape per function (ir_vec_bind), so one type per slot.
+fn ire_emit_vec_slots(e: IrEmitter, blocks: list)
+    let seen = {}
+    for blk in blocks
+        match blk
+            IrBlock(_vl, vinsts, _vt) =>
+                for vi in vinsts
+                    match vi
+                        IrInst(vop, vd, vtyp, va, vval, vn, ve, vline) =>
+                            if vop == "vslot_store" and not contains(seen, vval)
+                                seen[vval] = 1
+                                let al = str(_vec_slot_align(vtyp.name, vtyp.id))
+                                let ty = _vec_llvm_ty(vtyp.name, vtyp.id)
+                                ire_indent(e, "%vslot." + vval + " = alloca " + ty + ", align " + al)
+                                ire_indent(e, "store " + ty + " zeroinitializer, ptr %vslot." + vval + ", align " + al)
+
+fn ire_emit_vec_bin(e: IrEmitter, dest: string, a: string, c: string, value: string)
+    let k = find(value, ":")
+    let op = slice(value, 0, k)
+    let sh = slice(value, k + 1, len(value))
+    let elem = _vec_shape_elem(sh)
+    let lanes = _vec_shape_lanes(sh)
+    let ty = _vec_llvm_ty(elem, lanes)
+    let fl = _vec_is_float(elem)
+    if ir_vec_is_cmp(op)
+        let pr = ""
+        if fl
+            pr = "fcmp " + ire_vec_pred(op, "o", "une") + " "
+        else
+            pr = "icmp " + ire_vec_pred(op, "s", "ne") + " "
+        ire_indent(e, dest + " = " + pr + ty + " " + a + ", " + c)
+        return
+    if fl
+        let fop = "fadd"
+        if op == "-"
+            fop = "fsub"
+        else if op == "*"
+            fop = "fmul"
+        else if op == "/"
+            fop = "fdiv"
+        ire_indent(e, dest + " = " + fop + " " + ty + " " + a + ", " + c)
+        return
+    if op == "+"
+        ire_indent(e, dest + " = add " + ty + " " + a + ", " + c)
+    else if op == "-"
+        ire_indent(e, dest + " = sub " + ty + " " + a + ", " + c)
+    else if op == "*"
+        ire_indent(e, dest + " = mul " + ty + " " + a + ", " + c)
+    else
+        let ones = ire_vec_splat_const(lanes, _vec_llvm_elem(elem), "1")
+        ire_indent(e, dest + ".bp = add " + ty + " " + c + ", " + ones)
+        ire_indent(e, dest + ".ok = icmp ugt " + ty + " " + dest + ".bp, " + ones)
+        ire_indent(e, dest + ".bs = select " + _vec_mask_ty(ty) + " " + dest + ".ok, " + ty + " " + c + ", " + ty + " " + ones)
+        ire_indent(e, dest + ".q = sdiv " + ty + " " + a + ", " + dest + ".bs")
+        ire_indent(e, dest + ".m = mul " + ty + " " + a + ", " + c)
+        ire_indent(e, dest + " = select " + _vec_mask_ty(ty) + " " + dest + ".ok, " + ty + " " + dest + ".q, " + ty + " " + dest + ".m")
+
+// The LLVM predicate of a comparison: `sign` + lt/le/gt/ge ("o"/"s"), `ne` for !=, eq for ==.
+fn ire_vec_pred(op: string, sign: string, ne: string) -> string
+    if op == "<"
+        return sign + "lt"
+    if op == "<="
+        return sign + "le"
+    if op == ">"
+        return sign + "gt"
+    if op == ">="
+        return sign + "ge"
+    if op == "!="
+        return ne
+    if sign == "o"
+        return "oeq"
+    "eq"
+
+// A constant vector with every lane `lit`: <4 x i32> <i32 1, i32 1, i32 1, i32 1>.
+fn ire_vec_splat_const(lanes: int, lty: string, lit: string) -> string
+    let parts = []
+    let i = 0
+    while i < lanes
+        push(parts, lty + " " + lit)
+        i = i + 1
+    "<" + join(parts, ", ") + ">"
+
 fn ire_fresh_tmp(e: IrEmitter, prefix: string) -> string
     let name = "%" + prefix + str(e.ire_tc)
     e.ire_tc = e.ire_tc + 1
@@ -32500,6 +33386,8 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                     ire_indent(e, dest + " = add i64 0, 0")
             else if op == "fn_ptr_of"
                 ire_indent(e, dest + " = ptrtoint ptr @" + value + " to i64")
+            else if starts_with(op, "vec_") or op == "vslot_load" or op == "vslot_store"
+                ire_emit_vec(e, op, dest, typ, args, value, num)
             else if op == "add"
                 match typ
                     IrType(tk, tn, tp, tid) =>
@@ -34825,6 +35713,7 @@ fn ire_emit_function(e: IrEmitter, func: IrFunction)
                                 ire_indent(e, "%slot." + slot_name + " = alloca i64, align 8")
                                 ire_indent(e, "store i64 0, ptr %slot." + slot_name + ", align 8")
                                 ire_emit_dbg_local(e, slot_name)
+                            ire_emit_vec_slots(e, blocks)
                             // Stage 4 SROA: hoist stack-struct allocas to the entry block (once),
                             // reused across loop iterations (sound — a non-escaping struct never
                             // outlives an iteration, so the buffer can be overwritten each time).
@@ -37235,6 +38124,15 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     ire_line(e, "declare i64 @nova_rt_simd_dot(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_simd_sum(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_simd_ready(i64) nounwind")
+    // C-01 §8.102: vec<T, N>. The view only reads (find_tag, which validates any value, and the
+    // array header) and always returns, so it is speculatable as well as readonly: LLVM may hoist it
+    // out of a loop that stores nothing even when it sits behind another access's bounds check
+    // (`load(a, i) * load(b, i)`: measured 1.30x C with the second view left in the loop, 1.00x
+    // hoisted). The two failure reports never return.
+    ire_line(e, "declare i64 @nova_rt_vec_view(i64, i64) nounwind readonly willreturn speculatable")
+    ire_line(e, "declare void @nova_rt_vec_oob(i64, i64, i64, i64, i64) nounwind noreturn cold")
+    ire_line(e, "declare void @nova_rt_vec_lane_oob(i64, i64, i64) nounwind noreturn cold")
+    ire_line(e, "declare i64 @nova_rt_vec_list_lane(i64, i64, i64, i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_kill(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_kill_pending() nounwind")
     ire_line(e, "declare i64 @nova_rt_fiber_is_done(i64) nounwind")
@@ -43668,6 +44566,8 @@ fn nova_explain_entries() -> list
     push(e, ExplainEntry("E1018", "struct literal fields wrong", "A struct literal gives a field twice, or leaves fields out.\nGive every field exactly once, or copy the rest from an existing value: `P \{ ...base, x: 1 \}`."))
     push(e, ExplainEntry("E1031", "a value that can be null is used (edition 2027)", "Under `edition = \"2027\"` in nova.toml, a value that can be null (the null literal, none, a missing dict key, a T? result or parameter, a C pointer) may not reach a place that needs a value: a field read, an index, a method call, arithmetic, a parameter, field, variable or return declared non-null. Edition 2026 only warns (W1005).\nCheck it first (`if x != null`), give a fallback (`x ?? value`), match on it, or declare the place `T?`."))
     push(e, ExplainEntry("E1032", "unknown edition", "nova.toml's [package] table names an edition this compiler does not know.\nUse `edition = \"2027\"` (null safety) or remove the line (edition 2026)."))
+    push(e, ExplainEntry("E1033", "vec type error", "A vec<T, N> operation got the wrong shape: two vectors of different element types or lane counts, a scalar where a vector belongs, an element type other than f32, f64, i32 or i64, a lane count that is not a power of two from 2 to 64, or a literal lane index out of range.\nWrong:  vec<f32, 8>.splat(1.0) + vec<f32, 4>.splat(1.0)\nRight:  vec<f32, 8>.splat(1.0) + vec<f32, 8>.splat(2.0)\nTo add a scalar, splat it first: v + vec<f32, 8>.splat(x)."))
+    push(e, ExplainEntry("E1034", "vec value where a single value belongs", "A vec<T, N> lives in registers: it can be bound with let, combined lane by lane, compared into a mask, stored to a typed array with .store, read with v[i] and reduced with .sum(), .min() and .max(). It cannot be a function parameter or return value, go into a list, dict or field, be captured by a closure or spawn, or be printed (in this release).\nWrong:  print(v)\nRight:  print(v.sum()) or print(v[0])"))
     push(e, ExplainEntry("E1301", "@test must return bool", "A @test function reports pass or fail by its result, so it must be declared `-> bool` (true means pass)."))
     push(e, ExplainEntry("E1302", "@test takes no parameters", "A @test function is called with no arguments, so it cannot declare parameters.\nBuild any inputs inside the test."))
     push(e, ExplainEntry("E1310", "route needs a path", "A routing annotation such as @get or @post needs the path as a string.\nWrong:  @get\nRight:  @get(\"/users\")"))
