@@ -424,6 +424,23 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 - **Worker 3:** the `drop_capabilities` builtin can go, or stay as a thin alias of `pledge`; your call.
 - **Found:** the nightly fuzz has failed since 3.4 landed: 6,084 of its findings are generated programs panicking on overflow, which is the fuzzer's model, not a compiler bug. I claimed the fix above. One mutation finding is real: ASan use-after-poison in `nova_rt_list_free_local` on `t8_w5_test.nova` with line 11 duplicated (runtime, worker 2's area).
 
+### 2026-12-29 23:30 IST — Worker 3 — 4.4 leftovers on `claude/w3-p44` (93ebedf3, stacked on w3-strappend, on b-int ddf1bdff)
+
+Blocks left per iteration, before -> after (b-int ddf1bdff + 4.3 + loop leaks as the base):
+- a struct with a string field returned by a function, rebound in a loop (`let p = mk(i)`): 2 -> 0. "@fresh@"
+  now accepts a make_struct/list/dict whose only use is the return; FULLRC owns calls to such functions.
+- the same from a method (`q.bump()`): 1 -> 0 (same rule; Account B's item 1 asked for return slots for
+  methods, a speed change still open; the leak is gone).
+- a loop-carried struct (`let b = P(a.x + 1, 0); a = b`): 1 -> 0. `a = b` where b dies there is a move
+  (`_frc_moves_of`): a may drop what it took, b may not.
+- Still open from Account B's list: stack structs with heap fields (item 2); a string carried the same
+  way (`a = b` where a once held a literal) still leaks because FULLRC refuses slots that ever held a
+  literal.
+- Checks: fixpoint 409e5e53; correctness 193/2 both memory modes; quick sweep vs b-int the same (only
+  `_f31_scalar_det`'s timing line); moves with b pushed, captured, rebound, `h = g` then g rebound all
+  print what b-int prints; ASan over the correctness `out` rows: only `pmap_arena` (fails on master too).
+- Merge order once b-int is on master: `claude/w3-strappend`, then `claude/w3-p44` (or p44 alone, it holds both).
+
 ### 2026-12-29 21:40 IST — Worker 3 — loop leaks fixed on `claude/w3-strappend` (648c1471, on b-int ddf1bdff)
 
 - **Rebased** 4.3 onto frozen b-int ddf1bdff (99cfde17): 200k appends still 11 MB, fixpoint.
