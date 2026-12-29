@@ -10148,7 +10148,7 @@ fn ire_mark_result_box_drops(e: IrEmitter, blocks: list)
 
 // C-01 §8.76: what the borrow-parameter pass (_eh_mark_borrow_params) needs of one typed function:
 // [name, param names (non-scalar, by position; "" for a scalar), stores [reg, slot], loads
-// {reg: slot}, copies {reg: src}, possible-borrow defs [reg, op, value, typ], direct user calls
+// {reg: slot}, copies {reg: src}, possible-borrow defs [reg, op, value, typ, args], direct user calls
 // [callee, args]]. A function named anywhere but as a direct call's callee (a closure, a function
 // pointer), and every function once a by-name call exists, is noted in refs as "@dyn@" + name: its
 // callers are not all visible, so every parameter may receive a borrow.
@@ -10179,7 +10179,7 @@ fn _eh_fn_summary(name: string, params: list, blocks: list, refs: dict) -> list
                             else if op == "copy" and dest != "" and len(args) == 1
                                 copies[dest] = args[0]
                             else if dest != "" and not _eh_is_scalar_kind(typ) and (op == "call" or op == "index_get" or op == "field_get" or op == "try_unwrap_value" or op == "wrap_error_ctx" or op == "load_error_msg" or op == "dyn_call" or op == "call_by_name")
-                                push(defs, [dest, op, value, typ])
+                                push(defs, [dest, op, value, typ, args])
                             if op == "call" and not starts_with(value, "nova_rt_")
                                 push(calls, [value, args])
                             else if op == "make_closure" or op == "fn_ptr_of"
@@ -10263,7 +10263,7 @@ fn _eh_mark_borrow_params(e: IrEmitter, sums: list, refs: dict)
 // after monomorphization and the return-slot rewrite (compile_ir_core_named), beside the §8.76
 // borrow-parameter pass. Returns [name, per position [mode, reason, deps]] (mode "scalar" for a
 // scalar position; deps are the [callee, index] pairs a borrowed verdict still waits on), plus the
-// address-taken slots, for own_infer.
+// address-taken slots and (C-01 §8.105) the blocks, for own_infer.
 fn own_fn_summary(e: IrEmitter, name: string, params: list, blocks: list, frt: dict) -> list
     let insts = []
     let addr = {}
@@ -10290,7 +10290,7 @@ fn own_fn_summary(e: IrEmitter, name: string, params: list, blocks: list, frt: d
                 else
                     push(verdicts, own_param_verdict(e, name, pi, pname, ptype, insts, addr, stored, frt))
         pi = pi + 1
-    [name, verdicts, addr]
+    [name, verdicts, addr, blocks]
 
 fn own_param_verdict(e: IrEmitter, fname: string, pi: int, pname: string, ptype: IrType, insts: list, addr: dict, stored: dict, frt: dict) -> list
     let k = ""
@@ -10434,20 +10434,29 @@ fn own_rt_verdict(e: IrEmitter, value: string, ai: int) -> list
 // C-01 §8.101: settle the modes, then decide which borrowed parameters need no count. A parameter
 // counted under §8.76 (it may receive a borrow, and a release may reach it while it is live) holds
 // that count only so that a release during the call cannot free what it names. When every caller
-// passes a STABLE value, one alive for the whole call, the count is not needed:
+// keeps the argument alive for the whole call, the count is not needed. A call site does so when it
+// passes a STABLE value:
 //   - a value that is not a possible borrow (a fresh allocation, a constant, a slot holding only such
 //     values): the same premise as §8.76's "a parameter outside @bp@ is never counted";
 //   - the caller's own parameter, never rebound, that is itself elided (alive by induction), or that
 //     receives no borrow, or that the caller counts for its whole body (forced: "@ownhold@");
 //   - a local slot every store into which is stable.
-// A possible borrow a caller holds no count of (`f(xs[0])`, `let t = tok(s)` then `f(t)`, a module
-// variable) keeps the callee's parameter counted. Only a parameter that is borrowed, may receive a
-// borrow (@bp@), belongs to a fn whose callers are all visible direct calls, and may release
-// (not @relfree@) is a candidate: elsewhere there is no count to save. A greatest fixpoint: a
-// candidate leaves when one of its call sites is not stable, which may unsettle others.
-// Writes "@ownb@" + fn + "#" + index (no count, read by ire_mark_elem_slots) and "@ownhold@" + fn +
-// "#" + index (counted for the whole body) into e.ire_s5_byval. NOVA_NO_OWN=1 elides nothing;
-// NOVA_EXPLAIN_OWN=1 prints every parameter's mode, reason and count.
+// C-01 §8.105 (A.1, second slice): a call site that passes anything else no longer keeps the callee
+// counted. It is PROVEN when the argument is an element or field read (through locals) of a stable
+// owner and the callee, with everything it calls, writes no link of that chain (own_effects: no
+// element write for an element read, no write of that field for a field read); otherwise the caller
+// GUARDS it: one count taken before the call and given back after (own_call_guards, emitted at the
+// call). A guard costs what the callee's count cost on that path; every stable or proven call site
+// then pays nothing. The parameter is elided only when its count could be emitted at all
+// (own_may_count: it is live across a point that may release), so a guard never replaces nothing,
+// or when it is passed on to an elided callee (which would otherwise count it for its whole body).
+// Only a parameter that is borrowed, may receive a borrow (@bp@), belongs to a fn whose callers are
+// all visible direct calls, and may release (not @relfree@) is a candidate.
+// Writes "@ownb@" + fn + "#" + index (no count, read by ire_mark_elem_slots), "@ownhold@" + fn + "#" +
+// index (counted for the whole body) and "@owng@" + caller + "|" + register + "|" + callee + "#" +
+// index (a guarded argument) into e.ire_s5_byval. NOVA_NO_OWN=1 elides nothing;
+// NOVA_EXPLAIN_OWN=1 prints every parameter's mode, reason and count, and how each call site to an
+// elided parameter keeps its argument alive.
 fn own_infer(e: IrEmitter, sums: list, osums: list, refs: dict)
     let modes = {}
     for os in osums
@@ -10481,8 +10490,11 @@ fn own_infer(e: IrEmitter, sums: list, osums: list, refs: dict)
             called[c[0]] = 1
     let note = {}
     let elide = {}
+    let elig = {}
     let no_own = env("NOVA_NO_OWN") == "1"
-    for sm in sums
+    let si = 0
+    while si < len(sums)
+        let sm = sums[si]
         let nm = sm[0]
         let i = 0
         while i < len(sm[1])
@@ -10499,41 +10511,82 @@ fn own_infer(e: IrEmitter, sums: list, osums: list, refs: dict)
                     note[key] = "no count: the function releases nothing"
                 else if no_own
                     note[key] = "counted when a release can reach it: NOVA_NO_OWN=1"
+                else if not own_may_count(e, osums[si][3], i, sm[1][i])
+                    note[key] = "no count: no release can reach it while it is live"
+                    elig[key] = 1
                 else
                     elide[key] = 1
             i = i + 1
+        si = si + 1
+    let star = {}
+    star["*"] = 1
     let bds = []
-    let sby = []
+    let dms = []
+    let sbys = []
     for sm in sums
         let bd = {}
+        let dm = {}
         for dd in sm[5]
             if _eh_may_borrow(e, dd[1], dd[2], dd[3])
                 bd[dd[0]] = 1
+                dm[dd[0]] = [dd[1], dd[2], dd[4]]
         push(bds, bd)
-        let st = {}
+        push(dms, dm)
+        let sby = {}
         for s in sm[2]
-            if not contains(st, s[1])
-                st[s[1]] = []
-            push(st[s[1]], s[0])
-        push(sby, st)
-    let hold = {}
-    let settled = false
-    while not settled
-        settled = true
-        hold = {}
-        let si = 0
+            if not contains(sby, s[1])
+                sby[s[1]] = []
+            push(sby[s[1]], s[0])
+        push(sbys, sby)
+    // A parameter no release reaches in its own body still needs its argument alive while it is
+    // passed on to an elided callee: elide it too (its callers keep the argument alive) rather than
+    // count it for its whole body. A least fixpoint over the call graph.
+    let grew = len(elig) > 0
+    while grew
+        grew = false
+        si = 0
         while si < len(sums)
             let sm = sums[si]
             for c in sm[6]
                 let ai = 0
                 while ai < len(c[1])
-                    let key = c[0] + "#" + str(ai)
-                    if contains(elide, key) and not own_arg_stable(e, c[1][ai], sm, bds[si], sby[si], osums[si][2], elide, hold, {})
-                        dict_delete(elide, key)
-                        note[key] = "counted when a release can reach it: " + sm[0] + " passes a borrow it holds no count of"
-                        settled = false
+                    if contains(elide, c[0] + "#" + str(ai))
+                        let h = {}
+                        own_arg_stable(e, c[1][ai], sm, bds[si], sbys[si], osums[si][2], elide, h, {}, star, dms[si])
+                        for hk in keys(h)
+                            if contains(elig, hk) and not contains(elide, hk)
+                                elide[hk] = 1
+                                grew = true
                     ai = ai + 1
             si = si + 1
+    let hold = {}
+    let sites = []
+    si = 0
+    while si < len(sums)
+        let sm = sums[si]
+        let bd = bds[si]
+        let dm = dms[si]
+        let sby = sbys[si]
+        for c in sm[6]
+            let ai = 0
+            while ai < len(c[1])
+                let key = c[0] + "#" + str(ai)
+                if contains(elide, key)
+                    let a = c[1][ai]
+                    let h = {}
+                    if own_arg_stable(e, a, sm, bd, sby, osums[si][2], elide, h, {}, star, dm)
+                        own_merge(hold, h)
+                    else
+                        h = {}
+                        let effs = e.ire_s5_byval["@eff@" + c[0]] ?? star
+                        if own_arg_stable(e, a, sm, bd, sby, osums[si][2], elide, h, {}, effs, dm)
+                            own_merge(hold, h)
+                            push(sites, [sm[0], c[0], ai, "proven: " + c[0] + " writes no link of the argument's owner chain"])
+                        else
+                            e.ire_s5_byval["@owng@" + sm[0] + "|" + a + "|" + key] = 1
+                            push(sites, [sm[0], c[0], ai, "counted around the call"])
+                ai = ai + 1
+        si = si + 1
     for key in keys(elide)
         e.ire_s5_byval["@ownb@" + key] = 1
         note[key] = "count elided"
@@ -10551,13 +10604,106 @@ fn own_infer(e: IrEmitter, sums: list, osums: list, refs: dict)
                         line = line + "; counted for the whole body (a borrowed callee relies on it)"
                     write_raw(line + "\n")
                 i = i + 1
+        for st in sites
+            write_raw("[own-site] " + st[0] + " -> " + st[1] + " argument " + str(st[2]) + ": " + st[3] + "\n")
+
+fn own_merge(into: dict, from: dict)
+    for k in keys(from)
+        into[k] = 1
+
+// C-01 §8.105: could parameter pi (slot pname) be counted at all: is it (its slot, %p register, the
+// loads of its slot and their copies: the variables ire_mark_elem_slots follows for it) live right
+// after an instruction that may release (_eh_inst_releases, or a store of a non-scalar value, which
+// drops the slot's old value when the slot owns or counts it)? Liveness here ignores kills (a later
+// use anywhere downstream keeps it live), so the answer may be yes where ire_mark_elem_slots counts
+// nothing: that costs a guard where no count was, never safety (a "no" keeps the parameter as §8.101
+// left it).
+fn own_may_count(e: IrEmitter, blocks: list, pi: int, pname: string) -> bool
+    let d = {}
+    d["%p" + str(pi)] = 1
+    d["@s@" + pname] = 1
+    let dgrew = true
+    while dgrew
+        dgrew = false
+        for blk in blocks
+            match blk
+                IrBlock(lbl, insts, term) =>
+                    for inst in insts
+                        match inst
+                            IrInst(op, dest, typ, args, value, num, eff, ln) =>
+                                if dest != "" and not contains(d, dest) and ((op == "slot_load" and value == pname) or (op == "copy" and own_any_in(args, d)))
+                                    d[dest] = 1
+                                    dgrew = true
+    let lastuse = {}
+    let succ = {}
+    let scal = {}
+    for blk in blocks
+        match blk
+            IrBlock(lbl, insts, term) =>
+                let lu = -1
+                let i = 0
+                for inst in insts
+                    match inst
+                        IrInst(op, dest, typ, args, value, num, eff, ln) =>
+                            if dest != "" and _eh_is_scalar_kind(typ)
+                                scal[dest] = 1
+                            if (op == "slot_load" and contains(d, "@s@" + value)) or own_any_in(args, d)
+                                lu = i
+                    i = i + 1
+                match term
+                    IrInst(top, tdest, ttyp, targs, tval, tnum, teff, tln) =>
+                        if own_any_in(targs, d)
+                            lu = len(insts)
+                lastuse[lbl] = lu
+                succ[lbl] = _eh_succs(term)
+    let livein = {}
+    for lbl in keys(lastuse)
+        if lastuse[lbl] >= 0
+            livein[lbl] = 1
+    let grew = true
+    while grew
+        grew = false
+        for lbl in keys(succ)
+            if not contains(livein, lbl)
+                for sb in succ[lbl]
+                    if contains(livein, sb) and not contains(livein, lbl)
+                        livein[lbl] = 1
+                        grew = true
+    for blk in blocks
+        match blk
+            IrBlock(lbl, insts, term) =>
+                let out_live = false
+                for sb in succ[lbl]
+                    if contains(livein, sb)
+                        out_live = true
+                let i = 0
+                for inst in insts
+                    if out_live or i < lastuse[lbl]
+                        match inst
+                            IrInst(op, dest, typ, args, value, num, eff, ln) =>
+                                if op == "slot_store"
+                                    if len(args) >= 1 and not contains(scal, args[0])
+                                        return true
+                                else if _eh_inst_releases(e, op, typ, value)
+                                    return true
+                    i = i + 1
+    false
 
 // C-01 §8.101: is register r of fn sm stable for the length of a call (see own_infer)? Records in
-// hold the caller parameters that must be counted for the whole body to make it so.
-fn own_arg_stable(e: IrEmitter, r: string, sm: list, bd: dict, sby: dict, addr: dict, elide: dict, hold: dict, seen: dict) -> bool
+// hold the caller parameters that must be counted for the whole body to make it so. C-01 §8.105:
+// effs are the callee's write effects (own_effects; "*" alone allows no proof): an element or field
+// read (dm: reg -> [op, value, args]) is stable when the callee writes no such link ("E" for an
+// element, "F:" + name for a field) and its owner is stable in turn.
+fn own_arg_stable(e: IrEmitter, r: string, sm: list, bd: dict, sby: dict, addr: dict, elide: dict, hold: dict, seen: dict, effs: dict, dm: dict) -> bool
     let cur = _eh_copy_root(r, sm[4])
     if contains(bd, cur)
-        return false
+        if contains(effs, "*") or not contains(dm, cur)
+            return false
+        let df = dm[cur]
+        let lab = _eh_link_label(df[0], df[1])
+        if lab == "" or contains(effs, lab) or len(df[2]) < 1
+            return false
+        return own_arg_stable(e, df[2][0], sm, bd, sby, addr, elide, hold, seen, effs, dm)
     let slot = ""
     let pi = -1
     if contains(sm[3], cur)
@@ -10588,9 +10734,144 @@ fn own_arg_stable(e: IrEmitter, r: string, sm: list, bd: dict, sby: dict, addr: 
     seen[slot] = 1
     if contains(sby, slot)
         for sr in sby[slot]
-            if not own_arg_stable(e, sr, sm, bd, sby, addr, elide, hold, seen)
+            if not own_arg_stable(e, sr, sm, bd, sby, addr, elide, hold, seen, effs, dm)
                 return false
     true
+
+// C-01 §8.105: the link a borrow def reads its value through, as a write-effect label: "E" for an
+// element read (a list, dict or string index), "F:" + name for a named field read, "" for anything
+// else (a payload, a call result: no proof).
+fn _eh_link_label(op: string, value: string) -> string
+    if op == "index_get"
+        return "E"
+    if op == "field_get" and value != ""
+        return "F:" + value
+    ""
+
+// C-01 §8.105: the WRITE EFFECTS of every user fn: the counts it, or anything it calls, may give back,
+// as labels (_eh_inst_labels): "F:" + name, "E", or "*" (unknown). A least fixpoint over the call
+// graph (a worklist over callers); a fn with "*" keeps only "*". A program that defines a destructor
+// (`__drop`) gives every fn "*": freeing any object may run it, and it may write anything. Stored as
+// e.ire_s5_byval["@eff@" + fn] for own_infer's proofs and ire_mark_elem_slots' local slots.
+fn own_effects(e: IrEmitter, all_fns: list)
+    if env("NOVA_NO_OWN") == "1"
+        e.ire_s5_byval["@noown@"] = 1
+    let effs = {}
+    let callees = {}
+    let callers = {}
+    let any_drop = false
+    for f in all_fns
+        match f
+            IrFunction(name, params, ret, blocks, tp, ext) =>
+                if ends_with(name, "__drop")
+                    any_drop = true
+                if ext == 0
+                    let lab = {}
+                    let cs = []
+                    for blk in blocks
+                        match blk
+                            IrBlock(lbl, insts, term) =>
+                                for inst in insts
+                                    match inst
+                                        IrInst(op, dest, typ, args, value, num, eff, ln) =>
+                                            if op == "call" and not starts_with(value, "nova_rt_")
+                                                push(cs, value)
+                                            else if op != "slot_store" and _eh_inst_releases(e, op, typ, value)
+                                                _eh_inst_labels(e, op, typ, value, lab)
+                    effs[name] = lab
+                    callees[name] = cs
+    for nm in keys(callees)
+        for c in callees[nm]
+            if not contains(callers, c)
+                callers[c] = []
+            push(callers[c], nm)
+    let work = keys(callees)
+    let queued = {}
+    for nm in work
+        queued[nm] = 1
+    let wi = 0
+    while wi < len(work)
+        let nm = work[wi]
+        wi = wi + 1
+        dict_delete(queued, nm)
+        let lab = effs[nm] ?? {}
+        let before = len(lab)
+        if not contains(lab, "*")
+            for c in callees[nm]
+                if not contains(lab, "*")
+                    if not contains(effs, c)
+                        if not contains(e.ire_s5_byval, "@relfree@" + c)
+                            lab["*"] = 1
+                    else if c != nm
+                        own_merge(lab, effs[c])
+        if contains(lab, "*") and len(lab) > 1
+            let only = {}
+            only["*"] = 1
+            effs[nm] = only
+            lab = only
+            before = 0
+        if len(lab) != before and contains(callers, nm)
+            for cl in callers[nm]
+                if not contains(queued, cl)
+                    queued[cl] = 1
+                    push(work, cl)
+    for nm in keys(effs)
+        if any_drop
+            let star = {}
+            star["*"] = 1
+            e.ire_s5_byval["@eff@" + nm] = star
+        else
+            e.ire_s5_byval["@eff@" + nm] = effs[nm]
+
+// C-01 §8.105: the labels of one instruction that may release (_eh_inst_releases, not a slot store):
+// a managed field write gives back the old value of that field ("F:" + name); an element write or
+// removal ("E": index_set, and the runtime writers on _own_elem_writer_names, each of which releases
+// only elements, keys or values of its first argument); a user fn its effects; anything else "*" (a
+// closure or by-name call, a runtime call not classified, an op not named: fail closed). A released
+// value may free more (an object whose last count it was, and what that object holds), but never one
+// still held through an unwritten link from a live owner, which is what the proofs rely on.
+fn _eh_inst_labels(e: IrEmitter, op: string, typ: IrType, value: string, into: dict)
+    if op == "field_set" and value != ""
+        into["F:" + value] = 1
+    else if op == "index_set"
+        into["E"] = 1
+    else if op == "call" and starts_with(value, "nova_rt_")
+        if find(_own_elem_writer_names(), "|" + slice(value, 8, len(value)) + "|") != -1
+            into["E"] = 1
+        else
+            into["*"] = 1
+    else if op == "call" and contains(e.ire_s5_byval, "@eff@" + value)
+        own_merge(into, e.ire_s5_byval["@eff@" + value])
+    else
+        into["*"] = 1
+
+// C-01 §8.105: _eh_inst_labels as a set to read: a user fn's own effects (shared, not copied), else a
+// new set.
+fn _eh_inst_effects(e: IrEmitter, op: string, typ: IrType, value: string) -> dict
+    if op == "call" and contains(e.ire_s5_byval, "@eff@" + value)
+        return e.ire_s5_byval["@eff@" + value]
+    let out = {}
+    _eh_inst_labels(e, op, typ, value, out)
+    out
+
+// C-01 §8.105: runtime calls that release only elements, keys or values of their FIRST argument (read
+// from the runtime: each gives back counts with nova_rc_dec on d->vals / d->keys / list->data of that
+// container, or on nothing; index_set and set_i route to dict_set / list_set or write a scalar).
+fn _own_elem_writer_names() -> string
+    "|dict_set|dict_set_fbox|dict_set_bbox|dict_set_itag|dict_del|dict_delete|dict_clear|list_set|list_set_i|index_set|index_set_r|list_remove|list_remove_at|list_pop|list_clear|list_insert|list_insert_at|"
+
+// C-01 §8.105: the guarded arguments of a call to user fn callee from the fn being emitted (own_infer's
+// "@owng@" keys): each is counted around the call. FULLRC only (NO_FULLRC counts nothing).
+fn own_call_guards(e: IrEmitter, callee: string, args: list) -> list
+    let out = []
+    if starts_with(callee, "nova_rt_") or not contains(e.ire_fullrc_drop, "@fsrel@")
+        return out
+    let ai = 0
+    while ai < len(args)
+        if contains(e.ire_s5_byval, "@owng@" + e.ire_cur_fn_name + "|" + args[ai] + "|" + callee + "#" + str(ai))
+            push(out, args[ai])
+        ai = ai + 1
+    out
 
 // C-01 §8.76: COUNTED slots (FULLRC only). A slot whose stored value may be a BORROW names an object
 // whose only count a container (or a caller) may hold: an element or field read (index_get,
@@ -10620,6 +10901,8 @@ fn ire_mark_elem_slots(e: IrEmitter, fname: string, blocks: list, params: list)
     let bdef = {}
     let copyof = {}
     let ownerof = {}
+    let linklab = {}
+    let rootok = {}
     let loadof = {}
     let storeslots = {}
     let addr = {}
@@ -10646,15 +10929,21 @@ fn ire_mark_elem_slots(e: IrEmitter, fname: string, blocks: list, params: list)
                                 // the object the borrow lives in, for the escape walk below
                                 if len(args) >= 1 and (op == "index_get" or op == "field_get" or op == "try_unwrap_value")
                                     ownerof[dest] = args[0]
+                                    // C-01 §8.105: the link it reads through ("" for a payload)
+                                    linklab[dest] = _eh_link_label(op, value)
+                            else if dest != "" and _eh_fresh_root(e, op, value, typ)
+                                rootok[dest] = 1
     // Candidates: a slot any store into which may be a borrow; a load of a candidate is one too. A
     // parameter a caller may pass a borrow to (`f(xs, xs[0])`, @bp@) is one from entry, and the
     // callee, which sees its own releases, counts it when it must (no guard at the call).
     let cand = {}
     let pnames = []
+    let allp = []
     let pix = 0
     for prm in params
         match prm
             IrParam(pname, ptype) =>
+                push(allp, pname)
                 // C-01 §8.101: a parameter own_infer proved needs no count ("@ownb@") is no candidate.
                 if not _eh_is_scalar_kind(ptype) and not contains(addr, pname) and (not contains(e.ire_s5_byval, "@bp_done@") or contains(e.ire_s5_byval, "@bp@" + fname + "#" + str(pix))) and not contains(e.ire_s5_byval, "@ownb@" + fname + "#" + str(pix))
                     cand[pname] = 1
@@ -10672,12 +10961,14 @@ fn ire_mark_elem_slots(e: IrEmitter, fname: string, blocks: list, params: list)
     // grow to a fixpoint (`row` counted can free the row a `cell = row[1]` borrows from).
     let counted = {}
     let order = []
+    let reach = {}
     if len(cand) > 0
         let groups = _eh_slot_groups(blocks, copyof, loadof, storeslots, cand)
-        let chains = _eh_owner_chains(stores, cand, bdef, copyof, ownerof, loadof)
+        let roots = _eh_rootable_slots(stores, allp, cand, addr, copyof, loadof, rootok)
+        let chains = _eh_owner_chains(stores, cand, bdef, copyof, ownerof, loadof, linklab, rootok, roots, pnames)
         for pn in pnames
             chains[pn]["*"] = 1
-        let reach = _eh_release_reach(e, blocks, groups, chains, cand)
+        reach = _eh_release_reach(e, blocks, groups, chains, cand)
         let qi = 0
         for sl in keys(reach["@all@"])
             counted[sl] = 1
@@ -10699,6 +10990,12 @@ fn ire_mark_elem_slots(e: IrEmitter, fname: string, blocks: list, params: list)
                     if not contains(counted, sl)
                         counted[sl] = 1
                         push(order, sl)
+    // C-01 §8.105 (A.1, modes for locals): a local borrowed from its source whose live range holds no
+    // release that writes its owner chain is BORROWED, and takes no count; NOVA_EXPLAIN_OWN=1 names it.
+    if contains(reach, "@spared@") and env("NOVA_EXPLAIN_OWN") == "1"
+        for sl in keys(reach["@spared@"])
+            if not contains(counted, sl)
+                write_raw("[own-local] " + fname + "(" + sl + "): borrowed from its source; no release in its live range writes the source; count elided\n")
     // A borrow that a struct literal or a field write keeps is SHARED (it takes a count).
     for blk in blocks
         match blk
@@ -10745,12 +11042,22 @@ fn ire_mark_elem_slots(e: IrEmitter, fname: string, blocks: list, params: list)
 // object a borrow stored into it lives in (`cell = row[1]` with `row = grid[0]`: {row, grid}), "*"
 // when a link is unknown (a borrow a call or a closure handed back). While every link keeps its
 // count, the borrowed object keeps one too, so a store that drops a slot's old value (a FULLRC-owned
-// or a counted slot) can free it only when that slot is on the chain; any other release (an element
-// or field write, a call) is assumed to reach it.
-fn _eh_owner_chains(stores: list, cand: dict, bdef: dict, copyof: dict, ownerof: dict, loadof: dict) -> dict
+// or a counted slot) can free it only when that slot is on the chain.
+// C-01 §8.105: the chain also names each link it reads through, "@L@E" for an element and "@L@F:" +
+// name for a field (linklab), and "@?" when its ROOT is not known to stay alive until rebound: a
+// candidate parameter (pset), a slot not in roots (_eh_rootable_slots), a register that is not a fresh
+// value (rootok), a payload read, or a walk longer than 64 links. A release that writes none of the
+// links of a chain without "*" or "@?" cannot free the value (_eh_labels_hit, _eh_release_reach).
+fn _eh_owner_chains(stores: list, cand: dict, bdef: dict, copyof: dict, ownerof: dict, loadof: dict, linklab: dict, rootok: dict, roots: dict, pset: list) -> dict
     let chains = {}
+    let pmark = {}
+    for pn in pset
+        pmark[pn] = 1
     for sl in keys(cand)
-        chains[sl] = {}
+        let ch0 = {}
+        if contains(pmark, sl)
+            ch0["@?"] = 1
+        chains[sl] = ch0
     let changed = true
     while changed
         changed = false
@@ -10760,7 +11067,8 @@ fn _eh_owner_chains(stores: list, cand: dict, bdef: dict, copyof: dict, ownerof:
                 let before = len(keys(ch))
                 let cur = _eh_copy_root(st[0], copyof)
                 let n = 0
-                while n < 64
+                let done = false
+                while n < 64 and not done
                     n = n + 1
                     if contains(loadof, cur)
                         let p = loadof[cur]
@@ -10768,16 +11076,86 @@ fn _eh_owner_chains(stores: list, cand: dict, bdef: dict, copyof: dict, ownerof:
                         if contains(chains, p)
                             for q in keys(chains[p])
                                 ch[q] = 1
-                        n = 64
+                        else if not contains(roots, p)
+                            ch["@?"] = 1
+                        done = true
                     else if contains(ownerof, cur)
+                        let lb = linklab[cur] ?? ""
+                        if lb == ""
+                            ch["@?"] = 1
+                        else
+                            ch["@L@" + lb] = 1
                         cur = _eh_copy_root(ownerof[cur], copyof)
                     else
                         if contains(bdef, cur)
                             ch["*"] = 1
-                        n = 64
+                        else if not contains(rootok, cur)
+                            ch["@?"] = 1
+                        done = true
+                if not done
+                    ch["@?"] = 1
                 if len(keys(ch)) != before
                     changed = true
     chains
+
+// C-01 §8.105: does a release with write effects effs (_eh_inst_labels) reach a value whose owner
+// chain is chain (_eh_owner_chains)? Yes when either side is unknown, or the release writes a link of
+// the chain.
+fn _eh_labels_hit(chain: dict, effs: dict) -> bool
+    if contains(effs, "*") or contains(chain, "*") or contains(chain, "@?")
+        return true
+    for k in keys(chain)
+        if starts_with(k, "@L@") and contains(effs, slice(k, 3, len(k)))
+            return true
+    false
+
+// C-01 §8.105: a register that is a ROOT a borrow may hang from without a count of its own: a scalar,
+// a constant, a literal, or a call or concatenation proven to return a fresh allocation or box. Such a
+// value stays alive while the slot or register that holds it does (nothing else holds its first count).
+fn _eh_fresh_root(e: IrEmitter, op: string, value: string, typ: IrType) -> bool
+    if _eh_is_scalar_kind(typ)
+        return true
+    if op == "const_str" or op == "const_int" or op == "const_float" or op == "make_list" or op == "make_dict" or op == "make_struct" or op == "make_closure"
+        return true
+    if op == "call"
+        return _wb6_is_fresh_alloc(value) or contains(e.ire_s5_byval, "@fresh@" + value) or _rb_is_box_call(e, value)
+    if op == "add"
+        match typ
+            IrType(k, tn, tp, tid) =>
+                return k == "str"
+    false
+
+// C-01 §8.105: the slots whose every value stays alive until the slot is rebound (a greatest
+// fixpoint): not a candidate, not address-taken, and every store a fresh root (_eh_fresh_root), a load
+// of such a slot, or a parameter register that is no candidate (a parameter outside cand is kept alive
+// by every caller for the whole call: §8.76's premise, or §8.101/§8.105's elision). A parameter that is
+// no candidate is such a slot from entry.
+fn _eh_rootable_slots(stores: list, allp: list, cand: dict, addr: dict, copyof: dict, loadof: dict, rootok: dict) -> dict
+    let roots = {}
+    for st in stores
+        roots[st[1]] = 1
+    for pn in allp
+        roots[pn] = 1
+    for sl in keys(cand)
+        if contains(roots, sl)
+            dict_delete(roots, sl)
+    for sl in keys(addr)
+        if contains(roots, sl)
+            dict_delete(roots, sl)
+    let changed = true
+    while changed
+        changed = false
+        for st in stores
+            if contains(roots, st[1])
+                let r = _eh_copy_root(st[0], copyof)
+                let ok = contains(rootok, r) or (contains(loadof, r) and contains(roots, loadof[r]))
+                if not ok and starts_with(r, "%p")
+                    let pi = parse_int(slice(r, 2, len(r)))
+                    ok = str(pi) == slice(r, 2, len(r)) and pi >= 0 and pi < len(allp) and contains(roots, allp[pi])
+                if not ok
+                    dict_delete(roots, st[1])
+                    changed = true
+    roots
 
 // C-01 §8.76: the liveness variables that stand for each candidate slot's value: "@s@" + slot for the
 // slot itself, and every register of a copy group that a candidate is stored from or loaded into
@@ -10823,7 +11201,8 @@ fn _eh_copy_root(r: string, copyof: dict) -> string
 // C-01 §8.76: which candidate slots each release reaches: one of the slot's variables (see
 // _eh_slot_groups) is live right after an instruction that may release a count (_eh_inst_releases),
 // other than its own result, and the release can reach it (a store that drops a slot's old value only
-// through the owner chain, _eh_owner_chains). "@all@" holds the slots reached by releases that hold
+// through the owner chain, _eh_owner_chains; C-01 §8.105: any other release only when it may write a
+// link of that chain, _eh_labels_hit; "@spared@" holds the slots a release missed only so). "@all@" holds the slots reached by releases that hold
 // whatever is counted; "@st@" + q the slots reached by a store into candidate q, a release only once q
 // is counted. Classic backward liveness over the block graph (as ire_liveness), computed once:
 // slot_store is a def of "@s@" + slot, slot_load a use.
@@ -10870,6 +11249,11 @@ fn _eh_release_reach(e: IrEmitter, blocks: list, groups: dict, chains: dict, can
             bi = bi - 1
     let reach = {}
     reach["@all@"] = {}
+    let spared = {}
+    reach["@spared@"] = spared
+    let star = {}
+    star["*"] = 1
+    let no_own = contains(e.ire_s5_byval, "@noown@")
     for blk in blocks
         match blk
             IrBlock(lbl, insts, term) =>
@@ -10888,6 +11272,7 @@ fn _eh_release_reach(e: IrEmitter, blocks: list, groups: dict, chains: dict, can
                                 dict_delete(live, dv)
                             if len(live) > 0
                                 let key = ""
+                                let effs = star
                                 if op == "slot_store"
                                     if contains(e.ire_fullrc_drop, value)
                                         key = "@all@"
@@ -10895,14 +11280,22 @@ fn _eh_release_reach(e: IrEmitter, blocks: list, groups: dict, chains: dict, can
                                         key = "@st@" + value
                                 else if _eh_inst_releases(e, op, typ, value)
                                     key = "@all@"
+                                    // C-01 §8.105: what this release may write (NOVA_NO_OWN=1: anything)
+                                    if not no_own
+                                        effs = _eh_inst_effects(e, op, typ, value)
                                 if key != ""
                                     if not contains(reach, key)
                                         reach[key] = {}
                                     let into = reach[key]
                                     for v in keys(live)
                                         for sl in groups[v]
-                                            if op != "slot_store" or contains(chains[sl], "*") or contains(chains[sl], value)
+                                            if op == "slot_store"
+                                                if contains(chains[sl], "*") or contains(chains[sl], value)
+                                                    into[sl] = 1
+                                            else if _eh_labels_hit(chains[sl] ?? star, effs)
                                                 into[sl] = 1
+                                            else
+                                                spared[sl] = 1
                             _eh_inst_uses(op, args, value, groups, live)
                     i = i - 1
     reach
@@ -10971,8 +11364,10 @@ fn _eh_rt_release_free(e: IrEmitter, fname: string) -> bool
                 e.ire_s5_byval["@rtrf@nova_rt_" + n] = 1
     contains(e.ire_s5_byval, "@rtrf@" + fname)
 
+// (C-01 §8.105 added null, option_tag, option_value, field_get_strict, cwd, is_dir, remove_file: reads
+// the ownership proofs met on most paths, each proven by that check.)
 fn _eh_rt_release_free_names() -> string
-    let names = "|exit|for_iter_init|for_destr_init|for_kv_init|add|aligned_struct_alloc|any_to_str|arch_name|args|assert|bool_raw|bool_to_str|bool_to_uniform|box_bool|box_float|build_file_mtime|char_at|chr|clear_is_result|clock_ns|const_get|contains|copy_file|cov_hit|cov_register|dict_create|dict_get|dict_keys|dir_walk|div|ends_with|env|eq|eq_int|err|field_get|field_get_abs|field_missing|file_exists|find|float_bits|floatlist_view|ge|gt|hashed_struct_alloc|index_get|index_get_r|index_key_u|int_pow|int_to_str|is_ok|join|json_stringify|le|len_any|list_append|list_append_bbox|list_append_fbox|list_append_itag|list_append_no_rc|list_concat|list_create|list_dir|list_get|list_get_f|list_get_i|list_is_kind2|list_len|list_mark_int|list_sort|lit_reloc_all|live_count|lower|lt|main_exit_code|match_fail|mkdir_p|mod|mul|neg|neq|neq_int|ok|ord|os_name|param_check|parse_float|parse_int|parse_int_safe|path_exists|path_join|path_name|path_parent|print_any|print_int|print_str|raise_error|range_from_to|rc_stats_dump|read_file|register_face_readset_meta|register_face_readset_word|register_fn|register_struct_base|register_struct_bitmap|register_struct_drop|register_struct_field|register_struct_meta|register_struct_name|register_struct_redact|register_struct_variant|replace|self_exe_path|set_env|set_error_flag|sha256|slice|slice_any|split|starts_with|stdout_write|str_capitalize|str_concat|str_last_index_of|strlit_strict|struct_alloc|sub|tag_int|take_error_flag|take_error_msg|time_ms|to_bool|to_int|trim|truthy|try_unwrap_value|type_name|type_of|unbox_float|untag_int|unwrap|unwrap_err|upper|which|wrap_error_context|write_file|write_raw|"
+    let names = "|exit|for_iter_init|for_destr_init|for_kv_init|add|aligned_struct_alloc|any_to_str|arch_name|args|assert|bool_raw|bool_to_str|bool_to_uniform|box_bool|box_float|build_file_mtime|char_at|chr|clear_is_result|clock_ns|const_get|contains|copy_file|cov_hit|cwd|cov_register|dict_create|dict_get|dict_keys|dir_walk|div|ends_with|env|eq|eq_int|err|field_get|field_get_abs|field_get_strict|field_missing|file_exists|find|float_bits|floatlist_view|ge|gt|hashed_struct_alloc|index_get|index_get_r|index_key_u|int_pow|int_to_str|is_dir|is_ok|join|json_stringify|le|len_any|list_append|list_append_bbox|list_append_fbox|list_append_itag|list_append_no_rc|list_concat|list_create|list_dir|list_get|list_get_f|list_get_i|list_is_kind2|list_len|list_mark_int|list_sort|lit_reloc_all|live_count|lower|lt|main_exit_code|match_fail|mkdir_p|mod|mul|neg|neq|neq_int|null|ok|option_tag|option_value|ord|os_name|param_check|parse_float|parse_int|parse_int_safe|path_exists|path_join|path_name|path_parent|print_any|print_int|print_str|raise_error|range_from_to|rc_stats_dump|read_file|register_face_readset_meta|register_face_readset_word|register_fn|register_struct_base|register_struct_bitmap|register_struct_drop|register_struct_field|register_struct_meta|register_struct_name|register_struct_redact|register_struct_variant|remove_file|replace|self_exe_path|set_env|set_error_flag|sha256|slice|slice_any|split|starts_with|stdout_write|str_capitalize|str_concat|str_last_index_of|strlit_strict|struct_alloc|sub|tag_int|take_error_flag|take_error_msg|time_ms|to_bool|to_int|trim|truthy|try_unwrap_value|type_name|type_of|unbox_float|untag_int|unwrap|unwrap_err|upper|which|wrap_error_context|write_file|write_raw|"
     names
 
 fn _eh_is_scalar_kind(typ: IrType) -> bool
@@ -33066,6 +33461,12 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                             push(_fr_args, args[_fr_ai])
                             _fr_ai = _fr_ai + 1
                         args = _fr_args
+                    // C-01 §8.105: arguments the callee no longer counts and own_infer could not prove
+                    // alive for the whole call are counted around it (a count before, given back after;
+                    // kept when the result may borrow from the argument: a leak at worst, never a free).
+                    let _og_regs = own_call_guards(e, value, args)
+                    for _og_r in _og_regs
+                        ire_indent(e, "call void @nova_rc_inc(i64 " + _og_r + ")")
                     let call_str = "call i64 @" + call_name + "("
                     let i = 0
                     let _s5c_first = 1
@@ -33133,6 +33534,12 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                                     ire_mark_float(e, dest)
                     else if not _ap_inl
                         ire_indent(e, call_str)
+                    if len(_og_regs) > 0
+                        let _og_keep = "0"
+                        if dest != "" and not (_eh_call_is_scalar(e, value) or contains(e.ire_s5_byval, "@fresh@" + value) or _rb_is_box_call(e, value))
+                            _og_keep = "1"
+                        for _og_r in _og_regs
+                            ire_indent(e, "call i64 @nova_rc_rebind_inl(i64 " + _og_r + ", i64 0, i64 " + _og_keep + ")")
             else if op == "make_struct"
                 let is_repr_c = contains(e.ire_repr_c_types, value)
                 let is_packed = contains(e.ire_repr_packed, value)
@@ -38518,6 +38925,8 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     for _eh_k in keys(_eh_callees)
         if not contains(_eh_out, _eh_k)
             e.ire_s5_byval["@relfree@" + _eh_k] = 1
+    // C-01 §8.105: what each user fn may release, for the ownership proofs (own_infer, the counted slots).
+    own_effects(e, all_fns)
     // Track 8 escape analysis + W3 RC elision: ON by default (the perf moat).
     // NOVA_NO_TRACK8=1 disables both for bisection / backward-compat. The
     // existing NOVA_TRACK8=1 env still works (now also enables W4 strict

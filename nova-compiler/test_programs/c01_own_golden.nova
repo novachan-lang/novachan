@@ -38,8 +38,8 @@ type Bag
 
 // ── functions whose modes the compile-time half checks ──
 
-// Borrowed and elided: only read, and its one caller (own_scan) passes its own parameter, which
-// own_scan counts for its whole body. The element write is a release while xs is live, so before
+// Borrowed and elided: only read, and its one caller (own_scan) passes its own parameter, which is
+// elided too (alive by induction). The element write is a release while xs is live, so before
 // §8.101 xs took a count on every call.
 fn own_read(xs: list<int>, k: int) -> int
     let buf = ["", ""]
@@ -50,8 +50,8 @@ fn own_read(xs: list<int>, k: int) -> int
             n = n + 1
     n
 
-// Borrowed, but main passes a user call's result (a possible borrow): counted, and counted for the
-// whole body because own_read relies on it.
+// Borrowed; main passes a user call's result (a possible borrow). Before §8.105 that kept it counted
+// (for the whole body, as own_read relies on it); now main counts the argument around the call.
 fn own_scan(xs: list<int>, k: int) -> int
     let t = 0
     let i = 0
@@ -77,7 +77,8 @@ fn own_rebind(xs: list) -> int
     xs = [7, 8, 9, 10]
     len(xs)
 
-// Borrowed, but callers pass an element of the list this function releases: must stay counted.
+// Borrowed, but callers pass an element of the list this function releases: before §8.105 it stayed
+// counted; now each caller counts that argument around the call (the run-time half reads it after).
 fn own_after_release(holder: list, item: string) -> string
     holder[0] = "gone-" + str(len(holder))
     item + "|" + str(len(item))
@@ -142,7 +143,8 @@ fn rec_total(xs: list) -> int
     rec_sum(xs, 0, ["", ""])
 
 // The callee releases the element its caller was handed, while its own (elided) parameter names it:
-// alive only because chain_outer counts xs for its whole body.
+// alive only because main counts chain_outer's argument around the call (§8.105; before, chain_outer
+// counted xs for its whole body).
 fn chain_inner(holder: list, xs: string) -> string
     holder[0] = "gone-" + str(len(holder))
     xs + "#"
@@ -174,19 +176,20 @@ fn check_modes()
     remove_file(tmp)
     remove_file(tmp + ".key")
     check("read elided", own_line(out, "own_read", "xs"), "borrowed -- only read; count elided")
-    check("scan held", own_line(out, "own_scan", "xs"), "borrowed -- only read; counted when a release can reach it: nova_user_main passes a borrow it holds no count of; counted for the whole body (a borrowed callee relies on it)")
+    // C-01 §8.105: a caller that passes a borrow now keeps it alive itself (c01_own_sites_golden.nova)
+    check("scan held", own_line(out, "own_scan", "xs"), "borrowed -- only read; count elided")
     check("keep returned", own_line(out, "own_keep", "xs"), "shared -- returned; counted when a release can reach it")
     check("store kept", own_line(out, "own_store", "xs"), "shared -- stored into a container (list_append); counted when a release can reach it")
     check("store written", own_line(out, "own_store", "into"), "owned -- written through (list_append); counted when a release can reach it")
     check("any dynamic", own_line(out, "own_dyn", "x"), "owned -- dynamic type; counted when a release can reach it")
     check("captured", own_line(out, "own_capture", "xs"), "owned -- captured by a closure; counted when a release can reach it")
     check("rebound", own_line(out, "own_rebind", "xs"), "owned -- rebound in the body; counted when a release can reach it")
-    check("borrow arg counted", own_line(out, "own_after_release", "item"), "borrowed -- only read; counted when a release can reach it: nova_user_main passes a borrow it holds no count of")
+    check("borrow arg counted", own_line(out, "own_after_release", "item"), "borrowed -- only read; count elided")
     check("string elided", own_line(out, "own_count_char", "s"), "borrowed -- only read; count elided")
     check("recursion elided", own_line(out, "rec_sum", "xs"), "borrowed -- only read; count elided")
     check("recursion scratch", own_line(out, "rec_sum", "scratch"), "owned -- written through (index_set); counted when a release can reach it")
     check("chain inner elided", own_line(out, "chain_inner", "xs"), "borrowed -- only read; count elided")
-    check("chain outer held", own_line(out, "chain_outer", "xs"), "borrowed -- only read; counted when a release can reach it: nova_user_main passes a borrow it holds no count of; counted for the whole body (a borrowed callee relies on it)")
+    check("chain outer held", own_line(out, "chain_outer", "xs"), "borrowed -- only read; count elided")
 
 fn main()
     check_modes()
