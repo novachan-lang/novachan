@@ -40088,6 +40088,36 @@ static int nova_cap_seccomp(int net, int proc) {
 }
 #endif
 
+/* E.3: the kernel half shared by drop_capabilities and pledge/drop_capability (worker 4's
+   in-process checks). Returns 1 when net/process/fs (as asked) are now refused by the kernel; 0
+   with *why set when nothing was dropped (another platform, an older kernel). */
+static int nova_cap_kernel(int net, int proc, int fs, const char** why) {
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+    int lfd = -1;
+    if (fs) {
+        /* create the Landlock ruleset first, so an older kernel fails before anything is dropped */
+        struct nova_landlock_attr attr = { NOVA_LANDLOCK_FS_V1 };
+        lfd = (int)syscall(NOVA_LANDLOCK_CREATE, &attr, sizeof(attr), 0);
+        if (lfd < 0) { *why = "drop_capabilities: this kernel has no Landlock (needs Linux 5.13+), so fs cannot be dropped"; return 0; }
+    }
+    if ((net || proc || fs) && !nova_cap_seccomp(net, proc)) {
+        if (lfd >= 0) close(lfd);
+        *why = "drop_capabilities: the kernel refused the seccomp filter";
+        return 0;
+    }
+    if (fs) {
+        int r = (int)syscall(NOVA_LANDLOCK_RESTRICT, lfd, 0);
+        close(lfd);
+        if (r != 0) { *why = "drop_capabilities: Landlock restrict failed"; return 0; }
+    }
+    return 1;
+#else
+    (void)net; (void)proc; (void)fs;
+    *why = "drop_capabilities: only supported on Linux (x86-64, arm64) so far";
+    return 0;
+#endif
+}
+
 int64_t nova_rt_drop_capabilities(int64_t caps_ptr) {
     const char* s = nova_str_safe(caps_ptr);
     int net = 0, proc = 0, fs = 0;
@@ -40110,30 +40140,10 @@ int64_t nova_rt_drop_capabilities(int64_t caps_ptr) {
             nova_set_error("drop_capabilities: unknown capability"); return 0;
         }
     }
-#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
-    int lfd = -1;
-    if (fs) {
-        /* create the Landlock ruleset first, so an older kernel fails before anything is dropped */
-        struct nova_landlock_attr attr = { NOVA_LANDLOCK_FS_V1 };
-        lfd = (int)syscall(NOVA_LANDLOCK_CREATE, &attr, sizeof(attr), 0);
-        if (lfd < 0) { nova_set_error("drop_capabilities: this kernel has no Landlock (needs Linux 5.13+), so fs cannot be dropped"); return 0; }
-    }
-    if ((net || proc || fs) && !nova_cap_seccomp(net, proc)) {
-        if (lfd >= 0) close(lfd);
-        nova_set_error("drop_capabilities: the kernel refused the seccomp filter");
-        return 0;
-    }
-    if (fs) {
-        int r = (int)syscall(NOVA_LANDLOCK_RESTRICT, lfd, 0);
-        close(lfd);
-        if (r != 0) { nova_set_error("drop_capabilities: Landlock restrict failed"); return 0; }
-    }
+    const char* why = NULL;
+    if (!nova_cap_kernel(net, proc, fs, &why)) { nova_set_error(why); return 0; }
     return 1;
-#else
-    (void)net; (void)proc; (void)fs;
-    nova_set_error("drop_capabilities: only supported on Linux (x86-64, arm64) so far");
-    return 0;
-#endif
+}
 
 /* Roadmap E.3: give up one capability for the rest of the run. */
 static uint32_t nova_cap_bit(const char* s) {
@@ -40156,6 +40166,13 @@ int64_t nova_rt_drop_capability(int64_t name) {
         return 0;
     }
     __atomic_fetch_or(&g_nova_caps_dropped, bit, __ATOMIC_SEQ_CST);
+    /* E.3 joined: where the kernel can refuse it too (Linux: net, process, fs), it does, so C code
+       reached through FFI is held to it as well. Elsewhere the in-process check above is the whole
+       answer; that is not an error. */
+    if (bit == NOVA_CAP_NET || bit == NOVA_CAP_PROCESS || bit == NOVA_CAP_FS) {
+        const char* why = NULL;
+        (void)nova_cap_kernel(bit == NOVA_CAP_NET, bit == NOVA_CAP_PROCESS, bit == NOVA_CAP_FS, &why);
+    }
     return 0;
 }
 /* Roadmap E.3: keep only the capabilities listed; every other one is given up. */
@@ -40177,6 +40194,12 @@ int64_t nova_rt_pledge(int64_t list_handle) {
             keep |= bit;
         }
     }
-    __atomic_fetch_or(&g_nova_caps_dropped, NOVA_CAP_ALL & ~keep, __ATOMIC_SEQ_CST);
+    uint32_t drop = NOVA_CAP_ALL & ~keep;
+    __atomic_fetch_or(&g_nova_caps_dropped, drop, __ATOMIC_SEQ_CST);
+    /* E.3 joined: the kernel refuses net, process and fs too where it can (see drop_capability). */
+    if (drop & (NOVA_CAP_NET | NOVA_CAP_PROCESS | NOVA_CAP_FS)) {
+        const char* why = NULL;
+        (void)nova_cap_kernel((drop & NOVA_CAP_NET) != 0, (drop & NOVA_CAP_PROCESS) != 0, (drop & NOVA_CAP_FS) != 0, &why);
+    }
     return 0;
 }
