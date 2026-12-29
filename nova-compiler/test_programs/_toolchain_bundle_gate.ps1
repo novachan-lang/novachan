@@ -48,7 +48,8 @@ Set-Location $PSScriptRoot
 
 $repoRoot   = (Resolve-Path "$PSScriptRoot\..\..").Path
 $bundler    = Join-Path $repoRoot 'tools\bundle_toolchain.ps1'
-$novaSrcExe = if (Test-Path "$PSScriptRoot\_gen4.exe") { (Resolve-Path "$PSScriptRoot\_gen4.exe").Path } else { (Resolve-Path "$PSScriptRoot\gen3_test.exe").Path }
+# gen3_test.exe (this commit's compiler in CI) before the committed, older _gen4.exe.
+$novaSrcExe = if (Test-Path "$PSScriptRoot\gen3_test.exe") { (Resolve-Path "$PSScriptRoot\gen3_test.exe").Path } else { (Resolve-Path "$PSScriptRoot\_gen4.exe").Path }
 $runtimeSrc = (Resolve-Path "$repoRoot\nova-compiler\compiler\nova_runtime.c").Path
 
 $stageRoot  = Join-Path $env:TEMP 'nova_tc_gate'
