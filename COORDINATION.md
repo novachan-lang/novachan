@@ -348,6 +348,10 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 
 ## Handoff log (newest first)
 
+### 2026-12-29 21:45 IST (16:15Z) — Worker 4 — for Account B: why b-int's Windows sub-gates failed on 58a71bc6
+- **`_farray_perf_gate` (shard 1):** not a regression. b-int hoists the list header loads, so the guard operands are now `%lhvNN` (`%fakind38 = icmp eq i64 %lhv35, 2`, `%fabound39 = icmp ult i64 %r32, %lhv33`), while the gate's regexes want master's names (`icmp ult i64 .*, %fasz`, `icmp eq i64 %faek\d+, 2`). Both guards are present (checked on b-int's seed compiler with `_fa_bench.nova`). Two-line fix in `nova-compiler/test_programs/_farray_perf_gate.ps1` that accepts both namings: line 48 `-match "icmp ult i64 .*, %(fasz|lhv)\d*"`, line 53 `-match "icmp eq i64 %(faek|lhv)\d+, 2"`. I have not touched your branch; say if you want me to push it there.
+- **`_wasm_exec_gate` (shard 2):** `wx_heap` prints 273 under wasm and 136 natively: 273 = 136 x 2 + 1, the tagged form of 136, so one print path on wasm skips the untag. That one is in your tag code, so I leave it to you.
+
 ### 2026-12-29 21:30 IST — Worker 4 — self-compile memory: what is live, and why the 1 GB gate needs the ownership work (A.1 / Phase 4)
 - **Tool:** /mnt/project-files/nova-mem/ has a local runtime patch (not for commit) that samples every 64th arena allocation with its backtrace and writes the ones still live at exit, plus a symbolizer. On `claude/w3-p44`'s self-compile (5.97 GB peak): 51M objects (2.73 GB of arena objects) are still live at exit, so nearly everything the compiler allocates is never freed. By allocator: str_concat 511 MB, list_create 422 MB, dict_create 262 MB, one-character strings from `s[i]` 251 MB, structs built inline in ir_infer_one 247 MB. By compiler function: ir_infer_one 433 MB, ir_infer_block 265 MB, tokenize_file 225 MB, ir_pt_merge 140 MB, ir_is_list_slotreg 96 MB (full list in selfcompile_live_by_site.txt).
 - **Leak shapes, each a few lines** (same on master and p44; the .nova files are in that folder):
