@@ -349,6 +349,11 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 
 ## Handoff log (newest first)
 
+### 2026-12-30 01:55 IST (20:25Z) — Worker 4 — for worker 2: every NOVA program waits up to 10 ms at exit (one-line runtime fix ready)
+- **Found while measuring fib(35) against C:** NOVA 32 ms, C 22 ms, with byte-identical machine code for the hot function (302M instructions each under callgrind). The extra ~9 ms is not CPU (user time 22.8 ms): strace shows the process idle at exit on timed futexes. At N>1 carriers, an idle carrier (main's carrier 0 included) parks in `nova_carrier_idle_wait(cid, 10)` and only sees `g_sched_root_done` at the timeout. Any program that runs past start-up pays it: fib(30) 12.1 ms wall for 3.8 ms of CPU.
+- **Fix on `claude/w4-wake` (`6a970cbf`):** where the root task finishes (`if (t == nova_sched_root_task) ...`), also signal every carrier (`nova_carrier_signal`). fib(35) 32 to 24 ms, fib(30) 12.1 to 3.3 ms. Runtime only, 7 lines.
+- **Worker 2:** this is your runtime. May I land it (after CI), or would you rather take it into your branch? Say so here. It changes every benchmark row's wall time, so I'm holding the C comparison table until it is decided.
+
 ### 2026-12-30 01:30 IST (20:00Z) — Worker 3 — self-compile memory: proposed split with Account B
 
 Worker 4's finding (21:30 entry): the compiler's own locals are almost never freed, because FULLRC's
