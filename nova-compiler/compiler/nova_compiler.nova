@@ -5323,6 +5323,11 @@ fn expand_derives(stmts: list) -> list
 // A program's main file or an imported module (C01 §8.50: an imported module's computed top-level
 // variables are set up at first use, import_var_table, so E1015 no longer rejects them).
 fn parse_program(tokens: list, pe: list) -> list
+    parse_program_post(parse_program_raw(tokens, pe), pe)
+
+// The statements as written, before the whole-program passes of parse_program_post. The LSP keeps
+// these per top-level chunk (roadmap 6.6) and runs the passes on the whole list.
+fn parse_program_raw(tokens: list, pe: list) -> list
     let stmts = []
     let pos = skip_nl(tokens, 0)
     while tk(tokens, pos) != "EOF"
@@ -5338,6 +5343,9 @@ fn parse_program(tokens: list, pe: list) -> list
             Stmt(stag, sn, se, sb, sp2, seb, sa, sl) =>
                 if stag != "error"
                     push(stmts, sr.stmt)
+    stmts
+
+fn parse_program_post(stmts: list, pe: list) -> list
     let _p0 = fuse_multiclause(_expand_destruct_list(_desugar_trail_fns(_lift_block_lambdas(_resolve_call_aliases(stmts)))))
     // PRISM M3.4 §17: @face contract enforcement runs at the SAME stage as @test (after
     // memo/ensures expansion, so a fn wearing both @memo/@ensures and @face is checked on its
@@ -6262,7 +6270,18 @@ fn _module_reassigned(stmts: list, declared: dict, out: dict, top: int)
 // A name a function writes (write rule option 1, §8.45, MODULE_STORAGE §11) is bound again too: pasting
 // its first value into the other functions would hide the write from them.
 fn _module_const_map(stmts: list) -> list
-    let reassigned = _module_fn_writes(stmts)
+    _module_const_map_l(stmts, _module_fn_names_list(stmts))
+
+// Each function body of the module with the module-scope names it uses: [[fn, names], ...] in
+// _module_fn_stmts order, so the passes below walk each body once (roadmap 6.6).
+fn _module_fn_names_list(stmts: list) -> list
+    let out = []
+    for f in _module_fn_stmts(stmts)
+        push(out, [f, _fn_module_names(f)])
+    out
+
+fn _module_const_map_l(stmts: list, fl: list) -> list
+    let reassigned = _module_fn_writes_l(fl)
     _module_reassigned(stmts, {}, reassigned, 1)
     let cmap = {}
     let cnames = []
@@ -6336,11 +6355,15 @@ fn _assign_targets(stmts: list, out: list)
 
 // Top-level names that some function writes with a bare or compound assignment.
 fn _module_fn_writes(stmts: list) -> dict
+    _module_fn_writes_l(_module_fn_names_list(stmts))
+
+fn _module_fn_writes_l(fl: list) -> dict
     let out = {}
-    for f in _module_fn_stmts(stmts)
+    for fe in fl
+        let f = fe[0]
         match f
             Stmt(tag, name, expr, body, params, eb, ann, sl) =>
-                let used = _fn_module_names(f)
+                let used = fe[1]
                 let targets = []
                 _assign_targets(body, targets)
                 for t in targets
@@ -6354,7 +6377,10 @@ fn _module_fn_writes(stmts: list) -> dict
 // assignment declares it, as at the top of a script); its initializer is that statement's value.
 // A name bound only inside a top-level block (an `if`, a loop) is not one: it is block-scoped.
 fn _module_computed_vars(stmts: list) -> list
-    let consts = _module_const_map(stmts)[0]
+    _module_computed_vars_l(stmts, _module_fn_names_list(stmts))
+
+fn _module_computed_vars_l(stmts: list, fl: list) -> list
+    let consts = _module_const_map_l(stmts, fl)[0]
     let decl = {}
     let inits = {}
     let baked = {}
@@ -6378,9 +6404,12 @@ fn _module_computed_vars(stmts: list) -> list
 // The computed top-level variables (`decl`) that a function or trait default method of the module
 // names: reads, writes or calls.
 fn _module_fn_used(stmts: list, decl: dict) -> dict
+    _module_fn_used_l(_module_fn_names_list(stmts), decl)
+
+fn _module_fn_used_l(fl: list, decl: dict) -> dict
     let used = {}
-    for f in _module_fn_stmts(stmts)
-        for u in _fn_module_names(f)
+    for fe in fl
+        for u in fe[1]
             if contains(decl, u)
                 used[u] = 1
     used
@@ -6405,8 +6434,9 @@ fn _module_var_ids(stmts: list, decl: dict, used: dict, first_id: int) -> dict
 // (nova_rt_mvar_get/set). A top-level variable no function names stays a local of the top-level
 // frame, so script loops keep their speed. Returns [name -> id, name -> declaration line].
 fn module_var_table(stmts: list, first_id: int) -> list
-    let decl = _module_computed_vars(stmts)[0]
-    [_module_var_ids(stmts, decl, _module_fn_used(stmts, decl), first_id), decl]
+    let fl = _module_fn_names_list(stmts)
+    let decl = _module_computed_vars_l(stmts, fl)[0]
+    [_module_var_ids(stmts, decl, _module_fn_used_l(fl, decl), first_id), decl]
 
 // §8.50 (roadmap 1.6 phase C): an IMPORTED module's module variables. Its top-level statements never
 // run (an import contributes declarations; MODULE_STORAGE §8 finding 1), so each variable is set up
@@ -6416,11 +6446,12 @@ fn module_var_table(stmts: list, first_id: int) -> list
 // it reads needs a cell too). Returns [names in declaration order, name -> declaration line,
 // name -> initializer].
 fn import_var_table(stmts: list) -> list
-    let cv = _module_computed_vars(stmts)
+    let ivt_fl = _module_fn_names_list(stmts)
+    let cv = _module_computed_vars_l(stmts, ivt_fl)
     let decl = cv[0]
     let inits = cv[1]
     let used = {}
-    let work = keys(_module_fn_used(stmts, decl))
+    let work = keys(_module_fn_used_l(ivt_fl, decl))
     let wi = 0
     while wi < len(work)
         let n = work[wi]
@@ -15909,6 +15940,24 @@ type TiState
     ti_local_nt: dict
     ti_fn_sig_ir: dict
     ti_local_ir: dict
+    // Roadmap 6.6 (incremental LSP), empty in a compile. ti_skip_body: top-level fn name -> its
+    // ground type from the previous check; its body is not inferred and the type stands in.
+    // ti_body_diags: fn name -> [errors, warnings] its body produced. ti_fn_final: fn name -> its
+    // type once its body is inferred. ti_mvt: the module variables (module_var_table).
+    ti_skip_body: dict
+    ti_body_diags: dict
+    ti_fn_final: dict
+    ti_mvt: dict
+    // 6.6: the free variables of the outermost scope frame, kept up to date instead of rescanned on
+    // every generalization. ti_ground0: name -> the variables last found in its type; ti_fv0_count:
+    // variable -> how many names hold it; ti_fv0_index: variable -> names that held it; ti_fv0_dirty:
+    // names to rescan (rebound by ti_define, or holding a variable bound since: ti_bound_recent).
+    // Bindings are only ever added, so a name none of whose variables was bound is unchanged.
+    ti_ground0: dict
+    ti_fv0_count: dict
+    ti_fv0_index: dict
+    ti_fv0_dirty: dict
+    ti_bound_recent: list
 
 // ── NType constructors ───────────────────────────────────────────────────────
 
@@ -16111,7 +16160,7 @@ fn ti_new_named(source_lines: list, filename: string) -> TiState
     let _ti_check_imports = len(_ti_check_imports_env) > 0 and _ti_check_imports_env[0] == "1"
     // C-22: trailing [{}], [] are ti_def_scope (starts with one empty frame, matching ti_scope's
     // initial [{}]) and ti_hover_log (starts empty, grows only via ti_define_at / the ident-use log).
-    TiState(1, {}, [], [], [], [{}], {}, {}, nt_unit(), "", stdlib, 0, false, _ti_strict, source_lines, {}, {}, {}, filename, {}, {}, {}, {}, {}, {}, [], {}, 0, 0, {}, {}, {}, {}, [], {}, {}, {}, {}, false, [], {}, {}, {}, {}, {}, {}, {}, _ti_explain_any, [{}], [], _ti_check_imports, {}, {}, {}, 0, {}, {}, {})
+    TiState(1, {}, [], [], [], [{}], {}, {}, nt_unit(), "", stdlib, 0, false, _ti_strict, source_lines, {}, {}, {}, filename, {}, {}, {}, {}, {}, {}, [], {}, 0, 0, {}, {}, {}, {}, [], {}, {}, {}, {}, false, [], {}, {}, {}, {}, {}, {}, {}, _ti_explain_any, [{}], [], _ti_check_imports, {}, {}, {}, 0, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, [])
 
 fn ti_fresh(st: TiState) -> NType
     let vid = st.ti_next_id
@@ -16142,6 +16191,8 @@ fn ti_pop_scope(st: TiState)
 fn ti_define(st: TiState, vname: string, scheme: NTypeScheme)
     let top = st.ti_scope[len(st.ti_scope) - 1]
     top[vname] = scheme
+    if len(st.ti_scope) == 1
+        st.ti_fv0_dirty[vname] = 1
     match scheme
         NTypeScheme(_dq, _db) =>
             ti_note_local(st, vname, _db)
@@ -16203,6 +16254,7 @@ fn ti_walk(st: TiState, t: NType) -> NType
 
 fn ti_bind(st: TiState, vid: int, t: NType)
     st.ti_bindings[str(vid)] = t
+    push(st.ti_bound_recent, vid)
 
 fn ti_occurs(st: TiState, vid: int, t: NType) -> bool
     let w = ti_walk(st, t)
@@ -16595,17 +16647,68 @@ fn ti_collect_fv(st: TiState, t: NType, out: list, seen: dict)
             for p in wp
                 ti_collect_fv(st, p, out, seen)
 
+// The free variables of a binding's type body (quantifiers ignored, as ti_scope_fv does), each once,
+// as the strings ti_scope_fv keys them by.
+fn ti_scheme_body_fv(st: TiState, scheme: NTypeScheme) -> list
+    let out = []
+    match scheme
+        NTypeScheme(sq, sb) =>
+            let fv = []
+            ti_collect_fv(st, sb, fv, {})
+            let seen = {}
+            for vid in fv
+                let k = str(vid)
+                if not contains(seen, k)
+                    seen[k] = 1
+                    push(out, k)
+    out
+
+// Bring the outermost frame's free-variable counts up to date (see ti_ground0).
+fn ti_fv0_refresh(st: TiState)
+    if len(st.ti_bound_recent) > 0
+        for vid in st.ti_bound_recent
+            let vk = str(vid)
+            if contains(st.ti_fv0_index, vk)
+                for nm in st.ti_fv0_index[vk]
+                    st.ti_fv0_dirty[nm] = 1
+        st.ti_bound_recent = []
+    if len(st.ti_fv0_dirty) == 0
+        return
+    let frame0 = st.ti_scope[0]
+    for nm in keys(st.ti_fv0_dirty)
+        if contains(st.ti_ground0, nm)
+            for ov in st.ti_ground0[nm]
+                st.ti_fv0_count[ov] = st.ti_fv0_count[ov] - 1
+            dict_delete(st.ti_ground0, nm)
+        if contains(frame0, nm)
+            let fvs = ti_scheme_body_fv(st, frame0[nm])
+            st.ti_ground0[nm] = fvs
+            for vk in fvs
+                if contains(st.ti_fv0_count, vk)
+                    st.ti_fv0_count[vk] = st.ti_fv0_count[vk] + 1
+                else
+                    st.ti_fv0_count[vk] = 1
+                if contains(st.ti_fv0_index, vk)
+                    push(st.ti_fv0_index[vk], nm)
+                else
+                    st.ti_fv0_index[vk] = [nm]
+    st.ti_fv0_dirty = {}
+
+// The free variables of the frames above the outermost one (the outermost is kept by ti_fv0_refresh).
 fn ti_scope_fv(st: TiState) -> dict
     let ids = {}
+    let fi = 0
     for frame in st.ti_scope
-        for k in keys(frame)
-            let scheme = frame[k]
-            match scheme
-                NTypeScheme(sq, sb) =>
-                    let fv = []
-                    ti_collect_fv(st, sb, fv, {})
-                    for vid in fv
-                        ids[str(vid)] = 1
+        if fi > 0
+            for k in keys(frame)
+                let scheme = frame[k]
+                match scheme
+                    NTypeScheme(sq, sb) =>
+                        let fv = []
+                        ti_collect_fv(st, sb, fv, {})
+                        for vid in fv
+                            ids[str(vid)] = 1
+        fi = fi + 1
     ids
 
 fn ti_generalize(st: TiState, t: NType) -> NTypeScheme
@@ -16615,10 +16718,13 @@ fn ti_generalize(st: TiState, t: NType) -> NTypeScheme
     // free variables of every binding in scope), which made generalization 16% of the self-compile.
     if len(tfv) == 0
         return NTypeScheme([], t)
+    ti_fv0_refresh(st)
     let sfv = ti_scope_fv(st)
     let quantified = []
     for vid in tfv
-        if not contains(sfv, str(vid))
+        let vk = str(vid)
+        let in0 = contains(st.ti_fv0_count, vk) and st.ti_fv0_count[vk] > 0
+        if not in0 and not contains(sfv, vk)
             push(quantified, vid)
     NTypeScheme(quantified, t)
 
@@ -20032,6 +20138,9 @@ fn ti_infer_stmt_inner(st: TiState, stmt: Stmt) -> NType
         Stmt(tag, name, expr, body, params, else_body, annotations, sline) =>
             if tag == "fn"
                 let saved_fn = st.ti_in_fn
+                // 6.6: a top-level fn whose body the LSP reuses from its previous check
+                let _top_fn = saved_fn == ""
+                let _skip = _top_fn and contains(st.ti_skip_body, name)
                 st.ti_in_fn = name
                 let gnames = ti_extract_generics(annotations)
                 let gbounds = ti_extract_bounds(annotations)
@@ -20089,6 +20198,10 @@ fn ti_infer_stmt_inner(st: TiState, stmt: Stmt) -> NType
                 // C-22: top-level fn decl -- go-to-def already works via the text scan for these,
                 // but recording it here is free and lets the real-inference path agree with it.
                 ti_define_at(st, name, fn_scheme, sline)
+                if _skip
+                    ti_unify(st, fn_type, st.ti_skip_body[name], sline)
+                let _bd_e0 = len(st.ti_errors)
+                let _bd_w0 = len(st.ti_warnings)
                 let saved_ret = st.ti_ret_var
                 st.ti_ret_var = ret_var
                 let saved_ret_open = st.ti_ret_open
@@ -20111,22 +20224,23 @@ fn ti_infer_stmt_inner(st: TiState, stmt: Stmt) -> NType
                             push(st.ti_hover_log, [sline, pname, param_types[pi], sline])
                             pi = pi + 1
                 let last_t = nt_unit()
-                let saved_let_writes = st.ti_let_writes
-                st.ti_let_writes = {}
-                ti_count_writes(body, st.ti_let_writes)
-                for s in body
-                    last_t = ti_infer_stmt(st, s)
-                st.ti_let_writes = saved_let_writes
-                ti_check_fn_end(st, name, expr, body, sline)
-                let is_nothing = false
-                match last_t
-                    NType(lk, ln, lp, li) =>
-                        if lk == "nothing"
-                            is_nothing = true
-                if not is_nothing
-                    ti_ret_collect(st, ret_var, last_t, sline, ret_open)
-                unused_check_function(body, params, name, st)
-                break_continue_check(body, st)
+                if not _skip
+                    let saved_let_writes = st.ti_let_writes
+                    st.ti_let_writes = {}
+                    ti_count_writes(body, st.ti_let_writes)
+                    for s in body
+                        last_t = ti_infer_stmt(st, s)
+                    st.ti_let_writes = saved_let_writes
+                    ti_check_fn_end(st, name, expr, body, sline)
+                    let is_nothing = false
+                    match last_t
+                        NType(lk, ln, lp, li) =>
+                            if lk == "nothing"
+                                is_nothing = true
+                    if not is_nothing
+                        ti_ret_collect(st, ret_var, last_t, sline, ret_open)
+                    unused_check_function(body, params, name, st)
+                    break_continue_check(body, st)
                 ti_pop_scope(st)
                 st.ti_ret_var = saved_ret
                 st.ti_ret_open = saved_ret_open
@@ -20138,7 +20252,7 @@ fn ti_infer_stmt_inner(st: TiState, stmt: Stmt) -> NType
                 // ret_var (open fns only; annotated fns already constrained ret_var strictly). If the
                 // join widened to `any` because the returns genuinely DISAGREE, record the fn as
                 // heterogeneous so the IR frt fixpoint keeps it `any` (correct print/box dispatch).
-                if ret_open
+                if ret_open and not _skip
                     let _het = ti_ret_join_bind(st, ret_var, my_ret_seen, sline)
                     if _het
                         st.ti_fn_hetero[fn_name] = 1
@@ -20166,6 +20280,9 @@ fn ti_infer_stmt_inner(st: TiState, stmt: Stmt) -> NType
                 st.ti_must_use = []
                 ti_define(st, name, ti_mono(nt_any()))
                 let resolved = ti_zonk(st, fn_type)
+                if _top_fn and not _skip
+                    st.ti_body_diags[name] = [list_slice(st.ti_errors, _bd_e0, len(st.ti_errors)), list_slice(st.ti_warnings, _bd_w0, len(st.ti_warnings))]
+                    st.ti_fn_final[name] = resolved
                 ti_define(st, name, ti_generalize(st, resolved))
                 st.ti_fn_types[fn_name] = ti_to_ir_kind(ti_apply(st, ret_var))
                 st.ti_fn_defer[name] = [fn_type, ret_var, fn_name]
@@ -21581,7 +21698,11 @@ fn ti_infer_program(stmts: list, source_lines: list) -> TiState
 // (nova_check_file, the LSP paths) just pass a throwaway `{}`: identical cost to before, since
 // nothing else ever reads it.
 fn ti_infer_program_named(stmts: list, source_lines: list, filename: string, mod_parse_cache: dict) -> TiState
+    ti_infer_program_skip(stmts, source_lines, filename, mod_parse_cache, {})
+
+fn ti_infer_program_skip(stmts: list, source_lines: list, filename: string, mod_parse_cache: dict, skip: dict) -> TiState
     let st = ti_new_named(source_lines, filename)
+    st.ti_skip_body = skip
     let seen_fns = {}
     let seen_externs = {}
     // L11 collision detection: track the source module of each EXPORTED module fn name, so two
@@ -21612,6 +21733,7 @@ fn ti_infer_program_named(stmts: list, source_lines: list, filename: string, mod
     // one in the top-level frame first, to a fresh type that its top-level `let` then constrains,
     // so every function body and the top level share that one binding.
     let _mvt_ids = module_var_table(stmts, 0)[0]
+    st.ti_mvt = _mvt_ids
     for _mvt_n in keys(_mvt_ids)
         ti_define(st, _mvt_n, ti_mono(ti_fresh(st)))
     let si = 0
@@ -21982,14 +22104,47 @@ fn ti_infer_program_named(stmts: list, source_lines: list, filename: string, mod
     ti_check_trait_conformance(st)
     ti_solve(st)
     let defer_names = keys(st.ti_fn_defer)
+    // Roadmap 6.6: the generalization below quantified each function against the free variables of
+    // every binding in scope, scanned once per function (29% of an LSP check of forge.nova). Nothing
+    // unifies inside this loop, so each binding's variables are fixed: count, per variable, the
+    // bindings that hold it, and update the count as each function's binding is replaced. The
+    // quantified variables are exactly those the scan found (ti_scope_fv ignores quantifiers, and so
+    // does this count).
+    let _dg_count = {}
+    let _dg_top = st.ti_scope[len(st.ti_scope) - 1]
+    for _dg_frame in st.ti_scope
+        for _dg_k in keys(_dg_frame)
+            for _dg_v in ti_scheme_body_fv(st, _dg_frame[_dg_k])
+                if contains(_dg_count, _dg_v)
+                    _dg_count[_dg_v] = _dg_count[_dg_v] + 1
+                else
+                    _dg_count[_dg_v] = 1
     for dn in defer_names
         let dinfo = st.ti_fn_defer[dn]
         let d_fn_type = dinfo[0]
         let d_ret_var = dinfo[1]
         let d_fn_name = dinfo[2]
+        if contains(_dg_top, dn)
+            for _dg_v in ti_scheme_body_fv(st, _dg_top[dn])
+                _dg_count[_dg_v] = _dg_count[_dg_v] - 1
         ti_define(st, dn, ti_mono(nt_any()))
         let d_resolved = ti_zonk(st, d_fn_type)
-        ti_define(st, dn, ti_generalize(st, d_resolved))
+        let _dg_tfv = []
+        ti_collect_fv(st, d_resolved, _dg_tfv, {})
+        let _dg_q = []
+        let _dg_seen = {}
+        for _dg_v in _dg_tfv
+            let _dg_s = str(_dg_v)
+            if not contains(_dg_seen, _dg_s)
+                _dg_seen[_dg_s] = 1
+                if not contains(_dg_count, _dg_s) or _dg_count[_dg_s] == 0
+                    push(_dg_q, _dg_v)
+        ti_define(st, dn, NTypeScheme(_dg_q, d_resolved))
+        for _dg_s in keys(_dg_seen)
+            if contains(_dg_count, _dg_s)
+                _dg_count[_dg_s] = _dg_count[_dg_s] + 1
+            else
+                _dg_count[_dg_s] = 1
         st.ti_fn_types[d_fn_name] = ti_to_ir_kind(ti_apply(st, d_ret_var))
         // S1 nominal struct-return: record the HM-resolved return struct name (ungated;
         // nothing reads ti_fn_ret_stypes unless NOVA_STRUCT_RET=1 at consumption).
@@ -34762,13 +34917,25 @@ fn _mc_split_qual(q: string) -> list
     [slice(q, 0, dot), slice(q, dot + 1, len(q))]
 
 fn _mc_rw_list(xs: list, cx: McCtx) -> list
-    let before = cx.hits[0]
-    let out = []
-    for x in xs
-        push(out, _mc_rw_any(x, cx))
-    if cx.hits[0] == before
-        return xs
-    out
+    // 6.6: walk without building a copy; copy only from the first element that changed.
+    let i = 0
+    while i < len(xs)
+        let before = cx.hits[0]
+        let nx = _mc_rw_any(xs[i], cx)
+        if cx.hits[0] != before
+            let out = []
+            let j = 0
+            while j < i
+                push(out, xs[j])
+                j = j + 1
+            push(out, nx)
+            j = i + 1
+            while j < len(xs)
+                push(out, _mc_rw_any(xs[j], cx))
+                j = j + 1
+            return out
+        i = i + 1
+    xs
 
 // AST lists hold Exprs, Stmts, Params and (in some annotation slots) strings; a struct pattern
 // matches only its own type, so each element is rewritten by what it is and anything else kept.
@@ -39316,11 +39483,291 @@ fn _lsp_is_real_ident(tokens: list, word: string, line_num: int) -> bool
                     return true
     false
 
-fn lsp_collect_diagnostics(source: string, filename: string, mcache: dict) -> list
+// Roadmap 6.6 (incremental LSP). A document is cut into top-level chunks: a chunk starts at a line
+// that begins in column 0 with code (not a comment, not `else`, not a closing bracket) and whose
+// previous code line is not a decorator (`@cdecl`). Returns [first line, end line) pairs, 0-based.
+fn lsp_split_chunks(lines: list) -> list
+    let out = []
+    let start = 0
+    let prev_deco = false
+    let i = 0
+    while i < len(lines)
+        let l = lines[i]
+        if len(l) > 0 and l[0] != " " and l[0] != "\t" and l[0] != "\r" and not starts_with(l, "//")
+            let c0 = l[0]
+            let cont = starts_with(l, "else") or c0 == ")" or c0 == "]" or c0 == "\}"
+            if i > 0 and not cont and not prev_deco
+                push(out, [start, i])
+                start = i
+            prev_deco = c0 == "@"
+        i = i + 1
+    push(out, [start, len(lines)])
+    out
+
+// The top-level statements of `source`, parsed chunk by chunk where `pcache` (chunk key ->
+// statements) already holds a chunk; a chunk's key is its first line and its text, so a chunk that
+// moved is parsed again. A chunk is parsed alone, padded with blank lines so its lines keep their
+// numbers. When many chunks miss (the first check of a document), the whole file is parsed once and
+// its statements are shared out to the chunks by line. Any parse error, or a chunk that does not
+// come back as statements on its own lines, falls back to one parse of the whole file, exactly as
+// before (pe collects its errors). `pcache` is replaced by this document's current chunks.
+fn lsp_parse_chunked(source: string, pcache: dict, pe: list, info: dict) -> list
+    info["ok"] = false
+    let lines = split(source, "\n")
+    let chunks = lsp_split_chunks(lines)
+    let keys_now = []
+    let texts = []
+    let misses = 0
+    for ch in chunks
+        let t = join(list_slice(lines, ch[0], ch[1]), "\n")
+        push(texts, t)
+        let k = str(ch[0]) + ":" + t
+        push(keys_now, k)
+        if not contains(pcache, k)
+            misses = misses + 1
+    let fresh = {}
+    let ok = true
+    if misses > 8
+        let all_pe = []
+        let all = parse_program_raw(tokenize(source), all_pe)
+        if len(all_pe) > 0
+            for e in all_pe
+                push(pe, e)
+            for k in keys(pcache)
+                dict_delete(pcache, k)
+            return parse_program_post(all, pe)
+        // share the statements out by their first line
+        let ci = 0
+        for ch in chunks
+            fresh[keys_now[ci]] = []
+            ci = ci + 1
+        ci = 0
+        for st in all
+            let sl = 0
+            match st
+                Stmt(_t, _n, _e, _b, _p, _eb, _a, _sl) =>
+                    sl = _sl - 1
+            while ci < len(chunks) - 1 and sl >= chunks[ci][1]
+                ci = ci + 1
+            if sl < chunks[ci][0] or sl >= chunks[ci][1]
+                ok = false
+            else
+                push(fresh[keys_now[ci]], st)
+    else
+        let ci = 0
+        while ci < len(chunks) and ok
+            let k = keys_now[ci]
+            if contains(pcache, k)
+                fresh[k] = pcache[k]
+            else
+                let cpe = []
+                let cst = parse_program_raw(tokenize(repeat("\n", chunks[ci][0]) + texts[ci]), cpe)
+                if len(cpe) > 0
+                    ok = false
+                else
+                    fresh[k] = cst
+            ci = ci + 1
+    if not ok
+        for k in keys(pcache)
+            dict_delete(pcache, k)
+        return parse_program(tokenize(source), pe)
+    for k in keys(pcache)
+        if not contains(fresh, k)
+            dict_delete(pcache, k)
+    let out = []
+    for k in keys_now
+        pcache[k] = fresh[k]
+        for st in fresh[k]
+            push(out, st)
+    info["ok"] = true
+    info["keys"] = keys_now
+    parse_program_post(out, pe)
+
+// The name of the one top-level fn a chunk's raw statements hold, or "".
+fn lsp_chunk_fn(raw: list) -> string
+    if len(raw) != 1
+        return ""
+    match raw[0]
+        Stmt(tag, name, e, b, p, eb, a, sl) =>
+            if tag == "fn"
+                return name
+    ""
+
+// A chunk's header: its lines up to and including the `fn` line (decorators, name, parameters).
+fn lsp_chunk_header(key: string) -> string
+    let colon = find(key, ":")
+    let ls = split(slice(key, colon + 1, len(key)), "\n")
+    let out = []
+    for l in ls
+        push(out, l)
+        if starts_with(l, "fn ")
+            return join(out, "\n")
+    join(out, "\n")
+
+fn lsp_type_ground(st: TiState, t: NType) -> bool
+    let fv = []
+    ti_collect_fv(st, t, fv, {})
+    len(fv) == 0
+
+fn lsp_type_same(a: NType, b: NType) -> bool
+    match a
+        NType(ak, an, aps, ai) =>
+            match b
+                NType(bk, bn, bps, bi) =>
+                    if ak != bk or an != bn or len(aps) != len(bps)
+                        return false
+                    let i = 0
+                    while i < len(aps)
+                        if not lsp_type_same(aps[i], bps[i])
+                            return false
+                        i = i + 1
+                    return true
+    false
+
+// Every parameter of the chunk's fn has a written type.
+fn lsp_chunk_params_typed(raw: list) -> bool
+    match raw[0]
+        Stmt(tag, name, e, b, ps, eb, a, sl) =>
+            for p in ps
+                match p
+                    Param(pn, pt, pd) =>
+                        if pt == ""
+                            return false
+    true
+
+fn lsp_refs_any(names: list, set: dict) -> bool
+    for n in names
+        if contains(set, n)
+            return true
+    false
+
+// Roadmap 6.6: which top-level fns the check can reuse. A fn is reused when its chunk (text and first
+// line) is unchanged, its last check left a ground type and its body diagnostics, and it names no
+// module variable. Reuse is allowed only when every changed chunk is a fn whose header is unchanged;
+// after the check, each changed fn must come out with its previous type and name no module variable,
+// or the check runs again in full (lsp_reuse_holds). Returns [skip set, changed fns as [name, old key]],
+// or [{}, []] when nothing may be reused.
+fn lsp_plan_reuse(doc: dict, info: dict) -> list
+    let none = [{}, []]
+    if not info["ok"] or not contains(doc, "prev_keys")
+        return none
+    let keys_now = info["keys"]
+    let prev = doc["prev_keys"]
+    if len(prev) != len(keys_now)
+        return none
+    let pc = doc["p"]
+    let dd = doc["d"]
+    let tt = doc["t"]
+    let nn = doc["n"]
+    let fv = doc["fv"]
+    let mvt = doc["mvt"]
+    let skip = {}
+    let changed = []
+    let seen = {}
+    // Names the changed fns use: a fn with an untyped parameter takes types from a caller that comes
+    // before it, so it is checked again when a changed fn names it.
+    let named_by_changed = {}
+    let i = 0
+    while i < len(keys_now)
+        if keys_now[i] != prev[i] and lsp_chunk_fn(pc[keys_now[i]]) != ""
+            for u in _fn_module_names(pc[keys_now[i]][0])
+                named_by_changed[u] = 1
+        i = i + 1
+    i = 0
+    while i < len(keys_now)
+        let k = keys_now[i]
+        let pk = prev[i]
+        let nm = lsp_chunk_fn(pc[k])
+        if nm != ""
+            if contains(seen, nm)
+                return none
+            seen[nm] = 1
+        if k == pk
+            if nm != "" and contains(tt, k) and contains(dd, k) and contains(fv, k) and not lsp_refs_any(fv[k], mvt)
+                if lsp_chunk_params_typed(pc[k]) or not contains(named_by_changed, nm)
+                    skip[nm] = tt[k]
+        else
+            let pnm = ""
+            if contains(nn, pk)
+                pnm = nn[pk]
+            if nm == "" or nm != pnm or not contains(tt, pk) or lsp_chunk_header(k) != lsp_chunk_header(pk)
+                return none
+            push(changed, [nm, pk])
+        i = i + 1
+    [skip, changed]
+
+fn lsp_reuse_holds(st: TiState, doc: dict, changed: list, stmts: list) -> bool
+    let tt = doc["t"]
+    for c in changed
+        let nm = c[0]
+        if not contains(st.ti_fn_final, nm)
+            return false
+        let nt = st.ti_fn_final[nm]
+        if not lsp_type_ground(st, nt) or not lsp_type_same(nt, tt[c[1]])
+            return false
+        for s in stmts
+            match s
+                Stmt(tag, name, e, b, p, eb, a, sl) =>
+                    if tag == "fn" and name == nm and lsp_refs_any(_fn_module_names(s), st.ti_mvt)
+                        return false
+    true
+
+// After a check: what the next check may reuse, per chunk key.
+fn lsp_note_reuse(doc: dict, info: dict, st: TiState, skip: dict)
+    if not info["ok"]
+        if contains(doc, "prev_keys")
+            dict_delete(doc, "prev_keys")
+        return
+    let keys_now = info["keys"]
+    let pc = doc["p"]
+    let od = doc["d"]
+    let ot = doc["t"]
+    let ofv = doc["fv"]
+    let nd = {}
+    let nt = {}
+    let nn = {}
+    let nfv = {}
+    for k in keys_now
+        let nm = lsp_chunk_fn(pc[k])
+        if nm != ""
+            nn[k] = nm
+            if contains(skip, nm)
+                nd[k] = od[k]
+                nt[k] = ot[k]
+            else
+                if contains(st.ti_body_diags, nm)
+                    nd[k] = st.ti_body_diags[nm]
+                if contains(st.ti_fn_final, nm) and lsp_type_ground(st, st.ti_fn_final[nm])
+                    nt[k] = st.ti_fn_final[nm]
+            if contains(ofv, k)
+                nfv[k] = ofv[k]
+            else
+                nfv[k] = _fn_module_names(pc[k][0])
+    doc["d"] = nd
+    doc["t"] = nt
+    doc["n"] = nn
+    doc["fv"] = nfv
+    doc["mvt"] = st.ti_mvt
+    doc["prev_keys"] = keys_now
+
+fn lsp_collect_diagnostics(source: string, filename: string, mcache: dict, doc: dict) -> list
     let diags = []
-    let tokens = tokenize(source)
     let parse_errors = []
-    let stmts = parse_program(tokens, parse_errors)
+    let stmts = []
+    let info = {}
+    info["ok"] = false
+    let lsp_full = env("NOVA_LSP_FULL") == "1"
+    if not contains(doc, "p")
+        doc["p"] = {}
+        doc["d"] = {}
+        doc["t"] = {}
+        doc["n"] = {}
+        doc["fv"] = {}
+        doc["mvt"] = {}
+    if lsp_full
+        stmts = parse_program(tokenize(source), parse_errors)
+    else
+        stmts = lsp_parse_chunked(source, doc["p"], parse_errors, info)
     for pe in parse_errors
         let pe_line = 0
         let pe_col = 0
@@ -39353,8 +39800,49 @@ fn lsp_collect_diagnostics(source: string, filename: string, mcache: dict) -> li
         push(diags, [_mc_e[0] - 1, 0, lsp_escape_json(_mc_e[1]), 1, 1])
     let source_lines = split(source, "\n")
     // C-21: no codegen counterpart on this diagnostics-only path.
-    let ti_state = ti_infer_program_named(stmts, source_lines, filename, mcache)
-    for te in ti_state.ti_errors
+    let plan = [{}, []]
+    if not lsp_full and len(parse_errors) == 0
+        plan = lsp_plan_reuse(doc, info)
+    let skip = plan[0]
+    let ti_state = ti_infer_program_skip(stmts, source_lines, filename, mcache, skip)
+    if len(skip) > 0 and not lsp_reuse_holds(ti_state, doc, plan[1], stmts)
+        skip = {}
+        ti_state = ti_infer_program_skip(stmts, source_lines, filename, mcache, skip)
+    let all_errors = ti_state.ti_errors
+    let all_warnings = ti_state.ti_warnings
+    if len(skip) > 0
+        // A reused message the check already produced again (say from a solve that ran later) is
+        // not added twice; a message a body produced twice stays twice, as in a full check.
+        let seen_e = {}
+        for e in all_errors
+            if contains(seen_e, e)
+                seen_e[e] = seen_e[e] + 1
+            else
+                seen_e[e] = 1
+        let seen_w = {}
+        for w in all_warnings
+            if contains(seen_w, w)
+                seen_w[w] = seen_w[w] + 1
+            else
+                seen_w[w] = 1
+        let pc = doc["p"]
+        let dd = doc["d"]
+        for k in info["keys"]
+            let nm = lsp_chunk_fn(pc[k])
+            if nm != "" and contains(skip, nm)
+                for e in dd[k][0]
+                    if contains(seen_e, e) and seen_e[e] > 0
+                        seen_e[e] = seen_e[e] - 1
+                    else
+                        push(all_errors, e)
+                for w in dd[k][1]
+                    if contains(seen_w, w) and seen_w[w] > 0
+                        seen_w[w] = seen_w[w] - 1
+                    else
+                        push(all_warnings, w)
+    if not lsp_full
+        lsp_note_reuse(doc, info, ti_state, skip)
+    for te in all_errors
         let te_line = 0
         let arrow_idx = find(te, "--> ")
         if arrow_idx >= 0
@@ -39376,7 +39864,7 @@ fn lsp_collect_diagnostics(source: string, filename: string, mcache: dict) -> li
             msg = slice(te, 0, msg_end)
         push(diags, [te_line, 0, lsp_escape_json(msg), 1, 999])
     // Warnings (severity 2 = Warning, shows as orange/yellow instead of red)
-    for tw in ti_state.ti_warnings
+    for tw in all_warnings
         let tw_line = 0
         let tw_arrow = find(tw, "--> ")
         if tw_arrow >= 0
@@ -39413,9 +39901,11 @@ fn lsp_mod_cache_note(mcache: dict, msrc: dict)
         if not contains(msrc, p)
             msrc[p] = read_file(p)
 
-fn lsp_publish_diagnostics(uri: string, source: string, filename: string, mcache: dict, msrc: dict)
+fn lsp_publish_diagnostics(uri: string, source: string, filename: string, mcache: dict, msrc: dict, doc_state: dict)
     lsp_mod_cache_refresh(mcache, msrc)
-    let diags = lsp_collect_diagnostics(source, filename, mcache)
+    if not contains(doc_state, uri)
+        doc_state[uri] = {}
+    let diags = lsp_collect_diagnostics(source, filename, mcache, doc_state[uri])
     lsp_mod_cache_note(mcache, msrc)
     let items = ""
     let di = 0
@@ -40824,6 +41314,7 @@ fn lsp_server_main()
     let docs = {}
     let mod_cache = {}
     let mod_src = {}
+    let doc_state = {}
     // Build the stdlib once at startup — used for completions and semantic tokens
     let stdlib = ti_build_stdlib()
     let builtin_names = keys(stdlib)
@@ -40898,7 +41389,7 @@ fn lsp_server_main()
             let text = td["text"]
             docs[uri] = text
             let fpath = lsp_uri_to_path(uri)
-            lsp_publish_diagnostics(uri, text, fpath, mod_cache, mod_src)
+            lsp_publish_diagnostics(uri, text, fpath, mod_cache, mod_src, doc_state)
         else if method == "textDocument/didChange"
             let params = msg["params"]
             let td = params["textDocument"]
@@ -40908,7 +41399,7 @@ fn lsp_server_main()
                 let text = changes[0]["text"]
                 docs[uri] = text
                 let fpath = lsp_uri_to_path(uri)
-                lsp_publish_diagnostics(uri, text, fpath, mod_cache, mod_src)
+                lsp_publish_diagnostics(uri, text, fpath, mod_cache, mod_src, doc_state)
         else if method == "textDocument/didSave"
             let params = msg["params"]
             let td = params["textDocument"]
@@ -40917,13 +41408,15 @@ fn lsp_server_main()
                 docs[uri] = params["text"]
             if contains(docs, uri)
                 let fpath = lsp_uri_to_path(uri)
-                lsp_publish_diagnostics(uri, docs[uri], fpath, mod_cache, mod_src)
+                lsp_publish_diagnostics(uri, docs[uri], fpath, mod_cache, mod_src, doc_state)
         else if method == "textDocument/didClose"
             let params = msg["params"]
             let td = params["textDocument"]
             let uri = td["uri"]
             if contains(docs, uri)
                 docs[uri] = ""
+            if contains(doc_state, uri)
+                dict_delete(doc_state, uri)
             lsp_notify("textDocument/publishDiagnostics", "\{\"uri\":\"" + lsp_escape_json(uri) + "\",\"diagnostics\":[]\}")
         else if method == "textDocument/hover"
             if has_id
