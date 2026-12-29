@@ -10609,6 +10609,33 @@ fn ire_emit_elem_rebind(e: IrEmitter, slot: string, new_v: string)
 // C-01 §8.76: the inlined front of nova_rt_rc_rebind. Most rebinds change nothing: a return gives
 // back a counted slot that was never bound (0 -> 0), a loop rebinds the value it already holds.
 // Measured on the compiler compiling itself: 110M of 347M rebind calls were such no-ops.
+// Roadmap 6 (self-compile gate): `s == "lit"` (and `!=`) where one side is a non-empty string
+// literal. The first byte of the other side is compared with the literal's first byte inline, and
+// strcmp runs only when they match. In the compiler compiling itself most such tests fail on the
+// first byte (op == "call", tag == "fn", ...): 84 M of its strcmp calls came from two functions.
+fn ire_emit_str_eq_c_def(e: IrEmitter)
+    ire_line(e, "define internal i64 @nova_str_eq_c(ptr %a, ptr %b, i8 %c) alwaysinline nounwind \{")
+    ire_line(e, "entry:")
+    ire_line(e, "  %f = load i8, ptr %a, align 1")
+    ire_line(e, "  %m = icmp eq i8 %f, %c")
+    ire_line(e, "  br i1 %m, label %slow, label %done")
+    ire_line(e, "slow:")
+    ire_line(e, "  %s = call i32 @strcmp(ptr %a, ptr %b)")
+    ire_line(e, "  %z = icmp eq i32 %s, 0")
+    ire_line(e, "  br label %done")
+    ire_line(e, "done:")
+    ire_line(e, "  %r = phi i1 [ false, %entry ], [ %z, %slow ]")
+    ire_line(e, "  %x = zext i1 %r to i64")
+    ire_line(e, "  ret i64 %x")
+    ire_line(e, "\}")
+
+// The first byte of a literal, as an LLVM i8 constant (signed, as `load i8` reads it).
+fn ire_lit_first_byte(t: string) -> int
+    let c = ord(char_at(t, 0))
+    if c > 127
+        c = c - 256
+    c
+
 fn ire_emit_rc_rebind_inl_def(e: IrEmitter)
     ire_line(e, "define internal i64 @nova_rc_rebind_inl(i64 %o, i64 %n, i64 %k) alwaysinline nounwind \{")
     ire_line(e, "entry:")
@@ -27629,9 +27656,12 @@ type IrEmitter
                                 // ire_const_float which is also filled unconditionally), but every
                                 // SITE that reads it to change codegen is itself gated on
                                 // nova_emit_tags_active(), so gate-off output is unaffected.
+    ire_const_str: dict         // Roadmap 6 (self-compile gate): fn name + "|" + register -> the text
+                                // of the string LITERAL that defined it, so `s == "lit"` tests the
+                                // first byte inline before calling strcmp (@nova_str_eq_c).
 
 fn new_ir_emitter(filename: string, target: string) -> IrEmitter
-    let e = IrEmitter([], [], {}, 0, {}, 0, filename, {}, 200, [], 0, target, {}, [], 0, {}, {}, {}, 0, 0, -1, {}, 0, 0, {}, {}, {}, {}, {}, 0, "", {}, {}, {}, 0, {}, {}, {}, {}, {}, {}, 0, [], 0, {}, {}, {}, {}, {}, {})
+    let e = IrEmitter([], [], {}, 0, {}, 0, filename, {}, 200, [], 0, target, {}, [], 0, {}, {}, {}, 0, 0, -1, {}, 0, 0, {}, {}, {}, {}, {}, 0, "", {}, {}, {}, 0, {}, {}, {}, {}, {}, {}, 0, [], 0, {}, {}, {}, {}, {}, {}, {})
     // #33: enable DWARF variable emission when requested (NOVA_DWARF_VARS or `nova debug`).
     if env("NOVA_DWARF_VARS") != "" and env("NOVA_DWARF_VARS") != "0"
         e.ire_dwarf_vars = 1
@@ -28028,7 +28058,11 @@ fn ire_intern_string(e: IrEmitter, s: string) -> string
     if contains(e.ire_smap, s)
         return e.ire_smap[s]
     let escaped = llvm_escape_string(s)
-    let name = "@.str." + str(e.ire_sc)
+    // Roadmap 6.6: named by its content, not by how many literals came before it, so adding a
+    // literal in one function leaves every other function's code as it was, and a module split
+    // into parts (nova_link_split) rebuilds only the parts whose code changed. 80 bits: two
+    // different literals with one name would be a duplicate definition, which clang rejects.
+    let name = "@.str." + slice(sha256(s), 0, 20)
     e.ire_sc = e.ire_sc + 1
     let byte_len = len(s) + 1
     push(e.ire_strs, strlit_decl(name, escaped, byte_len))
@@ -28099,6 +28133,8 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                 ire_mark_float(e, dest)   // Repr Inference: SSA temp, provably raw double bits
                 e.ire_const_float[dest] = 1   // a LITERAL: float-ness can never be invalidated
             else if op == "const_str"
+                if len(value) > 0
+                    e.ire_const_str[e.ire_cur_fn_name + "|" + dest] = value
                 let str_name = ire_intern_string(e, value)
                 let byte_len = len(value) + 1
                 let ptr_reg = dest + ".p"
@@ -28345,9 +28381,16 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                             let tmp = dest + ".cmp"
                             ire_indent(e, p0 + " = inttoptr i64 " + args[0] + " to ptr")
                             ire_indent(e, p1 + " = inttoptr i64 " + args[1] + " to ptr")
-                            ire_indent(e, cmp + " = call i32 @strcmp(ptr " + p0 + ", ptr " + p1 + ")")
-                            ire_indent(e, tmp + " = icmp eq i32 " + cmp + ", 0")
-                            ire_indent(e, dest + " = zext i1 " + tmp + " to i64")
+                            let _sek1 = e.ire_cur_fn_name + "|" + args[1]
+                            let _sek0 = e.ire_cur_fn_name + "|" + args[0]
+                            if contains(e.ire_const_str, _sek1)
+                                ire_indent(e, dest + " = call i64 @nova_str_eq_c(ptr " + p0 + ", ptr " + p1 + ", i8 " + str(ire_lit_first_byte(e.ire_const_str[_sek1])) + ")")
+                            else if contains(e.ire_const_str, _sek0)
+                                ire_indent(e, dest + " = call i64 @nova_str_eq_c(ptr " + p1 + ", ptr " + p0 + ", i8 " + str(ire_lit_first_byte(e.ire_const_str[_sek0])) + ")")
+                            else
+                                ire_indent(e, cmp + " = call i32 @strcmp(ptr " + p0 + ", ptr " + p1 + ")")
+                                ire_indent(e, tmp + " = icmp eq i32 " + cmp + ", 0")
+                                ire_indent(e, dest + " = zext i1 " + tmp + " to i64")
                         else
                             // DYNAMIC COMPARISON: box a PROVABLY-RAW float operand first.
                             // Reaching here means at least one side is statically `any`, so fcmp
@@ -28419,9 +28462,24 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                             let tmp = dest + ".cmp"
                             ire_indent(e, p0 + " = inttoptr i64 " + args[0] + " to ptr")
                             ire_indent(e, p1 + " = inttoptr i64 " + args[1] + " to ptr")
-                            ire_indent(e, cmp + " = call i32 @strcmp(ptr " + p0 + ", ptr " + p1 + ")")
-                            ire_indent(e, tmp + " = icmp ne i32 " + cmp + ", 0")
-                            ire_indent(e, dest + " = zext i1 " + tmp + " to i64")
+                            let _snk1 = e.ire_cur_fn_name + "|" + args[1]
+                            let _snk0 = e.ire_cur_fn_name + "|" + args[0]
+                            if contains(e.ire_const_str, _snk1) or contains(e.ire_const_str, _snk0)
+                                let _snl = p0
+                                let _snr = p1
+                                let _snt = ""
+                                if contains(e.ire_const_str, _snk1)
+                                    _snt = e.ire_const_str[_snk1]
+                                else
+                                    _snl = p1
+                                    _snr = p0
+                                    _snt = e.ire_const_str[_snk0]
+                                ire_indent(e, tmp + " = call i64 @nova_str_eq_c(ptr " + _snl + ", ptr " + _snr + ", i8 " + str(ire_lit_first_byte(_snt)) + ")")
+                                ire_indent(e, dest + " = xor i64 " + tmp + ", 1")
+                            else
+                                ire_indent(e, cmp + " = call i32 @strcmp(ptr " + p0 + ", ptr " + p1 + ")")
+                                ire_indent(e, tmp + " = icmp ne i32 " + cmp + ", 0")
+                                ire_indent(e, dest + " = zext i1 " + tmp + " to i64")
                         else
                             // DYNAMIC COMPARISON: box a PROVABLY-RAW float operand first.
                             // Reaching here means at least one side is statically `any`, so fcmp
@@ -31301,6 +31359,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     ire_line(e, "declare i32 @puts(ptr) nounwind")
     ire_line(e, "declare i32 @printf(ptr, ...) nounwind")
     ire_line(e, "declare i32 @strcmp(ptr, ptr) nounwind readonly")
+    ire_emit_str_eq_c_def(e)
     ire_line(e, "declare i64 @nova_rt_list_create() nounwind")
     ire_line(e, "declare i64 @nova_rt_deep_copy(i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_list_create_filled(i64, i64) nounwind")
@@ -34484,14 +34543,12 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     // Relocation table -- same contract as the cg backend's (see emit_string_constants). ALWAYS
     // emitted, NULL-terminated: the prologue that calls nova_rt_lit_reloc_all is written before
     // the literals are interned, so the count is unknown there. Slot names come from e.ire_sc,
-    // which is exactly how many @.str.N were minted, so the table and the decls cannot disagree.
+    // which is exactly how many @.str.<hash> were minted, one per entry of e.ire_smap, which lists them.
     // Roadmap 6.3: pieces joined once. Appending to one growing string copied the whole table for
     // every literal (8,023 in the self-compile: about half a gigabyte copied for a 135 KB line).
     let _ntbl_parts = []
-    let _nti = 0
-    while _nti < e.ire_sc
-        push(_ntbl_parts, "ptr " + strlit_slot("@.str." + str(_nti)) + ", ")
-        _nti = _nti + 1
+    for _nts in keys(e.ire_smap)
+        push(_ntbl_parts, "ptr " + strlit_slot(e.ire_smap[_nts]) + ", ")
     let _ntbl = join(_ntbl_parts, "")
     ire_line(e, "@.nova_strtab = internal constant [" + str(e.ire_sc + 1) + " x ptr] [" + _ntbl + "ptr null], align 8")
     ire_line(e, "")
@@ -36577,6 +36634,73 @@ fn nova_warmup_runtime() -> int
     let ret = system(_win_wrap_cmd(cc))
     return ret
 
+// Roadmap 6.6, stage 1 (back end): a large module is split into parts that clang compiles at the
+// same time, and each part's object is kept, named by the hash of the part, so a rebuild compiles
+// only the parts whose code changed. On the compiler itself (39 MB of IR, 4 cores) clang -O2 takes
+// 31 s on the whole module and 9 s on 4 parts compiled together (llvm-split 4 s); the program runs
+// about 3% slower, as calls between parts are not inlined, so `--release` keeps one module.
+// Returns the objects to link, each quoted, or "" to link the .ll as one module (not large enough,
+// a cross or Windows build, no llvm-split beside clang, NOVA_NO_SPLIT=1, or any step failed).
+fn nova_link_split(clang: string, ll_path: string, exe_path: string, opt_level: string) -> string
+    if env("NOVA_NO_SPLIT") != ""
+        return ""
+    let min_bytes = 4000000
+    if env("NOVA_SPLIT_MIN") != ""
+        min_bytes = int(env("NOVA_SPLIT_MIN"))
+    let size = file_size(ll_path)
+    if size < min_bytes
+        return ""
+    // llvm-split writes bitcode, which only a clang of the same LLVM reads: take it from clang's
+    // own folder, never from elsewhere on PATH.
+    let splitter = path_join(path_parent(clang), "llvm-split")
+    if not path_exists(splitter)
+        return ""
+    let jobs = cpu_count()
+    if env("NOVA_JOBS") != ""
+        jobs = int(env("NOVA_JOBS"))
+    if jobs < 2
+        return ""
+    let nparts = jobs
+    if nparts > 16
+        nparts = 16
+    let dir = exe_path + ".parts"
+    mkdir_p(dir)
+    let split_cmd = "\"" + splitter + "\" -j " + str(nparts) + " -o \"" + path_join(dir, "part") + "\" \"" + ll_path + "\""
+    if system(split_cmd) != 0
+        return ""
+    let flags = opt_level + " -w"
+    if opt_level == "-O0"
+        flags = flags + " -g"
+    let objs = []
+    let jobs_cmd = ""
+    let pi = 0
+    while pi < nparts
+        let part = path_join(dir, "part" + str(pi))
+        let bc = read_bytes(part)
+        // The key covers the flags and the clang that compiles the part, as well as its code.
+        let key = slice(sha256(flags + "|" + clang + "|" + sha256_of_bytes(bc)), 0, 24)
+        let obj = path_join(dir, key + ".o")
+        push(objs, obj)
+        if not path_exists(obj)
+            let tmp = obj + ".tmp" + str(pi)
+            jobs_cmd = jobs_cmd + "( \"" + clang + "\" " + flags + " -c -x ir \"" + part + "\" -o \"" + tmp + "\" && mv \"" + tmp + "\" \"" + obj + "\" ) & "
+        pi = pi + 1
+    if jobs_cmd != ""
+        system(jobs_cmd + "wait")
+    let out = ""
+    let keep = {}
+    for o in objs
+        if not path_exists(o)
+            return ""
+        keep[o] = 1
+        out = out + " \"" + o + "\""
+    // Objects of parts that are gone are removed, so the folder holds one build's objects.
+    for f in list_dir(dir)
+        let fp = path_join(dir, f)
+        if ends_with(f, ".o") and not contains(keep, fp)
+            remove_file(fp)
+    out
+
 fn nova_link(ll_path: string, exe_path: string, opt_level: string, target: string) -> int
     let rt = nova_find_runtime()
     let clang = nova_find_clang()
@@ -36654,12 +36778,19 @@ fn nova_link(ll_path: string, exe_path: string, opt_level: string, target: strin
             print("    NOVA_SYSROOT=<path> nova build --target " + target + "   # attempt a full cross-link")
             return 1
     let use_ssl_define = needs_ssl == 1 and target_is_windows(resolved) == 0
-    if is_cross == 0 and abi_only == 0 and use_ssl_define == 0
+    if is_cross == 0 and abi_only == 0
+        // Roadmap 6.6: a program that uses TLS links a runtime built with NOVA_HAVE_OPENSSL. That
+        // build used to happen inside every link (9 s of a 14 s rebuild of the compiler, which
+        // calls http_get); it is now kept beside the other runtime object, as that one is.
         let rt_o = nova_rt_obj_path(rt)
+        let rt_ssl_flag = ""
+        if use_ssl_define
+            rt_o = replace(rt_o, ".o", "_ssl.o")
+            rt_ssl_flag = " -DNOVA_HAVE_OPENSSL"
         let c_mt = build_file_mtime(rt)
         let o_mt = build_file_mtime(rt_o)
         if o_mt < 0 or c_mt > o_mt
-            let rt_cc = "\"" + clang + "\" -c -O2 -w -D_CRT_SECURE_NO_WARNINGS" + nova_rt_mode_cflags()
+            let rt_cc = "\"" + clang + "\" -c -O2 -w -D_CRT_SECURE_NO_WARNINGS" + nova_rt_mode_cflags() + rt_ssl_flag
             if target_is_windows(resolved) == 1
                 // nova_runtime.c uses __try/__except (SEH) to catch a fiber's hardware
                 // stack overflow and contain it to that task instead of crashing the
@@ -36678,9 +36809,29 @@ fn nova_link(ll_path: string, exe_path: string, opt_level: string, target: strin
                 rt_link = rt_o
         else
             rt_link = rt_o
+    // Roadmap 6.5: `--release` links the program and the runtime as one LTO unit, so clang inlines
+    // runtime calls into NOVA code (bench: list_push_1m 16% fewer instructions, dict_set_100k 3%,
+    // the others within 1%). The runtime is kept as bitcode beside its object. Needs ld.lld beside
+    // clang (Linux); anything missing links as before.
+    let lto_flags = ""
+    if env("NOVA_RELEASE") != "" and is_cross == 0 and abi_only == 0 and target_is_windows(resolved) == 0 and ends_with(rt_link, ".o")
+        let lld = path_join(path_parent(clang), "ld.lld")
+        if path_exists(lld)
+            let rt_bc = replace(rt_link, ".o", ".bc")
+            let bc_mt = build_file_mtime(rt_bc)
+            let ok_bc = bc_mt >= 0 and bc_mt >= build_file_mtime(rt)
+            if not ok_bc
+                let bc_cc = "\"" + clang + "\" -c -O2 -w -flto=full -D_CRT_SECURE_NO_WARNINGS" + nova_rt_mode_cflags()
+                if use_ssl_define
+                    bc_cc = bc_cc + " -DNOVA_HAVE_OPENSSL"
+                bc_cc = bc_cc + " \"" + rt + "\" -o \"" + rt_bc + "\""
+                ok_bc = system(bc_cc) == 0
+            if ok_bc
+                rt_link = rt_bc
+                lto_flags = " -flto=full -fuse-ld=lld"
     // nova_rt_mode_cflags: rt_link is nova_runtime.c itself on the cross and OpenSSL paths, which
     // this command compiles (a -D is ignored for the .ll and .o inputs).
-    let cmd = "\"" + clang + "\" " + opt_level + " -w" + nova_rt_mode_cflags()
+    let cmd = "\"" + clang + "\" " + opt_level + " -w" + nova_rt_mode_cflags() + lto_flags
     if opt_level == "-O0"
         cmd = cmd + " -g"
     if is_cross == 1 or abi_only == 1
@@ -36689,7 +36840,12 @@ fn nova_link(ll_path: string, exe_path: string, opt_level: string, target: strin
         let _sr = env("NOVA_SYSROOT")
         if _sr != ""
             cmd = cmd + " --sysroot=\"" + _sr + "\""
-    cmd = cmd + " \"" + ll_path + "\" \"" + rt_link + "\" -o \"" + exe_path + "\""
+    let ll_in = ""
+    if is_cross == 0 and abi_only == 0 and target_is_windows(resolved) == 0
+        ll_in = nova_link_split(clang, ll_path, exe_path, opt_level)
+    if ll_in == ""
+        ll_in = " \"" + ll_path + "\""
+    cmd = cmd + ll_in + " \"" + rt_link + "\" -o \"" + exe_path + "\""
     if target_is_windows(resolved) == 1
         cmd = cmd + " -lws2_32 -lwinhttp -ladvapi32 -lbcrypt"
         // rt_link is nova_runtime.c ITSELF (not a prebuilt .o) whenever the cached-object
@@ -42279,6 +42435,13 @@ fn compiler_main()
                 opt_level = "-O0"
             else if a == "-O2"
                 opt_level = "-O2"
+            else if a == "--release"
+                // Roadmap 6.6: one module for clang, so calls are inlined everywhere (a large
+                // program is otherwise compiled in parts, about 3% slower to run, much faster to build).
+                // Roadmap 6.5: and the runtime joins that module through LTO (nova_link).
+                opt_level = "-O2"
+                set_env("NOVA_NO_SPLIT", "1")
+                set_env("NOVA_RELEASE", "1")
             else if a == "-o"
                 i = i + 1
                 if i < len(arguments)
