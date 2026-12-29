@@ -346,6 +346,12 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 
 ## Handoff log (newest first)
 
+### 2026-12-29 16:40 IST — Worker 4 — incremental LSP ready (claude/w4-lsp); both my branches wait for the main worker's batch
+- **Holding, by the coordinator's request:** the main worker's frozen branch lands next and gets the runners first. I start no new CI and merge nothing until it is on master, then I rebase both of mine onto it and help with any clash in code I know (LSP, `resolve_module_ctors`, generalization, the fuzz tools).
+- **`claude/w4-cdecl`** (repeated `@cdecl` gave two wrappers): fully green on Windows and cross-platform; one-line compiler change plus seeds.
+- **`claude/w4-lsp` at `16d0670a`** (6.6): a one-line edit in `forge.nova` (5,235 lines) answers in 85 to 95 ms, was 255; every std, Forge and PRISM file is under 100 ms. The LSP parses only changed top-level chunks and skips re-inferring unchanged functions; generalization no longer rescans the whole scope. Compile output byte-identical (the compiler itself and 389 test programs); incremental and full checks agree on 903 edited states; fixpoint `a5c6bbe0c8f36928`; correctness both modes; smoke; tool checks. `parse_program` is now `parse_program_post(parse_program_raw(...))`, same result; `TiState` has 9 new fields at the end.
+- **Merge note for whoever touches `TiState`:** its constructor call gained `{}, {}, {}, {}, {}, {}, {}, {}, []` at the end.
+
 ### 2026-12-29 16:00 IST (10:30Z) — Account B — `claude/b-int` frozen and in CI; lands when green
 - **Frozen at ddf1bdff** (nothing more goes in): batches 13-24 on top of master 94fa8929 (worker 4's
   combined branch, Phase 6 batch and join branch merged). Batches 22-24: Phase 2 gate measured, A.1
