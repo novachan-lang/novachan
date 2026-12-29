@@ -10905,6 +10905,104 @@ fn own_call_guards(e: IrEmitter, callee: string, args: list) -> list
 // counts it when a release it makes (or a callee of it makes) can reach it while it is live.
 // A scalar (int/float/bool) value is never counted, so typed paths emit nothing. A slot whose
 // address is taken (slot_addr, an FFI out-param) is never counted: C writes it behind the count.
+// Roadmap 4.4 (worker 3): the values MOVED from one slot into another, as "r:" + register (an owned
+// value for the receiving store) and "s:" + the slot it left (which must then not drop it): `r = slot_load B`
+// used only by `slot_store A, r` (A is not B), with no later load of B in that block, where every
+// load of B anywhere comes after a store to B in its own block (so B's value never lives across
+// blocks: the next use of B is a fresh store, like a `let` in a loop body), every store into B is an
+// owned fresh value, and B is not a parameter and never has its address taken. The loop-carried
+// `let b = P(a.x + 1, 0)` / `a = b` left one struct per iteration because the copy pinned both.
+// The IR often forwards b's stored value, so `a = b` is also `slot_store B, X; r = copy X;
+// slot_store A, r`, with X used only by those two.
+fn _frc_moves_of(blocks: list, owned: dict, params: list) -> dict
+    let out = {}
+    let badslot = {}
+    for prm in params
+        match prm
+            IrParam(pname, ptype) =>
+                badslot[pname] = 1
+    let uses = {}
+    for blk in blocks
+        match blk
+            IrBlock(bl, insts, term) =>
+                let stored_here = {}
+                for inst in insts
+                    match inst
+                        IrInst(o, d, t, a, v, n, ef, ln) =>
+                            for r in a
+                                if contains(uses, r)
+                                    uses[r] = uses[r] + 1
+                                else
+                                    uses[r] = 1
+                            if o == "slot_addr"
+                                badslot[v] = 1
+                            if o == "slot_store" and len(a) >= 1
+                                stored_here[v] = 1
+                                if not contains(owned, a[0])
+                                    badslot[v] = 1
+                            if o == "slot_load" and not contains(stored_here, v)
+                                badslot[v] = 1
+                match term
+                    IrInst(o2, d2, t2, a2, v2, n2, ef2, ln2) =>
+                        for r2 in a2
+                            if contains(uses, r2)
+                                uses[r2] = uses[r2] + 1
+                            else
+                                uses[r2] = 1
+    for blk in blocks
+        match blk
+            IrBlock(bl, insts, term) =>
+                let i = 0
+                while i < len(insts)
+                    match insts[i]
+                        IrInst(o, d, t, a, v, n, ef, ln) =>
+                            if o == "slot_load" and d != "" and not contains(badslot, v) and contains(uses, d) and uses[d] == 1
+                                // its one use: a store into another slot, later in this block
+                                let j = i + 1
+                                let found = false
+                                let later_load = false
+                                while j < len(insts)
+                                    match insts[j]
+                                        IrInst(o3, d3, t3, a3, v3, n3, ef3, ln3) =>
+                                            if o3 == "slot_store" and len(a3) >= 1 and a3[0] == d and v3 != v
+                                                found = true
+                                            if o3 == "slot_load" and v3 == v
+                                                later_load = true
+                                            if o3 == "slot_store" and v3 == v and not found
+                                                later_load = true
+                                    j = j + 1
+                                if found and not later_load
+                                    out["r:" + d] = 1
+                                    out["s:" + v] = 1
+                            // the forwarded form: `slot_store B, X` then `r = copy X` stored into A
+                            if o == "copy" and d != "" and len(a) == 1 and contains(owned, a[0]) and contains(uses, a[0]) and uses[a[0]] == 2 and contains(uses, d) and uses[d] == 1
+                                let x = a[0]
+                                let bslot = ""
+                                let k = 0
+                                while k < i
+                                    match insts[k]
+                                        IrInst(o4, d4, t4, a4, v4, n4, ef4, ln4) =>
+                                            if o4 == "slot_store" and len(a4) >= 1 and a4[0] == x
+                                                bslot = v4
+                                    k = k + 1
+                                if bslot != "" and not contains(badslot, bslot)
+                                    let j2 = i + 1
+                                    let aslot = ""
+                                    let later2 = false
+                                    while j2 < len(insts)
+                                        match insts[j2]
+                                            IrInst(o5, d5, t5, a5, v5, n5, ef5, ln5) =>
+                                                if o5 == "slot_store" and len(a5) >= 1 and a5[0] == d and v5 != bslot
+                                                    aslot = v5
+                                                if o5 == "slot_load" and v5 == bslot
+                                                    later2 = true
+                                        j2 = j2 + 1
+                                    if aslot != "" and not later2
+                                        out["r:" + d] = 1
+                                        out["s:" + bslot] = 1
+                    i = i + 1
+    out
+
 // Roadmap 4.3 (compiler half; runtime: worker 2's nova_rt_str_append_owned). Marks each string
 // `add` that is `s = s + e`: the block reads `slot_load S -> a`, adds `add a, b -> c` (a string),
 // and stores `slot_store S, c`, with a and c each used once. append_owned consumes a (it grows a's
@@ -34899,6 +34997,16 @@ fn ire_emit_function(e: IrEmitter, func: IrFunction)
                                                                 _frc_loadof[_fad] = _fps
                                         if _fao == "slot_store" and len(_faa) >= 1 and contains(_frc_owned, _faa[0])
                                             _frc_reg2slot[_faa[0]] = _fav
+                // Roadmap 4.4 (worker 3): `a = b` where b's value dies there is a MOVE: a takes b's
+                // count, so the load counts as an owned value for a's store (and b, whose value
+                // left, is marked not droppable by the store rule below).
+                let _frc_movereg = {}
+                for _mv_k in keys(_frc_moves_of(blocks, _frc_owned, params))
+                    if starts_with(_mv_k, "r:")
+                        _frc_owned[slice(_mv_k, 2, len(_mv_k))] = 1
+                        _frc_movereg[slice(_mv_k, 2, len(_mv_k))] = 1
+                    else
+                        _frc_mbad[slice(_mv_k, 2, len(_mv_k))] = 1
                 let _frc_stored = {}
                 let _frc_bad = _frc_mbad
                 for _fc_b in blocks
@@ -34915,7 +35023,10 @@ fn ire_emit_function(e: IrEmitter, func: IrFunction)
                                                 _frc_bad[_frc_loadof[_fca[0]]] = 1
                                             if contains(_frc_reg2slot, _fca[0]) and _frc_reg2slot[_fca[0]] != _fcv
                                                 _frc_bad[_frc_reg2slot[_fca[0]]] = 1
-                                                _frc_bad[_fcv] = 1
+                                                // a MOVE (above): the value left its old slot, which is already
+                                                // marked, so the receiving slot may still drop it
+                                                if not contains(_frc_movereg, _fca[0])
+                                                    _frc_bad[_fcv] = 1
                                         else
                                             let _fc_safe = _fco == "list_len" or _fco == "index_get" or _fco == "field_get"
                                             let _fc_ai = 0
