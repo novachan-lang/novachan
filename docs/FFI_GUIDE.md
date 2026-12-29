@@ -225,6 +225,13 @@ A struct with smaller fields (`int`, `short`, `char`, `float`) and any function 
 links for you; NOVA holds such a struct with 8-byte fields and the shim converts on each call. A
 pointer to such a struct stays an `int` handle, because C may depend on its address.
 
+### Rust crates with a C API
+
+A Rust crate that exports C functions (`#[no_mangle] pub extern "C" fn ...`, with
+`crate-type = ["staticlib"]` under `[lib]`) is used the same way, with its Cargo.toml in place of
+the library: `import c "mycrate/mycrate.h" link "mycrate/Cargo.toml"`. `nova build` runs cargo
+(which does nothing when the crate is unchanged) and links the static library. Linux and macOS.
+
 ## 7. C-layout structs with `@repr(C)`
 
 By default, NOVA structs reserve slot 0 for a 64-bit type hash used at runtime for dynamic dispatch. C code doesn't know about that slot, so when you pass a struct to C you must drop it:

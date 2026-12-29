@@ -15,6 +15,8 @@
 #   nova new     the API scaffold builds and self-checks; a --lib scaffold's test passes (D.2)
 #   doc, publish `nova doc` writes Markdown API docs; `nova publish` says no registry exists (D.2)
 #   explain      `nova explain` has an entry for every error and warning code the compiler prints (D.1)
+#   header       `nova header` declares @export/@cdecl functions; a C program links them through it (B.6, POSIX)
+#   rust crate   `import c "h" link "crate/Cargo.toml"` builds a Rust crate with cargo and calls it (B.5, POSIX with cargo)
 #   caps         a package that opens a socket without nova.toml granting `net` does not build (E.2)
 #   reproducible the same program built in two folders gives byte-identical binaries (E.4, Linux)
 #   drop caps    drop_capabilities("process,fs") makes the kernel refuse exec and file opens (E.3, Linux)
@@ -154,6 +156,27 @@ if [ "$(uname -s)" = "Linux" ]; then
     if echo "$out" | grep -q "^ok=0"; then ok "drop_capabilities (this kernel refused seccomp or Landlock; not checked)"
     elif [ "$(echo "$out" | tr '\n' ' ')" = "before=6 ok=1 system=127 after=0 bad=0 " ]; then ok "drop_capabilities: exec and file opens refused"
     else bad "drop_capabilities" "$out"; fi
+fi
+
+# `nova header` (B.6): a C program calls NOVA's @export and @cdecl functions through the header
+if [ $win = 0 ]; then
+    mkdir -p "$work/hdr"
+    printf '@export\nfn hl_add(a: int, b: int) -> int\n    a + b\n\n@cdecl\nfn hl_twice(x: float) -> float\n    x * 2.0\n' > "$work/hdr/hl.nova"
+    printf '#include <stdio.h>\n#include "hl.h"\nint main(void) { nova_rt_init(); printf("%%lld %%.1f\\n", (long long)hl_add(2, 40), hl_twice__cdecl(1.5)); return 0; }\n' > "$work/hdr/main.c"
+    rt_src="$here/../nova-compiler/compiler/nova_runtime.c"
+    out="$(cd "$work/hdr" && "$NOVA" header hl.nova > /dev/null && "$NOVA" hl.nova hl.ll > /dev/null && clang -w -c hl.ll -o hl.o && clang -w main.c hl.o "$rt_src" -lpthread -ldl -lm -o hlbin 2>&1 && ./hlbin 2>&1)"
+    if [ "$out" = "42 3.0" ]; then ok "nova header: C calls @export and @cdecl functions"; else bad "nova header" "$out"; fi
+fi
+
+# Rust crate with a C API (B.5): cargo builds it at link time
+if [ $win = 0 ] && command -v cargo > /dev/null 2>&1; then
+    mkdir -p "$work/rs/rh/src"
+    printf '[package]\nname = "rust-host"\nversion = "0.1.0"\nedition = "2021"\n\n[lib]\ncrate-type = ["staticlib"]\n' > "$work/rs/rh/Cargo.toml"
+    printf '#[no_mangle]\npub extern "C" fn rh_add(a: i64, b: i64) -> i64 { a + b }\n' > "$work/rs/rh/src/lib.rs"
+    printf 'long long rh_add(long long a, long long b);\n' > "$work/rs/rh/rh.h"
+    printf 'import c "rh/rh.h" link "rh/Cargo.toml"\n\nfn main()\n    print(str(unsafe rh_add(40, 2)))\n' > "$work/rs/t.nova"
+    out="$(cd "$work/rs" && "$NOVA" build t.nova -o rsbin > /dev/null 2>&1 && ./rsbin 2>&1)"
+    if [ "$out" = "42" ]; then ok "Rust crate through cargo (import c ... link Cargo.toml)"; else bad "Rust crate through cargo" "$out"; fi
 fi
 
 # build cache: a .ll built from one source is never served for another compiled to the same path
