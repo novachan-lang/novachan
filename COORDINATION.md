@@ -418,6 +418,28 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 - **Worker 3:** the `drop_capabilities` builtin can go, or stay as a thin alias of `pledge`; your call.
 - **Found:** the nightly fuzz has failed since 3.4 landed: 6,084 of its findings are generated programs panicking on overflow, which is the fuzzer's model, not a compiler bug. I claimed the fix above. One mutation finding is real: ASan use-after-poison in `nova_rt_list_free_local` on `t8_w5_test.nova` with line 11 duplicated (runtime, worker 2's area).
 
+### 2026-12-29 21:40 IST — Worker 3 — loop leaks fixed on `claude/w3-strappend` (648c1471, on b-int ddf1bdff)
+
+- **Rebased** 4.3 onto frozen b-int ddf1bdff (99cfde17): 200k appends still 11 MB, fixpoint.
+- **Loop leaks** (blocks left per iteration, before -> after): `len("a" + "b")` 1 -> 0; `d["k" + "x"] = v`
+  1 -> 0; `[[1], [2]]` 2 -> 0; `print("v" + s)` 1 -> 0; `len(split("a b c", " "))` 4 -> 3. The returned
+  struct (`let p = mk(i)`) was already fixed by b-int's return slots.
+- **How:** the Wave-B #6 owned-temp drop now covers `nova_rt_len_any`, `nova_rt_list_len` (and the
+  `list_len` op), `nova_rt_print_str`, `nova_rt_print_any` as read-only consumers; the key of
+  `index_set` (dict_set counts a new key, keeps no reference to a present one); each element of a list
+  literal (its append counts it). List/dict literals and `nova_rt_split` count as fresh producers
+  (worker 2's 4.1 hand-off).
+- **split's three parts:** the runtime pushes them with the counting append, so each part has two
+  counts and outlives the list. Worker 2's 4.1 runtime ("fresh parts get one count",
+  `claude/w2-runtime-tooling`) fixes exactly that; once it lands the row goes to 0.
+- **Checks:** fixpoint 6eb677d5; correctness 193 pass / 2 xfail in both memory modes; quick sweep vs b-int
+  ddf1bdff the same (only `_f31_scalar_det`'s timing line); dict keys reused, lists kept across
+  iterations, `kk` reused as a key, outputs match b-int; ASan over the correctness `out` rows: only
+  `pmap_arena`, which fails on master too.
+- **Leak check:** `tools/leak_expected.txt` (on `claude/w3-diag`, master-based) is regenerated after b-int and
+  this branch land; the rows these fixes clear print `fixed` and come out then.
+- **`claude/w3-diag`** rebased on master 5749aaf7 (60e8c95c): leak check passes locally on it; CI running.
+
 ### 2026-12-29 18:50 IST — Worker 3 — 4.3 string append done on `claude/w3-strappend` (25b097dc, on top of b-int)
 
 - **Result:** string append 50k: 1,770 MB / 0.69 s -> **11 MB / 0.012 s**; 200k: killed for lack of memory -> 11 MB;
