@@ -11335,7 +11335,7 @@ int64_t nova_rt_channel_send(int64_t handle, int64_t value) {
                     nova_rc_dec(copy);
                     return -1;
                 }
-                if (we) WakeConditionVariable(&ch->not_empty);
+                if (we && ch->os_waiters) WakeConditionVariable(&ch->not_empty);   /* 5.x: only an OS-thread waiter sleeps on it */
                 nova_sched_wake_one(ch);
                 LeaveCriticalSection(&ch->lock);
                 return 0;
@@ -11353,7 +11353,7 @@ int64_t nova_rt_channel_send(int64_t handle, int64_t value) {
                     nova_rc_dec(copy);
                     return -1;
                 }
-                if (we) pthread_cond_signal(&ch->not_empty);
+                if (we && ch->os_waiters) pthread_cond_signal(&ch->not_empty);   /* 5.x: only an OS-thread waiter sleeps on it */
                 nova_sched_wake_one(ch);
                 pthread_mutex_unlock(&ch->lock);
                 return 0;
@@ -11442,7 +11442,7 @@ int64_t nova_rt_channel_send_move(int64_t handle, int64_t value) {
                     nova_set_error("channel_send: out of memory");
                     return -1;
                 }
-                if (we) WakeConditionVariable(&ch->not_empty);
+                if (we && ch->os_waiters) WakeConditionVariable(&ch->not_empty);
                 nova_sched_wake_one(ch);
                 LeaveCriticalSection(&ch->lock);
                 return 0;
@@ -11459,7 +11459,7 @@ int64_t nova_rt_channel_send_move(int64_t handle, int64_t value) {
                     nova_set_error("channel_send: out of memory");
                     return -1;
                 }
-                if (we) pthread_cond_signal(&ch->not_empty);
+                if (we && ch->os_waiters) pthread_cond_signal(&ch->not_empty);
                 nova_sched_wake_one(ch);
                 pthread_mutex_unlock(&ch->lock);
                 return 0;
@@ -11519,18 +11519,21 @@ int64_t nova_rt_channel_send_move(int64_t handle, int64_t value) {
 int64_t nova_rt_channel_recv(int64_t handle) {
     NovaChannel* ch = (NovaChannel*)(uintptr_t)handle;
     /* Stage 2a: a green task PARKS (yields to the carrier) instead of blocking
-       the OS thread on the condvar, so one carrier drives many green tasks. */
+       the OS thread on the condvar, so one carrier drives many green tasks.
+       5.x: the condvars are signalled only when ch->os_waiters says an OS thread sleeps on them
+       (every condvar wait counts itself there under ch->lock), which keeps the signal's cache
+       line and atomics out of the lock's critical section on the green fast path. */
     if (nova_sched_in_task()) {
         for (;;) {
 #ifdef _WIN32
             EnterCriticalSection(&ch->lock);
-            if (ch->count > 0) { int64_t v = channel_dequeue(ch); WakeConditionVariable(&ch->not_full); nova_sched_wake_send_one(ch); LeaveCriticalSection(&ch->lock); return v; }
+            if (ch->count > 0) { int64_t v = channel_dequeue(ch); if (ch->os_waiters) WakeConditionVariable(&ch->not_full); nova_sched_wake_send_one(ch); LeaveCriticalSection(&ch->lock); return v; }
             if (ch->closed) { LeaveCriticalSection(&ch->lock); return -1; }
             nova_sched_park_on(ch);
             LeaveCriticalSection(&ch->lock);
 #else
             pthread_mutex_lock(&ch->lock);
-            if (ch->count > 0) { int64_t v = channel_dequeue(ch); pthread_cond_signal(&ch->not_full); nova_sched_wake_send_one(ch); pthread_mutex_unlock(&ch->lock); return v; }
+            if (ch->count > 0) { int64_t v = channel_dequeue(ch); if (ch->os_waiters) pthread_cond_signal(&ch->not_full); nova_sched_wake_send_one(ch); pthread_mutex_unlock(&ch->lock); return v; }
             if (ch->closed) { pthread_mutex_unlock(&ch->lock); return -1; }
             nova_sched_park_on(ch);
             pthread_mutex_unlock(&ch->lock);
@@ -13006,7 +13009,11 @@ static void nova_posix_fiber_trampoline(void) {
        callers cannot tell which fault class occurred, then falls through to the normal fiber
        exit so the carrier survives and runs the remaining tasks. */
     f->ovf_active = 1;
-    if (sigsetjmp(f->ovf_buf, 1) == 0) {
+    /* 5.x: savemask 0. Saving the mask was an rt_sigprocmask system call on EVERY task start (100k
+       of them for 100k spawns, ~15% of spawn time). Nothing to restore: the handler is installed
+       with SA_NODEFER and an empty sa_mask, so it runs with exactly the mask the fiber had at the
+       fault, and the runtime never blocks signals around NOVA code. */
+    if (sigsetjmp(f->ovf_buf, 0) == 0) {
         if (setjmp(f->task.fault_buf) == 0) {
             int64_t* rec = (int64_t*)(uintptr_t)f->entry_fn;
             nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
@@ -13035,20 +13042,186 @@ static void nova_posix_fiber_trampoline(void) {
     for (;;) { }
 }
 
+/* ── 5.x fiber stack pool (POSIX) ─────────────────────────────────────────────────────────────
+   THE BUG IT FIXES: every fiber stack was its own mmap with a PROT_NONE guard made by mprotect,
+   i.e. TWO kernel memory mappings (VMAs) per live task. Linux caps a process at vm.max_map_count
+   mappings (65530 by default, GitHub's runners included), so about 32k live tasks exhausted it:
+   the next mmap failed, spawn returned 0 without a word, and the program sat parked until the
+   scheduler's deadlock exit ended it with status 0 and no output (measured: 40k parked tasks at
+   NOVA_CARRIERS=1). Near the cap every other mmap in the process (malloc's large blocks, the
+   heap) failed too. It was also slow: mmap + mprotect + munmap per task, and munmap in a
+   multi-threaded process costs a TLB shootdown on every CPU.
+
+   NOW: stacks are carved from SLABS of NOVA_STACK_SLAB_SLOTS slots, one mapping each. A slot is
+   [64KB guard][1MB stack], same layout and sizes as before, so stack_mem/stack_alloc, the
+   software floor (nova_stack_floor_init) and the SIGSEGV handler's guard-range test read exactly
+   as before. The guard is made, in order of preference:
+     1. MADV_GUARD_INSTALL (Linux 6.13+): guard markers live in the page tables, the slab stays
+        ONE mapping no matter how many guards it holds -> 1M live tasks need ~16k mappings.
+     2. mprotect(PROT_NONE): splits the slab (2 mappings per guard, as before). On Linux the
+        number of such guards is BUDGETED against vm.max_map_count (half of it, less a reserve
+        for the rest of the process) so tasks can never starve malloc of mappings again; past the
+        budget a slot gets no hardware guard. Its 64KB guard area stays a never-used dead zone
+        and the compiler's per-function stack check (nova_rt_stack_check, 48KB margin above it)
+        still stops every NOVA function, so only a C runtime frame deeper than margin + dead zone
+        could reach the neighbouring slot. Elsewhere (macOS: no small mapping cap) every slot is
+        guarded with mprotect.
+   A finished task's stack goes back to the pool (nova_fiber_stack_release) "warm": its touched
+   pages stay, so the next spawn reuses them without a page fault or a system call. Emptying each
+   one with MADV_DONTNEED on release cost a syscall plus a TLB shootdown per task (measured: 100k
+   spawns 0.60 s -> 0.44 s at NOVA_CARRIERS=1 without it, 0.46 s -> 0.30 s at 4). Instead an IDLE
+   carrier trims the warm list down to NOVA_STACK_WARM_KEEP, oldest first, a few stacks per idle
+   turn (nova_fiber_stack_trim, off the critical path, as Go's scavenger returns stack memory in
+   the background). Only a carrier that has been idle a whole idle period (no work for 10 ms at
+   N>1, an empty poll at N=1) trims: MADV_DONTNEED flushes the TLB of every CPU running the
+   process, and trimming between two bursts of work slowed the busy carriers (100k spawns at
+   NOVA_CARRIERS=4: 0.30 s -> 0.47 s). Emptied slots keep mapping and guard and go on the cold
+   list. Past
+   NOVA_STACK_WARM_HARD warm stacks a release empties its stack at once, which bounds what a burst
+   can leave resident on a carrier that is never idle. Mappings are never unmapped: the high-water
+   mark of live tasks bounds the address space (1.06 MB virtual per slot, lazily committed). One
+   mutex guards the pool; it is a leaf lock (nothing else is taken while it is held). */
+#define NOVA_STACK_SLOT_SIZE   ((size_t)NOVA_POSIX_GUARD_SIZE + (size_t)NOVA_POSIX_STACK_SIZE)
+#define NOVA_STACK_SLAB_SLOTS  64
+#define NOVA_STACK_WARM_KEEP   1024     /* warm stacks an idle carrier leaves resident */
+#define NOVA_STACK_WARM_HARD   (1 << 20) /* ring size (the task-slot limit): past it a release empties its stack at once */
+#if defined(__linux__) && !defined(MADV_GUARD_INSTALL)
+#  define MADV_GUARD_INSTALL 102   /* <linux/mman.h>, 6.13; older kernels answer EINVAL */
+#endif
+static pthread_mutex_t g_stk_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t**  g_stk_warm = NULL;   /* ring of freed slots whose pages are still resident:
+                                          pushed and popped at the top (newest, LIFO), trimmed at
+                                          the bottom (oldest) */
+static int64_t    g_stk_warm_lo = 0, g_stk_warm_n = 0;   /* bottom index (mod HARD), count */
+static uint8_t**  g_stk_cold = NULL;   /* LIFO of freed slots emptied with MADV_DONTNEED */
+static int64_t    g_stk_cold_n = 0, g_stk_cold_cap = 0;
+static uint8_t*   g_stk_slab = NULL;   /* slab being carved */
+static int        g_stk_slab_used = NOVA_STACK_SLAB_SLOTS;
+static int        g_stk_guard_mode = -1;   /* -1 unprobed, 1 MADV_GUARD_INSTALL, 0 mprotect */
+static int64_t    g_stk_guard_budget = -1; /* mprotect guards still allowed (-1: unlimited) */
+static int64_t    g_stk_unguarded = 0;     /* slots made without a hardware guard (diagnostic) */
+#define NOVA_FIBER_POOL 1
+
+static void nova_stk_probe_locked(void) {
+    g_stk_guard_mode = 0;
+#ifdef __linux__
+    long maxmap = 0;
+    FILE* fp = fopen("/proc/sys/vm/max_map_count", "r");
+    if (fp) { if (fscanf(fp, "%ld", &maxmap) != 1) maxmap = 0; fclose(fp); }
+    /* Half the cap, less 4096 mappings, for guards made by mprotect (2 mappings each). */
+    if (maxmap > 0) { long b = (maxmap / 2 - 4096) / 2; g_stk_guard_budget = b > 0 ? b : 0; }
+#endif
+}
+
+/* Make slot `s`'s guard. Called once per slot, when it is carved; the guard outlives every reuse
+   (MADV_DONTNEED keeps guard markers and PROT_NONE alike). */
+static void nova_stk_guard_locked(uint8_t* s) {
+#if defined(__linux__) && !defined(NOVA_FIBER_GUARD_MPROTECT)   /* the macro: test the fallback (row spawn_100k_mprotect) */
+    if (g_stk_guard_mode < 0) {            /* first slot: probe MADV_GUARD_INSTALL once */
+        nova_stk_probe_locked();
+        if (madvise(s, (size_t)NOVA_POSIX_GUARD_SIZE, MADV_GUARD_INSTALL) == 0) { g_stk_guard_mode = 1; return; }
+    } else if (g_stk_guard_mode == 1) {
+        if (madvise(s, (size_t)NOVA_POSIX_GUARD_SIZE, MADV_GUARD_INSTALL) == 0) return;
+        /* a transient failure (no memory for a page table): fall back to mprotect for this slot */
+    }
+#else
+    if (g_stk_guard_mode < 0) nova_stk_probe_locked();
+#endif
+    if (g_stk_guard_budget == 0) { g_stk_unguarded++; return; }
+    if (mprotect(s, (size_t)NOVA_POSIX_GUARD_SIZE, PROT_NONE) != 0) { g_stk_unguarded++; return; }
+    if (g_stk_guard_budget > 0) g_stk_guard_budget--;
+}
+
+/* A slot (its base = the guard's first byte), or NULL when the address space is exhausted. */
+static uint8_t* nova_fiber_stack_acquire(void) {
+    uint8_t* s = NULL;
+    pthread_mutex_lock(&g_stk_lock);
+    if (g_stk_warm_n > 0) {
+        int64_t n = g_stk_warm_n - 1;
+        s = g_stk_warm[(g_stk_warm_lo + n) & (NOVA_STACK_WARM_HARD - 1)];
+        __atomic_store_n(&g_stk_warm_n, n, __ATOMIC_RELAXED);   /* atomic: trim peeks it unlocked */
+    }
+    else if (g_stk_cold_n > 0) s = g_stk_cold[--g_stk_cold_n];
+    else {
+        if (g_stk_slab_used >= NOVA_STACK_SLAB_SLOTS) {
+            void* p = mmap(NULL, NOVA_STACK_SLOT_SIZE * NOVA_STACK_SLAB_SLOTS, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+            if (p != MAP_FAILED) { g_stk_slab = (uint8_t*)p; g_stk_slab_used = 0; }
+        }
+        if (g_stk_slab_used < NOVA_STACK_SLAB_SLOTS) {
+            s = g_stk_slab + (size_t)g_stk_slab_used++ * NOVA_STACK_SLOT_SIZE;
+            nova_stk_guard_locked(s);
+        }
+    }
+    pthread_mutex_unlock(&g_stk_lock);
+    return s;
+}
+
+static void nova_stk_cold_push_locked(uint8_t* s) {
+    if (g_stk_cold_n >= g_stk_cold_cap) {
+        int64_t nc = g_stk_cold_cap ? g_stk_cold_cap * 2 : 1024;
+        uint8_t** n2 = (uint8_t**)realloc(g_stk_cold, (size_t)nc * sizeof(uint8_t*));
+        if (!n2) return;                   /* OOM: leak the slot (its pages are already empty) */
+        g_stk_cold = n2; g_stk_cold_cap = nc;
+    }
+    g_stk_cold[g_stk_cold_n++] = s;
+}
+
+static void nova_fiber_stack_release(uint8_t* s) {
+    if (!s) return;
+    pthread_mutex_lock(&g_stk_lock);
+    if (!g_stk_warm) g_stk_warm = (uint8_t**)malloc(sizeof(uint8_t*) * NOVA_STACK_WARM_HARD);
+    if (g_stk_warm && g_stk_warm_n < NOVA_STACK_WARM_HARD) {
+        g_stk_warm[(g_stk_warm_lo + g_stk_warm_n) & (NOVA_STACK_WARM_HARD - 1)] = s;
+        __atomic_store_n(&g_stk_warm_n, g_stk_warm_n + 1, __ATOMIC_RELAXED);
+        s = NULL;
+    }
+    pthread_mutex_unlock(&g_stk_lock);
+    if (!s) return;
+    /* The ring is full: return this stack's pages now, outside the lock (the syscall is the slow
+       part), then publish the slot as cold. */
+    madvise(s + NOVA_POSIX_GUARD_SIZE, (size_t)NOVA_POSIX_STACK_SIZE, MADV_DONTNEED);
+    pthread_mutex_lock(&g_stk_lock);
+    nova_stk_cold_push_locked(s);
+    pthread_mutex_unlock(&g_stk_lock);
+}
+
+/* Called by a carrier with nothing to run: empty up to `batch` of the OLDEST warm stacks beyond
+   NOVA_STACK_WARM_KEEP. Returns how many it emptied (0 = nothing to do; the caller then idles). */
+static int nova_fiber_stack_trim(int batch) {
+    if (__atomic_load_n(&g_stk_warm_n, __ATOMIC_RELAXED) <= NOVA_STACK_WARM_KEEP) return 0;
+    uint8_t* take[16];
+    int k = 0;
+    if (batch > 16) batch = 16;
+    pthread_mutex_lock(&g_stk_lock);
+    while (k < batch && g_stk_warm_n > NOVA_STACK_WARM_KEEP) {
+        take[k++] = g_stk_warm[g_stk_warm_lo];
+        g_stk_warm_lo = (g_stk_warm_lo + 1) & (NOVA_STACK_WARM_HARD - 1);
+        __atomic_store_n(&g_stk_warm_n, g_stk_warm_n - 1, __ATOMIC_RELAXED);
+    }
+    pthread_mutex_unlock(&g_stk_lock);
+    for (int i = 0; i < k; i++)
+        madvise(take[i] + NOVA_POSIX_GUARD_SIZE, (size_t)NOVA_POSIX_STACK_SIZE, MADV_DONTNEED);
+    if (k) {
+        pthread_mutex_lock(&g_stk_lock);
+        for (int i = 0; i < k; i++) nova_stk_cold_push_locked(take[i]);
+        pthread_mutex_unlock(&g_stk_lock);
+    }
+    return k;
+}
+
 int64_t nova_rt_fiber_create(int64_t closure) {
     NovaFiber* f = (NovaFiber*)calloc(1, sizeof(NovaFiber));
     if (!f) return 0;
 
-    /* #20: 1MB usable stack + 64KB PROT_NONE guard (was 32KB + one 4KB page). Demand-zero
-       mmap => RSS is only touched pages, so the larger virtual size costs no physical memory
-       for a shallow fiber. The 64KB guard guarantees no frame can leap past it into a
-       neighbor's memory (the silent-corruption hazard). */
-    size_t total = (size_t)NOVA_POSIX_STACK_SIZE + (size_t)NOVA_POSIX_GUARD_SIZE;
+    /* #20: 1MB usable stack + 64KB guard (was 32KB + one 4KB page). Lazily committed, so RSS is
+       only the touched pages. The 64KB guard guarantees no frame can leap past it into a
+       neighbor's memory (the silent-corruption hazard). 5.x: the slot comes from the stack pool
+       above (slabs, guard markers, reuse) instead of an mmap + mprotect of its own. */
+    size_t total = NOVA_STACK_SLOT_SIZE;
 
-    f->stack_mem = (uint8_t*)mmap(NULL, total, PROT_READ | PROT_WRITE,
-                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (f->stack_mem == MAP_FAILED) { free(f); return 0; }
-    mprotect(f->stack_mem, (size_t)NOVA_POSIX_GUARD_SIZE, PROT_NONE);
+    f->stack_mem = nova_fiber_stack_acquire();
+    if (!f->stack_mem) { free(f); return 0; }
 
     f->stack_alloc = total;
     f->entry_fn = closure;
@@ -13157,6 +13330,8 @@ int64_t nova_rt_gen_collect(int64_t handle) {
 int64_t nova_rt_fiber_create(int64_t c) {
     fprintf(stderr, "nova: fibers not supported on this platform\n"); return 0;
 }
+static void nova_fiber_stack_release(uint8_t* s) { (void)s; }   /* no stacks are ever made here */
+static int nova_fiber_stack_trim(int batch) { (void)batch; return 0; }
 int64_t nova_rt_fiber_resume(int64_t h) { return 1; }
 int64_t nova_rt_fiber_yield(void)       { return 0; }
 int64_t nova_rt_fiber_is_done(int64_t h) { return 1; }
@@ -13165,6 +13340,9 @@ int64_t nova_rt_gen_next(int64_t h)     { return 1; }
 int64_t nova_rt_gen_value(int64_t h)    { return 0; }
 int64_t nova_rt_gen_collect(int64_t h)  { return nova_rt_list_create(); }
 
+#endif
+#ifdef _WIN32
+static int nova_fiber_stack_trim(int batch) { (void)batch; return 0; }   /* Windows fibers: no pool */
 #endif
 /* ── end fiber primitive ─────────────────────────────────────────────── */
 
@@ -13244,6 +13422,12 @@ typedef struct NovaSchedTask {
        cleared by the carrier before every resume. pinned: placed by sched_spawn_on, never stolen. */
     int      steal_ok;
     int      pinned;
+    /* 5.x: 1 when the task was woken onto its waker's carrier (nova_sched_wake_enqueue) and has not
+       run since. A thief leaves such a task alone unless the victim has a backlog, as Go keeps a
+       just-readied goroutine in runnext: the waker usually parks soon and its carrier runs the task
+       next, while stealing it would split a producer and consumer across two carriers. Written
+       before the deque push and read under the deque lock; cleared by the carrier before a resume. */
+    int      wake_fresh;
 } NovaSchedTask;
 
 #ifndef NOVA_POLL_READ
@@ -13957,7 +14141,8 @@ static NovaSchedTask* nova_deque_steal(int self) {
         NovaSchedTask* prev = NULL;
         NovaSchedTask* t = d->head;
         for (int scanned = 0; t && scanned < NOVA_STEAL_SCAN; scanned++) {
-            if (t->steal_ok && !t->pinned && t->status != 3 && nova_flag_get(&t->park_committed)) {
+            if (t->steal_ok && !t->pinned && t->status != 3 && nova_flag_get(&t->park_committed)
+                && !(t->wake_fresh && g_steal_on < 2 && d->count < 2)) {   /* 5.x: see wake_fresh */
                 if (prev) prev->next = t->next; else d->head = t->next;
                 if (d->tail == t) d->tail = prev;
                 t->next = NULL;
@@ -14152,12 +14337,14 @@ static inline int  nova_idle_flag_seq(int cid)        { return __atomic_load_n(&
 static inline int64_t nova_inject_count_seq(void)     { return __atomic_load_n(&g_inject_count, __ATOMIC_SEQ_CST); }
 #endif
 
-static void nova_carrier_idle_wait(int cid, int ms) {
+static int nova_carrier_idle_wait(int cid, int ms) {   /* 1 = waited the whole period (5.x) */
     NovaCarrierDeque* d = &g_carriers[cid & 63];
+    int timed_out = 0;
     nova_idle_flag_put(cid, 1);
 #ifdef _WIN32
     EnterCriticalSection(&d->lock);
-    if (d->count == 0 && nova_inject_count_seq() == 0 && !nova_flag_get(&g_sched_shutdown)) SleepConditionVariableCS(&d->cv, &d->lock, (DWORD)ms);
+    if (d->count == 0 && nova_inject_count_seq() == 0 && !nova_flag_get(&g_sched_shutdown))
+        timed_out = !SleepConditionVariableCS(&d->cv, &d->lock, (DWORD)ms) && GetLastError() == ERROR_TIMEOUT;
     LeaveCriticalSection(&d->lock);
 #else
     pthread_mutex_lock(&d->lock);
@@ -14167,11 +14354,12 @@ static void nova_carrier_idle_wait(int cid, int ms) {
         ts.tv_sec  += ms / 1000;
         ts.tv_nsec += (long)(ms % 1000) * 1000000L;
         if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-        pthread_cond_timedwait(&d->cv, &d->lock, &ts);
+        timed_out = (pthread_cond_timedwait(&d->cv, &d->lock, &ts) != 0);   /* ETIMEDOUT (no errno.h in the wasm shim) */
     }
     pthread_mutex_unlock(&d->lock);
 #endif
     nova_idle_flag_put(cid, 0);
+    return timed_out;
 }
 
 /* PINNING-aware re-enqueue: a task that has run before has a home carrier >= 0 -> route it back to THAT
@@ -14183,6 +14371,28 @@ static void nova_sched_enqueue_task(NovaSchedTask* t) {
 }
 
 static int nova_sched_in_task(void) { return nova_flag_get(&nova_sched_running) && NOVA_TLS(nova_sched_current) != NULL; }
+
+/* 5.x WAKE LOCALITY (Go's runnext idea). A task woken by a channel or select event used to go back
+   to its home carrier, so a producer and a consumer on two carriers paid a cross-thread wake (a
+   futex wake of an idle carrier, ~5-10 us) on EVERY message: 10M messages through
+   channel_bounded(1) took over 60 s at NOVA_CARRIERS=2 against 2.6 s at 1. Now a task woken from
+   inside a green task moves to the WAKER's carrier, so the two run back to back on one thread;
+   other carriers still take work from it by stealing when it builds a backlog (nova_wake_idle_thief).
+   Same conditions as a steal, checked at the same point: the task suspended at a channel/select
+   park or a cooperative yield (steal_ok, set before it switched out), is not pinned by
+   sched_spawn_on, and its parking carrier has finished switching away (the caller already waited
+   for park_committed, whose acquire orders steal_ok). The task is on no queue and is claimed by
+   this waker alone, so writing home_carrier needs no lock. Wakes from an OS thread, the poller or
+   a timer keep the home carrier. Needs migration-safe thread-locals, so it runs only where
+   stealing does (g_steal_on); NOVA_WAKE_LOCAL=0 turns it off. */
+static int g_wake_local = 0;   /* set once in nova_rt_main_dispatch */
+static void nova_sched_wake_enqueue(NovaSchedTask* t) {
+    if (g_wake_local && t->steal_ok && !t->pinned) {
+        NovaSchedTask* me = NOVA_TLS(nova_sched_current);
+        if (me && me != t) { t->home_carrier = NOVA_TLS(nova_carrier_id); t->wake_fresh = 1; }
+    }
+    nova_sched_enqueue_task(t);
+}
 
 static void nova_sched_park_on(NovaChannel* ch) {
     NovaSchedTask* t = NOVA_TLS(nova_sched_current);
@@ -14420,7 +14630,7 @@ static void nova_sched_wake_one(NovaChannel* ch) {
         nova_f1_wait_committed(t);   /* R-16: bounded pause-spin, then yield if still uncommitted */
         if (g_watchdog_on) { int cid = NOVA_TLS(nova_carrier_id) & 63; g_carrier_pc[cid] = 0; g_carrier_spin[cid] = NULL; }
     }
-    nova_sched_enqueue_task(t);                     /* PINNING: back to the task's HOME carrier's queue */
+    nova_sched_wake_enqueue(t);                     /* PINNING: the task's home carrier, or the waker's (5.x) */
 }
 static void nova_sched_wake_send_one(NovaChannel* ch) {
     NovaSchedTask* t = (NovaSchedTask*)ch->green_send_waiters;
@@ -14433,7 +14643,7 @@ static void nova_sched_wake_send_one(NovaChannel* ch) {
         nova_f1_wait_committed(t);   /* R-16: see nova_sched_wake_one */
         if (g_watchdog_on) { int cid = NOVA_TLS(nova_carrier_id) & 63; g_carrier_pc[cid] = 0; g_carrier_spin[cid] = NULL; }
     }
-    nova_sched_enqueue_task(t);                     /* PINNING: back to the task's HOME carrier's queue */
+    nova_sched_wake_enqueue(t);                     /* PINNING: the task's home carrier, or the waker's (5.x) */
 }
 static void nova_sched_wake_all(NovaChannel* ch) {
     while (ch->green_waiters) nova_sched_wake_one(ch);
@@ -14665,7 +14875,7 @@ static void nova_sel_wake(NovaSelWaiter* w) {
     if (t) {
         t->status = 0;
         if (g_carrier_count > 1) nova_f1_wait_committed(t);   /* R-16: bounded spin, then yield */
-        nova_sched_enqueue_task(t);   /* PINNING: the selector's HOME carrier */
+        nova_sched_wake_enqueue(t);   /* PINNING: the selector's home carrier, or the waker's (5.x) */
         return;
     }
 #ifdef _WIN32
@@ -15764,7 +15974,7 @@ static void nova_sched_reclaim_fiber(NovaSchedTask* t) {
 #ifdef NOVA_TSAN_FIBERS
     if (fib->tsan_fiber) __tsan_destroy_fiber(fib->tsan_fiber);
 #endif
-    if (fib->stack_mem) munmap(fib->stack_mem, fib->stack_alloc);
+    if (fib->stack_mem) nova_fiber_stack_release(fib->stack_mem);   /* 5.x: back to the pool */
 #endif
     free(fib);
 }
@@ -15873,6 +16083,17 @@ static int64_t nova_rt_sched_spawn_at(int64_t closure, int home) {
         if (_gml) NOVA_CS_LOCK(g_green_monitor_lock);
         int _save = g_reclaim_task; g_reclaim_task = 1; nova_task_free_slot(t); g_reclaim_task = _save;
         if (_gml) NOVA_CS_UNLOCK(g_green_monitor_lock);
+#if defined(_WIN32) || defined(NOVA_FIBER_POOL)
+        /* 5.x: fatal, like Go's "out of memory". Returning 0 let the program run on without the
+           task: whoever waited for it parked forever and the scheduler's deadlock exit ended the
+           run with status 0 and no output (40k parked tasks hit this at NOVA_CARRIERS=1 when
+           every stack was a mapping of its own). Only where fibers exist: the unsupported-platform
+           stub fails every create and keeps its old behaviour. */
+        fprintf(stderr, "nova: fatal: spawn: cannot allocate a task stack (out of memory or address space; %lld tasks live)\n",
+                (long long)nova_live_get());
+        fflush(stderr);
+        exit(1);
+#endif
         return 0;
     }
     ((NovaFiber*)(uintptr_t)t->fiber)->is_task = 1;   /* scheduler task: yield/finish -> current carrier */
@@ -16160,6 +16381,7 @@ int64_t nova_rt_sched_run(void) {
     }
     nova_flag_set(&nova_sched_running, 1);
     int _wcid = NOVA_TLS(nova_carrier_id) & 63;
+    int _idle_long = 0;   /* 5.x: the last idle turn found nothing for a whole period -> may trim stacks */
     while (nova_live_get() > 0) {
         if (g_watchdog_on) { g_carrier_loops[_wcid]++; g_carrier_pc[_wcid] = 1; }
         nova_sched_wake_sleepers_cid(g_carrier_count > 1 ? _wcid : -1);   /* 5.3: own sleep list (the poller sweeps all) */
@@ -16174,6 +16396,7 @@ int64_t nova_rt_sched_run(void) {
                regression a larger cap would add. OFFLOAD still caps at 1ms — an offload job
                has no fd and no select-foldable deadline; its completion is an atomic `done`
                flag reaped by check_offload, so select() must keep re-checking it promptly. */
+            if (_idle_long) while (nova_fiber_stack_trim(16)) { }   /* 5.x: idle: return warm stack pages beyond the keep */
             int poll_ms = nova_offload_waiters ? 1 : 10;
             if (nova_io_waiters) nova_sched_poll_io(poll_ms);
             else { /* only sleep/offload waiters, brief OS sleep to avoid spin */
@@ -16188,6 +16411,7 @@ int64_t nova_rt_sched_run(void) {
             nova_sched_wake_sleepers();
             nova_sched_check_offload();   /* re-enqueue green tasks whose DNS/offload job finished */
             t = nova_rq_pop();
+            _idle_long = (t == NULL);     /* 5.x: a whole poll found nothing -> the next turn may trim */
         }
         if (!t) {
             if (g_carrier_count > 1) {
@@ -16206,8 +16430,11 @@ int64_t nova_rt_sched_run(void) {
                 if (nova_sched_root_task && nova_flag_get(&g_sched_root_done)) break;
                 if (g_watchdog_on) g_carrier_pc[_wcid] = 4;
                 NOVA_CYC_WORLD_LEAVE();   /* 4.5: an idle carrier runs no NOVA code: a collector need not wait for it */
-                if (g_single_poller_mode) {
-                    nova_carrier_idle_wait(NOVA_TLS(nova_carrier_id), 10);   /* S-a: park on the per-carrier cv (the poller drives io/sleep/offload) */
+                if (_idle_long && nova_fiber_stack_trim(8)) {
+                    /* 5.x: idle for a whole period, so return a few finished tasks' stack pages to
+                       the OS, then look for work again before blocking (see the stack pool) */
+                } else if (g_single_poller_mode) {
+                    _idle_long = nova_carrier_idle_wait(NOVA_TLS(nova_carrier_id), 10);   /* S-a: park on the per-carrier cv (the poller drives io/sleep/offload) */
                 } else {
 #ifdef _WIN32
                     Sleep(1);
@@ -16238,12 +16465,14 @@ int64_t nova_rt_sched_run(void) {
                 nova_sched_root_task && !nova_flag_get(&g_sched_root_done)) continue;
             break;   /* nothing runnable; no live-root timer/offload/io/timed-io/listener pending => done */
         }
+        _idle_long = 0;
         if (t->status == 3) continue;
         if (g_watchdog_on) { g_carrier_pc[_wcid] = 2; g_carrier_spin[_wcid] = t; }
         NOVA_TLS(nova_sched_current) = t;
         t->status = 1;
         nova_flag_set(&t->park_committed, 0);   /* M:N F1: clear before resume; set to 1 below once it parks */
         t->steal_ok = 0;                        /* 5.2: the next suspension point decides again */
+        t->wake_fresh = 0;                      /* 5.x: it runs now; a thief may take it again later */
         /* M:N migration cleanse: this carrier loop runs ON the carrier fiber, so nova_current_fiber
            MUST be this carrier when we resume. A task that previously ran here, parked, and migrated
            to another carrier can leave nova_current_fiber pointing at itself (a task fiber); without
@@ -16564,6 +16793,8 @@ void nova_rt_main_dispatch(int64_t main_fn) {
                     /* NOVA_STEAL=2 (stress testing): steal any stealable queued task, no backlog needed,
                        so tasks migrate as often as possible. */
                     if (g_steal_on && se && se[0] == '2') g_steal_on = 2;
+                    const char* wl = getenv("NOVA_WAKE_LOCAL");
+                    g_wake_local = g_steal_on && !(wl && wl[0] == '0');   /* 5.x: see nova_sched_wake_enqueue */
                 }
                 nova_flag_set(&nova_sched_running, 1);       /* set ONCE; carriers don't reset it (main_dispatch does, post-join) */
                 if (getenv("NOVA_SCHED_WATCHDOG")) {
