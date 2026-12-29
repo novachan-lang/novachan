@@ -5014,7 +5014,23 @@ static size_t nova_repeat_size(const char* what, size_t len, int64_t count, size
     return units * unit_size + extra;
 }
 
+/* The count operand of string/list repeat, from any caller (nova_rt_mul, or the compiler's direct
+   call with an `any` count; nova_rt_mul decodes a tagged int before it calls): an int box is unboxed and a FLOAT stops -- it used
+   to be taken as the box's address (~7e13 copies) and, before the size checks, silently gave "". */
+static inline int nova_is_likely_float(int64_t v);
+static int64_t nova_repeat_count(const char* what, int64_t count) {
+    if (nova_is_likely_float(count)) {
+        char msg[96];
+        snprintf(msg, sizeof msg, "'*' repeats a %s by an int, not a float", what);
+        fflush(stdout);
+        fprintf(stderr, "nova: panic: %s\n", msg);
+        nova_panic(msg);
+    }
+    return nova_int_box_val(count);
+}
+
 int64_t nova_rt_repeat(int64_t s, int64_t count) {
+    count = nova_repeat_count("string", count);
     if (count <= 0) {
         char* r = (char*)nova_heap_alloc(1, NOVA_MEM_RAW);
         if (r) r[0] = '\0';
@@ -5033,6 +5049,7 @@ int64_t nova_rt_repeat(int64_t s, int64_t count) {
 }
 
 int64_t nova_rt_list_repeat(int64_t list, int64_t count) {
+    count = nova_repeat_count("list", count);
     nova_list_deopt(list);  /* S4.2 */
     int64_t result = nova_rt_list_create();
     if (count <= 0) return result;
@@ -10200,6 +10217,14 @@ int64_t nova_rt_mul(int64_t a, int64_t b) {
        is unaffected: a_is_str/b_is_str and ta/tb are all computed above from the original handles,
        and this is the identity on a string or list handle. */
     a = nova_int_box_val(a); b = nova_int_box_val(b);
+    /* A repeat count must be an int. A FLOAT count (`"Alice" * 1.0`, a list * 2.5) used to reach
+       nova_rt_repeat as the box's ADDRESS (~7e13 copies); the old malloc failed and handed back 0,
+       so the program went on with a silently wrong value (forge_pulse summed a name column that way).
+       It now stops with the operand kinds named, as other ill-typed operators do. */
+    if ((a_is_str || ta == NOVA_MEM_LIST) && !b_is_str && nova_is_likely_float(b))
+        nova_panic(a_is_str ? "'*' repeats a string by an int, not a float" : "'*' repeats a list by an int, not a float");
+    if ((b_is_str || tb == NOVA_MEM_LIST) && !a_is_str && nova_is_likely_float(a))
+        nova_panic(b_is_str ? "'*' repeats a string by an int, not a float" : "'*' repeats a list by an int, not a float");
     if (a_is_str && !b_is_str)
         return nova_rt_repeat(a, b);
     if (b_is_str && !a_is_str)
