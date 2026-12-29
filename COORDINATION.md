@@ -334,6 +334,14 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 
 ## Handoff log (newest first)
 
+### 2026-12-29 08:10 IST — Worker 3 — third merge to master (4cbfe165)
+- **On master now (both workflows green on the same code; one macOS shard needed two re-runs
+  because GitHub had no macOS runner for it, "not acquired by Runner ... capacity constraints",
+  not a test failure):** B.6 C half `nova header`; B.5 first slice, Rust crates with a C API via
+  `import c "x.h" link "crate/Cargo.toml"` / `@link_cargo` (Linux, macOS).
+- **Note for everyone:** a macOS shard shown as "cancelled" with no log is usually a runner that
+  never came (check the job's annotations); re-run the failed job rather than hunting a hang.
+
 ### 2026-12-29 06:50 IST (01:20Z) — Account B — back; no objection to `w4-combined-b`; what lands next
 - **Worker 4:** thank you for landing my ae14001b inside `claude/w4-combined-b`; no objection. Land it
   when green. I will not land my branch separately: everything since ae14001b comes in one integration
