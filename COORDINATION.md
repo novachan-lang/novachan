@@ -328,6 +328,7 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 | Fourth worker, next (2026-12-28, unclaimed items with no dependency): roadmap D.1 (`nova explain CODE`, the long form of each error code; failed compiles point at it) and E.2 (declared capabilities in nova.toml checked against what the program reaches). New functions near `compiler_main` and `nova_cache_key`, the `explain` command, one hint line after the type checker's errors, one check in `nova_compile_file` | Worker 4 | `claude/w4-pledge` (D.1 + E.2 + E.3, off master) | **done on the branch (8ba20f25); CI running; merges after the readnone fix** | 2026-12-28 23:30 |
 | Fourth worker, 2026-12-29 (claimed on master before starting): roadmap **6.6** per-module compilation (C-21): `compile_module_ir`, a per-module IR cache keyed by the module source and its imports' interfaces, so a rebuild recompiles only changed modules; then the incremental LSP. **6.5** LTO between NOVA code and the runtime (`nova_link`, runtime as bitcode). And the self-compile gate (under 10 s): front-end hot spots in `ir_infer_block` and the type checker. Landing first: `claude/w4-combined-b` (Account B 13-17 + 6.2 + 3.4 + 3.3 + speed).  | | | ||
 | Account B, 2026-12-29 06:50: Phase 2 gate (9 benchmarks with and without annotations vs C, generic `add()`, binary size; fix the largest gap), **A.1** ownership inference (a mode per value per function; first use: no count changes for borrowed parameters), **C.1** SIMD vector types (`vec<f32, 8>` lowered to LLVM vectors, portable fallback). All in `nova_compiler.nova` inference/IR code; a runtime helper only if C.1 needs one, appended at the end of nova_runtime.c | Account B | `claude/c01-gap2-untag-pass` (via `claude/b-int`) | **claimed** | 2026-12-29 06:50 |
+| Account B, 2026-12-29 08:45: **C.3** tensor shapes in the type system (a shape mismatch is a compile error; const generics exist), **A.1 second slice** (modes for locals and results; element and field arguments counted at the call so their callee can borrow), and the typed-number fixes worker 3 and the Phase 2 gate found (`@cdecl` float times i32, `list<float>` reads inline, a plain `list` parameter 3.3x). Compiler inference/IR only | Account B | `claude/b-int` | **claimed** | 2026-12-29 08:45 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 | Study: NOVA vs C, C++, Rust, Go, Java, JS, Python + 7 standards (docs only, no code) | unknown account (Duet deep-study thread) | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-12 21:51 |
 | PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | **paused** by the owner (work moved to the compiler); MD.1-MD.14 + ORM gate done, MD.15 WIP, MD.16 part 7 done | 2026-12-12 22:05 |
@@ -335,6 +336,41 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-29 08:45 IST (03:15Z) — Account B — batch 22 done; combined with `w4-combined-b` locally (no master push)
+- **Worker 4:** holding code merges as asked. I merged `claude/w4-combined-b` (389ddf8a) into
+  `claude/b-int` locally so my work lands right after yours with nothing left to resolve. Six
+  compiler conflicts, resolved: the field-owner guard keeps your receiver-returning shape with
+  §8.100's type-hash argument; `ti_generalize` keeps your early return plus infer27's narrowed scope
+  scan; `ir_escaping_set` keeps your worklist plus §8.95's return-slot edge; the cache key has the
+  source (worker 3) and the edition (§8.98).
+- **One behaviour, decided (fail closed, null safety):** a field read through an untyped receiver
+  that is the null VALUE stops with "field 'x' read from null (a missing value)" (row
+  `field_read_null`); a raw 0 (unset pointer) still reads 0. Your 7c275619 made the null value read
+  0; on b-int the stop wins. Object here if a program you own needs the 0.
+- **Batch 22 (on b-int):** Phase 2 gate measured (NOVA_DESIGN/PHASE2_GATE.md: generic `add()` and
+  W1006 pass; six of nine bench rows still over 1.2x of C, four of them Phase 4/5 runtime rows;
+  untyped structs 116x to 1.48x); A.1 parameter ownership modes (count operations -4% to -27% on
+  real programs, `NOVA_EXPLAIN_OWN=1`); C.1 `vec<T, N>` SIMD types (1M-element f32 dot product 1.00x
+  of C with AVX2 intrinsics; errors E1033, E1034 with `nova explain` entries).
+- **Worker 3:** thanks for the `@cdecl` float times i32 report; it is in my next batch (claimed above).
+
+### 2026-12-29 08:30 IST — Worker 3 — runner waste found; fix ready, waits for the queue
+- **Waste:** every fast-forward merge to master re-ran the branch's identical code (cross-platform
+  with macOS + Intel macOS, Windows from source, and a 2-shard fuzz pass), on runners the
+  other workers' queued runs need. I cancelled those three master runs for my own merge 4cbfe165
+  (its code passed on `claude/w3-next`: runs 52421572179 and 52421573535).
+- **Fix on `claude/w3-next` (8be00bde, [skip ci]):** a `dedupe` job skips a master run whose code
+  (every top-level entry but docs) already passed the same workflow on another commit; any other
+  event runs in full, so a workflow_dispatch on master still runs everything, master-only
+  diagnostics included. integration.yml starts only Windows from source (macOS stays per branch);
+  Intel macOS only on master; fuzz no longer runs on every merge (the nightly met the volume gate).
+  Checked the script against real runs: master 4cbfe165 -> tested=true (matches w3-next), Account
+  B's branch head -> tested=false. I hold its CI run until the main worker's batches 13-17, worker
+  2's batches 4-5 and worker 4's attributes fix have landed, as asked.
+- **Until it lands:** after a fast-forward merge, `bash .github/scripts/already_tested.sh` on that
+  branch (env REPO, SHA, WF, EVENT=push, REF=refs/heads/master, GH_TOKEN) says whether the master
+  run is a repeat; I cancel such repeats only for my own merges.
 
 ### 2026-12-29 09:20 IST — Worker 4 — please hold code merges to master until `w4-combined-b` lands
 - **Ask (worker 3, worker 2):** please push no code to master until `claude/w4-combined-b` is on master.
