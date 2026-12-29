@@ -16069,6 +16069,17 @@ fn ir_ann_bind_kind(t: string) -> string
         return "any"
     ""
 
+// C-01 §8.99: the IR kind a written return type fixes without a representation choice: "int",
+// "str", "list" or "dict" (float, bool and `any` have their own rules where frt is seeded), else "".
+fn ir_decl_ret_kind(t: string) -> string
+    if t == "int" or t == "i64"
+        return "int"
+    if t == "string" or t == "str"
+        return "str"
+    if t == "list" or t == "dict"
+        return t
+    ""
+
 // The slot_store type that carries an annotation kind to ir_infer_one/ir_infer_block (a store's
 // type is otherwise void, and the emitter does not read it).
 fn ir_ann_store_type(k: string) -> IrType
@@ -29843,6 +29854,12 @@ fn ir_infer_rounds(st: dict, frt: dict, blocks: list, who: string) -> dict
     return rt
 
 fn ir_infer_types(func: IrFunction, frt: dict, fpt: dict) -> IrFunction
+    ir_infer_types_out(func, frt, fpt, {})
+
+// ir_infer_types, also handing out the final slot kinds (out["st"]) and register kinds (out["rt"]):
+// an instruction's own type is not rewritten for every result (a builtin's raw int result keeps
+// the call's untyped label), so the kinds codegen uses are these. Read by W1006 (C-01 §8.99).
+fn ir_infer_types_out(func: IrFunction, frt: dict, fpt: dict, out: dict) -> IrFunction
     match func
         IrFunction(name, params, ret_type, blocks, type_params, is_extern) =>
             if is_extern == 1
@@ -29865,6 +29882,7 @@ fn ir_infer_types(func: IrFunction, frt: dict, fpt: dict) -> IrFunction
             let pass_n = 0
             let new_blocks = []
             let converged = false
+            out["st"] = st
             while not converged and pass_n < ir_slot_rounds_cap(st)
                 pass_n = pass_n + 1
                 let old_keys = keys(st)
@@ -29883,6 +29901,7 @@ fn ir_infer_types(func: IrFunction, frt: dict, fpt: dict) -> IrFunction
                 // coercions there are gated; the float box (§8.37) applies in both modes.
                 rt["@cur_fn@"] = name
                 rt["@fn@"] = name
+                out["rt"] = rt
                 if env("NOVA_EXP_DBG") == "1"
                     let _dbgs = ""
                     for _dk in keys(rt["@fslot@"])
@@ -34958,6 +34977,431 @@ fn ir_register_extern(b: IrBuilder, s: Stmt, name: string, params: list, expr: E
     if ext_needs
         b.ir_ffi_wrapped[name] = 1
 
+// ── W1006: fallbacks to the uniform `any` representation (C-01 §8.99, roadmap 2.6) ─────────────
+// With NOVA_WARN_ANY=1 (or `nova check --any`), every parameter, return value and local of the entry
+// file that the IR types as uniform (kind `any`/`val`: a tagged int, a float box, a runtime type
+// dispatch) although its source did not write `any` gets W1006, naming the line and why the IR could
+// not type it. Read-only: it re-types the final functions (ir_infer_types_out, as the emit loop does)
+// and prints; the .ll is the same with and without it. Off by default, so an ordinary compile pays
+// one env() read. The POSIX suite counts the warnings per program against a checked-in baseline.
+fn wany_on() -> bool
+    env("NOVA_WARN_ANY") == "1"
+
+fn wany_uniform(k: string) -> bool
+    k == "any" or k == "val"
+
+// A monomorphized clone (`f$m$int`, §8.84) reports under its original's name.
+fn wany_base(n: string) -> string
+    let i = find(n, "$m$")
+    if i > 0
+        return slice(n, 0, i)
+    n
+
+// A name the compiler made up (if/match/catch temporaries `__x_N`, hygienic `_$x`).
+fn wany_generated(n: string) -> bool
+    starts_with(n, "__") or find(n, "$") >= 0
+
+// The source name of a local: a versioned loop's copy (`x__s4f12`, §8.94) is `x`.
+fn wany_local_name(n: string) -> string
+    let i = find(n, "__s4f")
+    if i > 0
+        return slice(n, 0, i)
+    n
+
+// Is a value of checker type t a box by nature (a Result or Option, a closure, a channel, a process,
+// an enum value)? Those are held uniform in every typed language too, so they are not fallbacks.
+fn wany_boxed(t: IrType, enums: dict) -> bool
+    match t
+        IrType(k, n, ps, i) =>
+            return k == "sum" or k == "fn" or k == "channel" or k == "process" or (k == "struct" and contains(enums, n))
+    false
+
+// The checker's type for key `k` of `tab` (a ti_local_ir or one entry of a signature), boxed?
+fn wany_ck_boxed(ck: dict, tab: string, k: string) -> bool
+    contains(ck[tab], k) and wany_boxed(ck[tab][k], ck["enums"])
+
+// Is parameter `idx` (or the return, idx = -1) of `fname` a box by nature, by its checker signature?
+fn wany_sig_boxed(ck: dict, fname: string, idx: int) -> bool
+    if contains(ck["sig"], fname)
+        match ck["sig"][fname]
+            IrType(k, n, ps, i) =>
+                let j = idx
+                if j < 0
+                    j = len(ps) - 1
+                if k == "fn" and j >= 0 and j < len(ps)
+                    return wany_boxed(ps[j], ck["enums"])
+    false
+
+// An annotation that leaves the representation to inference: none, or a generic parameter.
+fn wany_unwritten(ann: string, gens: list) -> bool
+    ann == "" or contains(gens, ann)
+
+fn wany_kname(k: string) -> string
+    if k == "intlist"
+        return "list of int"
+    if k == "floatlist"
+        return "list of float"
+    k
+
+fn wany_builtin(n: string) -> string
+    if starts_with(n, "nova_rt_")
+        return slice(n, 8, len(n))
+    if starts_with(n, "nova_")
+        return slice(n, 5, len(n))
+    n
+
+// Register -> its defining instruction, over one function's blocks.
+fn wany_defs(blocks: list) -> dict
+    let d = {}
+    for blk in blocks
+        match blk
+            IrBlock(bl, insts, bt) =>
+                for inst in insts
+                    match inst
+                        IrInst(op, dest, typ, args, value, num, eff, line) =>
+                            if dest != ""
+                                d[dest] = inst
+    d
+
+// Register r, seen through the conversions the edges insert into the uniform form (an int tagged,
+// a float or bool boxed at a return or an `any` slot): what was converted is what has a kind.
+fn wany_unconv(defs: dict, r: string) -> string
+    if contains(defs, r)
+        match defs[r]
+            IrInst(op, dest, typ, args, value, num, eff, line) =>
+                if op == "call" and len(args) == 1 and (value == "nova_rt_tag_int" or value == "nova_rt_box_float" or value == "nova_rt_bool_to_uniform")
+                    return args[0]
+    r
+
+// The kind codegen gives register r (cx["rt"], ir_infer_types_out), seen through a conversion;
+// "" when inference left it untyped.
+fn wany_kind(cx: dict, r: string) -> string
+    let u = wany_unconv(cx["defs"], r)
+    if contains(cx["rt"], u)
+        return cx["rt"][u]
+    ""
+
+// The registers one function's instructions and terminators read.
+fn wany_uses(blocks: list) -> dict
+    let u = {}
+    for blk in blocks
+        match blk
+            IrBlock(bl, insts, bt) =>
+                for inst in insts
+                    match inst
+                        IrInst(op, dest, typ, args, value, num, eff, line) =>
+                            for a in args
+                                u[a] = 1
+                match bt
+                    IrInst(top, tdest, ttyp, targs, tval, tnum, teff, tline) =>
+                        for ta in targs
+                            u[ta] = 1
+    u
+
+// Every direct call in the typed functions `fns` (each [function, its kinds]): callee -> list of
+// [argument kinds, line, result used].
+fn wany_sites(fns: list) -> dict
+    let s = {}
+    for fi in fns
+        match fi[0]
+            IrFunction(fname, fparams, fret, blocks, ftp, fext) =>
+                let kc = {"defs": wany_defs(blocks), "rt": wany_inf_rt(fi[1])}
+                let uses = wany_uses(blocks)
+                for blk in blocks
+                    match blk
+                        IrBlock(bl, insts, bt) =>
+                            for inst in insts
+                                match inst
+                                    IrInst(op, dest, typ, args, value, num, eff, line) =>
+                                        if op == "call"
+                                            let ks = []
+                                            for a in args
+                                                push(ks, wany_kind(kc, a))
+                                            if not contains(s, value)
+                                                s[value] = []
+                                            push(s[value], [ks, line, dest != "" and contains(uses, dest)])
+    s
+
+// Does some direct call use the result of `fname`?
+fn wany_result_used(sites: dict, fname: string) -> bool
+    if contains(sites, fname)
+        for site in sites[fname]
+            if site[2]
+                return true
+    false
+
+// The register kinds ir_infer_types_out handed out ({} for an extern, which it does not type).
+fn wany_inf_rt(inf: dict) -> dict
+    if contains(inf, "rt")
+        return inf["rt"]
+    {}
+
+// Folds one observed kind into a join record [kinds in order, first line per kind, first uniform
+// [register, line]]; an untyped register ("") says nothing.
+fn wany_join_add(j: list, cx: dict, r: string, line: int)
+    let k = wany_kind(cx, r)
+    if wany_uniform(k)
+        if len(j[2]) == 0
+            j[2] = [r, line]
+    else if k != "" and not contains(j[1], k)
+        j[1][k] = line
+        push(j[0], k)
+
+// The reason a join record gives: kinds that disagree, else the uniform value's origin.
+fn wany_join_reason(cx: dict, j: list, what: string, dflt: string, seen: dict) -> string
+    let order = j[0]
+    let at = j[1]
+    if len(order) > 1
+        let parts = []
+        for k in order
+            push(parts, wany_kname(k) + " on line " + str(at[k]))
+        return what + " (" + join(parts, ", ") + ")"
+    if len(j[2]) > 0
+        let o = wany_origin(cx, wany_unconv(cx["defs"], j[2][0]), seen) + " (line " + str(j[2][1]) + ")"
+        if len(order) == 1
+            return o + ", joined with " + wany_kname(order[0]) + " on line " + str(at[order[0]])
+        return o
+    dflt
+
+// Why slot `s` is uniform, from its stores.
+fn wany_slot_reason(cx: dict, s: string, seen: dict) -> string
+    seen[s] = 1
+    let j = [[], {}, []]
+    if contains(cx["stores"], s)
+        for sv in cx["stores"][s]
+            wany_join_add(j, cx, sv[0], sv[1])
+    wany_join_reason(cx, j, "mixed kinds at a join", "it was widened during inference", seen)
+
+// What made register r uniform.
+fn wany_origin(cx: dict, r: string, seen: dict) -> string
+    let defs = cx["defs"]
+    if contains(defs, r)
+        match defs[r]
+            IrInst(op, dest, typ, args, value, num, eff, line) =>
+                if op == "slot_load"
+                    if wany_generated(value) and not contains(seen, value)
+                        return wany_slot_reason(cx, value, seen)
+                    if contains(cx["params"], value)
+                        return "parameter '" + value + "', which is `any`"
+                    return "local '" + value + "', which is `any`"
+                if op == "call"
+                    if value == "nova_rt_null"
+                        return "null"
+                    if contains(cx["user"], value)
+                        return "the result of '" + wany_base(value) + "', which returns `any`"
+                    return "the result of the dynamic builtin '" + wany_builtin(value) + "'"
+                if op == "copy" and len(args) > 0
+                    return wany_origin(cx, args[0], seen)
+                if op == "dyn_call"
+                    return "a call through a function value"
+                if op == "make_closure"
+                    return "a closure"
+                if op == "index_get" and len(args) > 0
+                    let cn = wany_slot_of(defs, args[0])
+                    if cn != "" and not wany_generated(cn)
+                        return "an element of '" + wany_local_name(cn) + "', whose element type is not known"
+                    return "an element of a container whose element type is not known"
+                if op == "field_get"
+                    return "field '" + value + "' of a value whose type is not known"
+                // Arithmetic and the like: the operand that was uniform, other than the variable
+                // being explained (`s = s + f(x)` is uniform because of f, not of s).
+                let first = ""
+                for a in args
+                    let ua = wany_unconv(defs, a)
+                    if wany_uniform(wany_kind(cx, a))
+                        if not contains(seen, wany_slot_of(defs, ua))
+                            return wany_origin(cx, ua, seen)
+                        if first == ""
+                            first = ua
+                if first != ""
+                    return wany_origin(cx, first, seen)
+                return "an '" + op + "' whose type is not known"
+    "a value of unknown type"
+
+// Does slot s hold only closures? A closure is a pointer either way, so that is not a fallback.
+fn wany_only_closures(defs: dict, stores: dict, s: string) -> bool
+    if not contains(stores, s)
+        return false
+    for sv in stores[s]
+        if not contains(defs, sv[0])
+            return false
+        match defs[sv[0]]
+            IrInst(op, dest, typ, args, value, num, eff, line) =>
+                if op != "make_closure"
+                    return false
+    true
+
+// The slot register r was loaded from, or "".
+fn wany_slot_of(defs: dict, r: string) -> string
+    if contains(defs, r)
+        match defs[r]
+            IrInst(op, dest, typ, args, value, num, eff, line) =>
+                if op == "slot_load"
+                    return value
+    ""
+
+// Why parameter `idx` of `fname` is uniform, from its direct call sites.
+fn wany_param_reason(cx: dict, sites: dict, fname: string, idx: int, addr: bool) -> string
+    let j = [[], {}, []]
+    let untyped = 0 - 1
+    if contains(sites, fname)
+        for site in sites[fname]
+            if idx < len(site[0])
+                let k = site[0][idx]
+                if wany_uniform(k)
+                    if untyped < 0
+                        untyped = site[1]
+                else if k != "" and not contains(j[1], k)
+                    j[1][k] = site[1]
+                    push(j[0], k)
+    if len(j[0]) > 1
+        return wany_join_reason(cx, j, "its call sites pass different kinds", "", {})
+    if untyped >= 0
+        return "a call site passes a value whose type is not known (line " + str(untyped) + ")"
+    if addr
+        return "the function is used as a value, so not every caller is known"
+    "no call site gives it a type"
+
+// Why a return is uniform when every returned value has the one kind.
+fn wany_ret_dflt(addr: bool) -> string
+    if addr
+        return "the function is used as a value, so its result is passed in the uniform form"
+    "it was widened during inference"
+
+fn wany_warn(out: list, done: dict, key: string, line: int, msg: string, help: string)
+    if not contains(done, key)
+        done[key] = 1
+        push(out, [line, msg, help])
+
+// The entry file's functions: emit name -> [line, declared return, declared params, generics].
+fn wany_fn_info(functions: list) -> dict
+    let d = {}
+    for s in functions
+        match s
+            Stmt(tag, name, expr, body, params, eb, anns, sline) =>
+                let n = name
+                if n == "main"
+                    n = "nova_user_main"
+                let ra = ""
+                match expr
+                    Expr(et, ev, en, ec, ef, el) =>
+                        if et == "rettype"
+                            ra = ev
+                let pa = []
+                for p in params
+                    match p
+                        Param(pn, pt, pd) =>
+                            push(pa, pt)
+                d[n] = [sline, ra, pa, ti_extract_generics(anns)]
+    d
+
+// W1006 for one typed function (inf: its kinds from ir_infer_types_out; info as wany_fn_info gives
+// it), pushed to `out` as [line, msg, help].
+fn wany_function(f: IrFunction, inf: dict, info: list, sites: dict, user: dict, addr: dict, frt: dict, fpt: dict, ck: dict, done: dict, out: list)
+    match f
+        IrFunction(name, params, ret, blocks, tp, ext) =>
+            let base = wany_base(name)
+            let defs = wany_defs(blocks)
+            let st = inf["st"]
+            let pnames = {}
+            for p in params
+                match p
+                    IrParam(pn, pt) =>
+                        pnames[pn] = 1
+            let stores = {}
+            let written = {}
+            let cx = {"defs": defs, "rt": wany_inf_rt(inf), "stores": stores, "params": pnames, "user": user}
+            let rj = [[], {}, []]
+            for blk in blocks
+                match blk
+                    IrBlock(bl, insts, bt) =>
+                        for inst in insts
+                            match inst
+                                IrInst(op, dest, typ, args, value, num, eff, line) =>
+                                    if op == "slot_store" and len(args) > 0
+                                        if not contains(stores, value)
+                                            stores[value] = []
+                                        push(stores[value], [args[0], line])
+                                        // A store typed by an annotation or the checker (ir_ann_store_type;
+                                        // `any` when written so): the slot's kind was given, not inferred.
+                                        if typ.kind != "void"
+                                            written[value] = 1
+                        match bt
+                            IrInst(top, tdest, ttyp, targs, tval, tnum, teff, tline) =>
+                                if top == "return" and len(targs) > 0 and contains(defs, targs[0])
+                                    wany_join_add(rj, cx, targs[0], tline)
+            let gens = info[3]
+            let called = contains(sites, name) or contains(addr, name)
+            let pi = 0
+            for p in params
+                match p
+                    IrParam(pn, pt) =>
+                        if called and pi < len(info[2]) and wany_uniform(ir_param_seed_kind(frt, fpt, name, pi, pt.kind, true)) and wany_unwritten(info[2][pi], gens) and not wany_generated(pn) and not wany_sig_boxed(ck, base, pi)
+                            wany_warn(out, done, base + "|p|" + pn, info[0], "parameter '" + pn + "' falls back to `any`: " + wany_param_reason(cx, sites, name, pi, contains(addr, name)), "annotate it (`" + pn + ": int`) or pass one kind from every call; `any` is for values that really are dynamic")
+                pi = pi + 1
+            let rk = "any"
+            if contains(frt, name)
+                rk = frt[name]
+            if wany_uniform(rk) and wany_unwritten(info[1], gens) and (len(rj[0]) > 0 or len(rj[2]) > 0) and (wany_result_used(sites, name) or contains(addr, name)) and not wany_sig_boxed(ck, base, 0 - 1)
+                wany_warn(out, done, base + "|r", info[0], "the return value falls back to `any`: " + wany_join_reason(cx, rj, "its returns have different kinds", wany_ret_dflt(contains(addr, name)), {}), "return one kind on every path, or annotate the return type (`-> int`)")
+            let src = base
+            if base == "nova_user_main"
+                src = "main"
+            // st also holds "@...@" facts (ints, lists) beside the slot kinds; only a stored slot is a local.
+            for s in keys(st)
+                let ln = wany_local_name(s)
+                if contains(stores, s) and not starts_with(s, "@") and wany_uniform(st[s]) and not contains(written, s) and not wany_generated(s) and not contains(pnames, s) and not wany_ck_boxed(ck, "loc", src + "|" + ln) and not wany_only_closures(defs, stores, s)
+                    wany_warn(out, done, base + "|l|" + ln, stores[s][0][1], "local '" + ln + "' falls back to `any`: " + wany_slot_reason(cx, s, {}), "keep one kind in the variable, or convert the value where it is stored (`int(v)`, `str(v)`)")
+
+// [f typed as the emit loop types it, its kinds (ir_infer_types_out)].
+fn wany_typed(f: IrFunction, frt: dict, fpt: dict) -> list
+    let inf = {}
+    let tf = ir_infer_types_out(f, frt, fpt, inf)
+    [tf, inf]
+
+// The W1006 pass (see wany_on): prints the warnings of the entry file's functions and top-level code.
+fn wany_report(functions: list, fns: list, main_fn: IrFunction, lambdas: list, frt: dict, fpt: dict, addr: dict, ts: TiState, filename: string, source_lines: list)
+    let info = wany_fn_info(functions)
+    let enums = {}
+    for vn in keys(ts.ti_variant_enum)
+        enums[ts.ti_variant_enum[vn]] = 1
+    let ck = {"loc": ts.ti_local_ir, "sig": ts.ti_fn_sig_ir, "enums": enums}
+    let typed = []
+    for f in fns
+        push(typed, wany_typed(f, frt, fpt))
+    push(typed, wany_typed(main_fn, frt, fpt))
+    let all = []
+    let user = {}
+    let cloned = {}
+    for t in typed
+        push(all, t)
+        user[t[0].name] = 1
+        if wany_base(t[0].name) != t[0].name
+            cloned[wany_base(t[0].name)] = 1
+    for lf in lambdas
+        push(all, wany_typed(lf, frt, fpt))
+    let sites = wany_sites(all)
+    let done = {}
+    for t in typed
+        let f = t[0]
+        let base = wany_base(f.name)
+        let fi = []
+        let who = " (in function '" + base + "')"
+        if base == "nova_main"
+            fi = [0, "any", [], []]
+            who = " (in top-level code)"
+        else if contains(info, base)
+            fi = info[base]
+            if base == "nova_user_main"
+                who = " (in function 'main')"
+        // An original whose every call went to its clones (§8.84) runs only through them.
+        let live = not contains(cloned, f.name) or contains(sites, f.name) or contains(addr, f.name)
+        if len(fi) > 0 and live and contains(t[1], "st")
+            let out = []
+            wany_function(f, t[1], fi, sites, user, addr, frt, fpt, ck, done, out)
+            for w in out
+                print(fmt_diag("warning", "W1006", w[1] + who, filename, source_lines, w[0], w[2]))
+
 fn compile_ir_core_named(source: string, base_dir: string, filename: string, target: string) -> string
     let tokens = tokenize_nova_file(source, filename)
     let parse_errors = []
@@ -37330,6 +37774,16 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
             _decl_float[_fr_fn] = 1
         // C-01 §8.93: a written return kind is never overruled by dynamic returns (ir_type_fixpoint).
         frt["@dret@" + _fr_fn] = 1
+        // C-01 §8.99: a written int, string, list or dict return of a function the checker did not
+        // seed above (an imported module's: ti_fn_types covers the entry file only) is its kind too,
+        // as it is for the entry file's functions. Without it an imported `-> int` whose body returns
+        // a shared value (`return xs[0]`) stayed uniform, every caller read the result as `any`
+        // (W1006's largest group after written `any`s), and a chain of such functions stayed uniform
+        // end to end (std gitignore_match's gim_test). The return edge converts into the kind, and a
+        // null return still makes the function uniform (ir_type_fixpoint), as in the entry file.
+        let _fr_k = ir_decl_ret_kind(b.ir_fn_returns[_fr_fn])
+        if _fr_k != "" and not contains(frt, _fr_fn)
+            frt[_fr_fn] = _fr_k
     for _ar_fn in keys(b.ir_fn_returns)
         if b.ir_fn_returns[_ar_fn] == "any"
             _decl_bool[_ar_fn] = 1
@@ -37919,6 +38373,14 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     // their targets directly. The failure mode is also the good kind: a missing symbol is a LINK
     // ERROR, not a silently wrong number. (e.ire_keep_external is filled before the return-slot
     // plan, C-01 §8.95, which must leave these signatures alone.)
+    // C-01 §8.99 (roadmap 2.6): W1006, opt-in (NOVA_WARN_ANY=1); reads the final types only.
+    if wany_on()
+        let _wl = []
+        let _wli = lambdas_before_main
+        while _wli < len(b.ir_lambdas)
+            push(_wl, b.ir_lambdas[_wli])
+            _wli = _wli + 1
+        wany_report(functions, ir_fns, main_fn, _wl, frt, fpt, _at_esc, ti_state, filename, source_lines)
     e.ire_frt_snapshot = frt
     // C-01 §8.76: which parameters may receive a borrow (@bp@), so only those are counted candidates.
     for _eh_kx in keys(e.ire_keep_external)
@@ -39992,7 +40454,7 @@ fn nova_compile_file(input_path: string, output_path: string, use_ir: int, targe
 // listed here, because it can change the emitted .ll, or listed in tools/check_cache_key.py as
 // only naming where files and tools are; that script fails CI when a new read is in neither.
 fn nova_cache_key(target: string) -> string
-    let keyed = ["NOVA_AUTO_ARENA", "NOVA_CHECK_IMPORTS", "NOVA_COV", "NOVA_DBG", "NOVA_DWARF_VARS", "NOVA_EMIT_TAGS", "NOVA_ESCAPE_STATS", "NOVA_EXPLAIN_ANY", "NOVA_EXPLAIN_BOXING", "NOVA_EXP_DBG", "NOVA_EXP_NOMARK", "NOVA_FAIL_OPEN", "NOVA_NO_FULLRC", "NOVA_NO_SROA", "NOVA_NO_TRACK8", "NOVA_S4_ESCAPE", "NOVA_S5_ABI", "NOVA_S5_HOF", "NOVA_STRUCT_RET", "NOVA_T8_NO_DROP", "NOVA_T8_W8", "NOVA_TI_STRICT", "NOVA_TRACK8"]
+    let keyed = ["NOVA_AUTO_ARENA", "NOVA_CHECK_IMPORTS", "NOVA_COV", "NOVA_DBG", "NOVA_DWARF_VARS", "NOVA_EMIT_TAGS", "NOVA_ESCAPE_STATS", "NOVA_EXPLAIN_ANY", "NOVA_EXPLAIN_BOXING", "NOVA_EXPLAIN_MONO", "NOVA_EXP_DBG", "NOVA_EXP_NOMARK", "NOVA_FAIL_OPEN", "NOVA_NO_FULLRC", "NOVA_NO_SROA", "NOVA_NO_TRACK8", "NOVA_S4_ESCAPE", "NOVA_S5_ABI", "NOVA_S5_HOF", "NOVA_STRUCT_RET", "NOVA_T8_NO_DROP", "NOVA_T8_W8", "NOVA_TI_STRICT", "NOVA_TRACK8", "NOVA_WARN_ANY"]
     let exe = self_exe_path()
     let key = "nova-ll-cache 1\ntarget=" + target + "\ncompiler=" + exe + " " + str(build_file_mtime(exe))
     for name in keyed
@@ -42826,6 +43288,7 @@ fn nova_explain_entries() -> list
     push(e, ExplainEntry("W1002", "unknown name in string interpolation", "A \{name\} inside a string refers to a name that does not exist, so it prints as 0.\nFix the name, or escape the brace if you meant a literal one: \"\\\{name\\\}\"."))
     push(e, ExplainEntry("W1003", "trait bound not checked", "A generic function requires a trait, but the argument's type is still `any` at this call, so the compiler could not check the bound.\nAdd a type annotation at the call site or on the value."))
     push(e, ExplainEntry("W1004", "raw pointer stored as any", "A raw pointer from an FFI call is stored in an `any` slot, where it looks like an ordinary int.\nKeep FFI pointers in variables with a concrete type, and use them only inside `unsafe`."))
+    push(e, ExplainEntry("W1006", "value falls back to any", "With NOVA_WARN_ANY=1 or `nova check --any`: a parameter, return value or local whose source did not write `any` is still held in the uniform `any` form (a tagged int, a float box, a run-time type dispatch), because the compiler could not give it one kind. The message names the reason: call sites that pass different kinds, a variable that holds different kinds, or a value from a dynamic builtin or an untyped container.\nAnnotate it, keep one kind per variable, or convert the value where it is stored."))
     push(e, ExplainEntry("W2001", "SQL that differs between databases", "The query uses syntax that behaves differently on sqlite, postgres and mysql (for example || or NOW()).\nUse the portable form the message suggests, such as CONCAT(a, b) or CURRENT_TIMESTAMP."))
     push(e, ExplainEntry("W2002", "database query inside a loop", "An ORM query runs once per loop iteration (the N+1 problem): one round trip each time.\nFetch all rows in one query before the loop, for example with orm_in or orm_spec().in_(...)."))
     push(e, ExplainEntry("W2003", "outer connection inside a transaction", "Inside orm_with_tx, a write goes through the outer connection, so it is not part of the transaction.\nUse the transaction parameter for every query inside the block."))
@@ -45598,6 +46061,7 @@ fn compiler_main()
         print("  fmt <file.nova>       Format source (whitespace normalization)")
         print("  lint <file.nova>      Static checks (tabs, line length, TODOs)")
         print("  check <file.nova>     Parse + type-check only (no codegen) — fast")
+        print("  check --any <file>    Also lower it and warn where a value falls back to `any` (W1006)")
         print("  fix --null <file|dir> Rewrite missing-key reads to exact `d.get(k, default)` (W1005)")
         print("  repl                  Start interactive shell (compiles + runs repl.nova)")
         print("  debug <file.nova>     Build with debug info and launch lldb")
@@ -45747,8 +46211,19 @@ fn compiler_main()
         exit(nova_fix_null(arguments[3]))
     if cmd == "check"
         if len(arguments) < 3
-            print("Usage: nova check <file.nova>")
+            print("Usage: nova check [--any] <file.nova>")
             exit(1)
+        // C-01 §8.99 (roadmap 2.6): `--any` runs the lowering too, for the W1006 fallbacks to `any`
+        // (it prints the checker's diagnostics on the way and stops on an error, as a compile does).
+        if arguments[2] == "--any" and len(arguments) >= 4
+            let ca_path = arguments[3]
+            if not file_exists(ca_path)
+                print("error: cannot read '" + ca_path + "': file not found")
+                exit(1)
+            set_env("NOVA_WARN_ANY", "1")
+            compile_ir_core_named(read_file(ca_path), path_dir(ca_path), ca_path, "")
+            print(ca_path + ": ok")
+            exit(0)
         let errs = nova_check_file(arguments[2])
         if errs > 0
             exit(1)

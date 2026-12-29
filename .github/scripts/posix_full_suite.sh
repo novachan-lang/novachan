@@ -303,9 +303,12 @@ run_one() {
   # hang and eat their 60s/150s caps". Those need completely different fixes -- a faster linker
   # versus finding the hang -- so the slowest-test list is the measurement that actually decides.
   local t0=$SECONDS
-  if ! TMO 150 "$NOVA" compile -o "$ll" "$t.nova" >"$log" 2>&1; then echo "COMPILE" >"$OUT/$t.res"; echo "$((SECONDS-t0)) $t COMPILE" >>"$OUT/_times.txt"; return; fi
+  # NOVA_WARN_ANY=1 (C-01 §8.99, roadmap 2.6): the compile also prints W1006, each fallback to `any`;
+  # the .ll is the same with and without it.
+  if ! TMO 150 env NOVA_WARN_ANY=1 "$NOVA" compile -o "$ll" "$t.nova" >"$log" 2>&1; then echo "COMPILE" >"$OUT/$t.res"; echo "$((SECONDS-t0)) $t COMPILE" >>"$OUT/_times.txt"; return; fi
   # Null safety stage 1 (C-01 §8.88): W1005 warnings this program's compile printed (tallied below).
   grep -c '^warning\[W1005\]' "$log" >"$OUT/$t.nullw" 2>/dev/null || true
+  grep -c '^warning\[W1006\]' "$log" >"$OUT/$t.anyw" 2>/dev/null || true
 
   # HONOUR THE FFI LINK DIRECTIVES the compiler emits into the .ll. The regression links
   # manually rather than shelling to nova_link, so it must obey the same markers -- exactly as
@@ -543,6 +546,28 @@ while read -r t; do
   case "$n" in ''|-|0) ;; *) NW_TOTAL=$((NW_TOTAL+n)); NW_PROGS=$((NW_PROGS+1)) ;; esac
 done < "$OUT/_tests.txt" > "$OUT/_null_warnings.tsv"
 echo "::notice title=null warnings (stage 1)::$NW_TOTAL W1005 warnings in $NW_PROGS of $TOTAL programs ($OUT/_null_warnings.tsv)"
+# W-ANY (C-01 §8.99, roadmap 2.6): one row per program (name, W1006 count, or - when it did not
+# compile) in $OUT/_any_warnings.tsv. The total over this shard's programs must not grow over the
+# checked-in baseline (tools/any_warn_baseline.tsv; a program not in it counts 0 there): a new
+# fallback to `any` is a regression. tools/any_census.py lists the reasons and rewrites the baseline.
+AW_TOTAL=0; AW_BASE=0; AW_GROWN=""
+AW_BASEF="$REPO_ROOT/tools/any_warn_baseline.tsv"
+[ -f "$AW_BASEF" ] || AW_BASEF=/dev/null
+while read -r t; do
+  n="$(cat "$OUT/$t.anyw" 2>/dev/null || echo -)"
+  printf '%s\t%s\n' "$t" "$n"
+done < "$OUT/_tests.txt" > "$OUT/_any_warnings.tsv"
+read -r AW_TOTAL AW_BASE AW_GROWN < <(awk -F'\t' 'FILENAME == ARGV[1] { if ($1 !~ /^#/ && $2 ~ /^[0-9]+$/) b[$1]=$2; next }
+  { n = ($2 ~ /^[0-9]+$/) ? $2 : 0; t += n; bb += b[$1]; if (n > b[$1]+0) g = g " " $1 "(" b[$1]+0 "->" n ")" }
+  END { printf "%d %d %s\n", t, bb, (g == "" ? "-" : substr(g, 2)) }' "$AW_BASEF" "$OUT/_any_warnings.tsv")
+echo "::notice title=any fallbacks (W1006)::$AW_TOTAL W1006 warnings against a baseline of $AW_BASE ($OUT/_any_warnings.tsv)"
+AW_FAIL=0
+if [ "$AW_TOTAL" -gt "$AW_BASE" ]; then
+  AW_FAIL=1
+  echo "::error title=W1006 count grew::$AW_TOTAL fallbacks to \`any\` against a baseline of $AW_BASE; programs that grew: $AW_GROWN (see C-01 §8.99; if a fallback is intended, rewrite the baseline with tools/any_census.py --baseline)"
+elif [ "$AW_TOTAL" -lt "$AW_BASE" ]; then
+  echo "::notice title=W1006 count fell::$AW_TOTAL against a baseline of $AW_BASE; lower the baseline with tools/any_census.py --baseline"
+fi
 echo "=== POSIX FULL SUITE: $PASS PASS, $FAIL FAIL (of $TOTAL) ==="
 echo "::notice title=posix full suite::$PASS PASS, $FAIL FAIL of $TOTAL on $(uname -s)"
 if [ "$FAIL" -gt 0 ]; then
@@ -551,3 +576,4 @@ if [ "$FAIL" -gt 0 ]; then
   echo "FAILURES:$FAILED"
   exit 1
 fi
+[ "$AW_FAIL" -eq 0 ] || exit 1
