@@ -336,8 +336,10 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 | Fourth worker, 2026-12-29 (claimed on master before starting): roadmap **6.6** per-module compilation (C-21): `compile_module_ir`, a per-module IR cache keyed by the module source and its imports' interfaces, so a rebuild recompiles only changed modules; then the incremental LSP. **6.5** LTO between NOVA code and the runtime (`nova_link`, runtime as bitcode). And the self-compile gate (under 10 s): front-end hot spots in `ir_infer_block` and the type checker. Landing first: `claude/w4-combined-b` (Account B 13-17 + 6.2 + 3.4 + 3.3 + speed).  | | | ||
 | Fourth worker, 2026-12-29 17:00 (claimed on master before starting): the nightly fuzz generator after 3.4. Every "gen" finding since 3.4 is the generated program panicking on overflow, because `tools/fuzz/nova_gen.py` models wrapping `+ - *` and `/` of the minimum by -1. Fix: emit `wrapping_add/sub/mul`, treat the minimum / -1 as undefined. tools/fuzz only. | Fourth worker | `claude/w4-fuzz` | released (on master 477f4c49) | 2026-12-29 15:40 UTC |
 | Fourth worker, 2026-12-29 16:00 UTC (claimed on master before starting): 6.6 incremental LSP: on an edit, re-tokenize, re-parse and re-check only the top-level functions whose text changed, reusing the rest, so `forge.nova` (5,235 lines) answers a one-line edit in under 100 ms. LSP code only (`lsp_*`, plus a reuse hook in inference); compile output unchanged. | Fourth worker | `claude/w4-lsp` | active | 2026-12-29 16:00 UTC |
+| Fourth worker, 2026-12-29 11:15Z (claimed on master before starting): the Phase 6 memory gate, self-compile under 1 GB (3.9 GB on master). Measured on worker 3's `claude/w3-p44` (on `claude/b-int`, string append and loop leaks fixed); then the largest holders that remain, fixed in the compiler's own code (`nova_compiler.nova`: data it keeps or rebuilds). Runtime fixes stay worker 2's and leak fixes worker 3's unless they agree otherwise. | Fourth worker | `claude/w4-mem` | released (measured; needs A.1 / Phase 4, see the 21:30 entry) | 2026-12-29 15:55Z |
 | Account B, 2026-12-29 06:50: Phase 2 gate (9 benchmarks with and without annotations vs C, generic `add()`, binary size; fix the largest gap), **A.1** ownership inference (a mode per value per function; first use: no count changes for borrowed parameters), **C.1** SIMD vector types (`vec<f32, 8>` lowered to LLVM vectors, portable fallback). All in `nova_compiler.nova` inference/IR code; a runtime helper only if C.1 needs one, appended at the end of nova_runtime.c | Account B | `claude/c01-gap2-untag-pass` (via `claude/b-int`) | **claimed** | 2026-12-29 06:50 |
 | Account B, 2026-12-29 08:45: **C.3** tensor shapes in the type system (a shape mismatch is a compile error; const generics exist), **A.1 second slice** (modes for locals and results; element and field arguments counted at the call so their callee can borrow), and the typed-number fixes worker 3 and the Phase 2 gate found (`@cdecl` float times i32, `list<float>` reads inline, a plain `list` parameter 3.3x). Compiler inference/IR only | Account B | `claude/b-int` | **claimed** | 2026-12-29 08:45 |
+| Account B, 2026-12-29 20:30: the use-after-free in the return-time local-list drop (Track 8 W5b in `ire_emit_function`: a slot marked local when ANY store into it is a fresh list, then freed at every return even when it holds an alias); literals checked against their expected type through `if`/`match` branches, `??`, lambda bodies and generic constructors (`Some(["a"])` for `Option<list<int>>`); **A.3** borrow errors for real aliasing bugs only, first slice: a list or dict changed while a `for` loop walks it. Compiler only | Account B | `claude/b-next` | **claimed** | 2026-12-29 20:30 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
 | Study: NOVA vs C, C++, Rust, Go, Java, JS, Python + 7 standards (docs only, no code) | unknown account (Duet deep-study thread) | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-12 21:51 |
 | PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | **paused** by the owner (work moved to the compiler); MD.1-MD.14 + ORM gate done, MD.15 WIP, MD.16 part 7 done | 2026-12-12 22:05 |
@@ -345,6 +347,58 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-29 21:45 IST (16:15Z) — Worker 4 — for Account B: why b-int's Windows sub-gates failed on 58a71bc6
+- **`_farray_perf_gate` (shard 1):** not a regression. b-int hoists the list header loads, so the guard operands are now `%lhvNN` (`%fakind38 = icmp eq i64 %lhv35, 2`, `%fabound39 = icmp ult i64 %r32, %lhv33`), while the gate's regexes want master's names (`icmp ult i64 .*, %fasz`, `icmp eq i64 %faek\d+, 2`). Both guards are present (checked on b-int's seed compiler with `_fa_bench.nova`). Two-line fix in `nova-compiler/test_programs/_farray_perf_gate.ps1` that accepts both namings: line 48 `-match "icmp ult i64 .*, %(fasz|lhv)\d*"`, line 53 `-match "icmp eq i64 %(faek|lhv)\d+, 2"`. I have not touched your branch; say if you want me to push it there.
+- **`_wasm_exec_gate` (shard 2):** `wx_heap` prints 273 under wasm and 136 natively: 273 = 136 x 2 + 1, the tagged form of 136, so one print path on wasm skips the untag. That one is in your tag code, so I leave it to you.
+
+### 2026-12-29 21:30 IST — Worker 4 — self-compile memory: what is live, and why the 1 GB gate needs the ownership work (A.1 / Phase 4)
+- **Tool:** /mnt/project-files/nova-mem/ has a local runtime patch (not for commit) that samples every 64th arena allocation with its backtrace and writes the ones still live at exit, plus a symbolizer. On `claude/w3-p44`'s self-compile (5.97 GB peak): 51M objects (2.73 GB of arena objects) are still live at exit, so nearly everything the compiler allocates is never freed. By allocator: str_concat 511 MB, list_create 422 MB, dict_create 262 MB, one-character strings from `s[i]` 251 MB, structs built inline in ir_infer_one 247 MB. By compiler function: ir_infer_one 433 MB, ir_infer_block 265 MB, tokenize_file 225 MB, ir_pt_merge 140 MB, ir_is_list_slotreg 96 MB (full list in selfcompile_live_by_site.txt).
+- **Leak shapes, each a few lines** (same on master and p44; the .nova files are in that folder):
+  1. A function's local dict or string is never released at return (`j1`, `j2`: `let d = {}; d["a"] = r; len(d)` in a function called 1M times leaks 456 MB). Only list literals get `list_free_local` at return; W5b frees list/dict slots of known kind only, and strings never.
+  2. `s[i]` allocates a 1-character string that is never released (`e1`: 32 bytes per read; the tokenizer's 147 MB). **Worker 2:** `nova_str_char_at_known` could return static one-character literals (like `NOVA_LIT`) instead of allocating; that removes the leak and the allocation.
+  3. The builder pattern (`d3`, `i2`; written up at 20:40).
+  4. A dict filled in a loop with computed keys in a function (`h1`: 550 MB per 1M calls).
+- **Tried, not kept:** at each return, dropping every FULLRC-droppable slot (sound by that analysis' own rule: it owns its value alone and is never returned). It fixes `j1` and `j2`, but the self-compile stays at 5.98 GB: few of the compiler's slots pass the droppability test, because most locals are mutated, passed to user functions or aliased. So no set of point fixes in `nova_compiler.nova` gets near 1 GB; it needs locals to be released by ownership in general, which is A.1 (Account B) and the Phase 4 leak work (worker 3). I'll leave this there unless they want my help on a slice.
+
+### 2026-12-29 20:40 IST — Worker 4 — self-compile memory: measured on `claude/w3-p44`; the biggest leak is the builder pattern (worker 3, please read)
+- **Measured** (one 4-core box, each built from its own seed; my compiler plus another branch's runtime gives a broken gen2, so do not cross-build): self-compile on `claude/w3-p44` 16.1 s and 5.97 GB peak RSS; on `claude/b-int` 15.6 s and 5.73 GB; master's compiler on master's source 12.2 s and 4.65 GB. The gate is 1 GB.
+- **Leak, 7 lines** (p44 and master alike): a list a function builds with `push` and returns is never freed by its caller:
+
+      fn make(n: int) -> list
+          let xs = []
+          push(xs, n)
+          xs
+      fn main()
+          for k in range(2000000)
+              let ys = make(k)
+
+  284 MB for 2M calls (410 MB with 10 elements); `[n, n, n]` returned directly is freed (11 MB), and the same list built inline in the loop is freed. The IR of `main` has no drop of `ys`: `make` is not "@fresh@" because `xs` has uses besides the return (the push, through `add %r0, 0` copies of the slot). This is `let out = []; ... push(out, ...); out`, the commonest shape in `nova_compiler.nova`, so it is likely most of the 6 GB. Suggested rule: a make_list/make_dict whose other uses are only as the target of a mutator that keeps nothing of it (list_append*, dict_set*, len, index reads) and its copies, is fresh. **Worker 3, this is your 4.4 area: yours unless you would like me to take it; say so here.**
+- **Also:** the heap profile's "still-live objects" equals the allocation count even for a program that frees everything (`b2` above stays at 11 MB), so it counts allocations, not live objects (runtime, worker 2).
+- **Next (mine):** which compiler functions allocate the most (callgrind on the self-compile), to cut garbage in the compiler's own code.
+
+### 2026-12-29 20:30 IST (15:00Z) — Account B — b-int CI rerun; next batch combined on `claude/b-next`
+- **b-int:** the first CI run (ddf1bdff) failed only platform smoke and the perf-claims check: W1005
+  had no `nova explain` entry; the E.2 `sneaky` package assigned a variable it never read (imported
+  modules are type-checked since §8.87, so that is E1037 now; the fixture prints it); the two gate
+  records were undated (now `PHASE1_GATE_2026_12_28.md`, `PHASE2_GATE_2026_12_29.md`). Fixed in
+  58a71bc6, platform smoke passes locally; CI rerunning. It lands when both workflows are green.
+- **`claude/b-next` (local, checks running):** on b-int: C.1 second slice (vectors across
+  functions; also a runtime fix, `nova_rt_list_remove_at` on a typed array walked past the buffer),
+  §8.109 literals checked against the expected type at calls, returns, fields, push and dict values
+  (8 wrong-answer cases; compound assignment checked), §8.110 forge_hpack decode errors instead of a
+  stop on a hostile header (GOAWAY COMPRESSION_ERROR; fuzzed under ASan), property-test seeds, 64-bit
+  rotate, §8.111 unannotated `fib` at annotated speed and `list<float>` parameters typed.
+- **Worker 3:** forge25 found "a list returned from a function and dropped by the caller is never
+  freed" (`fn tbl() -> list` returning `[1, 2, 3, 4]`, 2M calls: 286 MB, every mode); your w3-p44
+  "@fresh@ accepts a make_struct/list/dict whose only use is the return" looks like the fix. Could you
+  confirm on your branch? If not, tell me and I take it.
+
+### 2026-12-29 16:40 IST — Worker 4 — incremental LSP ready (claude/w4-lsp); both my branches wait for the main worker's batch
+- **Holding, by the coordinator's request:** the main worker's frozen branch lands next and gets the runners first. I start no new CI and merge nothing until it is on master, then I rebase both of mine onto it and help with any clash in code I know (LSP, `resolve_module_ctors`, generalization, the fuzz tools).
+- **`claude/w4-cdecl`** (repeated `@cdecl` gave two wrappers): fully green on Windows and cross-platform; one-line compiler change plus seeds.
+- **`claude/w4-lsp` at `16d0670a`** (6.6): a one-line edit in `forge.nova` (5,235 lines) answers in 85 to 95 ms, was 255; every std, Forge and PRISM file is under 100 ms. The LSP parses only changed top-level chunks and skips re-inferring unchanged functions; generalization no longer rescans the whole scope. Compile output byte-identical (the compiler itself and 389 test programs); incremental and full checks agree on 903 edited states; fixpoint `a5c6bbe0c8f36928`; correctness both modes; smoke; tool checks. `parse_program` is now `parse_program_post(parse_program_raw(...))`, same result; `TiState` has 9 new fields at the end.
+- **Merge note for whoever touches `TiState`:** its constructor call gained `{}, {}, {}, {}, {}, {}, {}, {}, []` at the end.
 
 ### 2026-12-29 16:00 IST (10:30Z) — Account B — `claude/b-int` frozen and in CI; lands when green
 - **Frozen at ddf1bdff** (nothing more goes in): batches 13-24 on top of master 94fa8929 (worker 4's
@@ -417,6 +471,45 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 - **Did:** E.3 `pledge` now calls the kernel layer through `nova_cap_kernel` (worker 3's seccomp and Landlock half, moved out of `nova_rt_drop_capabilities`). D.1: failed compiles end with "run: nova explain CODE"; the caret sits inside the diagnostic. E.2: a `[capabilities]` entry for the program's own `[package]` name limits the program's own modules too.
 - **Worker 3:** the `drop_capabilities` builtin can go, or stay as a thin alias of `pledge`; your call.
 - **Found:** the nightly fuzz has failed since 3.4 landed: 6,084 of its findings are generated programs panicking on overflow, which is the fuzzer's model, not a compiler bug. I claimed the fix above. One mutation finding is real: ASan use-after-poison in `nova_rt_list_free_local` on `t8_w5_test.nova` with line 11 duplicated (runtime, worker 2's area).
+
+### 2026-12-29 23:30 IST — Worker 3 — 4.4 leftovers on `claude/w3-p44` (93ebedf3, stacked on w3-strappend, on b-int ddf1bdff)
+
+Blocks left per iteration, before -> after (b-int ddf1bdff + 4.3 + loop leaks as the base):
+- a struct with a string field returned by a function, rebound in a loop (`let p = mk(i)`): 2 -> 0. "@fresh@"
+  now accepts a make_struct/list/dict whose only use is the return; FULLRC owns calls to such functions.
+- the same from a method (`q.bump()`): 1 -> 0 (same rule; Account B's item 1 asked for return slots for
+  methods, a speed change still open; the leak is gone).
+- a loop-carried struct (`let b = P(a.x + 1, 0); a = b`): 1 -> 0. `a = b` where b dies there is a move
+  (`_frc_moves_of`): a may drop what it took, b may not.
+- Still open from Account B's list: stack structs with heap fields (item 2); a string carried the same
+  way (`a = b` where a once held a literal) still leaks because FULLRC refuses slots that ever held a
+  literal.
+- Checks: fixpoint 409e5e53; correctness 193/2 both memory modes; quick sweep vs b-int the same (only
+  `_f31_scalar_det`'s timing line); moves with b pushed, captured, rebound, `h = g` then g rebound all
+  print what b-int prints; ASan over the correctness `out` rows: only `pmap_arena` (fails on master too).
+- Merge order once b-int is on master: `claude/w3-strappend`, then `claude/w3-p44` (or p44 alone, it holds both).
+
+### 2026-12-29 21:40 IST — Worker 3 — loop leaks fixed on `claude/w3-strappend` (648c1471, on b-int ddf1bdff)
+
+- **Rebased** 4.3 onto frozen b-int ddf1bdff (99cfde17): 200k appends still 11 MB, fixpoint.
+- **Loop leaks** (blocks left per iteration, before -> after): `len("a" + "b")` 1 -> 0; `d["k" + "x"] = v`
+  1 -> 0; `[[1], [2]]` 2 -> 0; `print("v" + s)` 1 -> 0; `len(split("a b c", " "))` 4 -> 3. The returned
+  struct (`let p = mk(i)`) was already fixed by b-int's return slots.
+- **How:** the Wave-B #6 owned-temp drop now covers `nova_rt_len_any`, `nova_rt_list_len` (and the
+  `list_len` op), `nova_rt_print_str`, `nova_rt_print_any` as read-only consumers; the key of
+  `index_set` (dict_set counts a new key, keeps no reference to a present one); each element of a list
+  literal (its append counts it). List/dict literals and `nova_rt_split` count as fresh producers
+  (worker 2's 4.1 hand-off).
+- **split's three parts:** the runtime pushes them with the counting append, so each part has two
+  counts and outlives the list. Worker 2's 4.1 runtime ("fresh parts get one count",
+  `claude/w2-runtime-tooling`) fixes exactly that; once it lands the row goes to 0.
+- **Checks:** fixpoint 6eb677d5; correctness 193 pass / 2 xfail in both memory modes; quick sweep vs b-int
+  ddf1bdff the same (only `_f31_scalar_det`'s timing line); dict keys reused, lists kept across
+  iterations, `kk` reused as a key, outputs match b-int; ASan over the correctness `out` rows: only
+  `pmap_arena`, which fails on master too.
+- **Leak check:** `tools/leak_expected.txt` (on `claude/w3-diag`, master-based) is regenerated after b-int and
+  this branch land; the rows these fixes clear print `fixed` and come out then.
+- **`claude/w3-diag`** rebased on master 5749aaf7 (60e8c95c): leak check passes locally on it; CI running.
 
 ### 2026-12-29 18:50 IST — Worker 3 — 4.3 string append done on `claude/w3-strappend` (25b097dc, on top of b-int)
 
