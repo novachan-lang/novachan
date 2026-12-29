@@ -21949,11 +21949,22 @@ fn ti_infer_vec_binop_shape(st: TiState, op: string, v: NType, line: int) -> NTy
 fn ti_vec_method(m: string) -> bool
     m == "sum" or m == "min" or m == "max" or m == "any" or m == "all" or m == "select" or m == "store"
 
-// Receivers worth inferring early to see whether they are vectors: those that can be one.
-fn ti_vec_recv_cand(e: Expr) -> bool
+// Receivers worth inferring early to see whether they are vectors: those built only from what a
+// vector can be built from (a bound name, a constructor, an operator or select over those). The
+// generic method path infers the receiver again when it is not a vector, so a candidate must not
+// report anything on its own: an unknown name is not one (it would be reported twice).
+fn ti_vec_recv_cand(st: TiState, e: Expr) -> bool
     match e
         Expr(t, v, n, c, f, l) =>
-            return t == "ident" or t == "vec_new" or t == "binop" or (t == "method_call" and v == "select")
+            if t == "ident"
+                return ti_has_name(st, v) == 1
+            if t == "vec_new"
+                return true
+            if (t == "binop" and len(c) == 2) or (t == "method_call" and v == "select" and len(c) == 3)
+                for ce in c
+                    if not ti_vec_recv_cand(st, ce)
+                        return false
+                return true
     false
 
 fn ti_infer_vec_method(st: TiState, m: string, vt: NType, args: list, line: int) -> NType
@@ -22759,7 +22770,7 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                                     ti_error(st, "module '" + rval + "' has no exported function '" + value + "'", eline)
                                     return nt_any()
                 // C-01 §8.102: sum/min/max/any/all/select/store on a vector receiver.
-                if ti_vec_method(value) and len(children) > 0 and ti_vec_recv_cand(children[0])
+                if ti_vec_method(value) and len(children) > 0 and ti_vec_recv_cand(st, children[0])
                     let _vm_rt = ti_walk(st, ti_infer_expr(st, children[0]))
                     if nt_get_kind(_vm_rt) == "vec"
                         return ti_infer_vec_method(st, value, _vm_rt, children, eline)
