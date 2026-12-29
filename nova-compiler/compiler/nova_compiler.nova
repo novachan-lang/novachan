@@ -10905,6 +10905,76 @@ fn own_call_guards(e: IrEmitter, callee: string, args: list) -> list
 // counts it when a release it makes (or a callee of it makes) can reach it while it is live.
 // A scalar (int/float/bool) value is never counted, so typed paths emit nothing. A slot whose
 // address is taken (slot_addr, an FFI out-param) is never counted: C writes it behind the count.
+// Phase 4 (worker 3): the registers that return a builder slot's value: `let xs = []; push(xs, n); xs`.
+// A slot S qualifies when every store into it is a list/dict/struct literal of this function (whose
+// only use is that store), it is not a parameter and its address is never taken, and every load of
+// it (or copy of a load) is used only as the first argument of a `nova_rt_` call that mutates in place
+// and hands nothing back (list_append, dict_set, ...), by a read (index_get, field_get, list_len), or
+// by `return`. Then the value returned has one count, the slot's, which goes with it.
+fn _fr_builder_regs(blocks: list, params: list, mk: dict) -> dict
+    let bad = {}
+    for prm in params
+        match prm
+            IrParam(pname, ptype) =>
+                bad[pname] = 1
+    let loadof = {}
+    let stores = {}
+    for blk in blocks
+        match blk
+            IrBlock(bl, insts, term) =>
+                for inst in insts
+                    match inst
+                        IrInst(o, d, t, a, v, n, ef, ln) =>
+                            if o == "slot_load" and d != ""
+                                loadof[d] = v
+                            else if o == "copy" and d != "" and len(a) == 1 and contains(loadof, a[0])
+                                loadof[d] = loadof[a[0]]
+                            else if o == "slot_addr"
+                                bad[v] = 1
+                            if o == "slot_store" and len(a) >= 1
+                                stores[v] = 1
+                                if not contains(mk, a[0])
+                                    bad[v] = 1
+                                // the IR forwards a stored value: later "loads" of S are copies of it
+                                loadof[a[0]] = v
+    let rets = {}
+    for blk2 in blocks
+        match blk2
+            IrBlock(bl2, insts2, term2) =>
+                for inst2 in insts2
+                    match inst2
+                        IrInst(o2, d2, t2, a2, v2, n2, ef2, ln2) =>
+                            let ai = 0
+                            while ai < len(a2)
+                                if contains(loadof, a2[ai])
+                                    let sl = loadof[a2[ai]]
+                                    let ok = false
+                                    if o2 == "copy" or o2 == "index_get" or o2 == "field_get" or o2 == "list_len"
+                                        ok = true
+                                    if o2 == "call" and ai == 0 and (starts_with(v2, "nova_rt_list_append") or starts_with(v2, "nova_rt_dict_set") or v2 == "nova_rt_list_len" or v2 == "nova_rt_len_any")
+                                        ok = true
+                                    // the store that put the literal in S
+                                    if o2 == "slot_store" and v2 == sl
+                                        ok = true
+                                    if o2 == "index_set" and ai == 0
+                                        ok = true
+                                    if not ok
+                                        bad[sl] = 1
+                                ai = ai + 1
+                match term2
+                    IrInst(o3, d3, t3, a3, v3, n3, ef3, ln3) =>
+                        for r3 in a3
+                            if contains(loadof, r3)
+                                if o3 == "return"
+                                    rets[r3] = loadof[r3]
+                                else
+                                    bad[loadof[r3]] = 1
+    let out = {}
+    for r in keys(rets)
+        if contains(stores, rets[r]) and not contains(bad, rets[r])
+            out[r] = 1
+    out
+
 // Roadmap 4.4 (worker 3): the values MOVED from one slot into another, as "r:" + register (an owned
 // value for the receiving store) and "s:" + the slot it left (which must then not drop it): `r = slot_load B`
 // used only by `slot_store A, r` (A is not B), with no later load of B in that block, where every
@@ -11018,6 +11088,25 @@ fn _frc_moves_of(blocks: list, owned: dict, params: list) -> dict
 //     length or comparison, or by a return or branch. A copy into another slot, a field or element
 //     store, a container literal, a closure or a user function call disqualifies S.
 fn ire_mark_str_appends(e: IrEmitter, blocks: list, params: list)
+    // Most functions have no `s = s + e`: find one first, allocating nothing (the maps below cost
+    // the self-compile ~100 MB when built for every function).
+    let found = false
+    for blk0 in blocks
+        match blk0
+            IrBlock(bl0, insts0, term0) =>
+                let last_add = ""
+                for inst0 in insts0
+                    match inst0
+                        IrInst(o0, d0, t0, a0, v0, n0, ef0, ln0) =>
+                            if o0 == "add" and len(a0) == 2
+                                match t0
+                                    IrType(tk0, tn0, tp0, tid0) =>
+                                        if tk0 == "str"
+                                            last_add = d0
+                            else if o0 == "slot_store" and len(a0) == 1 and last_add != "" and a0[0] == last_add
+                                found = true
+    if not found
+        return
     let bad = {}
     for prm in params
         match prm
@@ -33904,6 +33993,9 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                         for _w6dr in args
                             if contains(e.ire_fullrc_drop, "@tmpv@" + _w6dr)
                                 ire_indent(e, "call i64 @nova_rt_rc_drop_temp(i64 " + _w6dr + ")")
+                        // Phase 4 (worker 3): a fresh result nothing reads
+                        if contains(e.ire_fullrc_drop, "@dead@" + dest)
+                            ire_indent(e, "call i64 @nova_rt_rc_drop_temp(i64 " + dest + ")")
                         // Beat-C: a float-typed call (the raw-double math builtins) returns raw
                         // double bits. Mark it so a consuming float op reads it via bitcast, not
                         // a defensive nova_rt_unbox. Mirrors fmul/const_float result tracking.
@@ -35108,6 +35200,7 @@ fn ire_emit_function(e: IrEmitter, func: IrFunction)
                 // Recorded under an "@tmp@" key (a slot name can never contain '@') as
                 // dest -> space-separated arg regs to drop right after that call.
                 let _wb6_owned = {}
+                let _wb6_deadok = {}
                 let _wb6_uses = {}
                 let _wb6_at = {}
                 for _w6b in blocks
@@ -35118,6 +35211,9 @@ fn ire_emit_function(e: IrEmitter, func: IrFunction)
                                     IrInst(_w6o, _w6d, _w6ty, _w6a, _w6v, _w6n, _w6e, _w6ln) =>
                                         if _w6o == "call" and _w6d != "" and _wb6_is_fresh_alloc(_w6v)
                                             _wb6_owned[_w6d] = 1
+                                        // only these may be "@dead@": a Result box has its own drop
+                                        if _w6o == "call" and _w6d != "" and (_wb6_is_fresh_alloc(_w6v) or contains(e.ire_s5_byval, "@fresh@" + _w6v))
+                                            _wb6_deadok[_w6d] = 1
                                         // Wave-B #6 part 4: a call to a USER fn PROVEN to return a
                                         // fresh allocation on every path also yields an owned temp.
                                         // Fail-closed — a fn that might return a borrow is never in
@@ -35196,6 +35292,20 @@ fn ire_emit_function(e: IrEmitter, func: IrFunction)
                                             else
                                                 _wb6_at[_w6r] = ""
                                             _w6ai = _w6ai + 1
+                // Phase 4 (worker 3): an owned result nothing reads (`tbl()` as a statement, its list
+                // discarded) is dead the moment the call returns: "@dead@" drops it right there. Uses
+                // are counted over terminators too, so a value only returned is not dead.
+                let _w6tuses = {}
+                for _w6tb in blocks
+                    match _w6tb
+                        IrBlock(_w6tl, _w6tin, _w6tt) =>
+                            match _w6tt
+                                IrInst(_w6to, _w6td, _w6tty, _w6ta, _w6tv, _w6tn, _w6te, _w6tln) =>
+                                    for _w6tr in _w6ta
+                                        _w6tuses[_w6tr] = 1
+                for _w6dd in keys(_wb6_deadok)
+                    if not contains(_wb6_uses, _w6dd) and not contains(_w6tuses, _w6dd)
+                        e.ire_fullrc_drop["@dead@" + _w6dd] = 1
                 for _w6reg in keys(_wb6_owned)
                     if contains(_wb6_uses, _w6reg) and _wb6_uses[_w6reg] == 1
                         if contains(_wb6_at, _w6reg) and _wb6_at[_w6reg] != ""
@@ -39328,6 +39438,10 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                     for _fr_mkr in keys(_fr_mk)
                         if contains(_fr_uses, _fr_mkr) and _fr_uses[_fr_mkr] == 1
                             _fr_defs[_fr_mkr] = 1
+                    // Phase 4 (worker 3): the builder pattern, `let xs = []; push(xs, n); xs`: a returned
+                    // load of a local slot whose value nothing else keeps is fresh too.
+                    for _fr_bl in keys(_fr_builder_regs(_fr_blocks, _fr_params, _fr_mk))
+                        _fr_defs[_fr_bl] = 1
                     let _fr_ok = 1
                     let _fr_n = 0
                     for _fr_b2 in _fr_blocks

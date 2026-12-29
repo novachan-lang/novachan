@@ -40574,7 +40574,7 @@ static char* nova_fat_str_concat_cap(const char* sa, size_t la, const char* sb, 
     return str;
 }
 
-#define NOVA_STR_APPEND_MIN_SLACK 32
+#define NOVA_STR_APPEND_SLACK_FROM 256
 static size_t nova_str_append_room(const char* a) {
 #ifdef NOVA_FREESTANDING
     (void)a;
@@ -40627,9 +40627,12 @@ int64_t nova_rt_str_append_owned(int64_t a, int64_t b) {
     size_t la = unique ? (size_t)NOVA_FAT_LEN(sa) : strlen(sa);
     size_t total = la + lb;
     size_t cap = total;
-    if (unique) {
+    /* Slack only for a string that is being grown past a few hundred bytes: a short string appended
+       once or twice (most of them, stored in lists afterwards) keeps no unused tail, and copying a
+       short string is cheap, while a long one grows geometrically, so a loop of appends stays
+       amortised O(1) per byte. (A flat 50% slack on every append cost the self-compile ~250 MB.) */
+    if (unique && total >= NOVA_STR_APPEND_SLACK_FROM) {
         size_t slack = total >> 1;
-        if (slack < NOVA_STR_APPEND_MIN_SLACK) slack = NOVA_STR_APPEND_MIN_SLACK;
         cap = total + slack;
     }
     char* result = nova_fat_str_concat_cap(sa, la, sb, lb, cap);
