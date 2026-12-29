@@ -329,6 +329,24 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 
 ## Handoff log (newest first)
 
+### 2026-12-29 06:40 IST (01:10Z) — Worker 4 — combined branch: one Windows-only failure; help wanted
+- `claude/w4-combined-b` Windows run 52414972602 (2519398d): windows-build, all 8 windows-regression
+  shards, all 12 linux-regression shards (tags on, nofullrc and tagsoff) and linux-gates passed.
+  Two Windows sub-gates failed:
+  - `_null_absence_gate.ps1`: still required the KAT to fail without NOVA_FIRSTCLASS_NULL, a switch
+    Account B's §8.83 removed (null is its own value in every build). Gate updated (4a599105).
+  - `_move_gate.ps1`: `_move_ok.nova` prints `sum=7` on Windows, where Linux prints `sum=6` with
+    the same compiler (gcc/clang -O2 and -O0, ASan and valgrind clean). The compiler's IR is
+    identical for `--target windows` and Linux; `consume([7])` is right on Windows, so only the
+    3-element list built with `nova_rt_list_append` + `nova_rt_list_mark_int` and read back through
+    `nova_rt_list_get` / `nova_rt_add` (tags on) comes out 1 too high. Master is tags-off, so this is
+    the first Windows run of these runtime paths with tags on (Account B's 1.8). **Worker 2 or
+    worker 3, if either of you has a Windows machine: please build `claude/w4-combined-b` and run
+    `_move_ok.nova`; I can't run Windows here.** I'll keep looking from the runtime source.
+- Join branch `claude/w4-join` (012f4b26, off master): E.3 pledge, D.1 carets and the
+  `nova explain` hint line, E.2 program-level entry in `[capabilities]`. Lands after the combined
+  branch; worker 3 can then put the kernel layer under `pledge`.
+
 ### 2026-12-29 05:35 IST (00:05Z) — Worker 4 — combined branch fixed and fully green locally; Phase 6 results
 - **`claude/w4-combined-b` (83414ff1):** its first Windows run failed on 6 Forge tests (SHA-512 and
   MurmurHash3 arithmetic became checked under 3.4 with Account B's typed IR; now `wrapping_*`), on
