@@ -1111,6 +1111,9 @@ fn syntax_error(tokens: list, pos: int, msg: string, pe: list) -> int
         help = "check that the surrounding syntax (parens, braces, indentation) is balanced"
     else if contains(msg, "reserved keyword")
         help = "rename the variable (reserved words include match, loop, type, in, unsafe, del, with, defer)"
+    else if contains(msg, "has an empty body")
+        // C-01 §8.106 (D.1): the missing-indent mistake (`fn main()` then `print(..)` at column 1).
+        help = "indent the body's statements past the line that opens it (4 spaces), e.g. `fn main()` then `    print(\"hi\")`"
     let out = "error[E0001]: " + msg + "\n  --> " + fname + ":" + str(ln) + ":" + str(cl) + "\n" + format_source_snippet(raw_fname, ln)
     if help != ""
         out = out + "  = help: " + help + "\n"
@@ -5065,10 +5068,11 @@ fn inject_tests(stmts: list, pe: list) -> list
                                         Expr(_rtt, _rtv, _rtn, _rtc, _rtf, _rtl) =>
                                             if _rtt == "rettype" and _rtv == "bool"
                                                 _rt_ok = true
+                                    // C-01 §8.106 (D.1): each with a help line.
                                     if not _rt_ok
-                                        push(pe, "error[E1301]: @test function '" + name + "' must return bool (declare `fn " + name + "() -> bool`, true = pass) [line " + str(sline) + "]")
+                                        push(pe, "error[E1301]: @test function '" + name + "' must return bool (declare `fn " + name + "() -> bool`, true = pass) [line " + str(sline) + "]\n  = help: declare `fn " + name + "() -> bool` and end it with the check, e.g. `add(1, 2) == 3` (true means the test passed)")
                                     else if len(params) != 0
-                                        push(pe, "error[E1302]: @test function '" + name + "' must take no parameters (it is called with no arguments) [line " + str(sline) + "]")
+                                        push(pe, "error[E1302]: @test function '" + name + "' must take no parameters (it is called with no arguments) [line " + str(sline) + "]\n  = help: remove the parameters and build the test's inputs inside it")
                                     push(test_names, name)
                                     push(test_lines, sline)
     if len(test_names) == 0
@@ -18259,12 +18263,27 @@ fn ti_error(st: TiState, msg: string, line: int)
 // C-01 §8.80: `-` (both forms), `/`, `%` and `**` are arithmetic (or a struct's operator method): no runtime
 // operation takes a string, list, dict or tuple there, so `"area=" - str(n)` type-checked as a
 // string and subtracted two addresses (a fuzz finding; printing the result crashed). `+`
-// concatenates and `*` repeats, so they are not checked here.
-fn ti_check_arith_operand(st: TiState, op: string, t: NType, line: int)
-    let w = ti_walk(st, t)
-    let k = nt_get_kind(w)
-    if k == "string" or k == "list" or k == "dict" or k == "tuple"
-        ti_error(st, "operator '" + op + "' is not defined for " + ti_type_str(w) + "; it takes numbers", line)
+// concatenates and `*` repeats, so containers are not checked for them.
+//   C-01 §8.106 (D.1): a bool is not a number for any arithmetic operator, `+` and `*` included:
+// `true + 1` type-checked (ti_unify keeps int, float and bool compatible, for truthiness) and added
+// a bool box to an int. Checked here, per operator, so truthiness (`if n`, `assert(n, ..)`) is
+// untouched. An operator reports its first bad operand only (`"ab" - "b"` printed the same error
+// twice), as E1001 with a help line that says how to convert.
+fn ti_check_arith_operands(st: TiState, op: string, operands: list, line: int)
+    for t in operands
+        let w = ti_walk(st, t)
+        let k = nt_get_kind(w)
+        let bad = k == "bool"
+        if op != "+" and op != "*"
+            bad = bad or k == "string" or k == "list" or k == "dict" or k == "tuple"
+        if bad
+            let help = "arithmetic takes int or float values; read a number out of the container first (xs[i], d[key])"
+            if k == "bool"
+                help = "a bool is not a number; convert it with int(b) (true is 1, false is 0)"
+            else if k == "string"
+                help = "convert the text with int() or float() first; to remove text from a string use replace(s, part, \"\")"
+            ti_error_full(st, "E1001", "operator '" + op + "' is not defined for " + ti_type_str(w) + "; it takes numbers", line, help)
+            return
 
 fn ti_type_str(t: NType) -> string
     ti_type_str_k(t, true)
@@ -21463,11 +21482,12 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                             ti_infer_expr(st, children[_md_ai])
                             _md_ai = _md_ai + 1
                         return nt_any()
+                // C-01 §8.106 (D.1): both are E1036 with a help line (they were the generic E1000).
                 if st.ti_unsafe_depth == 0
                     if contains(st.ti_extern_fns, value)
-                        ti_error(st, "calling extern function '" + value + "' requires an enclosing 'unsafe' expression (C code is outside NOVA's safety envelope; wrap the call: 'unsafe " + value + "(...)')", eline)
+                        ti_error_full(st, "E1036", "calling extern function '" + value + "' requires an enclosing 'unsafe' expression (C code is outside NOVA's safety envelope)", eline, "wrap the call: `unsafe " + value + "(...)`, or put it inside an `unsafe` block")
                     else if _is_unsafe_builtin(value)
-                        ti_error(st, "calling raw-memory primitive '" + value + "' requires an enclosing 'unsafe' block/expression (it can read or write arbitrary memory -- outside NOVA's safety envelope; wrap it as 'unsafe " + value + "(...)' or put it inside an `unsafe` block)", eline)
+                        ti_error_full(st, "E1036", "calling raw-memory primitive '" + value + "' requires an enclosing 'unsafe' block/expression (it can read or write arbitrary memory -- outside NOVA's safety envelope)", eline, "wrap the call: `unsafe " + value + "(...)`, or put it inside an `unsafe` block")
                 if value == "orm_with_tx"
                     _orm_check_tx_escape(st, children, eline)
                 // C-01 §8.87: `unsafe nova_rt_x(...)` calls the C runtime by name (the IR emits a
@@ -21815,9 +21835,7 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                     return ti_infer_vec_binop(st, value, ti_walk(st, left), ti_walk(st, right), eline)
                 if value == "+" or value == "-" or value == "/" or value == "%" or value == "**"
                     ti_constrain(st, left, right, eline)
-                    if value != "+"
-                        ti_check_arith_operand(st, value, left, eline)
-                        ti_check_arith_operand(st, value, right, eline)
+                    ti_check_arith_operands(st, value, [left, right], eline)
                     return ti_arith_join(st, left, right)
                 if value == "*"
                     let _mlk = nt_get_kind(ti_walk(st, left))
@@ -21831,6 +21849,7 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                         return right
                     else
                         ti_constrain(st, left, right, eline)
+                        ti_check_arith_operands(st, value, [left, right], eline)
                         return ti_arith_join(st, left, right)
                 if value == "==" or value == "!=" or value == "<" or value == ">" or value == "<=" or value == ">="
                     if (value == "==" or value == "!=") and ti_null_test_unresolved(st, children, left, right)
@@ -21862,7 +21881,7 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                     ti_constrain(st, operand, nt_bool(), eline)
                     return nt_bool()
                 if value == "-"
-                    ti_check_arith_operand(st, value, operand, eline)
+                    ti_check_arith_operands(st, value, [operand], eline)
                 return operand
             if tag == "list"
                 // NOVA list literals may be heterogeneous (the compiler itself
@@ -22461,6 +22480,34 @@ fn ti_tensor_rebind_outer(st: TiState, name: string, we: NType)
     if nt_is_tensor(we) and fr >= 0 and fr < len(st.ti_scope) - 1
         st.ti_scope[fr][name] = ti_mono(nt_tensor(we.params[0], nt_any()))
 
+// C-01 §8.106 (D.1): a list literal is list<any> (its elements may mix kinds, ti_infer_expr), so
+// `let xs: list<int> = ["a"]` type-checked, and the IR then read the string's address as an int
+// (§8.103 reads list<int> elements raw). Where the let declares list<E> with E known, each element
+// is checked against E instead (a nested literal against E's own element type); the literal is
+// inferred once either way, so an error inside an element is reported once.
+fn ti_infer_let_rhs(st: TiState, expr: Expr, params: list, line: int) -> NType
+    if expr.tag == "list" and len(params) > 0
+        match params[0]
+            Param(pn, pty, pd) =>
+                if pty != ""
+                    let ann = ti_walk(st, ti_ann_to_type_g(st, pty, {}))
+                    if ann.kind == "list" and len(ann.params) == 1
+                        return ti_infer_list_lit_as(st, expr, ann.params[0], line)
+    ti_infer_expr(st, expr)
+
+fn ti_infer_list_lit_as(st: TiState, lit: Expr, elem: NType, line: int) -> NType
+    let we = ti_walk(st, elem)
+    if we.kind == "any" or we.kind == "var" or we.kind == "nothing"
+        return ti_infer_expr(st, lit)
+    for c in lit.children
+        match c
+            Expr(ct, cv, cn, cc, cf, cl) =>
+                if ct == "list" and we.kind == "list" and len(we.params) == 1
+                    ti_infer_list_lit_as(st, c, we.params[0], line)
+                else
+                    ti_constrain(st, we, ti_infer_expr(st, c), line)
+    nt_list(we)
+
 fn ti_infer_stmt(st: TiState, stmt: Stmt) -> NType
     ti_infer_stmt_inner(st, stmt)
 
@@ -22728,7 +22775,7 @@ fn ti_infer_stmt_inner(st: TiState, stmt: Stmt) -> NType
                 return nt_unit()
             if tag == "assign"
                 let la_open0 = st.ti_open_ops
-                let rhs = ti_infer_expr(st, expr)
+                let rhs = ti_infer_let_rhs(st, expr, params, sline)
                 // C-01 §8.78: `let f = fn(v) ...` binds a lambda LITERAL, which is a value, so f is
                 // generalized like a nested `fn` (value restriction). Only when f is written exactly
                 // once in this function: NOVA variables can be reassigned, and a later
@@ -22855,6 +22902,14 @@ fn ti_infer_stmt_inner(st: TiState, stmt: Stmt) -> NType
                             if contains(frame, lhs_ident_name)
                                 in_local = true
                         if not in_local
+                            // C-01 §8.106 (D.1): `y = 5` with no `let` declares y. The tutorial
+                            // documents `let` as optional and 66 files rely on it (the GATE 1
+                            // programs, the language-comparison benches), so it stays a
+                            // declaration; W1007 says so, because a typo of a variable's name
+                            // (`totl = totl + x`) makes a new variable here. Making it E1002 is the
+                            // owner's call (SECTION §8.106). `_ = f()` is the discard idiom.
+                            if lhs_ident_name != "_"
+                                ti_warn_full(st, "W1007", "'" + lhs_ident_name + "' is not declared; this assignment declares it", sline, "declare it where it is first set: `let " + lhs_ident_name + " = ...` (a misspelled name here makes a new variable)")
                             ti_define(st, lhs_ident_name, ti_mono(rhs))
                         else
                             let existing = ti_lookup(st, lhs_ident_name, sline)
@@ -23869,7 +23924,8 @@ fn unused_check_function(body: list, params: list, fn_name: string, st: TiState)
     while ki < len(wks)
         let wn = wks[ki]
         if not contains(reads, wn) and not contains(param_names, wn) and not starts_with(wn, "_") and not _ti_is_module_var(st, wn)
-            ti_error(st, "variable '" + wn + "' is assigned but never read (likely a typo)", writes[wn])
+            // C-01 §8.106 (D.1): E1037 with a help line (it was the generic E1000).
+            ti_error_full(st, "E1037", "variable '" + wn + "' is assigned but never read (likely a typo)", writes[wn], "read it, remove it, or start its name with _ (`_" + wn + "`) to keep an unused value on purpose")
         ki = ki + 1
 
 // ── break/continue context check ─────────────────────────────────────────────
@@ -44204,6 +44260,8 @@ fn nova_explain_entries() -> list
     push(e, ExplainEntry("E1033", "vec type error", "A vec<T, N> operation got the wrong shape: two vectors of different element types or lane counts, a scalar where a vector belongs, an element type other than f32, f64, i32 or i64, a lane count that is not a power of two from 2 to 64, or a literal lane index out of range.\nWrong:  vec<f32, 8>.splat(1.0) + vec<f32, 4>.splat(1.0)\nRight:  vec<f32, 8>.splat(1.0) + vec<f32, 8>.splat(2.0)\nTo add a scalar, splat it first: v + vec<f32, 8>.splat(x)."))
     push(e, ExplainEntry("E1034", "vec value where a single value belongs", "A vec<T, N> lives in registers: it can be bound with let, combined lane by lane, compared into a mask, stored to a typed array with .store, read with v[i] and reduced with .sum(), .min() and .max(). It cannot be a function parameter or return value, go into a list, dict or field, be captured by a closure or spawn, or be printed (in this release).\nWrong:  print(v)\nRight:  print(v.sum()) or print(v[0])"))
     push(e, ExplainEntry("E1035", "tensor shape mismatch", "A tensor's shape (its rank and each dimension) is part of its type, written tensor<f32, [2, 3]>; a dimension can be a name such as n, which unifies like a type variable, or ? when it is known only at run time. Two tensors of different known shapes were combined: tensor_add/sub/mul/div of different shapes, tensor_matmul where the left tensor's columns differ from the right tensor's rows, tensor_reshape to a different element count, tensor_from_list with the wrong number of values, a bias whose length is not the column count, or a value whose shape differs from its annotation. A tensor whose shape is unknown at compile time is still checked when the program runs.\nWrong:  tensor_matmul(tensor_zeros([2, 3]), tensor_zeros([4, 5]))\nRight:  tensor_matmul(tensor_zeros([2, 3]), tensor_zeros([3, 5]))   // [2, 5]\nA function can name its dimensions: fn f(a: tensor<f32, [n, k]>, b: tensor<f32, [k, m]>) returns tensor_matmul(a, b), a [n, m]."))
+    push(e, ExplainEntry("E1036", "unsafe call outside unsafe", "An extern (C) function or a raw-memory primitive (alloc_raw, ptr_read, ptr_write, ...) is called outside `unsafe`. C code and raw addresses are outside NOVA's safety checks, so each such call is marked where it is made.\nWrong:  print(str(abs(0 - 3)))      // abs is an extern fn\nRight:  print(str(unsafe abs(0 - 3)))\nOr put the calls inside an `unsafe` block."))
+    push(e, ExplainEntry("E1037", "variable never read", "A local variable is assigned but its value is never read, which is usually a typo in a later use or leftover code.\nRead it, remove it, or start its name with _ (`let _x = f()`) to keep an unused value on purpose."))
     push(e, ExplainEntry("E1301", "@test must return bool", "A @test function reports pass or fail by its result, so it must be declared `-> bool` (true means pass)."))
     push(e, ExplainEntry("E1302", "@test takes no parameters", "A @test function is called with no arguments, so it cannot declare parameters.\nBuild any inputs inside the test."))
     push(e, ExplainEntry("E1310", "route needs a path", "A routing annotation such as @get or @post needs the path as a string.\nWrong:  @get\nRight:  @get(\"/users\")"))
@@ -44216,6 +44274,7 @@ fn nova_explain_entries() -> list
     push(e, ExplainEntry("W1003", "trait bound not checked", "A generic function requires a trait, but the argument's type is still `any` at this call, so the compiler could not check the bound.\nAdd a type annotation at the call site or on the value."))
     push(e, ExplainEntry("W1004", "raw pointer stored as any", "A raw pointer from an FFI call is stored in an `any` slot, where it looks like an ordinary int.\nKeep FFI pointers in variables with a concrete type, and use them only inside `unsafe`."))
     push(e, ExplainEntry("W1006", "value falls back to any", "With NOVA_WARN_ANY=1 or `nova check --any`: a parameter, return value or local whose source did not write `any` is still held in the uniform `any` form (a tagged int, a float box, a run-time type dispatch), because the compiler could not give it one kind. The message names the reason: call sites that pass different kinds, a variable that holds different kinds, or a value from a dynamic builtin or an untyped container.\nAnnotate it, keep one kind per variable, or convert the value where it is stored."))
+    push(e, ExplainEntry("W1007", "assignment declares a variable", "An assignment `y = 5` to a name that is not declared yet declares it, as `let y = 5` would. That is allowed (let is optional), but a misspelled name in an assignment silently makes a new variable instead of updating the old one.\nWrite `let y = 5` where a variable is first set; `_ = f()` discards a value without a warning."))
     push(e, ExplainEntry("W2001", "SQL that differs between databases", "The query uses syntax that behaves differently on sqlite, postgres and mysql (for example || or NOW()).\nUse the portable form the message suggests, such as CONCAT(a, b) or CURRENT_TIMESTAMP."))
     push(e, ExplainEntry("W2002", "database query inside a loop", "An ORM query runs once per loop iteration (the N+1 problem): one round trip each time.\nFetch all rows in one query before the loop, for example with orm_in or orm_spec().in_(...)."))
     push(e, ExplainEntry("W2003", "outer connection inside a transaction", "Inside orm_with_tx, a write goes through the outer connection, so it is not part of the transaction.\nUse the transaction parameter for every query inside the block."))
