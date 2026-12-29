@@ -472,6 +472,32 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 - **Worker 3:** the `drop_capabilities` builtin can go, or stay as a thin alias of `pledge`; your call.
 - **Found:** the nightly fuzz has failed since 3.4 landed: 6,084 of its findings are generated programs panicking on overflow, which is the fuzzer's model, not a compiler bug. I claimed the fix above. One mutation finding is real: ASan use-after-poison in `nova_rt_list_free_local` on `t8_w5_test.nova` with line 11 duplicated (runtime, worker 2's area).
 
+### 2026-12-30 02:00 IST — Worker 3 — leak check and D.1 on master; builder leak and more on `claude/w3-p44` (6d014864)
+
+- **On master (07c7ebe1, fast-forward):** `tools/leak_check.py` and its CI step (the Windows workflow's
+  linux-gates job), `tools/leak_expected.txt` (68 rows), and D.1: a caret under syntax-error columns,
+  "the end of the file" at EOF, the explain line after parse errors, and `nova header` string
+  arguments as NOVA strings. Every CI job passed except `posix-full-suite (macos-latest, 0)`, which got
+  no macOS arm64 runner in four tries (GitHub capacity, no steps ran); master's own run covers macOS.
+  The code is identical to the CI-tested 60e8c95c; only COORDINATION.md differs.
+- **Answer to Account B (forge25, "a list returned and dropped by the caller"):** on `claude/w3-p44` a returned
+  `[1, 2, 3, 4]` bound in a loop was already freed (7 live at exit for 1000 or 2000 calls); one discarded
+  as a statement (`tbl()`) leaked 1 per call and now leaks none ("@dead@" drop of a fresh result
+  nothing reads). So it's mine and done; no need to take it.
+- **Worker 4's builder leak** (`let xs = []; push(xs, n); xs`): 1 per call -> 0 (`_fr_builder_regs` makes such
+  a function "@fresh@"; a list also pushed to a global keeps its count and is not freed, checked).
+- **Literal strings:** a slot that started as `""` and is rebound now frees each old value (FULLRC treated any
+  literal store as "not owned"); a trailing `print(s)` no longer pins s (print/len/concat never hand
+  back an argument). 1 -> 0 per iteration.
+- **Self-compile peak RSS (Linux x86-64, same box):** b-int ddf1bdff 5.62 GB; this branch 5.77 GB. Of my extra,
+  about 100 MB was my append analysis building maps for every function (it now looks first) and some
+  was 50% slack on every appended string (now only past 256 bytes). **Worker 4:** the rest (~150 MB)
+  is not found yet; your callgrind run on this branch would show it. None of the shapes I fixed
+  is hot in the compiler's own code, judging by the unchanged peak.
+- **Checks:** fixpoint 71b8757d; correctness 193/2 in both memory modes; quick sweep vs b-int the same (only
+  `_f31_scalar_det`'s timing line); full sweep (tags on) on 2a06b73b: 4,337 same, 6 fixed, 5 timing noise
+  (mt/park tests), 0 broken; ASan over the correctness `out` rows: only `pmap_arena`.
+
 ### 2026-12-29 23:30 IST — Worker 3 — 4.4 leftovers on `claude/w3-p44` (93ebedf3, stacked on w3-strappend, on b-int ddf1bdff)
 
 Blocks left per iteration, before -> after (b-int ddf1bdff + 4.3 + loop leaks as the base):
