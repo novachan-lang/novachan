@@ -32265,6 +32265,10 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
                                             else if satg == "str" and eav == "link_object" and not contains(seen_obj, sav)
                                                 seen_obj[sav] = 1
                                                 ire_line(e, "; LINK_OBJECT: " + sav)
+                                            else if satg == "str" and eav == "link_cargo" and not contains(seen_obj, sav)
+                                                // B.5: a Rust crate with a C API, built by cargo at link time
+                                                seen_obj[sav] = 1
+                                                ire_line(e, "; LINK_CARGO: " + sav)
         for ext_stmt in b.ir_externs
             match ext_stmt
                 Stmt(et, en, eexpr, ebody, eparams, eelse, eann, esline) =>
@@ -35116,6 +35120,8 @@ fn cimport_generate(hdr: string, lib: string, base_dir: string, source: string, 
                                 shim_used[sn] = 1
                         if ends_with(lib, ".c")
                             push(fns, "@link_source(\"" + lib + "\")")
+                        else if ends_with(lib, "Cargo.toml")
+                            push(fns, "@link_cargo(\"" + lib + "\")")
                         else if lib != ""
                             push(fns, "@link(\"" + lib + "\")")
                         push(fns, "@link_source(\"@@NOVA_CI_SHIM@@\")")
@@ -35126,6 +35132,8 @@ fn cimport_generate(hdr: string, lib: string, base_dir: string, source: string, 
                             decl = decl + " -> " + ret
                         if ends_with(lib, ".c")
                             push(fns, "@link_source(\"" + lib + "\")")
+                        else if ends_with(lib, "Cargo.toml")
+                            push(fns, "@link_cargo(\"" + lib + "\")")
                         else if lib != ""
                             push(fns, "@link(\"" + lib + "\")")
                         push(fns, decl)
@@ -35524,6 +35532,26 @@ fn _wasm_audit_imports(wasm_ll: string, wrt_src: string)
 // system() command line for @link_source/@link_object. Quoting alone is not safe across
 // cmd.exe AND POSIX sh, so we refuse anything that could break out of the quotes or inject
 // a command at build time. Legitimate C source/object paths use none of these.
+// The library name cargo gives a crate's static library: [lib] name, else the package name with
+// '-' turned into '_'.
+fn _cargo_lib_name(toml: string) -> string
+    let sec = ""
+    let pkg = ""
+    let lib = ""
+    for raw in split(replace(toml, "\r", ""), "\n")
+        let t = trim(raw)
+        if starts_with(t, "[")
+            sec = t
+        else if starts_with(t, "name") and find(t, "=") > 0
+            let v = replace(trim(slice(t, find(t, "=") + 1, len(t))), "\"", "")
+            if sec == "[lib]"
+                lib = v
+            else if sec == "[package]"
+                pkg = v
+    if lib != ""
+        return lib
+    replace(pkg, "-", "_")
+
 fn _link_path_safe(p: string) -> bool
     if len(p) == 0
         return false
@@ -35628,6 +35656,7 @@ fn nova_link(ll_path: string, exe_path: string, opt_level: string, target: strin
     let needs_ssl = 0
     let needs_sqlite = 0
     let link_srcs = []
+    let link_cargos = []
     let link_objs = []
     for line in ll_lines
         let t = trim(line)
@@ -35647,6 +35676,10 @@ fn nova_link(ll_path: string, exe_path: string, opt_level: string, target: strin
             let op = trim(slice(t, 14, len(t)))
             if len(op) > 0 and not contains(link_objs, op)
                 push(link_objs, op)
+        else if starts_with(t, "; LINK_CARGO:")
+            let cp = trim(slice(t, 13, len(t)))
+            if len(cp) > 0 and not contains(link_cargos, cp)
+                push(link_cargos, cp)
         if contains(line, "call ") and (contains(line, "@nova_rt_tls_") or contains(line, "@nova_rt_http_get"))
             needs_ssl = 1
         if contains(line, "call ") and contains(line, "@sqlite3_")
@@ -35780,6 +35813,32 @@ fn nova_link(ll_path: string, exe_path: string, opt_level: string, target: strin
                 print("link error: failed to compile @link_source: " + sp)
                 return 1
         extra_libs = extra_libs + " \"" + obj + "\""
+    // Roadmap B.5: @link_cargo("crate/Cargo.toml") builds the crate's static library with cargo
+    // (cargo itself skips the work when nothing changed) and links it with the system libraries
+    // Rust's standard library needs. The crate exports a C API (`#[no_mangle] extern "C"`).
+    for cm in link_cargos
+        if not _link_path_safe(cm)
+            print("link error: @link_cargo path rejected (unsafe characters): " + cm)
+            return 1
+        if target_is_windows(resolved) == 1 or is_cross == 1
+            print("link error: @link_cargo is supported for native Linux and macOS builds so far: " + cm)
+            return 1
+        if build_file_mtime(cm) < 0
+            print("link error: @link_cargo manifest not found: " + cm)
+            return 1
+        let crc = system("cargo build --release --quiet --manifest-path \"" + cm + "\"")
+        if crc != 0
+            print("link error: cargo could not build " + cm + " (is cargo installed?)")
+            return 1
+        let lib_a = path_join(path_join(path_join(path_dir(cm), "target"), "release"), "lib" + _cargo_lib_name(read_file(cm)) + ".a")
+        if build_file_mtime(lib_a) < 0
+            print("link error: " + cm + " built no static library at " + lib_a + "; add crate-type = [\"staticlib\"] under [lib]")
+            return 1
+        extra_libs = extra_libs + " \"" + lib_a + "\""
+        if contains(resolved, "apple") or contains(resolved, "darwin")
+            extra_libs = extra_libs + " -lSystem -lc -lm"
+        else
+            extra_libs = extra_libs + " -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc"
     for op in link_objs
         if not _link_path_safe(op)
             print("link error: @link_object path rejected (unsafe characters): " + op)
