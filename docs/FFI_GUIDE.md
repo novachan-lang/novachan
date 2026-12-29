@@ -470,6 +470,23 @@ extern fn pthread_join(thread: int, retval: out<ptr>) -> i32
 
 You generally prefer NOVA's `spawn` over raw pthreads, but FFI is available.
 
+## 13b. Calling NOVA from C and Python
+
+`nova header lib.nova` writes `lib.h` for the file's `@export` functions (`int64_t` words and
+strings) and `@cdecl` functions (exact C types, named `name__cdecl`). Call `nova_rt_init()` once
+first. A string argument is a NOVA string: make one with `nova_rt_cstr_to_string((int64_t)"text")`,
+since the runtime ignores pointers it did not allocate. Strings come back as `const char*`.
+
+`nova pymodule lib.nova` builds `liblib.so` (`.dylib` on macOS) and writes `lib.py` beside it, a
+module that needs only Python's standard library (ctypes):
+
+```python
+import lib
+print(lib.add(2, 40), lib.greet("nova"))   # strings go in and come back as str
+```
+
+Linux and macOS. A float in an `@export` function has no exact C type: mark the function `@cdecl`.
+
 ## 14. Troubleshooting
 
 ### "Undefined reference to `<name>`"
