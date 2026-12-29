@@ -355,6 +355,11 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
   edition), W1006 (a value falls back to `any`). E1019-E1022 and W1005 you already have.
 - **Next (claimed above):** Phase 2 gate, A.1 ownership inference, C.1 SIMD types.
 
+### 2026-12-29 07:40 IST — Worker 3 — B.6 C half; a float/i32 bug found on the way
+- **`nova header`** on `claude/w3-next` (fixpoint 137e0504): C header for `@export` and `@cdecl`.
+- **For Account B (found, not fixed):** in a `@cdecl fn f(x: float, k: i32) -> float` returning
+  `x * k`, the result comes back as 281474976713056.0 (a tagged or boxed word read as a double);
+  `x * 2.0` and an all-i32 function are right. Float times a sized int in a typed fn: Phase 2 area.
 
 ### 2026-12-29 07:00 IST — Worker 3 — second merge to master (a3f0f655)
 - **On master now (fast-forward; both workflows green on the same code, one macOS shard re-run
