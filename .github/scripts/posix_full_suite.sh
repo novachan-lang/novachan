@@ -502,7 +502,7 @@ fi
 # NOVA_CARRIERS=4 with NOVA_STEAL=2 (steal without a backlog: maximal migration) under a kill-on-
 # timeout, and steal_spread_test (64 tasks homed on one carrier) must report steals > 0 on stderr
 # (NOVA_CARRIER_STATS=1) in every NOVA_STEAL=2 run and in at least one default run. A hang, a crash,
-# a wrong answer or zero steals is one FAIL row, _ws_gate, in the tally below.
+# a wrong answer or zero steals fails the job after the tally (not a tally row: see below).
 if [ "$SHARD_I" = "0" ]; then
   WS_RES="PASS"; WS_DEFAULT=0
   for ws in steal_spread_test:"steal_spread_test: total=50176128" _mn_stress_test:MN_STRESS_OK \
@@ -528,7 +528,9 @@ if [ "$SHARD_I" = "0" ]; then
     done
   done
   [ "$WS_DEFAULT" -gt 0 ] || { echo "WS-GATE: steal_spread_test made no steals by default -- stealing is off on $(uname -s)/$(uname -m)"; WS_RES="FAIL"; }
-  echo "$WS_RES" >"$OUT/_ws_gate.res"; echo "_ws_gate" >>"$OUT/_tests.txt"; TOTAL=$((TOTAL + 1))
+  # Not a tally row: the shard-totals jobs check that a shard's results cover exactly its SHARDLIST
+  # tests, so an extra row (895 of 894) failed them. A failing gate fails the job after the tally.
+  WS_GATE_RES="$WS_RES"
   echo "::notice title=work-stealing gate::$WS_RES on $(uname -s)/$(uname -m) (default-mode steals in steal_spread_test: $WS_DEFAULT)"
 fi
 
@@ -546,6 +548,10 @@ if [ -s "$OUT/_times.txt" ]; then
 fi
 echo "=== POSIX FULL SUITE: $PASS PASS, $FAIL FAIL (of $TOTAL) ==="
 echo "::notice title=posix full suite::$PASS PASS, $FAIL FAIL of $TOTAL on $(uname -s)"
+if [ "${WS_GATE_RES:-PASS}" != "PASS" ]; then
+  echo "::error title=work-stealing gate::FAIL on $(uname -s)/$(uname -m) (see the WS-GATE lines)"
+  [ "$FAIL" -gt 0 ] || exit 1
+fi
 if [ "$FAIL" -gt 0 ]; then
   SHOWN=$(echo "$FAILED" | tr ' ' '\n' | grep -v '^$' | head -40 | tr '\n' ' ')
   echo "::error title=posix full suite failures (first 40 of $FAIL)::$SHOWN"
