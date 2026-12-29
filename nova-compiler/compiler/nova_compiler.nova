@@ -3197,6 +3197,11 @@ fn parse_type_args_tail(tokens: list, p: int, head: string) -> TypeAnnParse
             ann = ann + ","
         else if k == "INT" or k == "IDENT"
             ann = ann + v
+        else if head == "tensor" and ((k == "DELIM" and (v == "[" or v == "]")) or k == "QUESTION")
+            // C-01 §8.104 (roadmap C.3): a tensor's shape list, `tensor<f32, [n, 3, ?]>`, keeps its
+            // brackets and `?` (a dimension known only at run time). Only for `tensor`, so every
+            // other annotation reads as it did.
+            ann = ann + v
         q = q + 1
     TypeAnnParse(ann, q)
 
@@ -17002,6 +17007,10 @@ type TiState
     ti_mod_cache: dict
     ti_is_module: bool             // C-01 §8.87: this state checks an imported module (ti_check_module)
     ti_edition: string             // C-01 §8.98: the file's language edition (nova_edition_for); "" is 2026
+    // C-01 §8.104: tensor builtin calls whose result shape is fixed after the next ti_solve drain,
+    // when their arguments' types are resolved: [name, arg types, result element, result shape,
+    // line, function] (ti_tensor_ops_check).
+    ti_tensor_ops: list
 
 // ── NType constructors ───────────────────────────────────────────────────────
 
@@ -17242,6 +17251,106 @@ fn nt_const(n: int) -> NType
 fn nt_vec(elem: string, lanes: int) -> NType
     NType("vec", elem, [], lanes)
 
+// ── C-01 §8.104 (roadmap C.3): tensor shapes in the type system ──────────────────────────────
+// A tensor is a run-time handle (NovaTensor, f64 elements), and the tensor builtins typed it `any`.
+// Its type keeps kind "any", marked by the name "tensor" (nt_null is the precedent), so every rule
+// of the checker that is not about shapes -- the `any` escape against other kinds, rebinding,
+// return joins -- and everything the IR receives (ti_to_ir_type, ti_type_str_k's IR view) treats a
+// tensor exactly as before. params are [element, shape]. A shape is NType("shape", "", dims, rank):
+// the rank rides in `id`, as a vec's lane count does (§8.102), and each dimension is a const
+// (nt_const, LOCK-10's representation), a type variable (a named dimension such as `n`, which
+// unifies like any type variable) or `any` (a dimension known only at run time, written `?`). A
+// shape whose rank is unknown is `any`, or a variable a later use may bind.
+fn nt_tensor(elem: NType, shape: NType) -> NType
+    NType("any", "tensor", [elem, shape], 0)
+
+// A tensor type written in an annotation: `id` 1 marks it DECLARED (copies made by instantiation,
+// zonk and binding keep it). Two tensor types meet strictly when either is declared (the program
+// stated that shape); two inferred ones meet only through a variable shared by several values (a
+// container's element, a parameter of a function called above its declaration, a generic T), and
+// there a difference is no error: ti_unify_tensor forgets the shared variable's shape instead.
+fn nt_tensor_declared(elem: NType, shape: NType) -> NType
+    NType("any", "tensor", [elem, shape], 1)
+
+fn nt_shape(dims: list) -> NType
+    NType("shape", "", dims, len(dims))
+
+fn nt_is_tensor(t: NType) -> bool
+    t.kind == "any" and t.name == "tensor" and len(t.params) == 2
+
+// A tensor annotation as parse_type_args_tail spells it -- "tensor", "tensor<f32>",
+// "tensor<f32,[n,3,?]>" -- as [element] or [element, dims], each dim a string; [] for any other
+// annotation. The element is "" when not written.
+fn _tensor_ann_parts(ann: string) -> list
+    if ann == "tensor"
+        return [""]
+    let n = len(ann)
+    if n < 8 or slice(ann, 0, 7) != "tensor<" or slice(ann, n - 1, n) != ">"
+        return []
+    let inner = slice(ann, 7, n - 1)
+    let lb = find(inner, "[")
+    if lb < 0
+        return [inner]
+    let rb = find(inner, "]")
+    if rb < lb
+        return [""]
+    let elem = slice(inner, 0, lb)
+    if ends_with(elem, ",")
+        elem = slice(elem, 0, len(elem) - 1)
+    let body = slice(inner, lb + 1, rb)
+    let dims = []
+    if body != ""
+        dims = split(body, ",")
+    [elem, dims]
+
+// The element type of an annotation: f32 and f64 are explicit widths (they must agree, as scalar
+// widths do); `float` or none is the width-less float a builtin's result has, compatible with both.
+// Any other name keeps its own type, so the element check (ti_tensor_elem_clash) names it.
+fn _tensor_elem_type(e: string) -> NType
+    if e == "f32" or e == "f64"
+        return nt_float_w(e)
+    if e == "" or e == "float"
+        return nt_float()
+    ti_ann_to_type(e)
+
+// A dimension that is not a name: an integer is a const, `?` (or anything else) one known only at
+// run time. More than 15 digits is not a size anyone allocates; it is kept as run time.
+fn _tensor_dim_type(d: string) -> NType
+    if _is_const_generic_arg(d) and len(d) <= 15
+        return nt_const(parse_int(d))
+    nt_any()
+
+fn _tensor_dim_is_name(d: string) -> bool
+    len(d) > 0 and d != "?" and not _is_const_generic_arg(d)
+
+// The type of an annotation's parts; `named` maps a dimension name to its variable (empty where
+// no state is at hand: a named dimension is then known only at run time).
+fn ti_tensor_of_parts(parts: list, named: dict) -> NType
+    let elem = _tensor_elem_type(parts[0])
+    if len(parts) < 2
+        return nt_tensor_declared(elem, nt_any())
+    let dims = []
+    for d in parts[1]
+        if contains(named, d)
+            push(dims, named[d])
+        else
+            push(dims, _tensor_dim_type(d))
+    nt_tensor_declared(elem, nt_shape(dims))
+
+// The same with named dimensions as type variables kept in `gmap` under "#name", so the parameters
+// and return type of one signature share them (`fn f(a: tensor<f32, [n, k]>, b: tensor<f32, [k, m]>)`)
+// and the function's scheme quantifies them like type parameters: each call instantiates fresh ones.
+fn ti_tensor_ann_type_g(st: TiState, parts: list, gmap: dict) -> NType
+    let named = {}
+    if len(parts) > 1
+        for d in parts[1]
+            if _tensor_dim_is_name(d)
+                let key = "#" + d
+                if not contains(gmap, key)
+                    gmap[key] = ti_fresh_named(st, d)
+                named[d] = gmap[key]
+    ti_tensor_of_parts(parts, named)
+
 // Is this annotation token an integer literal (a const-generic argument rather than a type name)?
 fn _is_const_generic_arg(t: string) -> bool
     if len(t) == 0
@@ -17309,12 +17418,17 @@ fn ti_new_named(source_lines: list, filename: string) -> TiState
     let _ti_check_imports = not (len(_ti_check_imports_env) > 0 and _ti_check_imports_env[0] == "0")
     // C-22: trailing [{}], [] are ti_def_scope (starts with one empty frame, matching ti_scope's
     // initial [{}]) and ti_hover_log (starts empty, grows only via ti_define_at / the ident-use log).
-    TiState(1, {}, [], [], [], [{}], {}, {}, nt_unit(), "", stdlib, 0, false, _ti_strict, source_lines, {}, {}, {}, filename, {}, {}, {}, {}, {}, {}, [], {}, 0, 0, {}, {}, {}, {}, [], {}, {}, {}, {}, false, [], {}, {}, {}, {}, {}, {}, {}, _ti_explain_any, [{}], [], _ti_check_imports, {}, {}, {}, 0, {}, {}, {}, {}, false, "")
+    TiState(1, {}, [], [], [], [{}], {}, {}, nt_unit(), "", stdlib, 0, false, _ti_strict, source_lines, {}, {}, {}, filename, {}, {}, {}, {}, {}, {}, [], {}, 0, 0, {}, {}, {}, {}, [], {}, {}, {}, {}, false, [], {}, {}, {}, {}, {}, {}, {}, _ti_explain_any, [{}], [], _ti_check_imports, {}, {}, {}, 0, {}, {}, {}, {}, false, "", [])
 
 fn ti_fresh(st: TiState) -> NType
     let vid = st.ti_next_id
     st.ti_next_id = vid + 1
     nt_var(vid)
+
+// C-01 §8.104: a fresh variable that keeps a name for messages (a tensor's named dimension, `n`).
+// Only ti_type_str reads the name; binding and walking go by the id alone.
+fn ti_fresh_named(st: TiState, name: string) -> NType
+    NType("var", name, [], nt_get_id(ti_fresh(st)))
 
 fn ti_push_scope(st: TiState)
     push(st.ti_scope, {})
@@ -17539,6 +17653,8 @@ fn ti_ret_join(st: TiState, seen: list) -> list
                                     // fn type, treat int/float as null-ish. Distinct from mixed
                                     // DATA returns (int+str) which are genuinely heterogeneous.
     let nonnum = ""
+    let tensors = []
+    let has_plain_any = false
     let chosen_nonnum = nt_any()    // preserve the full first non-numeric NType (keeps list<T> etc.)
     let nonnum_conflict = false
     for t in seen
@@ -17554,6 +17670,12 @@ fn ti_ret_join(st: TiState, seen: list) -> list
                     chosen_fn = wt
                 else if tk == "any"
                     has_any = true
+                    // C-01 §8.104: a tensor is `any` to every rule here; a function whose returns
+                    // are all tensors keeps a tensor type (ti_tensor_join).
+                    if nt_is_tensor(wt)
+                        push(tensors, wt)
+                    else
+                        has_plain_any = true
                 else if tk != "var" and tk != "unit" and tk != "nothing"
                     if nonnum == ""
                         nonnum = tk
@@ -17561,6 +17683,8 @@ fn ti_ret_join(st: TiState, seen: list) -> list
                     else if nonnum != tk
                         nonnum_conflict = true
     let has_num = has_float or has_int
+    if len(tensors) > 0 and not has_plain_any and not has_num and not has_fn and nonnum == ""
+        return [ti_tensor_join(st, tensors), false]
     // A genuinely-`any` return (dynamic value) makes the whole result `any` — it dominates a
     // concrete fallback (e.g. `return list_elem ... 0`: the fn stays callable/dynamic, not int).
     if has_any
@@ -17582,6 +17706,17 @@ fn ti_ret_join(st: TiState, seen: list) -> list
     if has_int
         return [nt_int(), false]
     [nt_any(), false]
+
+// C-01 §8.104: the join of a function's tensor returns: their type when they all agree, else a
+// tensor of the first one's element whose shape is known only at run time (a function may return
+// differently shaped tensors on different paths; the run-time check covers what follows).
+fn ti_tensor_join(st: TiState, ts: list) -> NType
+    let first = ti_zonk(st, ts[0])
+    let fs = ti_type_str(first)
+    for t in ts
+        if ti_type_str(ti_zonk(st, t)) != fs
+            return nt_tensor(first.params[0], nt_any())
+    ts[0]
 
 // C-01 §8.87: the last variable in `t`'s chain of bindings (the one bound to a concrete type).
 fn ti_chain_root_var(st: TiState, t: NType) -> int
@@ -17746,9 +17881,20 @@ fn ti_type_str_k(t: NType, show_null: bool) -> string
     match t
         NType(kind, name, params, id) =>
             if kind == "var"
+                // C-01 §8.104: a named dimension variable shows its name.
+                if name != ""
+                    return name
                 return "?T" + str(id)
             if show_null and nt_is_null(t)
                 return "null"
+            // C-01 §8.104: a tensor shows its element and shape; in the IR's view (show_null false,
+            // ti_export_ir_types) it is `any`, as tensors were before.
+            if nt_is_tensor(t)
+                if not show_null
+                    return "any"
+                return ti_tensor_str(t)
+            if kind == "shape"
+                return ti_shape_str(t)
             if kind == "const"
                 return name
             if kind == "vec"
@@ -17786,6 +17932,30 @@ fn ti_type_str_k(t: NType, show_null: bool) -> string
             return kind
     "any"
 
+// C-01 §8.104: "tensor<f32, [n, 3, ?]>", or "tensor<float>" when the rank is unknown. A
+// width-less element (a builtin's result) shows as `float`. Callers pass a zonked type.
+fn ti_tensor_str(t: NType) -> string
+    let e = t.params[0]
+    let es = "float"
+    if e.kind == "float" and e.name != ""
+        es = e.name
+    else if e.kind != "float" and e.kind != "var" and e.kind != "any"
+        es = ti_type_str(e)
+    let sh = t.params[1]
+    if sh.kind != "shape"
+        return "tensor<" + es + ">"
+    "tensor<" + es + ", " + ti_shape_str(sh) + ">"
+
+// "[n, 3, ?]": a const shows its value, a named dimension its name, any other dimension `?`.
+fn ti_shape_str(sh: NType) -> string
+    let ds = []
+    for d in sh.params
+        if d.kind == "const" or (d.kind == "var" and d.name != "")
+            push(ds, d.name)
+        else
+            push(ds, "?")
+    "[" + join(ds, ", ") + "]"
+
 // ── Instantiation ────────────────────────────────────────────────────────────
 
 fn ti_instantiate(st: TiState, scheme: NTypeScheme) -> NType
@@ -17812,7 +17982,11 @@ fn ti_subst(t: NType, subst: dict) -> NType
             if kind == "var"
                 let key = str(id)
                 if contains(subst, key)
-                    return subst[key]
+                    // C-01 §8.104: a named variable (a tensor dimension) keeps its name in the copy.
+                    let r = subst[key]
+                    if name != "" and r.kind == "var"
+                        return NType("var", name, [], r.id)
+                    return r
                 return t
             if len(params) == 0
                 return t
@@ -17953,6 +18127,17 @@ fn ti_unify_d(st: TiState, a: NType, b: NType, line: int, depth: int)
                             if wan != "" and wbn != "" and wan != wbn
                                 ti_error(st, "numeric width mismatch: " + wan + " vs " + wbn + " (convert explicitly, e.g. " + wbn + "(x))", line)
                             return
+                        // C-01 §8.104: two tensors meet by element and shape; a shape by rank and
+                        // dimensions. A tensor against plain `any` (or another kind) is the `any`
+                        // escape below, as before.
+                        if wak == "any" and nt_is_tensor(wa) and nt_is_tensor(wb)
+                            ti_unify_tensor(st, a, b, wa, wb, line, depth)
+                            return
+                        if wak == "shape"
+                            let _sh_why = ti_unify_shape(st, wa, wb, line, depth)
+                            if _sh_why != ""
+                                ti_tensor_err(st, "tensor shape mismatch: " + ti_type_str(ti_zonk(st, wa)) + " vs " + ti_type_str(ti_zonk(st, wb)) + " (" + _sh_why + ")", line, "")
+                            return
                         if wak == "string" or wak == "bool" or wak == "unit" or wak == "nothing" or wak == "any" or wak == "range"
                             return
                         if wak == "vec"
@@ -18058,6 +18243,253 @@ fn ti_unify_d(st: TiState, a: NType, b: NType, line: int, depth: int)
 fn ti_unify(st: TiState, a: NType, b: NType, line: int)
     ti_unify_d(st, a, b, line, 0)
 
+// C-01 §8.104 (roadmap C.3): every tensor shape error is E1035, naming both sides.
+fn ti_tensor_err(st: TiState, msg: string, line: int, help: string)
+    let h = help
+    if h == ""
+        h = "a tensor's shape is part of its type: give both sides the same shape, or reshape one with tensor_reshape"
+    ti_error_full(st, "E1035", msg, line, h)
+
+// Unifies two shapes dimension by dimension, walking each pair after the bindings of the ones
+// before it (so `[n, n]` against `[2, 3]` binds n to 2 and then finds 2 vs 3). Returns why they
+// cannot be one ("" when they are): different known ranks, or a dimension both sides know as
+// different integers. A variable binds; a run-time dimension (`any`) meets anything; a shape whose
+// rank is unknown (`any` or a variable) meets any shape, a variable by binding to it.
+fn ti_unify_shape(st: TiState, a: NType, b: NType, line: int, depth: int) -> string
+    let wa = ti_walk(st, a)
+    let wb = ti_walk(st, b)
+    if wa.kind != "shape" or wb.kind != "shape"
+        ti_unify_d(st, wa, wb, line, depth + 1)
+        return ""
+    if wa.id != wb.id
+        return "rank " + str(wa.id) + " vs rank " + str(wb.id)
+    let i = 0
+    while i < wa.id
+        let da = ti_walk(st, wa.params[i])
+        let db = ti_walk(st, wb.params[i])
+        if da.kind == "const" and db.kind == "const"
+            if da.id != db.id
+                return "dimension " + str(i) + " is " + da.name + " vs " + db.name
+        else
+            ti_unify_d(st, da, db, line, depth + 1)
+        i = i + 1
+    ""
+
+// Why two tensor element types cannot be one, or "". f32 and f64 are distinct widths; the
+// width-less float of a builtin's result meets either; anything but a float is not an element type.
+fn ti_tensor_elem_clash(st: TiState, a: NType, b: NType) -> string
+    let wa = ti_walk(st, a)
+    let wb = ti_walk(st, b)
+    for w in [wa, wb]
+        if w.kind != "float" and w.kind != "var" and w.kind != "any"
+            return "element type " + ti_type_str(ti_zonk(st, w)) + " is not f32, f64 or float"
+    if wa.kind == "float" and wb.kind == "float" and wa.name != "" and wb.name != "" and wa.name != wb.name
+        return "element type " + wa.name + " vs " + wb.name
+    ""
+
+// ── C-01 §8.104: the shapes of the tensor builtins ─────────────────────────────────────────────
+// How many arguments tensor builtin `name` takes when its result is a tensor with a shape the
+// checker can follow; 0 for the others (tensor_sum, tensor_shape, tensor_get, ...), which keep the
+// type their registration gives.
+fn _tensor_op_arity(name: string) -> int
+    if name == "tensor_zeros" or name == "tensor_relu" or name == "tensor_exp" or name == "tensor_sigmoid" or name == "tensor_tanh" or name == "tensor_log" or name == "tensor_softmax" or name == "tensor_transpose"
+        return 1
+    if name == "tensor_from_list" or name == "tensor_add" or name == "tensor_sub" or name == "tensor_mul" or name == "tensor_div" or name == "tensor_scale" or name == "tensor_matmul" or name == "tensor_add_bias" or name == "tensor_reshape"
+        return 2
+    0
+
+// The shape a list expression gives a tensor (tensor_zeros, tensor_from_list, tensor_reshape): a
+// list literal is a shape of its length, each element a const when ti_const_eval folds it to a
+// size and a run-time dimension otherwise; any other expression (a variable holding a list) is a
+// shape whose rank is known only at run time.
+fn ti_tensor_shape_lit(e: Expr) -> NType
+    if e.tag != "list"
+        return nt_any()
+    let dims = []
+    for c in e.children
+        let ce = ti_const_eval(c)
+        if ce.ok == 1 and ce.val >= 0
+            push(dims, nt_const(ce.val))
+        else
+            push(dims, nt_any())
+    nt_shape(dims)
+
+// The element count of a shape whose dimensions are all known integers, or -1. A count past 2^50
+// is kept unknown rather than multiplied further, so the compiler's own arithmetic cannot overflow.
+fn ti_shape_count(st: TiState, sh: NType) -> int
+    let w = ti_walk(st, sh)
+    if w.kind != "shape"
+        return 0 - 1
+    let n = 1
+    for d in w.params
+        let wd = ti_walk(st, d)
+        if wd.kind != "const" or wd.id < 0
+            return 0 - 1
+        if wd.id > 0 and n > 1125899906842624 / wd.id
+            return 0 - 1
+        n = n * wd.id
+    n
+
+// The type of a call to tensor builtin `name`, or nt_any() when the builtin's result is not a
+// shaped tensor (its registration types it). The constructors know their shape from the call
+// itself. Every other operation takes its shape from its arguments, which may still be unresolved
+// here (a user function's result is a variable until the drain), so the call is recorded for
+// ti_tensor_ops_check and returns a tensor whose element and shape are fresh variables the check
+// binds. The result is a tensor (kind any) at once, so nothing between the call and the check can
+// pin it to another type; for tensor_reshape the shape is the call's own.
+fn ti_tensor_call(st: TiState, name: string, children: list, ats: list, line: int) -> NType
+    let ar = _tensor_op_arity(name)
+    if ar == 0 or len(children) != ar or len(ats) != ar
+        return nt_any()
+    if name == "tensor_zeros"
+        return nt_tensor(nt_float(), ti_tensor_shape_lit(children[0]))
+    if name == "tensor_from_list"
+        let fsh = ti_tensor_shape_lit(children[1])
+        let need = ti_shape_count(st, fsh)
+        let data = children[0]
+        if data.tag == "list" and need >= 0 and len(data.children) != need
+            ti_tensor_err(st, "tensor_from_list: " + str(len(data.children)) + " values cannot fill shape " + ti_shape_str(fsh) + ", which holds " + str(need), line, "give as many values as the shape's dimensions multiply to")
+        return nt_tensor(nt_float(), fsh)
+    let sh = ti_fresh(st)
+    if name == "tensor_reshape"
+        sh = ti_tensor_shape_lit(children[1])
+    let el = ti_fresh(st)
+    push(st.ti_tensor_ops, [name, ats, el, sh, line, st.ti_in_fn])
+    nt_tensor(el, sh)
+
+// Checks the tensor calls recorded since the last drain, in call order (a later call may take an
+// earlier one's result), each in its own function for the error's location.
+fn ti_tensor_ops_check(st: TiState)
+    let ops = st.ti_tensor_ops
+    st.ti_tensor_ops = []
+    let saved = st.ti_in_fn
+    for op in ops
+        st.ti_in_fn = op[5]
+        ti_tensor_op_check(st, op[0], op[1], op[2], op[3], op[4])
+    st.ti_in_fn = saved
+
+// A tensor argument's element and shape, walked: [element, shape]. A value that is not a tensor
+// (an `any`, a variable nothing resolved) is a float tensor whose shape is known only at run time.
+fn ti_tensor_parts(st: TiState, t: NType) -> list
+    let w = ti_walk(st, t)
+    if nt_is_tensor(w)
+        return [w.params[0], ti_walk(st, w.params[1])]
+    [nt_float(), nt_any()]
+
+// The better known of two shapes that were just unified: the first unless its rank is unknown.
+fn _tsh_known(st: TiState, x: NType, y: NType) -> NType
+    let wx = ti_walk(st, x)
+    if wx.kind == "any"
+        return ti_walk(st, y)
+    wx
+
+// How an argument reads in a message, as it was before the check bound anything.
+fn ti_tensor_desc(st: TiState, t: NType) -> string
+    let w = ti_walk(st, t)
+    if nt_is_tensor(w)
+        return ti_type_str(ti_zonk(st, w))
+    "a tensor of unknown shape"
+
+// One recorded call: binds the result's element `el` and shape `sh` and reports a shape that cannot
+// work (E1035), naming both arguments' types. A dimension a side does not know (a run-time `?`, an
+// argument whose shape is unknown) is left to the run-time check, as before.
+fn ti_tensor_op_check(st: TiState, name: string, ats: list, el: NType, sh: NType, line: int)
+    let pa = ti_tensor_parts(st, ats[0])
+    let sa = pa[1]
+    ti_unify_d(st, el, pa[0], line, 0)
+    if name == "tensor_transpose"
+        if sa.kind == "shape" and sa.id != 2
+            ti_tensor_err(st, "tensor_transpose takes a 2-dimensional tensor, got " + ti_tensor_desc(st, ats[0]), line, "")
+        else if sa.kind == "shape"
+            ti_unify_d(st, sh, nt_shape([sa.params[1], sa.params[0]]), line, 0)
+        else
+            ti_unify_d(st, sh, nt_shape([nt_any(), nt_any()]), line, 0)
+        return
+    if len(ats) == 1 or name == "tensor_scale"
+        ti_unify_d(st, sh, sa, line, 0)
+        return
+    if name == "tensor_reshape"
+        let na = ti_shape_count(st, sa)
+        let nb = ti_shape_count(st, sh)
+        if na >= 0 and nb >= 0 and na != nb
+            ti_tensor_err(st, "tensor_reshape cannot make " + ti_tensor_desc(st, ats[0]) + " (" + str(na) + " elements) into shape " + ti_shape_str(ti_zonk(st, sh)) + " (" + str(nb) + " elements)", line, "a reshape keeps every element: the new shape's dimensions must multiply to the same count")
+        return
+    let pb = ti_tensor_parts(st, ats[1])
+    let sb = pb[1]
+    let what = ti_tensor_desc(st, ats[0]) + " and " + ti_tensor_desc(st, ats[1])
+    let ewhy = ti_tensor_elem_clash(st, pa[0], pb[0])
+    if ewhy != ""
+        ti_tensor_err(st, name + ": " + what + " (" + ewhy + ")", line, "both tensors must have one element type")
+    else
+        ti_unify_d(st, pa[0], pb[0], line, 0)
+    if name == "tensor_matmul"
+        ti_tensor_matmul_check(st, sa, sb, sh, what, line)
+        return
+    if name == "tensor_add_bias"
+        if sa.kind == "shape" and sa.id != 2
+            ti_tensor_err(st, "tensor_add_bias adds a bias to each row of a 2-dimensional tensor, got " + what, line, "")
+        else if sb.kind == "shape" and sb.id != 1
+            ti_tensor_err(st, "tensor_add_bias takes a 1-dimensional bias, got " + what, line, "")
+        else if sa.kind == "shape" and sb.kind == "shape"
+            let cols = ti_walk(st, sa.params[1])
+            let nb = ti_walk(st, sb.params[0])
+            if cols.kind == "const" and nb.kind == "const" and cols.id != nb.id
+                ti_tensor_err(st, "tensor_add_bias needs one bias value per column: " + what + " (" + cols.name + " columns, " + nb.name + " bias values)", line, "")
+            else
+                ti_unify_d(st, cols, nb, line, 0)
+        ti_unify_d(st, sh, sa, line, 0)
+        return
+    // tensor_add, tensor_sub, tensor_mul, tensor_div: element by element, one shape.
+    let why = ti_unify_shape(st, sa, sb, line, 0)
+    if why != ""
+        ti_tensor_err(st, name + " works element by element and needs two tensors of one shape, got " + what + " (" + why + ")", line, "")
+    ti_unify_d(st, sh, _tsh_known(st, sa, sb), line, 0)
+
+// tensor_matmul: [n, k] times [k, m] is [n, m]. The inner dimensions unify (a named one binds); two
+// known different ones are the error. A side of unknown shape leaves its outer dimension unknown.
+fn ti_tensor_matmul_check(st: TiState, sa: NType, sb: NType, sh: NType, what: string, line: int)
+    if (sa.kind == "shape" and sa.id != 2) or (sb.kind == "shape" and sb.id != 2)
+        ti_tensor_err(st, "tensor_matmul multiplies 2-dimensional tensors, got " + what, line, "")
+        return
+    let rows = nt_any()
+    let cols = nt_any()
+    if sa.kind == "shape"
+        rows = sa.params[0]
+    if sb.kind == "shape"
+        cols = sb.params[1]
+    if sa.kind == "shape" and sb.kind == "shape"
+        let k1 = ti_walk(st, sa.params[1])
+        let k2 = ti_walk(st, sb.params[0])
+        if k1.kind == "const" and k2.kind == "const" and k1.id != k2.id
+            ti_tensor_err(st, "tensor_matmul needs the left tensor's columns to equal the right tensor's rows, got " + what + " (" + k1.name + " vs " + k2.name + ")", line, "[n, k] times [k, m] gives [n, m]; transpose or reshape one side")
+        else
+            ti_unify_d(st, k1, k2, line, 0)
+    ti_unify_d(st, sh, nt_shape([rows, cols]), line, 0)
+
+// Two tensors (wa and wb, walked from a0 and b0) are one type: same element, same shape, when
+// either is declared (nt_tensor_declared); the message names both as they were before this
+// unification bound anything. Two inferred tensors meet only through a variable several values
+// share (see nt_tensor_declared): equal ones are left as they are; different ones are no error,
+// and the shared variable (the root of a0's or b0's chain) forgets its shape, so no later check
+// holds one value to another's shape. Nothing is bound between them, so neither value's own shape
+// changes.
+fn ti_unify_tensor(st: TiState, a0: NType, b0: NType, a: NType, b: NType, line: int, depth: int)
+    let sa = ti_type_str(ti_zonk(st, a))
+    let sb = ti_type_str(ti_zonk(st, b))
+    if a.id == 0 and b.id == 0
+        if sa != sb
+            let erased = nt_tensor(a.params[0], nt_any())
+            for v in [a0, b0]
+                if v.kind == "var"
+                    ti_bind(st, ti_chain_root_var(st, v), erased)
+        return
+    let why = ti_tensor_elem_clash(st, a.params[0], b.params[0])
+    if why == ""
+        ti_unify_d(st, a.params[0], b.params[0], line, depth + 1)
+        why = ti_unify_shape(st, a.params[1], b.params[1], line, depth)
+    if why != ""
+        ti_tensor_err(st, "tensor type mismatch: " + sa + " vs " + sb + " (" + why + ")", line, "")
+
 // C-01 §8.98: is `t` (walked) an optional, `T?` = sum(T, unit)?
 fn ti_is_opt_of(st: TiState, t: NType) -> bool
     match t
@@ -18110,6 +18542,9 @@ fn ti_solve(st: TiState)
         i = i + 1
     st.ti_in_fn = solving_fn
     st.ti_constraints = []
+    // C-01 §8.104: tensor calls are checked once the drain has resolved their arguments.
+    if len(st.ti_tensor_ops) > 0
+        ti_tensor_ops_check(st)
 
 // ── Stdlib type registry ─────────────────────────────────────────────────────
 
@@ -20169,6 +20604,10 @@ fn ti_ann_to_type(ann: string) -> NType
         return nt_any()
     if _vec_ann_shape(ann) != ""
         return ti_vec_ann_type(ann)
+    // C-01 §8.104: a tensor; with no state at hand a named dimension is known only at run time.
+    let _tn_parts = _tensor_ann_parts(ann)
+    if len(_tn_parts) > 0
+        return ti_tensor_of_parts(_tn_parts, {})
     if ann == "float" or ann == "Float"
         return nt_float()
     // BOTH float widths are EXPLICIT. Mapping f64 to the width-less default would make
@@ -20244,6 +20683,11 @@ fn ti_ann_to_type_g(st: TiState, ann: string, gmap: dict) -> NType
         return nt_const(parse_int(ann))
     if _vec_ann_shape(ann) != ""
         return ti_vec_ann_type(ann)
+    // C-01 §8.104: `tensor<f32, [n, k]>`, its named dimensions shared through gmap (unless the
+    // program declares a type of its own named `tensor`).
+    let _tn_parts = _tensor_ann_parts(ann)
+    if len(_tn_parts) > 0 and not contains(st.ti_structs, "tensor")
+        return ti_tensor_ann_type_g(st, _tn_parts, gmap)
     if contains(gmap, ann)
         return gmap[ann]
     // Resolve transparent type aliases (type Name = Target) before any
@@ -20792,6 +21236,11 @@ fn ti_infer_expr_inner(st: TiState, expr: Expr) -> NType
                         if contains(fn_bounds, str(bci))
                             push(st.ti_bound_checks, [arg_types[bci], fn_bounds[str(bci)], eline, value])
                         bci = bci + 1
+                // C-01 §8.104: a tensor builtin's result carries its shape.
+                if starts_with(value, "tensor_") and ti_binding_frame(st, value) < 0
+                    let _tsr = ti_tensor_call(st, value, children, arg_types, eline)
+                    if nt_is_tensor(_tsr)
+                        return _tsr
                 return ret_var
             if tag == "method_call"
                 if len(children) > 0
@@ -21576,6 +22025,47 @@ fn ti_count_writes(stmts: list, out: dict)
                 ti_count_writes(body, out)
                 ti_count_writes(eb, out)
 
+// The type a call sees before the function's own declaration has been inferred (a call above the
+// `fn`): fresh variables, which the declaration binds. C-01 §8.104: a parameter or return written
+// as a tensor type has that type here, and its named dimensions are quantified, so two calls above
+// the declaration with different shapes each get their own (they shared one variable, and the
+// second call's shape was a false E1035). Everything else stays one shared variable, as before.
+fn ti_predeclare_fn(st: TiState, params: list, ret: Expr) -> NTypeScheme
+    let dims = {}
+    let param_types = []
+    for p in params
+        match p
+            Param(pn, pt, pd) =>
+                if len(_tensor_ann_parts(pt)) > 0
+                    push(param_types, ti_ann_to_type_g(st, pt, dims))
+                else
+                    push(param_types, ti_fresh(st))
+    let ret_t = ti_fresh(st)
+    if ret.tag == "rettype" and len(_tensor_ann_parts(ret.value)) > 0
+        ret_t = ti_ann_to_type_g(st, ret.value, dims)
+    let ft = nt_fn(param_types, ret_t)
+    if len(dims) == 0
+        return ti_mono(ft)
+    let q = []
+    for k in keys(dims)
+        push(q, nt_get_id(dims[k]))
+    NTypeScheme(q, ft)
+
+// A variable whose type is plain `any` takes the type of what is assigned to it next (that
+// assignment rebinds it); one with any other type constrains the assigned value. C-01 §8.104: a
+// tensor is `any` here as it was before shapes existed, so `h = tensor_matmul(h, w)` gives h the
+// new shape (a tensor variable's shape follows its assignments).
+fn ti_rebinds_as_any(we: NType) -> bool
+    we.kind == "any" and (we.name == "" or nt_is_tensor(we))
+
+// C-01 §8.104: a tensor variable assigned inside a block (a branch, a loop body) where it was not
+// declared may leave the block with either shape, so its binding in the declaring scope loses its
+// shape (known only at run time from here on); the rebinding in the block keeps the new one.
+fn ti_tensor_rebind_outer(st: TiState, name: string, we: NType)
+    let fr = ti_binding_frame(st, name)
+    if nt_is_tensor(we) and fr >= 0 and fr < len(st.ti_scope) - 1
+        st.ti_scope[fr][name] = ti_mono(nt_tensor(we.params[0], nt_any()))
+
 fn ti_infer_stmt(st: TiState, stmt: Stmt) -> NType
     ti_infer_stmt_inner(st, stmt)
 
@@ -21943,12 +22433,9 @@ fn ti_infer_stmt_inner(st: TiState, stmt: Stmt) -> NType
                     else
                         let existing = ti_lookup(st, name, sline)
                         let we = ti_walk(st, existing)
-                        let we_is_unbound_any = false
-                        match we
-                            NType(wk, wn, wp, wi_id) =>
-                                if wk == "any" and wn == ""
-                                    we_is_unbound_any = true
+                        let we_is_unbound_any = ti_rebinds_as_any(we)
                         if we_is_unbound_any
+                            ti_tensor_rebind_outer(st, name, we)
                             ti_define_at(st, name, ti_mono(rhs), sline)
                             push(st.ti_hover_log, [sline, name, rhs, sline])
                         else
@@ -21977,12 +22464,9 @@ fn ti_infer_stmt_inner(st: TiState, stmt: Stmt) -> NType
                         else
                             let existing = ti_lookup(st, lhs_ident_name, sline)
                             let we = ti_walk(st, existing)
-                            let we_is_unbound_any = false
-                            match we
-                                NType(wk, wn, wp, wi_id) =>
-                                    if wk == "any" and wn == ""
-                                        we_is_unbound_any = true
+                            let we_is_unbound_any = ti_rebinds_as_any(we)
                             if we_is_unbound_any
+                                ti_tensor_rebind_outer(st, lhs_ident_name, we)
                                 ti_define(st, lhs_ident_name, ti_mono(rhs))
                             else
                                 ti_constrain(st, existing, rhs, sline)
@@ -22835,6 +23319,10 @@ fn ti_to_ir_kind(t: NType) -> string
 // generic function the IR does not specialise yet (roadmap 2.3 clones per instantiation).
 // Callers pass a type the final substitution was applied to (ti_zonk).
 fn ti_to_ir_type(t: NType) -> IrType
+    // C-01 §8.104: a tensor reaches the IR as `any`, as it did before shapes existed (its shape is
+    // the checker's alone).
+    if nt_is_tensor(t)
+        return ir_type_any()
     match t
         NType(kind, name, params, id) =>
             let ps = []
@@ -23294,8 +23782,10 @@ fn ti_infer_program_mod(stmts: list, source_lines: list, filename: string, mod_p
                                             // in the bare name's scheme body (ti_scope_fv collects
                                             // them), so nothing was quantified and the first
                                             // `mod.f(...)` pinned T for every later one.
+                                            // C-01 §8.104: a tensor's named dimensions are in mod_gmap
+                                            // too (under "#name"), and are quantified the same way.
                                             let mod_scheme = ti_mono(fn_type)
-                                            if len(mod_gnames) > 0
+                                            if len(mod_gmap) > 0
                                                 mod_scheme = ti_generalize(st, ti_zonk(st, fn_type))
                                             ti_define(st, mname, mod_scheme)
                                             let _im_min_ar = 0
@@ -23396,11 +23886,7 @@ fn ti_infer_program_mod(stmts: list, source_lines: list, filename: string, mod_p
                         ti_error(st, "duplicate function definition: '" + name + "' was already defined on line " + str(seen_fns[name]), sline)
                     else
                         seen_fns[name] = sline
-                    let param_types = []
-                    for p in params
-                        push(param_types, ti_fresh(st))
-                    let ret_var = ti_fresh(st)
-                    ti_define(st, name, ti_mono(nt_fn(param_types, ret_var)))
+                    ti_define(st, name, ti_predeclare_fn(st, params, expr))
                 if tag == "type"
                     // Early-pass @opaque registration so that extern_fn decls
                     // that follow can see this type name as int-aliased.
@@ -43308,6 +43794,7 @@ fn nova_explain_entries() -> list
     push(e, ExplainEntry("E1032", "unknown edition", "nova.toml's [package] table names an edition this compiler does not know.\nUse `edition = \"2027\"` (null safety) or remove the line (edition 2026)."))
     push(e, ExplainEntry("E1033", "vec type error", "A vec<T, N> operation got the wrong shape: two vectors of different element types or lane counts, a scalar where a vector belongs, an element type other than f32, f64, i32 or i64, a lane count that is not a power of two from 2 to 64, or a literal lane index out of range.\nWrong:  vec<f32, 8>.splat(1.0) + vec<f32, 4>.splat(1.0)\nRight:  vec<f32, 8>.splat(1.0) + vec<f32, 8>.splat(2.0)\nTo add a scalar, splat it first: v + vec<f32, 8>.splat(x)."))
     push(e, ExplainEntry("E1034", "vec value where a single value belongs", "A vec<T, N> lives in registers: it can be bound with let, combined lane by lane, compared into a mask, stored to a typed array with .store, read with v[i] and reduced with .sum(), .min() and .max(). It cannot be a function parameter or return value, go into a list, dict or field, be captured by a closure or spawn, or be printed (in this release).\nWrong:  print(v)\nRight:  print(v.sum()) or print(v[0])"))
+    push(e, ExplainEntry("E1035", "tensor shape mismatch", "A tensor's shape (its rank and each dimension) is part of its type, written tensor<f32, [2, 3]>; a dimension can be a name such as n, which unifies like a type variable, or ? when it is known only at run time. Two tensors of different known shapes were combined: tensor_add/sub/mul/div of different shapes, tensor_matmul where the left tensor's columns differ from the right tensor's rows, tensor_reshape to a different element count, tensor_from_list with the wrong number of values, a bias whose length is not the column count, or a value whose shape differs from its annotation. A tensor whose shape is unknown at compile time is still checked when the program runs.\nWrong:  tensor_matmul(tensor_zeros([2, 3]), tensor_zeros([4, 5]))\nRight:  tensor_matmul(tensor_zeros([2, 3]), tensor_zeros([3, 5]))   // [2, 5]\nA function can name its dimensions: fn f(a: tensor<f32, [n, k]>, b: tensor<f32, [k, m]>) returns tensor_matmul(a, b), a [n, m]."))
     push(e, ExplainEntry("E1301", "@test must return bool", "A @test function reports pass or fail by its result, so it must be declared `-> bool` (true means pass)."))
     push(e, ExplainEntry("E1302", "@test takes no parameters", "A @test function is called with no arguments, so it cannot declare parameters.\nBuild any inputs inside the test."))
     push(e, ExplainEntry("E1310", "route needs a path", "A routing annotation such as @get or @post needs the path as a string.\nWrong:  @get\nRight:  @get(\"/users\")"))
