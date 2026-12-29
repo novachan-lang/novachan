@@ -214,7 +214,10 @@ def is_bool_form(expr, bool_syms, bodies, seen=()):
 # fresh, a cast of one of those, or a local variable every assignment of which is fresh, whose
 # address is never taken and which is never stepped (++, +=). A parameter, a literal, a cache slot
 # or anything else fails, so the proof is fail-closed.
-BOX_BASE = {"nova_sum_pack", "nova_result_pack"}  # a new Result/Option cell (exits on OOM)
+# C-01 §8.98 (the niche layout): some(v) of a heap value is v with a count the caller owns
+# (nova_opt_retain), and none is the null singleton (nova_rt_null), which RC never moves; a drop of
+# either gives back only what the call gave, so it never frees a value still named elsewhere.
+BOX_BASE = {"nova_sum_pack", "nova_result_pack", "nova_opt_retain", "nova_rt_null"}
 STR_BASE = {"nova_fat_str_create"}                # a new fat string, or NULL on OOM
 CAST = re.compile(r"^\((?:const\s+)?(?:unsigned\s+)?\w+\s*\**\s*\)\s*")
 

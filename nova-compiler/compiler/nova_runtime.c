@@ -24189,8 +24189,12 @@ static int nova_sum_is_option(const NovaResult* r) {
 
 /* C-01 §8.71: a new cell of the same kind (Result or Option) as `like`, for map / map_err / error
    context, so mapping an Option keeps it an Option. */
+int64_t nova_rt_some(int64_t value);
+int64_t nova_rt_none(void);
 static int64_t nova_sum_repack(const NovaResult* like, int64_t tag, int64_t value) {
-    return nova_sum_pack(tag, value, nova_sum_is_option(like));
+    if (like == NULL || nova_sum_is_option(like))   /* C-01 §8.98: an Option is built as some() builds it */
+        return tag == 0 ? nova_rt_some(value) : nova_rt_none();
+    return nova_sum_pack(tag, value, 0);
 }
 
 int64_t nova_rt_ok(int64_t value) {
@@ -24203,14 +24207,46 @@ int64_t nova_rt_err(int64_t value) {
     return nova_result_pack(1, value);
 }
 
+/* C-01 §8.98 (null safety stage 3, the niche layout): an optional of a heap value is that value or
+   null, as Kotlin's and Swift's optional references are, so a checked `T?` IS the value (`r.x` after
+   `if r != null`). `some(v)` is v itself when v is a heap object the object space knows -- a string,
+   list, dict, byte buffer, channel, iterator or user struct; not a float/bool box and not an
+   unhashed runtime struct such as a Result/Option cell -- and `none` is the null singleton for every
+   T (null is the one word for a missing value, §8.83). A scalar payload (an int, float or bool, which
+   has no spare value to mean "none" with tags off) and anything that could be read as an optional
+   itself (null, the absent raw 0, a Result/Option cell) keep the Some cell, so `some(none)` is still
+   Some(null).
+   Every reader takes both forms: nova_rt_option_tag answers Some for a present plain value and
+   None for null, nova_rt_option_value gives the value itself, and unwrap, `?`, unwrap_or, map,
+   and_then, or_else and is_some/is_none do the same (nova_opt_view).
+   Ownership: the compiler treats some()'s result as a fresh box with a count of its own, released
+   once its match or `?` has read it (C-01 §8.75), and such a release of a cell never touches the
+   payload. A bare v must survive that release, so it gets one count here: the release gives it
+   back, and where a cell would have been kept (stored, returned, passed on) v keeps that count,
+   which never frees anything early. */
+static int nova_opt_niche(int64_t v) {
+    if (v == 0 || nova_is_null_value(v)) return 0;
+    NovaMemTag t = nova_mem_find_tag((void*)(uintptr_t)v);
+    if ((int32_t)t < 0 || t == NOVA_MEM_BOX) return 0;
+    if (t == NOVA_MEM_STRUCT) return NOVA_STRUCT_HASHED((void*)(uintptr_t)v) ? 1 : 0;
+    return 1;
+}
+
+/* v with one more count, which the caller owns (see Ownership above). */
+static int64_t nova_opt_retain(int64_t v) {
+    nova_rc_inc(v);
+    return v;
+}
+
 int64_t nova_rt_some(int64_t value) {
     nova_cur()->is_result = 1;
+    if (nova_opt_niche(value)) return nova_opt_retain(value);
     return nova_sum_pack(0, value, 1);
 }
 
 int64_t nova_rt_none(void) {
     nova_cur()->is_result = 1;
-    return nova_sum_pack(1, 0, 1);
+    return nova_rt_null();
 }
 
 /* parse_int_safe(s) -> Result<int,string>: ok(n) iff the whole string (modulo
@@ -24388,12 +24424,27 @@ int64_t nova_rt_option_value(int64_t v) {
 int64_t nova_rt_is_some(int64_t handle) { return nova_rt_option_tag(handle) == 0; }
 int64_t nova_rt_is_none(int64_t handle) { return nova_rt_option_tag(handle) == 1; }
 
+/* C-01 §8.98: a Result/Option-shaped value as (tag, payload) for the accessors below: a cell answers
+   its own slots, null is None (payload 0), and any other value is the niche layout's Some(itself).
+   The cell, or NULL for the two plain forms, is returned for a caller that rebuilds one of its kind.
+   A handle of 0 (a function that ended without a value) still panics by name (nova_result_need). */
+static NovaResult* nova_opt_view(int64_t handle, const char* op, int64_t* tag, int64_t* value) {
+    NovaResult* r = NULL;
+    if (nova_is_null_value(handle)) { *tag = 1; *value = 0; return NULL; }
+    if (nova_result_probe(handle, &r)) { *tag = r->tag; *value = r->value; return r; }
+    (void)nova_result_need(handle, op);
+    *tag = 0; *value = handle;
+    return NULL;
+}
+
 int64_t nova_rt_unwrap(int64_t handle) {
     if (nova_is_null_value(handle)) {               /* C-01 §8.83: null is a None */
         fprintf(stderr, "nova: unwrap called on None\n");
         nova_panic("unwrap called on Err/None");
     }
-    NovaResult* r = nova_result_need(handle, "unwrap");
+    NovaResult* r = NULL;
+    if (handle != 0 && !nova_result_probe(handle, &r)) return handle;   /* C-01 §8.98: Some(itself) */
+    r = nova_result_need(handle, "unwrap");
     if (r->tag != 0) {
         if (r->value != 0) {
             void* vp = (void*)(uintptr_t)r->value;
@@ -24498,8 +24549,9 @@ int64_t nova_rt_unwrap_or(int64_t handle, int64_t default_val) {
 }
 
 int64_t nova_rt_result_tag(int64_t handle) {
-    NovaResult* r = nova_result_need(handle, "result_tag");
-    return r->tag;
+    int64_t tag, value;
+    (void)nova_opt_view(handle, "result_tag", &tag, &value);
+    return tag;
 }
 
 /* `x?`. The answer is decided by what `handle` IS, not by the is_result flag.
@@ -24515,6 +24567,13 @@ int64_t nova_rt_try_unwrap_value(int64_t handle) {
     NovaTaskState* t = nova_cur();
     t->is_result = 0;
     NovaResult* r = NULL;
+    if (nova_is_null_value(handle)) {
+        /* C-01 §8.98: null is the None of every optional (none is null), so `x?` returns it. */
+        t->error_flag = 1;
+        t->error_msg = 0;
+        t->error_is_raw = 1;
+        return handle;
+    }
     if (nova_result_probe(handle, &r)) {
         if (r->tag == 0) {
             t->error_flag = 0;
@@ -24531,6 +24590,9 @@ int64_t nova_rt_try_unwrap_value(int64_t handle) {
             return handle;
         }
     }
+    /* C-01 §8.98: a plain value is its own Some (the niche layout), so no error: an error flag left
+       by an earlier `?` on a None must not make this one return early. */
+    t->error_flag = 0;
     return handle;
 }
 
@@ -24560,36 +24622,42 @@ int64_t nova_rt_wrap_error_context(int64_t result_handle, int64_t fn_name, int64
     return nova_result_pack(1, (int64_t)(uintptr_t)nova_fat_str_create(m, strlen(m)));
 }
 
+/* C-01 §8.98: the four combinators read through nova_opt_view, so a plain value is Some(itself) and
+   null is None; a mapped plain value is an Option again (nova_sum_repack with no cell). */
 int64_t nova_rt_result_map(int64_t handle, int64_t closure) {
-    NovaResult* r = nova_result_need(handle, "result_map");
-    if (r->tag != 0) return handle;
+    int64_t tag, value;
+    NovaResult* r = nova_opt_view(handle, "result_map", &tag, &value);
+    if (tag != 0) return handle;
     int64_t* rec = (int64_t*)(uintptr_t)closure;
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
-    return nova_sum_repack(r, 0, fn(closure, r->value));
+    return nova_sum_repack(r, 0, fn(closure, value));
 }
 
 int64_t nova_rt_result_map_err(int64_t handle, int64_t closure) {
-    NovaResult* r = nova_result_need(handle, "result_map_err");
-    if (r->tag == 0) return handle;
+    int64_t tag, value;
+    NovaResult* r = nova_opt_view(handle, "result_map_err", &tag, &value);
+    if (tag == 0 || r == NULL) return handle;
     int64_t* rec = (int64_t*)(uintptr_t)closure;
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
-    return nova_sum_repack(r, 1, fn(closure, r->value));
+    return nova_sum_repack(r, 1, fn(closure, value));
 }
 
 int64_t nova_rt_result_and_then(int64_t handle, int64_t closure) {
-    NovaResult* r = nova_result_need(handle, "result_and_then");
-    if (r->tag != 0) return handle;
+    int64_t tag, value;
+    (void)nova_opt_view(handle, "result_and_then", &tag, &value);
+    if (tag != 0) return handle;
     int64_t* rec = (int64_t*)(uintptr_t)closure;
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
-    return fn(closure, r->value);
+    return fn(closure, value);
 }
 
 int64_t nova_rt_result_or_else(int64_t handle, int64_t closure) {
-    NovaResult* r = nova_result_need(handle, "result_or_else");
-    if (r->tag == 0) return handle;
+    int64_t tag, value;
+    (void)nova_opt_view(handle, "result_or_else", &tag, &value);
+    if (tag == 0) return handle;
     int64_t* rec = (int64_t*)(uintptr_t)closure;
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
-    return fn(closure, r->value);
+    return fn(closure, value);
 }
 
 /* ── String formatting: format(template, args_list) ─────────────────────── */

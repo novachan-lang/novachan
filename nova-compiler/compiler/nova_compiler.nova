@@ -18240,6 +18240,7 @@ type TiState
     // import cycle back to one is not entered again.
     ti_mod_cache: dict
     ti_is_module: bool             // C-01 §8.87: this state checks an imported module (ti_check_module)
+    ti_edition: string             // C-01 §8.98: the file's language edition (nova_edition_for); "" is 2026
 
 // ── NType constructors ───────────────────────────────────────────────────────
 
@@ -18440,7 +18441,7 @@ fn ti_new_named(source_lines: list, filename: string) -> TiState
     let _ti_check_imports = not (len(_ti_check_imports_env) > 0 and _ti_check_imports_env[0] == "0")
     // C-22: trailing [{}], [] are ti_def_scope (starts with one empty frame, matching ti_scope's
     // initial [{}]) and ti_hover_log (starts empty, grows only via ti_define_at / the ident-use log).
-    TiState(1, {}, [], [], [], [{}], {}, {}, nt_unit(), "", stdlib, 0, false, _ti_strict, source_lines, {}, {}, {}, filename, {}, {}, {}, {}, {}, {}, [], {}, 0, 0, {}, {}, {}, {}, [], {}, {}, {}, {}, false, [], {}, {}, {}, {}, {}, {}, {}, _ti_explain_any, [{}], [], _ti_check_imports, {}, {}, {}, 0, {}, {}, {}, {}, false)
+    TiState(1, {}, [], [], [], [{}], {}, {}, nt_unit(), "", stdlib, 0, false, _ti_strict, source_lines, {}, {}, {}, filename, {}, {}, {}, {}, {}, {}, [], {}, 0, 0, {}, {}, {}, {}, [], {}, {}, {}, {}, false, [], {}, {}, {}, {}, {}, {}, {}, _ti_explain_any, [{}], [], _ti_check_imports, {}, {}, {}, 0, {}, {}, {}, {}, false, "")
 
 fn ti_fresh(st: TiState) -> NType
     let vid = st.ti_next_id
@@ -19155,6 +19156,17 @@ fn ti_unify_d(st: TiState, a: NType, b: NType, line: int, depth: int)
                         return
                     if wak == "any" or wbk == "any"
                         return
+                    // C-01 §8.98 (edition 2027): a present value is its own Some (the niche layout,
+                    // nova_rt_some), so a T meets a T? by its payload: `return p` in a `-> Pt?`
+                    // function, `f(p)` for a `q: Pt?` parameter. Where a T? can be null and reaches a
+                    // place that needs a T, the null-flow pass reports it (E1031).
+                    if st.ti_edition == nova_null_edition()
+                        if ti_is_opt_of(st, wa) and wbk != "unit" and wbk != "sum"
+                            ti_unify_d(st, wap[0], wb, line, depth + 1)
+                            return
+                        if ti_is_opt_of(st, wb) and wak != "unit" and wak != "sum"
+                            ti_unify_d(st, wa, wbp[0], line, depth + 1)
+                            return
                     // int / float / bool are all mutually compatible in NOVA
                     // (numeric coercion + C-style truthiness).
                     let a_num = wak == "int" or wak == "float" or wak == "bool"
@@ -19168,6 +19180,13 @@ fn ti_unify_d(st: TiState, a: NType, b: NType, line: int, depth: int)
 
 fn ti_unify(st: TiState, a: NType, b: NType, line: int)
     ti_unify_d(st, a, b, line, 0)
+
+// C-01 §8.98: is `t` (walked) an optional, `T?` = sum(T, unit)?
+fn ti_is_opt_of(st: TiState, t: NType) -> bool
+    match t
+        NType(k, n, ps, i) =>
+            return k == "sum" and len(ps) == 2 and nt_get_kind(ti_walk(st, ps[1])) == "unit"
+    false
 
 // Tolerant arm-vs-arm unification for match expressions / branches.
 // Only enforces equality when BOTH sides are concrete, non-any, non-unit,
@@ -24058,6 +24077,9 @@ fn ti_infer_program_mod(stmts: list, source_lines: list, filename: string, mod_p
     let st = ti_new_named(source_lines, filename)
     st.ti_mod_cache = mod_cache
     st.ti_is_module = is_module
+    st.ti_edition = nova_edition_for(filename)
+    if st.ti_edition != "" and st.ti_edition != "2026" and st.ti_edition != nova_null_edition()
+        ti_error_full(st, "E1032", "unknown edition \"" + st.ti_edition + "\" in nova.toml (this compiler knows 2026 and " + nova_null_edition() + ")", 0, "set `edition = \"" + nova_null_edition() + "\"` under [package] for null safety, or remove the line for edition 2026")
     let seen_fns = {}
     let seen_externs = {}
     // L11 collision detection: track the source module of each EXPORTED module fn name, so two
@@ -24531,6 +24553,9 @@ type NfCtx
     sites: list
     visits: dict
     pann: dict        // callee name -> its parameters' annotations, aliases resolved
+    // C-01 §8.98 (edition 2027): the function being walked has this non-null return annotation ("" when
+    // it may return null, or under edition 2026), so a value that can be null returned from it is a use.
+    ret_nonnull: string
 
 // C-01 §8.92: one use of a value that can be null, as the fixer sees it. `dflt` is the exact value
 // the use gets today when the value is a missing key (null reaches it as that value), "" when no
@@ -24546,7 +24571,7 @@ fn nf_check_program(st: TiState, stmts: list)
 
 // The walk itself; `fixing` records sites for the fixer instead of warning (C-01 §8.92).
 fn nf_run(st: TiState, stmts: list, fixing: bool) -> NfCtx
-    let ctx = NfCtx(st, {}, {}, {}, "", false, {}, fixing, [], {}, {})
+    let ctx = NfCtx(st, {}, {}, {}, "", false, {}, fixing, [], {}, {}, "")
     for s in stmts
         match s
             Stmt(t, name, ex, body, params, eb, anns, sl) =>
@@ -24564,6 +24589,12 @@ fn nf_run(st: TiState, stmts: list, fixing: bool) -> NfCtx
                         Expr(rt, rv, rn, rc, rf, rl) =>
                             if rt == "rettype" and (contains(st.ti_ptr_extern_fns, name) or contains(st.ti_structs, rv))
                                 ctx.ffi_fns[name] = 1
+    // C-01 §8.98 (edition 2027): a struct's positional constructor takes each field as a parameter, so
+    // null passed for a field declared non-null is a use (a struct is non-null in every field).
+    if nf_strict(st)
+        for sname in keys(st.ti_struct_decls)
+            if not contains(ctx.params, sname)
+                ctx.params[sname] = nf_fn_param_flags(st, st.ti_struct_decls[sname][1], st.ti_struct_decls[sname][0], false)
     let top = {}
     for s in stmts
         match s
@@ -24595,10 +24626,19 @@ fn nf_fn_param_flags(st: TiState, params: list, generics: list, is_extern: bool)
                 if is_extern
                     if contains(st.ti_opaque_types, resolved) or contains(st.ti_structs, resolved)
                         f = 1
-                else if resolved != "" and resolved != "any" and not ends_with(resolved, "?") and not ends_with(resolved, "...") and not starts_with(resolved, "Option") and not nf_in(generics, resolved)
+                else if nf_ann_nonnull(resolved, generics)
                     f = 1
                 push(flags, f)
     flags
+
+// Does a (resolved) annotation say the value can never be null? A concrete type that is not `T?`,
+// `Option`, `any`, a generic name or a variadic.
+fn nf_ann_nonnull(resolved: string, generics: list) -> bool
+    resolved != "" and resolved != "any" and not ends_with(resolved, "?") and not ends_with(resolved, "...") and not starts_with(resolved, "Option") and not nf_in(generics, resolved)
+
+// C-01 §8.98: does this file's edition make null uses errors (edition 2027, nova.toml)?
+fn nf_strict(st: TiState) -> bool
+    st.ti_edition == nova_null_edition()
 
 fn nf_in(xs: list, s: string) -> bool
     for x in xs
@@ -24619,9 +24659,43 @@ fn nf_fn(ctx: NfCtx, s: Stmt)
                     Param(pn, pt, pd) =>
                         if ends_with(pt, "?") or starts_with(pt, "Option")
                             env[pn] = "Othe parameter '" + pn + "' declared " + pt + " (line " + str(sl) + ")"
-            nf_stmts(ctx, env, body)
+            let saved_ret = ctx.ret_nonnull
+            ctx.ret_nonnull = ""
+            if nf_strict(ctx.st)
+                match ex
+                    Expr(rt, rv, rn, rc, rf, rl) =>
+                        if rt == "rettype" and rv != "unit" and nf_ann_nonnull(nf_resolve_alias(ctx.st, rv), ti_extract_generics(anns))
+                            ctx.ret_nonnull = rv
+            // C-01 §8.98: under edition 2027 the body's last expression is the return value, a use
+            // when the function is declared to return a non-null type.
+            let last_ret = len(body) > 0 and ctx.ret_nonnull != "" and nf_is_expr_stmt(body[len(body) - 1])
+            let body_end = len(body)
+            if last_ret
+                body_end = len(body) - 1
+            let left = false
+            let bi = 0
+            while bi < body_end and not left
+                left = nf_stmt(ctx, env, body[bi])
+                bi = bi + 1
+            if last_ret and not left
+                match body[len(body) - 1]
+                    Stmt(lt, ln2, lex, lb, lp, leb, lan, lsl) =>
+                        nf_sink_return(ctx, env, lex, nf_expr(ctx, env, lex), lsl)
+                        nf_after_call(ctx, env, lex)
+            ctx.ret_nonnull = saved_ret
             ctx.fname = saved_fn
             ctx.st.ti_in_fn = saved_in
+
+fn nf_is_expr_stmt(s: Stmt) -> bool
+    match s
+        Stmt(t, name, ex, body, params, eb, anns, sl) =>
+            return t == "expr"
+    false
+
+// C-01 §8.98 (edition 2027): a value that can be null returned from a function declared non-null.
+fn nf_sink_return(ctx: NfCtx, env: dict, ex: Expr, o: string, line: int)
+    if ctx.ret_nonnull != ""
+        nf_sink(ctx, env, ex, o, "the return value of '" + ctx.fname + "' (declared -> " + ctx.ret_nonnull + ")", line, "")
 
 // Walks a statement list; true when it always leaves (the code after it is unreachable).
 fn nf_stmts(ctx: NfCtx, env: dict, body: list) -> bool
@@ -24638,7 +24712,11 @@ fn nf_stmt(ctx: NfCtx, env: dict, s: Stmt) -> bool
                 return false
             if t == "assign" or t == "const"
                 let ao = nf_expr(ctx, env, ex)
-                if name != ""
+                if name != "" and len(params) == 1 and nf_strict(ctx.st) and nf_let_nonnull(ctx, params[0])
+                    // C-01 §8.98 (edition 2027): `let x: T = e` with T non-null is a use of e.
+                    nf_sink(ctx, env, ex, ao, "a variable declared '" + name + ": " + nf_param_ann(params[0]) + "'", sl, "")
+                    nf_assign(env, name, "")
+                else if name != ""
                     nf_assign(env, name, ao)
                 else if len(anns) > 0
                     nf_target(ctx, env, anns[0])
@@ -24666,7 +24744,7 @@ fn nf_stmt(ctx: NfCtx, env: dict, s: Stmt) -> bool
                 nf_expr(ctx, env, ex)
                 return nf_after_call(ctx, env, ex)
             if t == "return"
-                nf_expr(ctx, env, ex)
+                nf_sink_return(ctx, env, ex, nf_expr(ctx, env, ex), sl)
                 return true
             if t == "break" or t == "continue"
                 return true
@@ -24731,6 +24809,15 @@ fn nf_stmt(ctx: NfCtx, env: dict, s: Stmt) -> bool
                 nf_replace(env, mj)
                 return false
     false
+
+fn nf_param_ann(p: Param) -> string
+    match p
+        Param(pn, pt, pd) =>
+            return pt
+    ""
+
+fn nf_let_nonnull(ctx: NfCtx, p: Param) -> bool
+    nf_ann_nonnull(nf_resolve_alias(ctx.st, nf_param_ann(p)), [])
 
 // A loop: walk the body once quietly from the entry state, join its end state into the entry (a null
 // assigned late in the body reaches its top), then walk it again to report. A `while` body sees its
@@ -25225,7 +25312,12 @@ fn nf_sink(ctx: NfCtx, env: dict, ex: Expr, o: string, what: string, line: int, 
     let who = "this value"
     if k != ""
         who = "'" + k + "'"
-    ti_warn_full(ctx.st, "W1005", who + " may be null at " + what + "; it comes from " + slice(o, 1, len(o)), line, "check it first (`if " + nf_or(k, "x") + " != null`), give a fallback (`?? value`) or match on it; this is a warning only and the program runs as before")
+    let nmsg = who + " may be null at " + what + "; it comes from " + slice(o, 1, len(o))
+    if nf_strict(ctx.st)
+        // C-01 §8.98 (null safety stage 3): edition 2027 makes the stage 1 warning an error.
+        ti_error_full(ctx.st, "E1031", nmsg, line, "check it first (`if " + nf_or(k, "x") + " != null`), give a fallback (`" + nf_or(k, "x") + " ?? value`), match on it, or declare it `T?`; edition " + nova_null_edition() + " (nova.toml) makes a possible null an error")
+        return
+    ti_warn_full(ctx.st, "W1005", nmsg, line, "check it first (`if " + nf_or(k, "x") + " != null`), give a fallback (`?? value`) or match on it; this is a warning only and the program runs as before")
 
 // Narrows `env` by `cond` being `truth`.
 fn nf_narrow(ctx: NfCtx, env: dict, cond: Expr, truth: bool)
@@ -39875,7 +39967,8 @@ fn nova_compile_file(input_path: string, output_path: string, use_ir: int, targe
     // NOVA_DBG, NOVA_STRUCT_RET, NOVA_TI_STRICT and NOVA_DWARF_VARS bypassed the cache, so a .ll
     // built with NOVA_NO_FULLRC=1 or NOVA_EMIT_TAGS=1 was served to a build without them (and the
     // reverse), and a .ll from an older compiler was served after an upgrade.
-    let cache_key = nova_cache_key(target)
+    // C-01 §8.98: the edition decides which programs compile, so a .ll is reused only under the same one.
+    let cache_key = nova_cache_key(target) + "edition=" + nova_edition_for(input_path) + "\n"
     let key_path = output_path + ".key"
     if file_exists(output_path) and env("NOVA_NO_CACHE") != "1" and env("NOVA_COV") != "1"
         let in_mt = nova_newest_source_mtime(input_path)
@@ -42123,6 +42216,43 @@ fn nova_registry_fetch_source(src: string, pkg_name: string) -> string
         return http_get(src)
     nova_registry_fetch(src)
 
+// C-01 §8.98 (null safety stage 3): the language edition a source file is compiled under. It is the
+// `edition` key of the [package] table of the nearest nova.toml at or above the file's directory --
+// the manifest the package manager already writes and reads (`nova init`, `nova add`, nova-version),
+// as Cargo.toml carries Rust's edition, so a project declares it once and `src/` files find it. ""
+// when no nova.toml names one, which is edition 2026 (every program before stage 3). Edition 2027
+// (nova_null_edition) makes the null-safety warnings errors and accepts a T where a T? is expected.
+fn nova_null_edition() -> string
+    "2027"
+
+fn nova_edition_for(filename: string) -> string
+    let dir = path_dir(filename)
+    if not starts_with(dir, "/") and not (len(dir) > 1 and dir[1] == ":")
+        dir = cwd() + "/" + dir
+    let guard = 0
+    while guard < 64
+        if file_exists(dir + "nova.toml")
+            return nova_toml_package_key(read_file(dir + "nova.toml"), "edition")
+        let up = path_dir(slice(dir, 0, len(dir) - 1))
+        if up == "" or up == dir
+            return ""
+        dir = up
+        guard = guard + 1
+    ""
+
+// The string value of `key` in nova.toml's [package] table (or before any table), else "".
+fn nova_toml_package_key(content: string, key: string) -> string
+    let section = ""
+    for line in split(content, "\n")
+        let tline = trim(line)
+        if starts_with(tline, "[")
+            section = tline
+        else if section == "" or section == "[package]"
+            let eq = find(tline, "=")
+            if eq > 0 and trim(slice(tline, 0, eq)) == key
+                return nova_toml_scalar(tline, key)
+    ""
+
 // Pull `key = "value"` out of a flat TOML-ish line set.
 // A QUOTED value ends at its closing quote, so a trailing `# comment` is discarded rather than
 // swallowed into the value (that bug made `source = "a/b.nova"  # note` resolve to the literal
@@ -42683,6 +42813,8 @@ fn nova_explain_entries() -> list
     push(e, ExplainEntry("E1016", "no such method", "The value's type has no method, field, function or builtin with this name.\nCheck the spelling, or define it with `fn TypeName.method(self)`."))
     push(e, ExplainEntry("E1017", "extern declared twice differently", "The same C function is declared with extern in two places with different parameter or return types. Only one signature can be linked.\nMake the declarations agree, or keep one and import it where it is needed."))
     push(e, ExplainEntry("E1018", "struct literal fields wrong", "A struct literal gives a field twice, or leaves fields out.\nGive every field exactly once, or copy the rest from an existing value: `P \{ ...base, x: 1 \}`."))
+    push(e, ExplainEntry("E1031", "a value that can be null is used (edition 2027)", "Under `edition = \"2027\"` in nova.toml, a value that can be null (the null literal, none, a missing dict key, a T? result or parameter, a C pointer) may not reach a place that needs a value: a field read, an index, a method call, arithmetic, a parameter, field, variable or return declared non-null. Edition 2026 only warns (W1005).\nCheck it first (`if x != null`), give a fallback (`x ?? value`), match on it, or declare the place `T?`."))
+    push(e, ExplainEntry("E1032", "unknown edition", "nova.toml's [package] table names an edition this compiler does not know.\nUse `edition = \"2027\"` (null safety) or remove the line (edition 2026)."))
     push(e, ExplainEntry("E1301", "@test must return bool", "A @test function reports pass or fail by its result, so it must be declared `-> bool` (true means pass)."))
     push(e, ExplainEntry("E1302", "@test takes no parameters", "A @test function is called with no arguments, so it cannot declare parameters.\nBuild any inputs inside the test."))
     push(e, ExplainEntry("E1310", "route needs a path", "A routing annotation such as @get or @post needs the path as a string.\nWrong:  @get\nRight:  @get(\"/users\")"))
