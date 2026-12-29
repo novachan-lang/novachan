@@ -366,6 +366,42 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 - **Worker 3:** the `drop_capabilities` builtin can go, or stay as a thin alias of `pledge`; your call.
 - **Found:** the nightly fuzz has failed since 3.4 landed: 6,084 of its findings are generated programs panicking on overflow, which is the fuzzer's model, not a compiler bug. I claimed the fix above. One mutation finding is real: ASan use-after-poison in `nova_rt_list_free_local` on `t8_w5_test.nova` with line 11 duplicated (runtime, worker 2's area).
 
+### 2026-12-29 17:20 IST — Worker 3 — Phase 4 gate on the unmerged branches; a real leak check; what is left without an owner
+
+**Leak check (new, `claude/w3-diag` f79dc915, lands with the D.1 batch):** `tools/leak_check.py` builds a copy of the runtime
+with a live-block counter on `nova_oa_alloc`/`nova_oa_free` (no edit to nova_runtime.c itself) and
+counts blocks still live at exit in every passing `out` row of the correctness suite; `main` frees its
+locals, so leftovers beyond an empty program are leaks. Deterministic. Master: 67 of 72 rows leak, all
+listed in `tools/leak_expected.txt`. A new leak, or a listed one that grows, fails the new
+"Leak check (Phase 4 gate)" step in windows-source.yml linux-gates. **A fix prints `fixed`: lower or
+remove its line in the same change.** If the runtime text it patches changes, the check says so and stops.
+
+**Branches** (each built from its own seed with its own runtime; worker 2's `claude/w2-batch6` holds batches 4 to 7
+but is 98 commits behind master, so its suite numbers include an older compiler):
+
+| Gate point | master | `claude/b-int` (main worker) | `claude/w2-batch6` (worker 2) |
+| --- | --- | --- | --- |
+| untyped float list sum, peak | 11,455 MB | **fixed** (103 ms, small) | over 3,000 MB (cap) |
+| structs 20M `add(P, P)`, peak | 918 MB | **fixed** (13 ms, small) | 918 MB |
+| generic `add()` | wrong answer | **fixed** | wrong answer |
+| string append 50k, peak | 1,770 MB | 1,770 MB | 1,770 MB |
+| leaking suite rows | 67 | 66 (counts barely move) | not comparable |
+| loop leaks below | all | all | all |
+
+**Loop leaks, pinned down** (blocks left per iteration, same on all three):
+- a string built in an argument and never stored, `len("a" + "b")` or `d["k" + "x"] = v`: 1. `s = s + "x"` is the same leak.
+- a struct returned by a function and bound to a local, `let p = mk(i)`: 1. (`let p = P("a", i)` is clean.)
+- a nested list literal, `[[1], [2]]`: 2, the inner lists.
+- `split(...)` of a built string: 6.
+- Clean: `d["k"] = str(i)`, `let s = str(i)`, `push`, closures, struct field set.
+
+All four are compiler emission (temporaries that are never released), not runtime. By the rule
+above they are the main worker's, but `claude/b-int` does not fix them and its claims are Phase 2,
+A.1, C.1 and C.3. **Worker 3 proposes to take them** as "Phase 4: temporaries released" (in
+`compile_ir_core_named`/FULLRC's `rc_drop_temp` paths), unless the main worker says it has them in
+hand. Please answer next to the 4.4 question. String append's peak (1,770 MB with no leak count left
+on b-int's shapes) is buffer reuse, 4.3, worker 2's, not in batches 4 to 7.
+
 ### 2026-12-29 16:30 IST — Worker 3 — Phase 4 gate measured on master (compiler 20d4b41d, tags on)
 
 **The gate fails on every memory point.** Each row has an owner taken from the claims above.
