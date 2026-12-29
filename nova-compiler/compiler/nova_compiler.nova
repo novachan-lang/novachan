@@ -14032,18 +14032,17 @@ fn ir_emit_field_read(b: IrBuilder, fld_type: IrType, obj: string, name: string,
 // is one of the types declaring `name`; otherwise stop with a message naming the field and the
 // receiver's type (nova_rt_field_missing). Emits: compare chain -> ok block, else fail block.
 //
-// It returns the receiver to read or write through: obj itself past the owner check, and on the
-// stop path what nova_rt_field_missing returns: 0 for a raw 0 receiver (an unset pointer), so the
-// read or write that follows sees raw 0 and keeps its documented 0 result. The null VALUE (the
-// NOVA_BOX_NULL cell, C-01 §8.83) stops there instead (row field_read_null: fail closed, null safety).
+// It returns the receiver to read or write through, which is always obj: past the owner check obj is
+// a declaring struct; on the stop path nova_rt_field_missing returns only for a raw 0 receiver (an
+// unset pointer, documented to read 0), and the null VALUE (the NOVA_BOX_NULL cell, C-01 §8.83)
+// stops there (row field_read_null: fail closed, null safety). So no slot carries the receiver,
+// which keeps the guard invisible to escape and count analysis (§8.100).
 fn ir_guard_field_owner(b: IrBuilder, obj: string, name: string) -> string
     let owners = ir_field_owners(b, name)
     if len(owners) == 0
         return obj
     let ok_l = ir_fresh_label(b, "fld_ok")
     let bad_l = ir_fresh_label(b, "fld_bad")
-    let recv_slot = "__fg_recv_" + ok_l
-    ir_emit_inst(b, "slot_store", "", ir_type_void(), [obj], recv_slot, 0)
     let h = ir_fresh_reg(b)
     ir_emit_inst(b, "field_get", h, ir_type_int(), [obj], "__type_hash", 0)
     let oi = 0
@@ -14065,12 +14064,9 @@ fn ir_guard_field_owner(b: IrBuilder, obj: string, name: string) -> string
     let fr = ir_fresh_reg(b)
     // C-01 §8.100: the hash read above goes along, so the message can name a stack struct's type.
     ir_emit_side(b, "call", fr, ir_type_int(), [obj, nm, h], "nova_rt_field_missing", 0)
-    ir_emit_inst(b, "slot_store", "", ir_type_void(), [fr], recv_slot, 0)
     ir_finish_block(b, IrInst("goto", "", ir_type_void(), [], ok_l, 0, "pure", b.ir_cur_line))
     ir_start_block(b, ok_l)
-    let recv = ir_fresh_reg(b)
-    ir_emit_inst(b, "slot_load", recv, ir_type_any(), [], recv_slot, 0)
-    recv
+    obj
 
 // C-01 §8.97: the struct type a call's argument `ai` must have to be read unguarded by the callee
 // `ukey`: its declared parameter type when that is a plain struct with a type-hash slot, else "".
