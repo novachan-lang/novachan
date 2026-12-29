@@ -12005,6 +12005,7 @@ typedef struct NovaFiber {
                                        pollution-proof (never consults the per-thread resumer/TLS).
                                        0 = generator: yields/finishes to its resumer (the task). */
     int64_t           entry_fn;     /* NOVA closure */
+    uint64_t          entry_cap_mask; /* Phase 4: closure slots (1..63) the task owns and releases at finish */
     struct NovaFiber* resumer;
     int64_t           yield_value;  /* lazy generator: most recently yielded value */
     /* Lowest stack address this fiber may reach before nova_rt_stack_check() panics. Lives on the
@@ -16072,6 +16073,17 @@ static NovaSchedTask* nova_task_deref(int64_t handle) {
     if (!t || t->generation != gen) return NULL;
     return t;
 }
+/* Phase 4 leak check: a finished task keeps its mailbox until its slot is reused (free-at-reuse,
+   above), so a run that never reuses a slot (all its tasks alive at once) ends with one live channel
+   per task. At exit the slots are never reused, so release each finished task's base reference.
+   A holder of the task's handle that messaged it holds its own reference, so the channel stays
+   valid for it. Only finished tasks (status 3); a task still running at exit keeps its mailbox. */
+static void nova_sched_release_finished_mailboxes(void) {
+    for (int64_t i = 0; i < g_task_slot_count; i++) {
+        NovaSchedTask* t = g_task_slots ? g_task_slots[i] : NULL;
+        if (t && t->status == 3 && t->mailbox) { int64_t mb = t->mailbox; t->mailbox = 0; nova_rc_dec(mb); }
+    }
+}
 /* Acquire a slot + its struct (reuse-if-enabled, else grow). CALLER HOLDS g_green_monitor_lock at N>1.
    Returns the slot index + sets *out_t, or -1 on OOM. */
 static int64_t nova_task_alloc_slot(NovaSchedTask** out_t) {
@@ -16122,7 +16134,9 @@ static void nova_task_free_slot(NovaSchedTask* t) {
     g_task_freelist[g_task_free_top++] = t->slot_index;
 }
 
-static int64_t nova_rt_sched_spawn_at(int64_t closure, int home) {
+static int64_t nova_rt_sched_spawn_at_mask(int64_t closure, int home, uint64_t cap_mask);
+static int64_t nova_rt_sched_spawn_at(int64_t closure, int home) { return nova_rt_sched_spawn_at_mask(closure, home, 0); }
+static int64_t nova_rt_sched_spawn_at_mask(int64_t closure, int home, uint64_t cap_mask) {
     NovaSchedTask* t = NULL;
     int _gml = (g_carrier_count > 1);
     if (_gml) NOVA_CS_LOCK(g_green_monitor_lock);
@@ -16150,6 +16164,7 @@ static int64_t nova_rt_sched_spawn_at(int64_t closure, int home) {
         return 0;
     }
     ((NovaFiber*)(uintptr_t)t->fiber)->is_task = 1;   /* scheduler task: yield/finish -> current carrier */
+    ((NovaFiber*)(uintptr_t)t->fiber)->entry_cap_mask = cap_mask;
     t->status = 0;
     t->monitors = NULL;
     t->monitor_count = 0;
@@ -16600,8 +16615,20 @@ int64_t nova_rt_sched_run(void) {
                observed leak-not-UAF proves the task is the sole owner), so it is never freed otherwise.
                Must run BEFORE reclaim_fiber frees the fiber struct. rc_dec no-ops on a 0 or non-RC
                (bare-fn-ptr) entry_fn (find_tag rejects it). Closes the residual ~76 B/req closure leak. */
-            if (g_reclaim_task && t->fiber) {
-                nova_rc_dec(((NovaFiber*)(uintptr_t)t->fiber)->entry_fn);
+            /* Phase 4 leak check: at every carrier count, not only with slot reuse on. At one carrier
+               (reuse off by default) each finished task kept its closure copy to the end of the run. The
+               fiber is reclaimed just below either way, so nothing reads entry_fn after this. */
+            if (t->fiber) {
+                NovaFiber* _ef = (NovaFiber*)(uintptr_t)t->fiber;
+                /* A closure record frees its header only (its captures are uncounted in the spawner's
+                   record), but a spawn's record is nova_rt_spawn's deep copy, whose captures it owns:
+                   release the slots that copy held as objects, recorded exactly at spawn. */
+                if (_ef->entry_cap_mask && _ef->entry_fn) {
+                    int64_t* _es = (int64_t*)(uintptr_t)_ef->entry_fn;
+                    for (int _i = 1; _i < 64; _i++)
+                        if ((_ef->entry_cap_mask >> _i) & 1ull) nova_rc_dec(_es[_i]);
+                }
+                nova_rc_dec(_ef->entry_fn);
             }
             nova_sched_reclaim_fiber(t);
             /* TASK-STRUCT RECLAIM (gated NOVA_SCHED_RECLAIM_TASK): return this slot to the freelist for
@@ -18005,7 +18032,20 @@ int64_t nova_rt_spawn(int64_t fn_ptr, int64_t ctx_ptr) {
     int64_t _sp_ctx = nova_rt_deep_copy(ctx_ptr);
     _sp_t->active_arena = _sp_saved;
     if (nova_green_enabled() && nova_flag_get(&nova_sched_running)) {
-        return nova_rt_sched_spawn(_sp_ctx);
+        /* Phase 4: the copy owns its captures (deep_copy_rec returns owned references), but a closure
+           record frees only its header. Record which slots hold objects now, while that is exact, so
+           the task releases them at finish. Only an unhashed (closure) copy; a hashed struct releases
+           its own fields. */
+        uint64_t _sp_mask = 0;
+        if ((uint64_t)_sp_ctx >= 0x10000ULL && nova_mem_find_tag((void*)(uintptr_t)_sp_ctx) == NOVA_MEM_STRUCT
+            && !NOVA_STRUCT_HASHED((void*)(uintptr_t)_sp_ctx)) {
+            int64_t _ns = NOVA_STRUCT_NSLOTS((void*)(uintptr_t)_sp_ctx);
+            int64_t* _sl = (int64_t*)(uintptr_t)_sp_ctx;
+            for (int64_t _i = 1; _i < _ns && _i < 64; _i++)
+                if ((uint64_t)_sl[_i] >= 0x10000ULL && nova_mem_find_tag((void*)(uintptr_t)_sl[_i]) != (NovaMemTag)-1)
+                    _sp_mask |= (1ull << _i);
+        }
+        return nova_rt_sched_spawn_at_mask(_sp_ctx, -1, _sp_mask);
     }
     nova_is_multithreaded = 1;
     if (!nova_pool) nova_pool_init();
@@ -18086,6 +18126,18 @@ int64_t nova_rt_spawn(int64_t fn_ptr, int64_t ctx_ptr) {
 #endif
 
     return (int64_t)(uintptr_t)proc;
+}
+
+/* Phase 4 compiler hand-off: `spawn f(args)` builds a fresh closure record at the spawn site and
+   never touches it again, but nova_rt_spawn borrows its record (a `spawn some_closure` passes one the
+   spawner still holds), so every such spawn left the record behind: one block per task. This entry
+   takes the record: the task gets its deep copy as before, and the record's header is freed (a
+   closure record frees only its header; its captures are the spawner's). For the compiler's
+   `spawn f(args)` lowering only. */
+int64_t nova_rt_spawn_owned(int64_t fn_ptr, int64_t ctx_ptr) {
+    int64_t r = nova_rt_spawn(fn_ptr, ctx_ptr);
+    nova_rc_dec(ctx_ptr);
+    return r;
 }
 
 int64_t nova_rt_monitor(int64_t proc_handle) {
@@ -21784,6 +21836,7 @@ void nova_rt_cleanup(void) {
        directly above the "still-live objects = N" line it explains. */
     nova_cyc_report();
     nova_cyc_auto_report();   /* 4.5: NOVA_CYCLE_STATS=1 */
+    nova_sched_release_finished_mailboxes();
     /* #31 heap profiler: print the per-tag allocation breakdown at exit when requested. */
     if (getenv("NOVA_HEAP_PROFILE")) {
         const char* _hp_names[16] = {0};
