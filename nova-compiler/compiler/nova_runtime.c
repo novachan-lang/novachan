@@ -13082,6 +13082,7 @@ static void nova_posix_fiber_trampoline(void) {
    mark of live tasks bounds the address space (1.06 MB virtual per slot, lazily committed). One
    mutex guards the pool; it is a leaf lock (nothing else is taken while it is held). */
 #define NOVA_STACK_SLOT_SIZE   ((size_t)NOVA_POSIX_GUARD_SIZE + (size_t)NOVA_POSIX_STACK_SIZE)
+#define NOVA_FIBER_IN_SLOT     ((sizeof(NovaFiber) + 63) & ~(size_t)63)   /* top of a slot: the NovaFiber */
 #define NOVA_STACK_SLAB_SLOTS  64
 #define NOVA_STACK_WARM_KEEP   1024     /* warm stacks an idle carrier leaves resident */
 #define NOVA_STACK_WARM_HARD   (1 << 20) /* ring size (the task-slot limit): past it a release empties its stack at once */
@@ -13211,17 +13212,20 @@ static int nova_fiber_stack_trim(int batch) {
 }
 
 int64_t nova_rt_fiber_create(int64_t closure) {
-    NovaFiber* f = (NovaFiber*)calloc(1, sizeof(NovaFiber));
-    if (!f) return 0;
-
     /* #20: 1MB usable stack + 64KB guard (was 32KB + one 4KB page). Lazily committed, so RSS is
        only the touched pages. The 64KB guard guarantees no frame can leap past it into a
        neighbor's memory (the silent-corruption hazard). 5.x: the slot comes from the stack pool
-       above (slabs, guard markers, reuse) instead of an mmap + mprotect of its own. */
+       above (slabs, guard markers, reuse) instead of an mmap + mprotect of its own, and the
+       NovaFiber itself lives at the TOP of its slot, above the first frame: no calloc/free per
+       task, and it shares the page the first frame touches anyway (a parked task's whole
+       footprint is one stack page plus its NovaSchedTask). nova_sched_reclaim_fiber releases the
+       slot, and with it the struct. */
     size_t total = NOVA_STACK_SLOT_SIZE;
-
-    f->stack_mem = nova_fiber_stack_acquire();
-    if (!f->stack_mem) { free(f); return 0; }
+    uint8_t* slot = nova_fiber_stack_acquire();
+    if (!slot) return 0;
+    NovaFiber* f = (NovaFiber*)(slot + total - NOVA_FIBER_IN_SLOT);
+    memset(f, 0, sizeof(NovaFiber));   /* a reused warm slot holds the previous fiber's bytes */
+    f->stack_mem = slot;
 
     f->stack_alloc = total;
     f->entry_fn = closure;
@@ -13230,7 +13234,7 @@ int64_t nova_rt_fiber_create(int64_t closure) {
     f->tsan_fiber = __tsan_create_fiber(0);
 #endif
 
-    uint64_t* sp = (uint64_t*)(f->stack_mem + total);
+    uint64_t* sp = (uint64_t*)f;        /* the stack starts just below the NovaFiber (64-aligned) */
     sp = (uint64_t*)((uintptr_t)sp & ~0xFULL);
 #if defined(__aarch64__)
     /* Seed the frame that nova_asm_switch's RESTORE half unwinds: it reloads x30 from
@@ -14036,6 +14040,11 @@ typedef struct {
     int inited;
 } NovaCarrierDeque;
 static NovaCarrierDeque g_carriers[64];
+/* 5.x runnext: one task per carrier that runs next (nova_sched_wake_enqueue / nova_rq_pop). Read and
+   written only by that carrier's own thread, so plain fields; a task there has in_rq == 1. */
+#define NOVA_RUNNEXT_MAX 64
+static NovaSchedTask* g_runnext[64];
+static int g_runnext_streak[64];
 /* S-a single-poller (FORGE_ACCEPT_POLLER_PLAN.md): ONE dedicated poller thread owns select(); idle carriers
    park on their per-carrier cv instead of each polling the global nova_io_waiters (which was a thundering herd
    fighting the old global scheduler lock). Gated single_poller_mode = g_carrier_count>1. N=1 takes NONE of this (byte-identical:
@@ -14222,8 +14231,19 @@ static NovaSchedTask* nova_rq_pop(void) {
        claimed by one carrier ran in 7.2 s at N=4 on that carrier alone, 2.1 s with stealing.
        At N=1 the deque path is skipped entirely (the existing linked-list pop, byte-identical). */
     if (g_carrier_count > 1) {
+        /* 5.x: the carrier's runnext slot first (see nova_sched_wake_enqueue), except after
+           NOVA_RUNNEXT_MAX runnext pops in a row: then the deque goes first once, so a pair of
+           tasks waking each other cannot starve the tasks queued behind them. */
+        int cid = NOVA_TLS(nova_carrier_id) & 63;
+        NovaSchedTask* rn = g_runnext[cid];
+        if (rn && g_runnext_streak[cid] < NOVA_RUNNEXT_MAX) {
+            g_runnext[cid] = NULL; rn->in_rq = 0; g_runnext_streak[cid]++;
+            return rn;
+        }
+        g_runnext_streak[cid] = 0;
         NovaSchedTask* lt = nova_deque_pop_local();
         if (lt) return lt;
+        if (rn) { g_runnext[cid] = NULL; rn->in_rq = 0; return rn; }
     }
     NovaSchedTask* t = NULL;
     /* 5.3: peek the injector's length first, so an idle carrier's loop takes no shared lock when there
@@ -14389,7 +14409,29 @@ static int g_wake_local = 0;   /* set once in nova_rt_main_dispatch */
 static void nova_sched_wake_enqueue(NovaSchedTask* t) {
     if (g_wake_local && t->steal_ok && !t->pinned) {
         NovaSchedTask* me = NOVA_TLS(nova_sched_current);
-        if (me && me != t) { t->home_carrier = NOVA_TLS(nova_carrier_id); t->wake_fresh = 1; }
+        if (me && me != t) {
+            /* RUNNEXT: the woken task goes into this carrier's runnext slot, which only this
+               carrier's thread reads or writes (the waker runs on it now; nova_rq_pop takes from
+               it), so no lock and no condvar signal: the carrier runs it as soon as the waker
+               parks or yields. It is not stealable there, which is the point (wake_fresh below
+               covers a task that was bumped to the deque). The previous occupant, if any, moves
+               to this carrier's deque. Thieves can still take that one, and nova_rq_pop bounds
+               how long runnext may jump the deque (NOVA_RUNNEXT_MAX). */
+            int cid = NOVA_TLS(nova_carrier_id) & 63;
+            t->home_carrier = cid;
+            t->wake_fresh = 1;
+            if (t->in_rq && (g_watchdog_on || g_carrier_count > 1)) {
+                fprintf(stderr, "[FATAL] M:N double-enqueue (runnext %d): task=%p status=%d -- aborting before double-process\n",
+                        cid, (void*)t, t->status);
+                abort();
+            }
+            NovaSchedTask* old = g_runnext[cid];
+            t->in_rq = 1;
+            t->next = NULL;
+            g_runnext[cid] = t;
+            if (old) { old->in_rq = 0; nova_carrier_enqueue(cid, old); }
+            return;
+        }
     }
     nova_sched_enqueue_task(t);
 }
@@ -15974,7 +16016,9 @@ static void nova_sched_reclaim_fiber(NovaSchedTask* t) {
 #ifdef NOVA_TSAN_FIBERS
     if (fib->tsan_fiber) __tsan_destroy_fiber(fib->tsan_fiber);
 #endif
-    if (fib->stack_mem) nova_fiber_stack_release(fib->stack_mem);   /* 5.x: back to the pool */
+    /* 5.x: back to the pool. The NovaFiber lives in its own slot (nova_rt_fiber_create), so it is
+       released with it: nothing may touch fib after this. */
+    if (fib->stack_mem) { nova_fiber_stack_release(fib->stack_mem); return; }
 #endif
     free(fib);
 }
