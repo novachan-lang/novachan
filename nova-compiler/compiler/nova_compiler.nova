@@ -9985,7 +9985,7 @@ fn _wb6_is_fresh_string(fname: string) -> bool
 // the caller drops that count like any fresh value. tools/check_builtin_kinds.py fails when a
 // runtime function returns a nova_coll_alloc object and is not named here.
 fn _wb6_is_fresh_handle(fname: string) -> bool
-    find("|nova_rt_pq_create|nova_rt_deque_create|nova_rt_smap_create|nova_rt_lru_create|nova_rt_ringbuf_create|nova_rt_buffer_create|nova_rt_buffer_create_cap|nova_rt_weak_upgrade|", "|" + fname + "|") != -1
+    find("|nova_rt_pq_create|nova_rt_deque_create|nova_rt_smap_create|nova_rt_lru_create|nova_rt_ringbuf_create|nova_rt_buffer_create|nova_rt_buffer_create_cap|nova_rt_weak_upgrade|nova_rt_split|", "|" + fname + "|") != -1
 
 // ── C-01 §8.75: Result/Option boxes are released ──────────────────────────────────────────────
 // A box made by ok/err/some/none and returned by a user fn was never dropped by compiled code, on
@@ -11708,6 +11708,10 @@ fn _rb_needs_met(e: IrEmitter, needs: string) -> bool
 // their retain is MOVE-on-insert, a separate and riskier change that must not ride along here.
 fn _wb6_is_borrowing_consumer(fname: string) -> bool
     if fname == "nova_rt_str_concat" or fname == "nova_rt_str_concat_safe"
+        return true
+    // Phase 4 (worker 3): readers that keep no reference, checked in nova_runtime.c: the length of a
+    // list or string (`len(split(t, " "))`, `len("a" + b)`) and printing one (`print("x" + s)`).
+    if fname == "nova_rt_len_any" or fname == "nova_rt_list_len" or fname == "nova_rt_print_str" or fname == "nova_rt_print_any"
         return true
     false
 
@@ -33919,6 +33923,11 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                 // storage; mark it kind 1 so generic reads tag on egress.
                 if len(value) > 0 and slice(value, 0, 1) == "I"
                     ire_indent(e, "call i64 @nova_rt_list_mark_int(i64 " + dest + ")")
+                // Phase 4 (worker 3): each fresh element the appends above took a count of is now held
+                // only by the list.
+                for _mle in args
+                    if contains(e.ire_fullrc_drop, "@tmpv@" + _mle)
+                        ire_indent(e, "call i64 @nova_rt_rc_drop_temp(i64 " + _mle + ")")
                 e.ire_reg_types[dest] = "list"
                 e.ire_owned[dest] = 1        // total-RC S1: a freshly-built list is OWNED. Inert metadata.
             else if op == "make_dict"
@@ -34272,6 +34281,10 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                     // original temp is even more clearly dead; both are safe.
                     if contains(e.ire_fullrc_drop, "@tmpv@" + args[2])
                         ire_indent(e, "call i64 @nova_rt_rc_drop_temp(i64 " + args[2] + ")")
+                    // Phase 4 (worker 3): a fresh key. dict_set counted it if new and kept no
+                    // reference if present, so ours is dead now.
+                    if args[1] != args[2] and contains(e.ire_fullrc_drop, "@tmpv@" + args[1])
+                        ire_indent(e, "call i64 @nova_rt_rc_drop_temp(i64 " + args[1] + ")")
                 else
                     let is_gtmp = ire_fresh_tmp(e, "_is.gv")
                     let is_gv = args[2]
@@ -34292,6 +34305,9 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                     if is_raw_key
                         is_gcallee = "nova_rt_index_set_r"
                     ire_indent(e, is_gtmp + " = call i64 @" + is_gcallee + "(i64 " + args[0] + ", i64 " + is_idx + ", i64 " + is_gv + ")")
+                    // Phase 4 (worker 3): a fresh key (dict_set's rule, as in the dict branch above)
+                    if args[1] != args[2] and contains(e.ire_fullrc_drop, "@tmpv@" + args[1])
+                        ire_indent(e, "call i64 @nova_rt_rc_drop_temp(i64 " + args[1] + ")")
                     // W5b soundness: nova_rt_index_set dispatches to list_set
                     // or dict_set, both of which incref. Mark args[2]'s slot.
                     if contains(e.ire_load_origin, args[2])
@@ -34328,6 +34344,8 @@ fn ire_emit_inst(e: IrEmitter, inst: IrInst)
                 ire_indent(e, "br label %" + ll_join)
                 ire_line(e, ll_join + ":")
                 ire_indent(e, dest + " = phi i64 [ " + ll_v + ", %" + ll_fast + " ], [ " + ll_sv + ", %" + ll_slow + " ]")
+                if contains(e.ire_fullrc_drop, "@tmpv@" + args[0])
+                    ire_indent(e, "call i64 @nova_rt_rc_drop_temp(i64 " + args[0] + ")")
             else if op == "copy"
                 // LOCK-4 inc3c-part2: a copy carrying a sized width NARROWS. This is what makes an
                 // annotation a real type rather than a label -- the IR bridge used to width-TAG the
@@ -35001,6 +35019,10 @@ fn ire_emit_function(e: IrEmitter, func: IrFunction)
                                                 IrType(_w6ok, _w6on, _w6op, _w6oid) =>
                                                     if _w6ok == "str"
                                                         _wb6_owned[_w6d] = 1
+                                        // Phase 4 (worker 3): a list or dict literal is a fresh object with one
+                                        // count, like a fresh call result (worker 2's 4.1 hand-off).
+                                        if (_w6o == "make_list" or _w6o == "make_dict") and _w6d != ""
+                                            _wb6_owned[_w6d] = 1
                                         let _w6ai = 0
                                         while _w6ai < len(_w6a)
                                             let _w6r = _w6a[_w6ai]
@@ -35031,6 +35053,18 @@ fn ire_emit_function(e: IrEmitter, func: IrFunction)
                                             // so the VALUE (args[2]) is a MOVE candidate; args[0]/[1]
                                             // (container, key) are NOT.
                                             if _w6o == "index_set" and _w6ai == 2
+                                                _w6cons = true
+                                            // Phase 4 (worker 3): a dict KEY: nova_rt_dict_set takes its own count of a
+                                            // new key and keeps no reference to a key already present, so a
+                                            // fresh key (`d["k" + s] = v`) is dead after the store either way.
+                                            if _w6o == "index_set" and _w6ai == 1
+                                                _w6cons = true
+                                            // the length of a fresh list (`len(split(t, " "))`, IR op list_len)
+                                            if _w6o == "list_len" and _w6ai == 0
+                                                _w6cons = true
+                                            // an element of a list literal: the literal's append takes its own
+                                            // count (`[[1], [2]]` left both inner lists behind)
+                                            if _w6o == "make_list"
                                                 _w6cons = true
                                             // Marking is by VALUE register, so the consuming
                                             // instruction's dest is irrelevant — index_set has NO
