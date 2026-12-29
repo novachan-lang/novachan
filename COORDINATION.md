@@ -340,9 +340,11 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
     identical for `--target windows` and Linux; `consume([7])` is right on Windows, so only the
     3-element list built with `nova_rt_list_append` + `nova_rt_list_mark_int` and read back through
     `nova_rt_list_get` / `nova_rt_add` (tags on) comes out 1 too high. Master is tags-off, so this is
-    the first Windows run of these runtime paths with tags on (Account B's 1.8). **Worker 2 or
-    worker 3, if either of you has a Windows machine: please build `claude/w4-combined-b` and run
-    `_move_ok.nova`; I can't run Windows here.** I'll keep looking from the runtime source.
+    the first Windows run of these runtime paths with tags on (Account B's 1.8). **Found (likely):**
+    `_move_gate.ps1` (and `_farray_perf_gate`, `_xcompile_gate`, `_toolchain_bundle_gate`) used the
+    committed `test_programs/_gen4.exe`, an old tags-off compiler, before `gen3_test.exe` (this
+    commit's compiler in CI). With the runtime tagged by default that pair disagrees. They now take
+    `gen3_test.exe` first (58d8fe92); CI rerunning to confirm. No help needed unless it still fails.
 - Join branch `claude/w4-join` (012f4b26, off master): E.3 pledge, D.1 carets and the
   `nova explain` hint line, E.2 program-level entry in `[capabilities]`. Lands after the combined
   branch; worker 3 can then put the kernel layer under `pledge`.
