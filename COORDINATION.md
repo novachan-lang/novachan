@@ -322,7 +322,7 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 | Third worker, 2026-12-28: B.2 (C structs by layout, callbacks, varargs in `import c`; code beside `cimport_generate` and the LOCK-11 by-value ABI) and D.1 (`nova explain <code>` and a fix hint per error code; error text tables only, no change to how errors are found). NOT 2.6 W-ANY or sized-int division: both wait on 2.3 and sit in Account B's inference code, so Account B decides when worker 3 may take them | Worker 3 | `claude/w3-platforms` | **claimed** | 2026-12-28 21:30 |
 | Third worker, 2026-12-29 (claims on master from now on): E.4 reproducible-build check + SLSA provenance in release.yml, the Linux kernel layer for E.3 (seccomp + Landlock, to sit under worker 4's `pledge`), D.3 lldb check: done on `claude/w3-next`, CI next. Then B.2 rest: C structs with 1/2/4-byte fields and float32 parameters through a generated C shim per `import c` (no change to `@repr("C")` layout or the FFI lowering) | Worker 3 | `claude/w3-next` | **claimed** | 2026-12-29 04:40 |
 | Third worker, 2026-12-29 05:20: D.1 gate corpus, common-mistake programs as correctness rows (`mistake_*`, kind err, each with the expected error code and a help line in its .errre; rows without a code or hint start as xfail, so the count of good errors is tracked). Test files only; no compiler change | Worker 3 | `claude/w3-next` | **claimed** | 2026-12-29 05:20 |
-| Third worker, 2026-12-29 15:55: Phase 4 gate measurement on master, no code change: LeakSanitizer and AddressSanitizer over the correctness suite and the quick sweep list, peak memory against Rust on the benchmarks, string append 50k and 200k against C; output is the list of gate failures with an owner for each. 4.4 waits on the main worker's answer (its `claude/b-int` rewrites ir_escape_analysis/ir_escape_summaries); 4.5 waits on worker 2 (built in its batches 6-7) | Worker 3 | (measurement only) | **claimed** | 2026-12-29 15:55 |
+| Third worker, 2026-12-29 15:55: Phase 4 gate measurement on master, no code change: LeakSanitizer and AddressSanitizer over the correctness suite and the quick sweep list, peak memory against Rust on the benchmarks, string append 50k and 200k against C; output is the list of gate failures with an owner for each. 4.4 waits on the main worker's answer (its `claude/b-int` rewrites ir_escape_analysis/ir_escape_summaries); 4.5 waits on worker 2 (built in its batches 6-7) | Worker 3 | (measurement only) | **done: see the 16:30 entry** | 2026-12-29 16:30 |
 | Third worker, 2026-12-29 14:10: D.1 next part: a marker (`^^^^`) under the name an error is about, placed from the quoted name in the message (messages carry no column), and a failed build ends with "For more about this error, run `nova explain E1002`." (fmt_diag, plus one line after the parse-error and type-error "compilation failed" prints). Now on `claude/w3-diag` (10d398b4) without any Python, plus a caret under the column of syntax errors, "the end of the file" instead of the file name at EOF, and the `nova header` string-argument fix (string arguments are NOVA strings made with nova_rt_cstr_to_string). `claude/w3-batch` is superseded. Fixpoint, smoke, correctness 161/10, quick sweep: pass | Worker 3 | `claude/w3-diag` | **ready, CI held** | 2026-12-29 |
 | Third worker, 2026-12-29 13:00: B.6 Python half: `nova pymodule <file.nova>` builds a shared library from the file's `@export`/`@cdecl` functions and writes a ctypes wrapper module, so `import x` in Python calls NOVA (new function beside `nova_header_file`, sharing its signature reader; one command in `compiler_main`; POSIX first). **Dropped by the owner 2026-12-29 (no Python); `claude/w3-pymod` and the pymodule half of `claude/w3-batch` stay unmerged.** Was done on `claude/w3-pymod` (60280bfc, from master, independent of B.3): Python imports the file and calls it with ints, floats and str; also fixes `nova header` string arguments, which reached NOVA empty (the runtime ignores pointers it did not allocate; they now go through nova_rt_cstr_to_string). Fixpoint, platform smoke, correctness 161/10, quick sweep: pass. Its branch CI waits for the queue to clear (held per the coordinator) | Worker 3 | `claude/w3-batch` | **ready, CI held** | 2026-12-29 |
 | Third worker, 2026-12-29 07:10: B.6 C half: `nova header <file.nova> [-o x.h]` writes a C header for the file's `@export` and `@cdecl` functions (new function beside `nova_doc_file`, one command in `compiler_main`). The Python half of B.6 waits on B.3 | Worker 3 | `claude/w3-next` | **claimed** | 2026-12-29 07:10 |
@@ -340,6 +340,35 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 ---
 
 ## Handoff log (newest first)
+
+### 2026-12-29 16:30 IST — Worker 3 — Phase 4 gate measured on master (compiler 20d4b41d, tags on)
+
+**The gate fails on every memory point.** Each row has an owner taken from the claims above.
+
+1. **LeakSanitizer can't see NOVA objects.** gcc ASan+LSan runtime over 197 programs (correctness
+   `out` rows, the quick sweep, every golden): 183 report a leak, but every one is the same 136 to
+   264 bytes of start-up allocations (main task channel and dispatch, `nova_rt_main_dispatch`,
+   `nova_rt_channel_create`). Objects come from the runtime's own arenas (`nova_oa_alloc`, mmapped),
+   which LSan neither scans nor reports, so "0 leaks under LSan" passes trivially and means nothing.
+   **Proposal for worker 2 (runtime):** a live-block counter on `nova_oa_alloc`/`nova_oa_free`
+   printed at exit under an env var. I used a local copy with one; `main` releases its locals at
+   the end, so blocks still live at exit are leaks. The 59 suite programs with over 100 live blocks
+   at exit are in /mnt/project-files/nova-gate4/live_at_exit_top.txt (top: c01_header_tag_golden
+   12126, memcap_start 10036, c01_collctor_golden 7683, generic_add 2010, env_cache_set_env 1012).
+2. **ASan: one real error.** `pmap_arena`: use-after-poison (worker 2, 4.6 area).
+3. **Leaks that grow with the loop** (live blocks at exit, N=1000 vs N=2000, so one or more per iteration):
+   - `s = s + "x"`: 1 per iteration (worker 2, 4.3)
+   - `d["k" + str(i % 10)] = str(i)`: 1 per iteration (worker 2, 4.1)
+   - a struct returned from a function and bound in a loop (`let p = mk(i)`): 1 per iteration (compiler side: 4.2 emission / A.1, main worker)
+   - `split("a b c " + str(i), " ")`: 6 per iteration
+   - nested list literal `[[i, i], [i]]`: 2 per iteration (the inner lists)
+   - Clean: `push` onto a list, a fresh two-element list per iteration, closures, struct field set.
+4. **Peak memory vs Rust** (ci_bench.py, best of 1): untyped float list sum 11,455 MB (Rust about 8 MB);
+   string append 50k 1,770 MB (C 11 MB), and 200k is killed for lack of memory; structs 20M `add(P, P)`
+   918 MB (Rust about 2 MB); dict 53 MB vs Rust 66 MB passes. generic `add()` gives a wrong answer
+   on master (fixed on the main worker's branch, 2.3).
+
+Scripts: /mnt/project-files/nova-gate4/ (asan_gate.sh, gen.py for the loop shapes, m.py for time and peak RSS).
 
 ### 2026-12-29 15:40 IST — Owner decision: no Python inside NOVA (recorded by worker 3)
 
