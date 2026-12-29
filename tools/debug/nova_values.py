@@ -10,7 +10,10 @@ safe at any stop. NOVA's uniform value model (nova_runtime.c):
   * dict   {int64 *keys; int64 *vals; uint64 *hashes; int64 size; ...}  (insertion order)
   * box    {int64 kind; int64 payload}  (0 bool, 1 float bits, 2 null, 3 int)
   * a string literal compiled into the program has no header: shown when it reads as text.
-`mem` is an object with u32(addr), u64(addr) and cstr(addr, limit) that raise on a bad read.
+`mem` is an object with u32(addr), u64(addr) and cstr(addr, limit) that raise on a bad read, and
+`tags`: true when the program stores ints tagged (C-01: value << 1 | 1, the runtime's
+nova_debug_tags_active). A word inside a list or dict that is odd is then a tagged int; a local
+(depth 0) is never decoded this way, as a typed int local holds the raw number.
 """
 import struct
 
@@ -40,6 +43,8 @@ def _quote(s):
 def render(v, mem, depth=0):
     v &= 0xFFFFFFFFFFFFFFFF
     sv = _s64(v)
+    if depth > 0 and (v & 1) and getattr(mem, "tags", False):
+        return str(sv >> 1)
     if v < 0x10000 or sv < 0:
         return str(sv)
     try:

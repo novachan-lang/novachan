@@ -14,8 +14,12 @@ out="${2:-$root/nova-compiler/compiler}"
 src="$root/nova-compiler/compiler/nova_compiler.nova"
 mkdir -p "$out"
 export NOVA_NO_CACHE=1
+case "$nova" in /*) ;; *) nova="$PWD/$nova" ;; esac
+case "$out" in /*) ;; *) out="$PWD/$out" ;; esac
 emit() {  # target file triple
-    env -u NOVA_NO_FULLRC "$nova" compile --target "$1" -o "$out/$2" "$src" > /dev/null
+    # Compiled from the compiler directory with a relative source path: the run-time stop for an
+    # unmatched match names its file, and an absolute path would put this checkout's path in a seed.
+    ( cd "$(dirname "$src")" && env -u NOVA_NO_FULLRC "$nova" compile --target "$1" -o "$out/$2" "$(basename "$src")" > /dev/null )
     rm -f "$out/$2.key"
     grep -m1 '^target triple' "$out/$2" | grep -q "\"$3\"" \
         || { echo "error: $2 is not $3"; exit 1; }

@@ -18,6 +18,11 @@ import nova_values  # noqa: E402
 class _Mem:
     def __init__(self):
         self.inf = gdb.selected_inferior()
+        self.tags = False
+        try:
+            self.tags = int(gdb.parse_and_eval("*(int*)&nova_debug_tags_active")) != 0
+        except Exception:
+            pass   # a runtime from before the marker: ints are raw
 
     def _read(self, addr, n):
         return bytes(self.inf.read_memory(addr, n))

@@ -18,6 +18,15 @@ import nova_values  # noqa: E402
 class _Mem:
     def __init__(self, process):
         self.p = process
+        self.tags = False
+        try:
+            target = process.GetTarget()
+            syms = target.FindSymbols("nova_debug_tags_active")
+            if syms.GetSize() > 0:
+                addr = syms.GetContextAtIndex(0).GetSymbol().GetStartAddress().GetLoadAddress(target)
+                self.tags = self.u32(addr) != 0
+        except Exception:
+            pass   # a runtime from before the marker: ints are raw
 
     def u32(self, addr):
         err = lldb.SBError()

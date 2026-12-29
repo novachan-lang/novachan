@@ -1741,6 +1741,13 @@ static void nova_findtag_ambiguity_dump(void) {
 #ifndef NOVA_TAGS_ACTIVE
 #define NOVA_TAGS_ACTIVE 1
 #endif
+/* D.3 with C-01: the debugger scripts (tools/debug/nova_values.py) read this to know whether an
+   odd word inside a list or dict is a tagged int (value << 1 | 1) or a raw one. Pure data, never
+   read by the program. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((used))
+#endif
+const int nova_debug_tags_active = NOVA_TAGS_ACTIVE;
 
 /* The FULL PROBE (was nova_mem_find_tag until C-01 §8.79): classify an ARBITRARY word, where an
    integer may sit unmarked in a uniform slot (tags off) and may equal a NOVA object's address.
@@ -2507,6 +2514,19 @@ int64_t nova_rt_mod_i64(int64_t a, int64_t b) {
     if (b == 0) return 0;
     if (b == -1) return 0;
     return a % b;
+}
+
+/* Roadmap 3.3: the rare side of a compiled int `/` or `%` whose divisor is 0 (op 0 is `/`, 1 is `%`).
+   Names the function, line and dividend, then stops like any panic. */
+int64_t nova_rt_div_zero_fail(int64_t op, int64_t a, int64_t line, int64_t fn_name) {
+    const char* fn = fn_name ? (const char*)(uintptr_t)fn_name : "?";
+    char msg[256];
+    snprintf(msg, sizeof msg, "division by zero in %s, line %lld: %lld %s 0",
+             fn, (long long)line, (long long)a, op == 0 ? "/" : "%");
+    fprintf(stderr, "NOVA panic: %s\n", msg);
+    fflush(stderr);
+    nova_panic(msg);
+    return 0;
 }
 
 NOVA_NOINLINE static int64_t nova_rt_unbox_slow(int64_t handle) {
@@ -29249,6 +29269,51 @@ int64_t nova_rt_overflow_panic(void) {
     return 0;
 }
 
+/* Roadmap 3.4: the rare side of a compiled overflow check on a plain `int` +, - or *. Names the
+   function, the source line, the operation and both operands, so the message says what overflowed, then stops like any panic. */
+int64_t nova_rt_overflow_fail(int64_t op, int64_t a, int64_t b, int64_t line, int64_t fn_name) {
+    const char* sym = op == 0 ? "+" : op == 1 ? "-" : op == 2 ? "*" : op == 3 ? "**" : "/";
+    const char* fn = fn_name ? (const char*)(uintptr_t)fn_name : "?";
+    char msg[320];
+    if (op == 4)
+        snprintf(msg, sizeof msg, "integer overflow in %s, line %lld: %lld %s %lld does not fit in an int",
+                 fn, (long long)line, (long long)a, sym, (long long)b);
+    else
+        snprintf(msg, sizeof msg, "integer overflow in %s, line %lld: %lld %s %lld does not fit in an int"
+                 " (use wrapping_%s if it is meant to wrap)",
+                 fn, (long long)line, (long long)a, sym, (long long)b, op == 0 ? "add" : op == 1 ? "sub" : op == 2 ? "mul" : "pow");
+    fprintf(stderr, "NOVA panic: %s\n", msg);
+    fflush(stderr);
+    nova_panic(msg);
+    return 0;
+}
+
+/* Roadmap 3.4: wrapping_add/sub/mul when called through a function value; a direct call compiles to
+   the bare instruction. Unsigned arithmetic, so the wrap is defined behaviour in C. */
+int64_t nova_rt_wrapping_add(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
+int64_t nova_rt_wrapping_sub(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }
+int64_t nova_rt_wrapping_mul(int64_t a, int64_t b) { return (int64_t)((uint64_t)a * (uint64_t)b); }
+int64_t nova_rt_int_pow(int64_t base, int64_t exp);
+int64_t nova_rt_wrapping_pow(int64_t base, int64_t exp) { return nova_rt_int_pow(base, exp); }
+
+/* Roadmap 3.4: int ** int with overflow checks on. Same result as nova_rt_int_pow (a negative
+   exponent gives 0) when it fits; stops with the overflow message when it does not. Squaring is
+   only checked when another multiply still needs it, so 2 ** 62 does not fail on an unused square. */
+int64_t nova_rt_int_pow_checked(int64_t base, int64_t exp, int64_t line, int64_t fn_name) {
+    if (exp < 0) return 0;
+    int64_t result = 1, b = base;
+    int64_t e = exp;
+    while (e > 0) {
+        if (e & 1) {
+            if (__builtin_mul_overflow(result, b, &result)) break;
+        }
+        e >>= 1;
+        if (e > 0 && __builtin_mul_overflow(b, b, &b)) break;
+    }
+    if (e > 0) nova_rt_overflow_fail(3, base, exp, line, fn_name);
+    return result;
+}
+
 int64_t nova_rt_checked_add(int64_t a, int64_t b) {
     int64_t result;
 #if defined(__GNUC__) || defined(__clang__)
@@ -40185,4 +40250,113 @@ int64_t nova_rt_list_partition_even_odd(int64_t handle) {
     nova_rt_dict_set(out, nova_rt_create_string("even"), evens);
     nova_rt_dict_set(out, nova_rt_create_string("odd"), odds);
     return out;
+}
+
+/* ── Roadmap E.3: drop_capabilities("net,process,fs") ─────────────────────────────────────────
+   A program gives up capabilities it will not need, as OpenBSD's pledge does, and the KERNEL then
+   refuses them, so C code reached through FFI is held to it too. Linux only for now:
+     net      seccomp: socket() for any family but AF_UNIX fails with EPERM
+     process  seccomp: execve()/execveat() fail with EPERM
+     fs       Landlock (kernel 5.13+): every file open, create, remove and exec fails with EACCES;
+              files already open (stdout, stderr) keep working
+   Irreversible for the process and its threads. Returns 1 when every capability named was
+   dropped; 0 with get_error() set otherwise (unknown name, another platform, an older kernel),
+   in which case nothing at all was dropped. env and ffi cannot be dropped yet. */
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <linux/audit.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <sys/socket.h>
+#include <stddef.h>
+#include <errno.h>
+#if defined(__x86_64__)
+#define NOVA_CAP_AUDIT_ARCH AUDIT_ARCH_X86_64
+#else
+#define NOVA_CAP_AUDIT_ARCH AUDIT_ARCH_AARCH64
+#endif
+struct nova_landlock_attr { uint64_t handled_access_fs; };
+#define NOVA_LANDLOCK_CREATE 444
+#define NOVA_LANDLOCK_RESTRICT 446
+#define NOVA_LANDLOCK_FS_V1 ((1ULL << 13) - 1)   /* every filesystem right of Landlock ABI 1 */
+
+static int nova_cap_seccomp(int net, int proc) {
+    struct sock_filter f[24];
+    int n = 0;
+#define NOVA_BPF(c_, t_, f_, v_) do { f[n].code = (c_); f[n].jt = (t_); f[n].jf = (f_); f[n].k = (v_); n++; } while (0)
+    NOVA_BPF(BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, arch));
+    NOVA_BPF(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, NOVA_CAP_AUDIT_ARCH);
+    NOVA_BPF(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
+    NOVA_BPF(BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, nr));
+    if (proc) {
+        NOVA_BPF(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, SYS_execve);
+        NOVA_BPF(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
+        NOVA_BPF(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, SYS_execveat);
+        NOVA_BPF(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
+    }
+    if (net) {
+        /* socket(domain, ...): allowed for AF_UNIX only (local pipes stay usable) */
+        NOVA_BPF(BPF_JMP | BPF_JEQ | BPF_K, 0, 4, SYS_socket);
+        NOVA_BPF(BPF_LD | BPF_W | BPF_ABS, 0, 0, offsetof(struct seccomp_data, args[0]));
+        NOVA_BPF(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, AF_UNIX);
+        NOVA_BPF(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO | (EPERM & SECCOMP_RET_DATA));
+        NOVA_BPF(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
+    }
+    NOVA_BPF(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW);
+#undef NOVA_BPF
+    struct sock_fprog prog = { (unsigned short)n, f };
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return 0;
+    /* TSYNC: the filter covers every thread already running (the scheduler's carriers) */
+    if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &prog) != 0) return 0;
+    return 1;
+}
+#endif
+
+int64_t nova_rt_drop_capabilities(int64_t caps_ptr) {
+    const char* s = nova_str_safe(caps_ptr);
+    int net = 0, proc = 0, fs = 0;
+    char word[16];
+    size_t wl = 0;
+    for (const char* p = s ? s : ""; ; p++) {
+        if (*p == ',' || *p == ' ' || *p == '\0') {
+            if (wl > 0) {
+                word[wl] = '\0';
+                if (strcmp(word, "net") == 0) net = 1;
+                else if (strcmp(word, "process") == 0) proc = 1;
+                else if (strcmp(word, "fs") == 0) fs = 1;
+                else { nova_set_error("drop_capabilities: unknown or not droppable capability (net, process and fs can be dropped)"); return 0; }
+                wl = 0;
+            }
+            if (*p == '\0') break;
+        } else if (wl < sizeof(word) - 1) {
+            word[wl++] = *p;
+        } else {
+            nova_set_error("drop_capabilities: unknown capability"); return 0;
+        }
+    }
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+    int lfd = -1;
+    if (fs) {
+        /* create the Landlock ruleset first, so an older kernel fails before anything is dropped */
+        struct nova_landlock_attr attr = { NOVA_LANDLOCK_FS_V1 };
+        lfd = (int)syscall(NOVA_LANDLOCK_CREATE, &attr, sizeof(attr), 0);
+        if (lfd < 0) { nova_set_error("drop_capabilities: this kernel has no Landlock (needs Linux 5.13+), so fs cannot be dropped"); return 0; }
+    }
+    if ((net || proc || fs) && !nova_cap_seccomp(net, proc)) {
+        if (lfd >= 0) close(lfd);
+        nova_set_error("drop_capabilities: the kernel refused the seccomp filter");
+        return 0;
+    }
+    if (fs) {
+        int r = (int)syscall(NOVA_LANDLOCK_RESTRICT, lfd, 0);
+        close(lfd);
+        if (r != 0) { nova_set_error("drop_capabilities: Landlock restrict failed"); return 0; }
+    }
+    return 1;
+#else
+    (void)net; (void)proc; (void)fs;
+    nova_set_error("drop_capabilities: only supported on Linux (x86-64, arm64) so far");
+    return 0;
+#endif
 }

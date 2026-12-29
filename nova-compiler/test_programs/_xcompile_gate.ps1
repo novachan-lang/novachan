@@ -17,7 +17,11 @@ Set-Location $PSScriptRoot
 $root = (Resolve-Path "..").Path
 $env:NOVA_NO_CACHE = "1"
 $env:NOVA_HOME = $root
-$nova = if (Test-Path "$PSScriptRoot\_gen4.exe") { (Resolve-Path "$PSScriptRoot\_gen4.exe").Path } else { (Resolve-Path "$PSScriptRoot\gen3_test.exe").Path }
+# gen3_test.exe first: CI copies the compiler built from this commit there (and the local
+# bootstrap installs it under that name). The committed _gen4.exe is an old build; preferring it
+# tested a stale compiler, which with tags on by default (C-01 1.8) emits untagged code against
+# a tagged runtime (_move_ok printed sum=7).
+$nova = if (Test-Path "$PSScriptRoot\gen3_test.exe") { (Resolve-Path "$PSScriptRoot\gen3_test.exe").Path } else { (Resolve-Path "$PSScriptRoot\_gen4.exe").Path }
 $fail = 0
 $src = "_xcompile_probe.nova"
 
@@ -36,7 +40,9 @@ $targets = @(
     @("linux-arm64",  "aarch64-unknown-linux-gnu", "e-m:e"),
     @("macos",        "x86_64-apple-darwin",       "e-m:o"),
     @("macos-arm64",  "aarch64-apple-darwin",      "e-m:o"),
-    @("windows",      "x86_64-pc-windows-msvc",    "e-m:w"),
+    # Roadmap 7: `windows` is windows-gnu, the native default; windows-msvc is asked for by name.
+    @("windows",      "x86_64-pc-windows-gnu",     "e-m:w"),
+    @("windows-msvc", "x86_64-pc-windows-msvc",    "e-m:w"),
     @("wasm",         "wasm32-unknown-unknown",    "e-m:e")
 )
 
