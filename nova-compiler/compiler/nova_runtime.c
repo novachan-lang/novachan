@@ -36730,9 +36730,9 @@ int64_t nova_rt_py_to(int64_t obj) {
 
 /* str(obj) as a NOVA string (the error text when str() raises). */
 int64_t nova_rt_py_str(int64_t obj) {
-    const char* fallback = "<released py.Object>";
     if (!npy_ready()) return (int64_t)(uintptr_t)nova_fat_str_create(g_npy.err, strlen(g_npy.err));
     NPyObject* o = npy_handle_ptr(obj);
+    const char* fallback = npy_is_handle(obj) ? "<released py.Object>" : "<not a py.Object>";
     if (!o) return (int64_t)(uintptr_t)nova_fat_str_create(fallback, strlen(fallback));
     int st = npy_enter();
     int64_t r;
@@ -36755,7 +36755,7 @@ int64_t nova_rt_py_release(int64_t obj) {
 }
 
 /* ── B.4 export: nova.Buffer, a Python object exposing NOVA memory (PEP 3118 + DLPack) ─────── */
-typedef struct { int64_t nova; int64_t exports; } NPyExp;
+typedef struct { int64_t nova; int64_t exports; int64_t tensor; } NPyExp;
 static npy_ssize_t g_npy_hdr = 16;       /* PyObject header when PyObject_GetTypeData is absent (3.11) */
 
 static NPyExp* npy_exp(NPyObject* self) {
@@ -36763,76 +36763,110 @@ static NPyExp* npy_exp(NPyObject* self) {
     return (NPyExp*)(void*)((char*)self + g_npy_hdr);
 }
 
-/* What NOVA memory `v` currently is, as one flat C array. 0 when it cannot be shared as is. */
-static int npy_nova_layout(int64_t v, void** data, int64_t* n, int64_t* itemsize, const char** fmt,
-                           NDLDataType* dt, const char** why) {
+/* NOVA memory as one C-contiguous array: what both the buffer protocol and DLPack describe. */
+typedef struct {
+    void* data; int64_t n; int64_t isz; const char* fmt; NDLDataType dt;
+    int ndim; const int64_t* shape;      /* shape NULL: 1-D of n elements */
+    const char* why;                     /* set when the value cannot be shared as it is */
+} NPyLayout;
+
+/* The tensor at t (nova_rt_tensor_zeros / tensor_from_list: a RAW object {data, shape, rank,
+   size}), or NULL when t does not look like one. The caller asserts the type (the builtin is
+   typed); this only refuses what cannot be a live tensor. */
+static NovaTensor* npy_tensor_of(int64_t t) {
+    if ((uint64_t)t < 0x10000ULL || (t & 7)) return NULL;
+    if (nova_mem_find_tag((void*)(uintptr_t)t) != NOVA_MEM_RAW) return NULL;
+    NovaTensor* x = (NovaTensor*)(uintptr_t)t;
+    if (x->rank < 1 || x->rank > 32 || !x->shape || (x->size > 0 && !x->data)) return NULL;
+    int64_t s = 1;
+    for (int64_t i = 0; i < x->rank; i++) { if (x->shape[i] < 0) return NULL; s *= x->shape[i]; }
+    return s == x->size ? x : NULL;
+}
+
+static int npy_nova_layout(int64_t v, int tensor, NPyLayout* L) {
     static const char* tafmt[NOVA_TA_KINDS] = { "b", "B", "h", "H", "i", "I", "q", "Q", "f", "d" };
     static const uint8_t tacode[NOVA_TA_KINDS] = { NDL_INT, NDL_UINT, NDL_INT, NDL_UINT, NDL_INT, NDL_UINT,
                                                    NDL_INT, NDL_UINT, NDL_FLOAT, NDL_FLOAT };
-    *why = NULL;
+    memset(L, 0, sizeof(*L));
+    L->ndim = 1;
+    L->dt.lanes = 1;
+    if (tensor) {
+        NovaTensor* t = npy_tensor_of(v);
+        if (!t) { L->why = "not a tensor"; return 0; }
+        L->data = t->data; L->n = t->size; L->isz = 8; L->fmt = "d";
+        L->dt.code = NDL_FLOAT; L->dt.bits = 64;
+        L->ndim = (int)t->rank; L->shape = t->shape;
+        return 1;
+    }
     NovaTypedArray* ta = nova_ta_of(v);
     if (ta) {
-        *data = ta->data; *n = ta->size; *itemsize = nova_ta_elem_size(ta->kind);
-        *fmt = tafmt[ta->kind];
-        dt->code = tacode[ta->kind]; dt->bits = (uint8_t)(8 * *itemsize); dt->lanes = 1;
+        L->data = ta->data; L->n = ta->size; L->isz = nova_ta_elem_size(ta->kind);
+        L->fmt = tafmt[ta->kind];
+        L->dt.code = tacode[ta->kind]; L->dt.bits = (uint8_t)(8 * L->isz);
         return 1;
     }
     NovaBytes* b = nova_as_bytes(v);
     if (b) {
-        *data = b->data; *n = b->size; *itemsize = 1; *fmt = "B";
-        dt->code = NDL_UINT; dt->bits = 8; dt->lanes = 1;
+        L->data = b->data; L->n = b->size; L->isz = 1; L->fmt = "B";
+        L->dt.code = NDL_UINT; L->dt.bits = 8;
         return 1;
     }
     NovaList* l = nova_as_list(v);
     if (l) {
-        *data = l->data; *n = l->size; *itemsize = 8; dt->bits = 64; dt->lanes = 1;
-        if (l->elem_kind == 2) { *fmt = "d"; dt->code = NDL_FLOAT; return 1; }
-        if (l->elem_kind == 1) { *fmt = "q"; dt->code = NDL_INT; return 1; }
+        L->data = l->data; L->n = l->size; L->isz = 8; L->dt.bits = 64;
+        if (l->elem_kind == 2) { L->fmt = "d"; L->dt.code = NDL_FLOAT; return 1; }
+        if (l->elem_kind == 1) { L->fmt = "q"; L->dt.code = NDL_INT; return 1; }
         if (l->elem_kind == 0 && !NOVA_TAGS_ACTIVE) {
             /* tags off: a list of plain ints stores them raw, exactly an int64 array */
             for (int64_t i = 0; i < l->size; i++)
                 if (strcmp((const char*)(uintptr_t)nova_rt_type_of(l->data[i]), "int") != 0) {
-                    *why = "the list holds boxed or non-int values; build a float list by push, or use a typed array (f64[], i64[])";
+                    L->why = "the list holds boxed or non-int values; build a float list by push, or use a typed array (f64[], i64[])";
                     return 0;
                 }
-            if (l->size == 0) { *fmt = "q"; dt->code = NDL_INT; return 1; }
-            *fmt = "q"; dt->code = NDL_INT;
+            L->fmt = "q"; L->dt.code = NDL_INT;
             return 1;
         }
-        *why = "the list holds boxed values; build a float list by push, or use a typed array (f64[], i64[])";
+        L->why = "the list holds boxed values; build a float list by push, or use a typed array (f64[], i64[])";
         return 0;
     }
-    *why = "only a typed list, a typed array or bytes can be shared without copying";
+    L->why = "only a typed list, a typed array, bytes or a tensor can be shared without copying";
     return 0;
 }
 
-typedef struct { npy_ssize_t shape, stride; char fmt[4]; } NPyViewInfo;
+/* Per-export shape and strides (a NOVA list can change length between two exports). */
+typedef struct { char fmt[4]; int ndim; npy_ssize_t dims[]; } NPyViewInfo;   /* dims: shape then strides */
 
 static int npy_bf_getbuffer(NPyObject* self, NPyBuffer* view, int flags) {
     NPyExp* e = npy_exp(self);
-    void* data; int64_t n, isz; const char* fmt; NDLDataType dt; const char* why = NULL;
-    if (!e || !e->nova || !npy_nova_layout(e->nova, &data, &n, &isz, &fmt, &dt, &why)) {
-        g_npy.PyErr_SetString(g_npy.PyExc_BufferError, why ? why : "NOVA value is gone");
+    NPyLayout L;
+    if (!e || !e->nova || !npy_nova_layout(e->nova, (int)e->tensor, &L)) {
+        g_npy.PyErr_SetString(g_npy.PyExc_BufferError, (e && e->nova) ? L.why : "NOVA value is gone");
         return -1;
     }
-    NPyViewInfo* vi = (NPyViewInfo*)malloc(sizeof(NPyViewInfo));
+    NPyViewInfo* vi = (NPyViewInfo*)malloc(sizeof(NPyViewInfo) + 2 * (size_t)L.ndim * sizeof(npy_ssize_t));
     if (!vi || !npy_pin_add((void*)(uintptr_t)e->nova, 0, NULL, NULL)) {
         free(vi);
         g_npy.PyErr_SetString(g_npy.PyExc_BufferError, "out of memory");
         return -1;
     }
-    vi->shape = (npy_ssize_t)n; vi->stride = (npy_ssize_t)isz;
-    snprintf(vi->fmt, sizeof(vi->fmt), "%s", fmt);
-    view->buf = data;
+    vi->ndim = L.ndim;
+    snprintf(vi->fmt, sizeof(vi->fmt), "%s", L.fmt);
+    npy_ssize_t stride = (npy_ssize_t)L.isz;
+    for (int i = L.ndim - 1; i >= 0; i--) {
+        vi->dims[i] = L.shape ? (npy_ssize_t)L.shape[i] : (npy_ssize_t)L.n;
+        vi->dims[L.ndim + i] = stride;
+        stride *= vi->dims[i];
+    }
+    view->buf = L.data;
     g_npy.Py_IncRef(self);
     view->obj = self;
-    view->len = (npy_ssize_t)(n * isz);
-    view->itemsize = (npy_ssize_t)isz;
+    view->len = (npy_ssize_t)(L.n * L.isz);
+    view->itemsize = (npy_ssize_t)L.isz;
     view->readonly = 0;
-    view->ndim = 1;
+    view->ndim = L.ndim;
     view->format = (flags & NPY_BUF_FORMAT) ? vi->fmt : NULL;
-    view->shape = (flags & NPY_BUF_ND) == NPY_BUF_ND ? &vi->shape : NULL;
-    view->strides = (flags & NPY_BUF_STRIDES) == NPY_BUF_STRIDES ? &vi->stride : NULL;
+    view->shape = (flags & NPY_BUF_ND) == NPY_BUF_ND ? &vi->dims[0] : NULL;
+    view->strides = (flags & NPY_BUF_STRIDES) == NPY_BUF_STRIDES ? &vi->dims[L.ndim] : NULL;
     view->suboffsets = NULL;
     view->internal = vi;
     e->exports++;
@@ -36855,7 +36889,7 @@ static void npy_tp_dealloc(NPyObject* self) {
 }
 
 /* DLPack export: the deleter runs when the consumer (numpy, torch) is done with the tensor. */
-typedef struct { NDLManagedTensor mt; int64_t shape, stride; NPyObject* owner; } NPyDL;
+typedef struct { NDLManagedTensor mt; NPyObject* owner; int64_t dims[]; } NPyDL;   /* shape then strides */
 static void npy_dl_deleter(NDLManagedTensor* mt) {
     NPyDL* d = (NPyDL*)mt;
     int st = g_npy.PyGILState_Ensure();
@@ -36876,24 +36910,29 @@ static void npy_dl_capsule_dtor(NPyObject* cap) {
 static NPyObject* npy_m_dlpack(NPyObject* self, NPyObject* args, NPyObject* kwargs) {
     (void)args; (void)kwargs;   /* stream / max_version / dl_device / copy: CPU memory, legacy capsule */
     NPyExp* e = npy_exp(self);
-    void* data; int64_t n, isz; const char* fmt; NDLDataType dt; const char* why = NULL;
-    if (!e || !e->nova || !npy_nova_layout(e->nova, &data, &n, &isz, &fmt, &dt, &why)) {
-        g_npy.PyErr_SetString(g_npy.PyExc_BufferError, why ? why : "NOVA value is gone");
+    NPyLayout L;
+    if (!e || !e->nova || !npy_nova_layout(e->nova, (int)e->tensor, &L)) {
+        g_npy.PyErr_SetString(g_npy.PyExc_BufferError, (e && e->nova) ? L.why : "NOVA value is gone");
         return NULL;
     }
-    NPyDL* d = (NPyDL*)calloc(1, sizeof(NPyDL));
+    NPyDL* d = (NPyDL*)calloc(1, sizeof(NPyDL) + 2 * (size_t)L.ndim * sizeof(int64_t));
     if (!d || !npy_pin_add((void*)(uintptr_t)e->nova, 0, NULL, NULL)) {
         free(d); g_npy.PyErr_SetString(g_npy.PyExc_BufferError, "out of memory"); return NULL;
     }
     e->exports++;
-    d->shape = n; d->stride = 1;
-    d->mt.dl_tensor.data = data;
+    int64_t stride = 1;                  /* DLPack strides count elements, not bytes */
+    for (int i = L.ndim - 1; i >= 0; i--) {
+        d->dims[i] = L.shape ? L.shape[i] : L.n;
+        d->dims[L.ndim + i] = stride;
+        stride *= d->dims[i];
+    }
+    d->mt.dl_tensor.data = L.data;
     d->mt.dl_tensor.device.device_type = NDL_CPU;
     d->mt.dl_tensor.device.device_id = 0;
-    d->mt.dl_tensor.ndim = 1;
-    d->mt.dl_tensor.dtype = dt;
-    d->mt.dl_tensor.shape = &d->shape;
-    d->mt.dl_tensor.strides = &d->stride;
+    d->mt.dl_tensor.ndim = L.ndim;
+    d->mt.dl_tensor.dtype = L.dt;
+    d->mt.dl_tensor.shape = &d->dims[0];
+    d->mt.dl_tensor.strides = &d->dims[L.ndim];
     d->mt.dl_tensor.byte_offset = 0;
     d->mt.manager_ctx = d;
     d->mt.deleter = npy_dl_deleter;
@@ -36941,17 +36980,12 @@ static int npy_make_buffer_type(void) {
     return 1;
 }
 
-/* Share NOVA memory with Python without copying: Ok(nova.Buffer) for a typed array, bytes, a
-   raw-double (kind 2) or raw-int list, which supports the buffer protocol (memoryview,
-   numpy.asarray, numpy.frombuffer) and DLPack (numpy.from_dlpack, torch.from_dlpack). The
-   buffer object holds a count on the NOVA value; while a view of it is alive the value may be
-   read and written in place from both sides but not grown (see the pins above). */
-int64_t nova_rt_py_view(int64_t v) {
+static int64_t npy_view_impl(int64_t v, int tensor) {
     if (!npy_ready()) return npy_not_ready();
-    void* data; int64_t n, isz; const char* fmt; NDLDataType dt; const char* why = NULL;
-    if (!npy_nova_layout(v, &data, &n, &isz, &fmt, &dt, &why)) {
+    NPyLayout L;
+    if (!npy_nova_layout(v, tensor, &L)) {
         char m[256];
-        snprintf(m, sizeof(m), "py_view: %s", why);
+        snprintf(m, sizeof(m), "py_view: %s", L.why);
         return npy_err_str(m);
     }
     if (NOVA_RC_COUNT((void*)(uintptr_t)v) & NOVA_RC_ARENA_BIT)
@@ -36965,11 +36999,23 @@ int64_t nova_rt_py_view(int64_t v) {
         nova_rc_inc(v);
         e->nova = v;
         e->exports = 0;
+        e->tensor = tensor;
         r = nova_rt_ok(npy_wrap(o));
     }
     npy_leave(st);
     return r;
 }
+
+/* Share NOVA memory with Python without copying: Ok(nova.Buffer) for a typed array, bytes, a
+   raw-double (kind 2) or raw-int list, which supports the buffer protocol (memoryview,
+   numpy.asarray, numpy.frombuffer) and DLPack (numpy.from_dlpack, torch.from_dlpack). The
+   buffer object holds a count on the NOVA value; while a view of it is alive the value may be
+   read and written in place from both sides but not grown (see the pins above). */
+int64_t nova_rt_py_view(int64_t v) { return npy_view_impl(v, 0); }
+
+/* The same for a tensor (std tensor_zeros / tensor_from_list): an N-d float64 C array of its
+   shape. A tensor's buffer never moves, so nothing is pinned against growth. */
+int64_t nova_rt_py_view_tensor(int64_t t) { return npy_view_impl(t, 1); }
 
 /* ── B.4 import: Python memory as a NOVA typed array ──────────────────────────────────────── */
 static int npy_kind_of_format(const char* f, npy_ssize_t itemsize) {
