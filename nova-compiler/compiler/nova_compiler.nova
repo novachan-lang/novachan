@@ -30197,6 +30197,12 @@ fn ir_param_seed_kind(frt: dict, fpt: dict, fname: string, idx: int, tk: string,
         return ir_hm_param_kind(frt, fname, idx, k)
     k
 
+// The IR name of a source function: the user's `fn main` is emitted as nova_user_main.
+fn ir_user_fn_key(name: string) -> string
+    if name == "main"
+        return "nova_user_main"
+    name
+
 // C-01 §8.82: the kind the checker fixed for unannotated parameter `idx` of `fname` ("@hmp@",
 // seeded from IrBuilder.ir_hm_params), else `dflt`.
 fn ir_hm_param_kind(frt: dict, fname: string, idx: int, dflt: string) -> string
@@ -38529,8 +38535,13 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     // register and concluded "int" (callers did integer arithmetic on the result) or, tags off,
     // "val"; it stays "float" and the return edge converts the value (ir_float_dest_conv).
     let _decl_float = {}
-    for _fr_fn in keys(b.ir_fn_returns)
-        if ir_ann_bind_kind(b.ir_fn_returns[_fr_fn]) == "float"
+    for _fr_src in keys(b.ir_fn_returns)
+        // The user's `fn main` is emitted as nova_user_main; its written return is keyed "main".
+        // C-01 §8.112b: without the mapping a `fn main() -> int` returning a shared value
+        // (`d["k"] + 1`) returned the TAGGED int, so the exit code was wrong natively and the wasm
+        // host (which calls nova_user_main directly) read 273 for 136 (_wasm_exec_gate wx_heap).
+        let _fr_fn = ir_user_fn_key(_fr_src)
+        if ir_ann_bind_kind(b.ir_fn_returns[_fr_src]) == "float"
             _decl_float[_fr_fn] = 1
         // C-01 §8.93: a written return kind is never overruled by dynamic returns (ir_type_fixpoint).
         frt["@dret@" + _fr_fn] = 1
@@ -38541,11 +38552,12 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
         // (W1006's largest group after written `any`s), and a chain of such functions stayed uniform
         // end to end (std gitignore_match's gim_test). The return edge converts into the kind, and a
         // null return still makes the function uniform (ir_type_fixpoint), as in the entry file.
-        let _fr_k = ir_decl_ret_kind(b.ir_fn_returns[_fr_fn])
+        let _fr_k = ir_decl_ret_kind(b.ir_fn_returns[_fr_src])
         if _fr_k != "" and not contains(frt, _fr_fn)
             frt[_fr_fn] = _fr_k
-    for _ar_fn in keys(b.ir_fn_returns)
-        if b.ir_fn_returns[_ar_fn] == "any"
+    for _ar_src in keys(b.ir_fn_returns)
+        let _ar_fn = ir_user_fn_key(_ar_src)
+        if b.ir_fn_returns[_ar_src] == "any"
             _decl_bool[_ar_fn] = 1
             if nova_emit_tags_active() and not contains(frt, _ar_fn)
                 frt[_ar_fn] = "any"
