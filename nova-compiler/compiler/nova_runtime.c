@@ -4149,7 +4149,10 @@ int64_t nova_rt_list_append_fraw(int64_t handle, int64_t bits) {
 /* S4.2: typed float READ. Returns raw IEEE-754 double bits regardless of storage mode -> no
    compile-time consistency requirement and no box-chase for kind=2. kind=2: the inline bits ARE
    the double; else: unbox the boxed float. The compiler emits this for a NON-TAINTED floatlist
-   read and types the result float (downstream uses fadd/fcmp/float_to_str). */
+   read and types the result float (downstream uses fadd/fcmp/float_to_str).
+   CONTRACT (C-01 §8.103): never writes a NovaList header. The compiler's inline read
+   (ire_emit_list_read_inline) marks this call !noalias to the header loads, so LLVM hoists them
+   out of a loop past it; a write to any list's data/size/cap/elem_kind here would be missed. */
 int64_t nova_rt_list_get_f(int64_t handle, int64_t index) {
     NovaList* list = (NovaList*)(uintptr_t)handle;
     if (index < 0) index += list->size;
@@ -4161,7 +4164,14 @@ int64_t nova_rt_list_get_f(int64_t handle, int64_t index) {
         return 0;
     }
     if (list->elem_kind == 2) return list->data[index];   /* raw double bits, no deref */
-    return nova_rt_unbox(list->data[index]);              /* boxed float -> raw double bits */
+    /* C-01 §8.103: any other element as a double. An int stored into a float list (through an
+       alias the compiler cannot see: `ys[2] = 10` where ys is xs) is a number, not a bit pattern;
+       nova_rt_unbox handed its int value (10, or a bool box's 0/1) back as double bits, 4.9e-323.
+       nova_elem_to_double reads a float box's payload exactly as before and converts the rest. */
+    double d = nova_elem_to_double(list->data[index]);
+    int64_t bits;
+    memcpy(&bits, &d, sizeof bits);
+    return bits;
 }
 /* S4.2 escape-survival helpers. list_is_kind2: SOUND runtime guard — true iff the list is still the
    raw-double homogeneous mode (elem_kind==2). Any conflicting write deopts kind 2->0 and every alias
@@ -4287,7 +4297,10 @@ int64_t nova_rt_list_get(int64_t handle, int64_t index) {
    Kind 1 -> the raw int as stored. Kind 0 -> the uniform element decoded to a raw int; sound only
    because, under the gate, kind 0 never holds a raw int (§7.3). Kind 2 cannot reach a typed int
    read; it is handled like the generic path's float egress for totality. Emitted only behind
-   NOVA_EMIT_TAGS. Same bounds/negative-index behaviour as nova_rt_list_get. */
+   NOVA_EMIT_TAGS. Same bounds/negative-index behaviour as nova_rt_list_get.
+   CONTRACT (C-01 §8.103): like nova_rt_list_get_f, never writes a NovaList header (the inline
+   int read hoists the header loads past this call). nova_rt_list_get's kind-2 egress allocates a
+   fresh box, which is not a header of any existing list. */
 int64_t nova_rt_list_get_i(int64_t handle, int64_t index) {
     void* p = (void*)(uintptr_t)handle;
     if (!p || nova_mem_find_tag(p) != NOVA_MEM_LIST) return 0;
