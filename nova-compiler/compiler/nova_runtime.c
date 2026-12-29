@@ -9441,19 +9441,45 @@ int64_t nova_rt_field_get(int64_t val, int64_t name) {
    0 result. The null VALUE (C-01 §8.83, its own singleton since null stage 0) is a missing value
    read as a struct: it stops here and says so (null safety, roadmap Phase 3), where before §8.83 it
    was the raw 0 and read 0. Returning would let the read that follows index the 2-word box. */
+/* The struct type name of a uniform value that is a struct, else NULL; *is_int says whether it is a
+   tagged int. C-01 §8.80: an odd value is a tagged int (a compiled type-hash read gives it 0); it is
+   named as one and never looked up as an address. */
+static const char* nova_uniform_struct_name(int64_t val, int* is_int) {
+    *is_int = NOVA_TAGS_ACTIVE && (val & 1);
+    if (!*is_int && nova_rt_is_struct_value(val)) return nova_struct_meta_name(((const int64_t*)(uintptr_t)val)[0]);
+    return NULL;
+}
+
 int64_t nova_rt_field_missing(int64_t val, int64_t name) {
     if (val == 0) return 0;   /* null: the field read that follows yields 0 (C-13c, null is absence) */
     const char* want = ((uint64_t)name > 0x10000ULL) ? (const char*)(uintptr_t)name : "?";
-    const char* tn = NULL;
-    /* C-01 §8.80: an odd value is a tagged int (the compiled guard reads its type hash as 0); it
-       is named as one and never looked up as an address. */
-    int is_int = NOVA_TAGS_ACTIVE && (val & 1);
-    if (!is_int && nova_rt_is_struct_value(val)) tn = nova_struct_meta_name(((const int64_t*)(uintptr_t)val)[0]);
+    int is_int;
+    const char* tn = nova_uniform_struct_name(val, &is_int);
     char msg[256];
     if (tn) snprintf(msg, sizeof msg, "field '%s' does not exist on a value of type '%s'", want, tn);
     else if (is_int) snprintf(msg, sizeof msg, "field '%s' used on an int, which has no fields", want);
     else if (nova_is_null_value(val)) snprintf(msg, sizeof msg, "field '%s' read from null (a missing value)", want);
     else snprintf(msg, sizeof msg, "field '%s' read from a value that is not a struct (a dict is read with x[\"%s\"])", want, want);
+    fprintf(stderr, "nova: panic: %s\n", msg);
+    nova_panic(msg);
+    return 0;                                 /* unreachable */
+}
+
+/* C-01 §8.97: an argument for a parameter declared as a struct, which the compiler could not prove
+   is one (a dict value, an untyped parameter), did not carry that struct's type hash (the compiled
+   check compares slot 0 first). The callee reads it at that struct's field slots unguarded, so a
+   tagged int was loaded from as an address; this stops instead, naming the parameter (`what` is
+   the compiled "parameter 'p' of f() expects a T") and what was passed. The null value and a raw 0
+   pass: the callee's field read reports a read from null itself, and a null test in it still works. */
+int64_t nova_rt_param_check(int64_t val, int64_t what) {
+    if (val == 0 || nova_is_null_value(val)) return 0;
+    const char* want = ((uint64_t)what > 0x10000ULL) ? (const char*)(uintptr_t)what : "a parameter expects a struct";
+    int is_int;
+    const char* tn = nova_uniform_struct_name(val, &is_int);
+    char msg[320];
+    if (tn) snprintf(msg, sizeof msg, "%s, got a value of type '%s'", want, tn);
+    else if (is_int) snprintf(msg, sizeof msg, "%s, got an int", want);
+    else snprintf(msg, sizeof msg, "%s, got a value that is not a struct", want);
     fprintf(stderr, "nova: panic: %s\n", msg);
     nova_panic(msg);
     return 0;                                 /* unreachable */

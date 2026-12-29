@@ -13958,7 +13958,9 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                     else
                         if ci == 1 and _chof_elem != ""
                             b.ir_list_elem_stype["@lambda_param_hint@"] = _chof_elem
-                        push(arg_regs, ir_lower_expr(b, child))
+                        let _arg_r = ir_lower_expr(b, child)
+                        ir_guard_param_arg(b, _ukey, ci, child, _arg_r)
+                        push(arg_regs, _arg_r)
                         b.ir_list_elem_stype["@lambda_param_hint@"] = ""
                     ci = ci + 1
                 // variadic call: if the callee's last param is a rest param (`T...`),
@@ -14339,6 +14341,7 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                                         _mq_args = _mq_out
                                     for _mq_a in _mq_args
                                         push(arg_regs, ir_lower_expr(b, _mq_a))
+                                    ir_guard_call_args(b, value, _mq_args, arg_regs)
                                     // 1.9 VARIADIC ACROSS THE MODULE BOUNDARY. Mirrors ~12126: if the
                                     // callee's last param is a rest param (`T...`), pack the trailing
                                     // actuals into one list so the call matches the callee's real
@@ -14424,6 +14427,7 @@ fn ir_lower_expr(b: IrBuilder, expr: Expr) -> string
                         if resolved_method == "" and contains(b.ir_field_types, recv_type + "." + value)
                             mc_field_stype = recv_type
                 if resolved_method != ""
+                    ir_guard_call_args(b, resolved_method, children, arg_regs)
                     ir_emit_side(b, "call", dest, ir_type_any(), arg_regs, resolved_method, 0)
                 else if contains(b.ir_method_dispatch, value) and len(arg_regs) > 0
                     let disp_impls = b.ir_method_dispatch[value]
@@ -15342,6 +15346,62 @@ fn ir_guard_field_owner(b: IrBuilder, obj: string, name: string)
     let nm = ir_lower_expr(b, Expr("str", name, 0, [], [], 0))
     let fr = ir_fresh_reg(b)
     ir_emit_side(b, "call", fr, ir_type_int(), [obj, nm], "nova_rt_field_missing", 0)
+    ir_finish_block(b, IrInst("goto", "", ir_type_void(), [], ok_l, 0, "pure", b.ir_cur_line))
+    ir_start_block(b, ok_l)
+
+// C-01 §8.97: the struct type a call's argument `ai` must have to be read unguarded by the callee
+// `ukey`: its declared parameter type when that is a plain struct with a type-hash slot, else "".
+// Left out: @repr(C) and @opaque types (no hash slot), generic structs and their instances (the
+// hash read canonicalizes an instance to its generic), externs (C's ABI) and rest parameters.
+fn ir_param_guard_type(b: IrBuilder, ukey: string, ai: int) -> string
+    if not contains(b.ir_fn_defaults, ukey) or contains(b.ir_extern_sigs, ukey)
+        return ""
+    let ps = b.ir_fn_defaults[ukey]
+    if ai >= len(ps)
+        return ""
+    match ps[ai]
+        Param(pn, pt, pd) =>
+            if contains(b.ir_sdefs, pt) and not contains(b.ir_repr_c_types, pt) and not contains(b.ir_opaque_types, pt) and not contains(b.ir_sgen, pt) and find(pt, "$") < 0
+                return pt
+    ""
+
+// C-01 §8.97: ir_guard_param_arg for each argument of a call to `ukey` lowered as a whole list
+// (a module-qualified call, a method resolved by its receiver's type).
+fn ir_guard_call_args(b: IrBuilder, ukey: string, args: list, regs: list)
+    let ai = 0
+    while ai < len(args) and ai < len(regs)
+        ir_guard_param_arg(b, ukey, ai, args[ai], regs[ai])
+        ai = ai + 1
+
+// C-01 §8.97: a parameter declared as struct S is read by the callee at S's field slots with no
+// check (its locals are typed S). An argument the compiler cannot prove is an S (a dict value, a
+// `from_json` without a type, an untyped parameter: the checker accepts `any` for S) was read as
+// one anyway: `add(d["k"], p)` with an int in d loaded from address 11 and segfaulted. Such an
+// argument is checked at the call: its type hash (0 for a tagged int or null, §8.80) must be S's,
+// else nova_rt_param_check stops naming the function and the parameter (null passes, as the field
+// read that follows reports it). Arguments proven to be an S (ir_expr_struct_type) cost nothing.
+fn ir_guard_param_arg(b: IrBuilder, ukey: string, ai: int, arg: Expr, reg: string)
+    let st = ir_param_guard_type(b, ukey, ai)
+    if st == "" or ir_expr_struct_type(b, arg) == st
+        return
+    let ok_l = ir_fresh_label(b, "parg_ok")
+    let bad_l = ir_fresh_label(b, "parg_bad")
+    let h = ir_fresh_reg(b)
+    ir_emit_inst(b, "field_get", h, ir_type_int(), [reg], "__type_hash", 0)
+    let hv = type_name_hash(st)
+    let hr = ir_fresh_reg(b)
+    ir_emit_inst(b, "const_int", hr, ir_type_int(), [], str(hv), hv)
+    let cmp = ir_fresh_reg(b)
+    ir_emit_inst(b, "eq", cmp, ir_type_int(), [h, hr], "==", 0)
+    ir_finish_block(b, IrInst("branch", "", ir_type_void(), [cmp, bad_l], ok_l, 0, "pure", b.ir_cur_line))
+    ir_start_block(b, bad_l)
+    let pname = ""
+    match b.ir_fn_defaults[ukey][ai]
+        Param(pn, pt, pd) =>
+            pname = pn
+    let msg = ir_lower_expr(b, Expr("str", "parameter '" + pname + "' of " + replace(ukey, "__", ".") + "() expects a " + st, 0, [], [], 0))
+    let fr = ir_fresh_reg(b)
+    ir_emit_side(b, "call", fr, ir_type_int(), [reg, msg], "nova_rt_param_check", 0)
     ir_finish_block(b, IrInst("goto", "", ir_type_void(), [], ok_l, 0, "pure", b.ir_cur_line))
     ir_start_block(b, ok_l)
 
@@ -17551,9 +17611,16 @@ fn s4_s_ok(s: Stmt) -> int
         for ex in s.else_body
             if s4_e_ok(ex) == 0
                 return 0
+    // C-01 §8.97: a statement's params are Params (`let x: T = e` keeps its declared type there),
+    // not Exprs. Walked as Exprs they were read at Expr's field slots (the type string iterated as
+    // a child list); the struct-parameter check at s4_e_ok's call stopped the compiler on it.
     for pp in s.params
-        if s4_e_ok(pp) == 0
-            return 0
+        match pp
+            Param(pn, pt, pd) =>
+                if s4_e_ok(pd) == 0
+                    return 0
+            _ =>
+                return 0
     for an in s.annotations
         if s4_e_ok(an) == 0
             return 0
@@ -17634,7 +17701,14 @@ fn s4_rename_s(s: Stmt, m: dict) -> Stmt
             push(neb, s4_rename_e(ex, m))
     let nparams = []
     for pp in s.params
-        push(nparams, s4_rename_e(pp, m))
+        match pp
+            Param(pn, pt, pd) =>
+                let npn = pn
+                if contains(m, pn)
+                    npn = m[pn]
+                push(nparams, Param(npn, pt, s4_rename_e(pd, m)))
+            _ =>
+                push(nparams, pp)
     let nann = []
     for an in s.annotations
         push(nann, s4_rename_e(an, m))
@@ -36226,6 +36300,7 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
     // abort, so the optimiser must never sink, CSE or delete a call to it.
     ire_line(e, "declare i64 @nova_rt_match_fail(i64, i64) nounwind")
     ire_line(e, "declare i64 @nova_rt_field_missing(i64, i64) nounwind")   // 3.6: panics
+    ire_line(e, "declare i64 @nova_rt_param_check(i64, i64) nounwind")   // C-01 §8.97: panics
     ire_line(e, "declare i64 @nova_rt_field_get_strict(i64, i64) nounwind")   // 3.6: panics on a missing field
     ire_line(e, "declare i64 @nova_rt_field_read_uniform(i64, i64) nounwind")   // C-01 §8.35c: can box
     ire_line(e, "declare i64 @nova_rt_fiber_create(i64) nounwind")
