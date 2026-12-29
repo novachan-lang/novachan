@@ -3321,6 +3321,11 @@ alone was sufficient.
 
 ## Worker 2 log (second worker, branch `claude/w2-runtime-tooling`; Claims row in COORDINATION.md)
 
+### 2026-12-29 — batches six and seven (`claude/w2-batch6`, not merged)
+- 5.6 AFD netpoller (opt-in, never run on Windows yet), 4.5 automatic cycle collection, B.3/B.4 embedded CPython and zero-copy buffers (runtime halves), 5.2 stealing on macOS and Windows (per-target NOVA_TLS; new CI checks `_ws_gate` in posix_full_suite.sh and the stage-2b stress runs, not yet run).
+- Decision: a float repeat count stops (found by the integration run's `_kat_pulse`); forge_pulse skips text in sums.
+- Local gates on the combined tree (rebased on master ee0dac13): FIXPOINT OK; correctness 194 rows (169 pass, 25 xfail) plain and NO_FULLRC; wasm, IR attrs and builtin kinds checks pass. GitHub CI not run yet.
+
 ### 2026-12-29 — resumed; batch five
 - Saturating timer deadlines; repeat size overflow stops; `receive ... after` parks (idle CPU 160 -> a few ticks); 5.5 runtime half; 4.2 runtime half; json/regex/term/TOML fresh-value leaks moved, `*_owned` HOFs. Rows sleep_huge_deadline, repeat_*_size, recv_after_*, send_move_*, field_set_*_memory, fresh_builtins_memory, store_overwrite_*.
 - Combined gate (batch four + five): FIXPOINT OK 51bd8bec768f098c; correctness 148 (135 pass, 13 xfail) plain and NO_FULLRC; with tags on only probe_div_zero and div_mod_zero_variants fail (div_i64 stays total until worker 4's compiler half); Prism 134/134 both modes; wasm, IR attrs and builtin kinds checks pass.
