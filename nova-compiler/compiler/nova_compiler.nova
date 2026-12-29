@@ -39316,7 +39316,7 @@ fn _lsp_is_real_ident(tokens: list, word: string, line_num: int) -> bool
                     return true
     false
 
-fn lsp_collect_diagnostics(source: string, filename: string) -> list
+fn lsp_collect_diagnostics(source: string, filename: string, mcache: dict) -> list
     let diags = []
     let tokens = tokenize(source)
     let parse_errors = []
@@ -39348,12 +39348,12 @@ fn lsp_collect_diagnostics(source: string, filename: string) -> list
         push(diags, [pe_line, pe_col, lsp_escape_json(pe), 1, pe_col + 1])
     // C-01 §8.78: qualified constructors to the bare form, as the compile does.
     let _mc_errs = []
-    stmts = resolve_module_ctors(stmts, path_dir(filename), {}, _mc_errs)
+    stmts = resolve_module_ctors(stmts, path_dir(filename), mcache, _mc_errs)
     for _mc_e in _mc_errs
         push(diags, [_mc_e[0] - 1, 0, lsp_escape_json(_mc_e[1]), 1, 1])
     let source_lines = split(source, "\n")
     // C-21: no codegen counterpart on this diagnostics-only path.
-    let ti_state = ti_infer_program_named(stmts, source_lines, filename, {})
+    let ti_state = ti_infer_program_named(stmts, source_lines, filename, mcache)
     for te in ti_state.ti_errors
         let te_line = 0
         let arrow_idx = find(te, "--> ")
@@ -39398,8 +39398,25 @@ fn lsp_collect_diagnostics(source: string, filename: string) -> list
         push(diags, [tw_line, 0, lsp_escape_json(tw_msg), 2, 999])
     diags
 
-fn lsp_publish_diagnostics(uri: string, source: string, filename: string)
-    let diags = lsp_collect_diagnostics(source, filename)
+// Roadmap 6.6 (incremental LSP): the imported modules' parses are kept between edits, as the
+// compile shares one cache between resolve_module_ctors and inference. `msrc` holds the text each
+// cached module was parsed from; an entry whose file changed on disk is dropped before the check.
+fn lsp_mod_cache_refresh(mcache: dict, msrc: dict)
+    for p in keys(mcache)
+        if not contains(msrc, p) or read_file(p) != msrc[p]
+            dict_delete(mcache, p)
+            if contains(msrc, p)
+                dict_delete(msrc, p)
+
+fn lsp_mod_cache_note(mcache: dict, msrc: dict)
+    for p in keys(mcache)
+        if not contains(msrc, p)
+            msrc[p] = read_file(p)
+
+fn lsp_publish_diagnostics(uri: string, source: string, filename: string, mcache: dict, msrc: dict)
+    lsp_mod_cache_refresh(mcache, msrc)
+    let diags = lsp_collect_diagnostics(source, filename, mcache)
+    lsp_mod_cache_note(mcache, msrc)
     let items = ""
     let di = 0
     for d in diags
@@ -40805,6 +40822,8 @@ fn lsp_hover_markdown(docs: dict, uri: string, word: string, line_num: int, is_d
 fn lsp_server_main()
     write_raw("NOVA LSP server started\n")
     let docs = {}
+    let mod_cache = {}
+    let mod_src = {}
     // Build the stdlib once at startup — used for completions and semantic tokens
     let stdlib = ti_build_stdlib()
     let builtin_names = keys(stdlib)
@@ -40879,7 +40898,7 @@ fn lsp_server_main()
             let text = td["text"]
             docs[uri] = text
             let fpath = lsp_uri_to_path(uri)
-            lsp_publish_diagnostics(uri, text, fpath)
+            lsp_publish_diagnostics(uri, text, fpath, mod_cache, mod_src)
         else if method == "textDocument/didChange"
             let params = msg["params"]
             let td = params["textDocument"]
@@ -40889,7 +40908,7 @@ fn lsp_server_main()
                 let text = changes[0]["text"]
                 docs[uri] = text
                 let fpath = lsp_uri_to_path(uri)
-                lsp_publish_diagnostics(uri, text, fpath)
+                lsp_publish_diagnostics(uri, text, fpath, mod_cache, mod_src)
         else if method == "textDocument/didSave"
             let params = msg["params"]
             let td = params["textDocument"]
@@ -40898,7 +40917,7 @@ fn lsp_server_main()
                 docs[uri] = params["text"]
             if contains(docs, uri)
                 let fpath = lsp_uri_to_path(uri)
-                lsp_publish_diagnostics(uri, docs[uri], fpath)
+                lsp_publish_diagnostics(uri, docs[uri], fpath, mod_cache, mod_src)
         else if method == "textDocument/didClose"
             let params = msg["params"]
             let td = params["textDocument"]
