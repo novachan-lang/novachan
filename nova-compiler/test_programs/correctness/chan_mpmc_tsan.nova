@@ -1,0 +1,126 @@
+// Run on 4 carriers under ThreadSanitizer (chan_mpmc_tsan.runtime, .sanitize): a report in a
+// scheduler, select or channel frame fails the row.
+// 5.x bounded channels with bound >= 2 keep their items in a lock-free MPMC ring. Exact sums with
+// several senders and receivers through one small channel (full and empty often), selecting
+// receivers, try_send/try_recv, for-in after close, recv_timeout, and items left in a dropped
+// channel. Any lost, doubled or dropped item changes a sum or a count.
+fn producer(ch, lo, n, done)
+    let i = lo
+    let hi = lo + n
+    while i < hi
+        send(ch, i)
+        i = i + 1
+    send(done, 1)
+
+fn consumer(ch, n, out)
+    let s = 0
+    let k = 0
+    while k < n
+        s = s + receive(ch)
+        k = k + 1
+    send(out, s)
+
+fn sel_consumer(a, b, n, out)
+    let s = 0
+    let k = 0
+    while k < n
+        let r = select(a, b)
+        s = s + r[1]
+        k = k + 1
+    send(out, s)
+
+fn drain_for(ch, out)
+    let s = 0
+    let c = 0
+    for v in ch
+        s = s + v
+        c = c + 1
+    send(out, [c, s])
+
+fn string_producer(ch, n)
+    let i = 0
+    while i < n
+        send(ch, "s" + str(i))
+        i = i + 1
+
+fn main()
+    // 4 senders x 4 receivers through bound 8
+    let n = 40000
+    let per = n / 4
+    let ch = channel_bounded(8)
+    let done = channel()
+    let out = channel()
+    let p = 0
+    while p < 4
+        spawn producer(ch, p * per, per, done)
+        spawn consumer(ch, per, out)
+        p = p + 1
+    let total = 0
+    let c = 0
+    while c < 4
+        total = total + receive(out)
+        receive(done)
+        c = c + 1
+    print("mpmc 4x4 sum=" + str(total) + " want=" + str(n * (n - 1) / 2))
+
+    // 3 senders on two bounded(4) channels, 2 selecting receivers
+    let a = channel_bounded(4)
+    let b = channel_bounded(4)
+    spawn producer(a, 0, 3000, done)
+    spawn producer(b, 3000, 3000, done)
+    spawn producer(a, 6000, 3000, done)
+    spawn sel_consumer(a, b, 4500, out)
+    spawn sel_consumer(a, b, 4500, out)
+    let st = receive(out) + receive(out)
+    receive(done)
+    receive(done)
+    receive(done)
+    print("select 3x2 sum=" + str(st) + " want=" + str(9000 * 8999 / 2))
+
+    // try_send fills to the bound exactly, try_recv drains in order
+    let t = channel_bounded(5)
+    let sent = 0
+    let i = 0
+    while i < 8
+        sent = sent + try_send(t, i * 10)
+        i = i + 1
+    print("try_send accepted=" + str(sent))
+    let got = []
+    let r = try_recv(t)
+    while r[0] == 1
+        got = got + [r[1]]
+        r = try_recv(t)
+    print("try_recv got=" + str(got))
+
+    // for-in over a closed bounded channel drains every item first
+    let f = channel_bounded(16)
+    let fo = channel()
+    spawn drain_for(f, fo)
+    i = 0
+    while i < 1000
+        send(f, i)
+        i = i + 1
+    close(f)
+    let cs = receive(fo)
+    print("for-in count=" + str(cs[0]) + " sum=" + str(cs[1]))
+
+    // strings through the ring (deep copied values) and recv_timeout
+    let sc = channel_bounded(4)
+    spawn string_producer(sc, 50)
+    let joined = 0
+    i = 0
+    while i < 50
+        let s = receive(sc)
+        joined = joined + len(s)
+        i = i + 1
+    print("strings total_len=" + str(joined))
+    let e = channel_bounded(2)
+    print("recv_timeout empty=" + str(recv_timeout(e, 20)))
+    send(e, 7)
+    print("recv_timeout item=" + str(recv_timeout(e, 20)))
+
+    // a dropped channel still holding items (released with it)
+    let d = channel_bounded(4)
+    send(d, "left")
+    send(d, "over")
+    print("done")
