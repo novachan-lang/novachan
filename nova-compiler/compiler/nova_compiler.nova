@@ -16315,6 +16315,47 @@ fn ti_ret_join_bind(st: TiState, retvar: NType, seen: list, line: int) -> bool
 // One diagnostic in the shared `kind[CODE]: msg / --> file:line / source line / help` shape.
 // ti_error_full, ti_warn_full and resolve_module_ctors (C-01 §8.78, which runs before inference
 // and so has no TiState) all format through it.
+// D.1: the column of the first quoted name in `msg` (`unknown identifier 'foo'`) where it stands
+// as a whole word in `src`, or -1. Messages carry no column, so the name places the marker.
+fn _diag_mark_col(msg: string, src: string) -> int
+    let q = find(msg, "'")
+    if q < 0
+        return -1
+    let rest = slice(msg, q + 1, len(msg))
+    let q2 = find(rest, "'")
+    if q2 <= 0
+        return -1
+    let name = slice(rest, 0, q2)
+    if len(name) > 40 or contains(name, " ")
+        return -1
+    let pos0 = 0
+    while pos0 < len(src)
+        let at = find(slice(src, pos0, len(src)), name)
+        if at < 0
+            return -1
+        let c = pos0 + at
+        let before_ok = c == 0 or not _diag_word_char(char_at(src, c - 1))
+        let e = c + len(name)
+        let after_ok = e >= len(src) or not _diag_word_char(char_at(src, e))
+        if before_ok and after_ok
+            return c
+        pos0 = c + 1
+    -1
+
+fn _diag_word_char(ch: string) -> bool
+    (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or (ch >= "0" and ch <= "9") or ch == "_"
+
+// D.1: the closing line of a failed build, pointing to `nova explain` for the first error's code.
+fn diag_explain_hint(errs: list) -> string
+    for e in errs
+        let s = str(e)
+        let b = find(s, "error[")
+        if b >= 0
+            let code = slice(s, b + 6, b + 11)
+            if len(code) == 5 and char_at(s, b + 11) == "]"
+                return "For more about this error, run `nova explain " + code + "`."
+    ""
+
 fn fmt_diag(kind: string, code: string, msg: string, filename: string, source_lines: list, line: int, help: string) -> string
     let out = kind + "[" + code + "]: " + msg + "\n"
     let file_loc = filename
@@ -16331,7 +16372,22 @@ fn fmt_diag(kind: string, code: string, msg: string, filename: string, source_li
             pi = pi + 1
         out = out + " " + pad + " |\n"
         out = out + " " + lnum + " | " + src + "\n"
-        out = out + " " + pad + " |\n"
+        let mc = _diag_mark_col(msg, src)
+        if mc >= 0
+            let sp = ""
+            let si = 0
+            while si < mc
+                sp = sp + " "
+                si = si + 1
+            let carets = "^"
+            let nm = slice(msg, find(msg, "'") + 1, len(msg))
+            let ci = 1
+            while ci < find(nm, "'")
+                carets = carets + "^"
+                ci = ci + 1
+            out = out + " " + pad + " | " + sp + carets + "\n"
+        else
+            out = out + " " + pad + " |\n"
     if help != ""
         out = out + "  = help: " + help + "\n"
     out
@@ -30963,6 +31019,9 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
         for perr in parse_errors
             print(perr)
         print("compilation failed: " + str(len(parse_errors)) + " error(s)")
+        let _xp = diag_explain_hint(parse_errors)
+        if _xp != ""
+            print(_xp)
         exit(1)
     // Roadmap 3.4: accumulator form for `f(p - a) + f(p - b)` recursion (see _acc_rec_rewrite).
     stmts = _acc_rec_program(stmts)
@@ -30998,6 +31057,9 @@ fn compile_ir_core_named(source: string, base_dir: string, filename: string, tar
         for err in ti_state.ti_errors
             print(err)
         print("compilation failed: " + str(len(ti_state.ti_errors)) + " error(s)")
+        let _xh = diag_explain_hint(ti_state.ti_errors)
+        if _xh != ""
+            print(_xh)
         exit(1)
 
     // Track 8 Week 4: use-after-move check (opt-in via NOVA_TRACK8=1).
