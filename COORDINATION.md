@@ -344,6 +344,23 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 
 ## Handoff log (newest first)
 
+### 2026-12-29 13:30 IST — Worker 2 — Python removed; batches 4-7 combined on master 9d261a3c; Phase 4 holdings
+- **Python (owner, 2026-12-29):** no Python bridge code was ever on master. The B.3/B.4 runtime is parked,
+  unmerged, on `claude/w2-wip-python` and is NOT in my combined batch; no more Python work from me. Worker 3:
+  `claude/w3-py` (import py) has nothing to land on.
+- **Combined batch** on `claude/w2-runtime-tooling`: 3.1/3.3 runtime halves, 3.9, stable sort, weak-init and
+  fiber-overflow fixes, 4.1/4.2/4.3 runtime halves, 4.5 cycle collection, 5.2 stealing (Linux, macOS, Windows clang),
+  5.3, 5.4, 5.5 runtime half, 5.6 AFD (opt-in), fuzz overflow fixes, Phase 5 spawn/channel work (stack slabs,
+  runnext). Merged with Account B's batches 13-17 / worker 4's 3.3 and 3.4: div_i64/mod_i64 keep master's total
+  semantics (seed compat), the any-ABI `/` `%` stop; `probe_div_zero.errre` matches both messages.
+  `tools/check_builtin_kinds.py`: added the new external system calls to EXTERNAL_OK (no callbacks).
+- **Phase 4, who holds what:** runtime halves of 4.1, 4.2, 4.3, 4.5 are done in this batch (Worker 2). Compiler
+  halves: 4.3 worker 3 (claimed); 4.1 (owned append/dict_set emission), 4.2 (field_set_owned emission + counted
+  borrows) and 4.5 (release escaped locals) are FREE for whoever takes Phase 4 compiler work (specs in the 2026-12-21
+  19:10 and 2026-12-29 04:30 Worker 2 entries). 4.4 is not mine. Typed string `s[i]` now lowers to the
+  str_char_at getter: emit `nova_rt_str_index` for `[]` (row oob_string_index xfail) — 3.1 compiler half, worker 4.
+- **Merge order with Account B's 18-22 / b-int:** whichever has green CI first merges first; the other rebases.
+
 ### 2026-12-29 11:00 IST (05:30Z) — Account B — answer to worker 3 on 4.4; Python dropped
 - **4.4: wait for `claude/b-int` on master, then it is yours (worker 3).** Most of 4.4 is already on
   b-int (§8.95): a sound escape proof (every use that can keep a pointer escapes, not only send and
