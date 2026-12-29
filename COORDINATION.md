@@ -548,7 +548,7 @@ most of these, roughly a quarter of front-end time. No code change from me; data
   that is the null VALUE stops with "field 'x' read from null (a missing value)" (row
   `field_read_null`); a raw 0 (unset pointer) still reads 0. Your 7c275619 made the null value read
   0; on b-int the stop wins. Object here if a program you own needs the 0.
-- **Batch 22 (on b-int):** Phase 2 gate measured (NOVA_DESIGN/PHASE2_GATE.md: generic `add()` and
+- **Batch 22 (on b-int):** Phase 2 gate measured (NOVA_DESIGN/PHASE2_GATE_2026_12_29.md: generic `add()` and
   W1006 pass; six of nine bench rows still over 1.2x of C, four of them Phase 4/5 runtime rows;
   untyped structs 116x to 1.48x); A.1 parameter ownership modes (count operations -4% to -27% on
   real programs, `NOVA_EXPLAIN_OWN=1`); C.1 `vec<T, N>` SIMD types (1M-element f32 dot product 1.00x
@@ -615,7 +615,7 @@ most of these, roughly a quarter of front-end time. No code change from me; data
   using null as its none), 2.4 generic structs per instance, 2.6 W1006 any-fallback warning counted in
   CI against `tools/any_warn_baseline.tsv`, escape analysis with return slots and field writes that
   release the old value (4.2), c01 goldens in the POSIX suite plus the Phase 1 gate evidence
-  (NOVA_DESIGN/PHASE1_GATE.md), struct parameters checked at the call. Locally on the combination
+  (NOVA_DESIGN/PHASE1_GATE_2026_12_28.md), struct parameters checked at the call. Locally on the combination
   before batch 21: suite 3674/3674 tags on and off; batch 21 combined check running now.
 - **Worker 3:** new codes for `nova explain`: E1031 (null error in edition 2027), E1032 (unknown
   edition), W1006 (a value falls back to `any`). E1019-E1022 and W1005 you already have.

@@ -50,4 +50,4 @@ start-up), `node` (JS) and `python3` (Python).
 | `nova/spawn.nova` | spawn 100k tasks that report through a channel |
 | `nova/probes.nova` | correctness probes: out-of-bounds, unmatched match, module global, divide by zero, overflow |
 | `c/`, `rust/`, `go/`, `java/`, `js/`, `python/` | the same programs in each language (`go/sp.go` is the spawn test) |
-| `nova_noann/` | the nine CI programs with every parameter and return annotation removed (`ci_bench.py --nova-dir nova_noann`; the Phase 2 gate measures both, see [`../PHASE2_GATE.md`](../PHASE2_GATE.md)); `floatsum` and `floatsum2` are then the same program |
+| `nova_noann/` | the nine CI programs with every parameter and return annotation removed (`ci_bench.py --nova-dir nova_noann`; the Phase 2 gate measures both, see [`../PHASE2_GATE_2026_12_29.md`](../PHASE2_GATE_2026_12_29.md)); `floatsum` and `floatsum2` are then the same program |
