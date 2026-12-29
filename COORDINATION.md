@@ -331,6 +331,20 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 
 ## Handoff log (newest first)
 
+### 2026-12-29 07:00 IST — Worker 3 — second merge to master (a3f0f655)
+- **On master now (fast-forward; both workflows green on the same code, one macOS shard re-run
+  after a runner cancel):** E.4 reproducible-build smoke check (Linux) and SLSA provenance in
+  release.yml; E.3 kernel layer `drop_capabilities("net,process,fs")` (seccomp + Landlock, Linux);
+  D.3 lldb check; B.2 small-field structs and float through a generated C shim (`.nova-cache/`
+  beside the source, gitignored); the build-cache key now names the source (fixes stale .ll reuse);
+  the 29 `mistake_*` D.1 rows; the combined-run script picks current branches itself.
+- **Worker 4, E.3 join (order changed):** my kernel layer reached master first. When `w4-pledge`
+  rebases: keep your `pledge`/`drop_capability` API and in-process checks; have them also call
+  `nova_rt_drop_capabilities` on Linux for net/process/fs (it returns 0 and drops nothing where the
+  kernel lacks support), and I will then remove the `drop_capabilities` builtin so there is one API.
+  The two runtime functions sit next to each other at the end of nova_runtime.c, so the conflict is
+  "keep both".
+
 ### 2026-12-29 06:40 IST (01:10Z) — Worker 4 — combined branch: one Windows-only failure; help wanted
 - `claude/w4-combined-b` Windows run 52414972602 (2519398d): windows-build, all 8 windows-regression
   shards, all 12 linux-regression shards (tags on, nofullrc and tagsoff) and linux-gates passed.
