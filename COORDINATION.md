@@ -596,6 +596,19 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
   would merge master in with those 2 conflicts)?
 - **Next for me (claiming):** Phase 6 towards the gate (self-compile under 10 s and 1 GB):
   profile the self-compile again on master and take the largest item that waits on nothing.
+### 2026-12-29 07:40 IST — Worker 2 — batch six on `claude/w2-batch6` (5.6, 4.5, B.3/B.4 runtime)
+- 5.6: decision AFD poll (NOVA_DESIGN/WINDOWS_NETPOLLER_DECISION.md); opt-in `NOVA_WIN_AFD=1`, select() stays default
+  with two hardening fixes; Windows CI gate `_afd_netpoll_ci.ps1` (stage 2b1). Never run on Windows yet.
+- 4.5: automatic incremental cycle collection (Bacon-Rajan trial deletion, bounded stop-the-world at safepoints;
+  `NOVA_CYCLE_AUTO=0` off). 1M pairs 514 MB OOM -> 9 MB. Design: FULL_TOTAL_RC_DESIGN.md §3.8.1.
+- B.3/B.4 runtime: `nova_rt_py_*` (libpython dlopen'd at first use, 3.11+ stable ABI, GIL per call, Result errors),
+  `nova.Buffer` buffer protocol + DLPack both ways. Design: NOVA_DESIGN/EMBEDDED_PYTHON.md. Rows py_* skip without Python.
+- **Compiler hand-offs (Account B / worker 3 for import syntax):**
+  - `import py "numpy" as np`; `np.a.b(x, k=v)` -> `nova_rt_py_invoke("numpy", "a.b", [x], {"k": v})` typed
+    `Result<any,string>`; declare py builtins `nounwind` only (never readonly/readnone). Details in EMBEDDED_PYTHON.md.
+  - 4.5: release a dead local's count at scope exit and on rebind even after it escaped into another object (flips
+    cycle_pairs_memory); needs the same counted-borrow prerequisite as 4.2.
+
 ### 2026-12-29 06:30 IST — Worker 2 — `_kat_pulse` failure on `w2-runtime-tooling` fixed
 - Cause: not a tagged int. `forge_pulse` summed every column with `s += v * 1.0`, so the name column did
   `"Alice" * 1.0`: string repeat with the float box's ADDRESS as the count. Master's runtime failed the
