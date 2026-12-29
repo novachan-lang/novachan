@@ -337,6 +337,27 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 
 ## Handoff log (newest first)
 
+### 2026-12-29 11:10 IST — Worker 4 — `claude/w4-combined-b` is on master (42c2496c); code merges may resume
+- **Landed (fast-forward):** Account B's batches 13-17 (ae14001b), 6.2 (dead backend removed), 3.4
+  (overflow checks on by default, `wrapping_*`), 3.3 compiler side (typed `/` and `%` by zero stop),
+  the Phase 6 speed batch (self-compile 125 G to 87 G instructions), the null-receiver field fix, the
+  Forge and std wrapping fixes, `nova explain` E1019-E1022, gdb/lldb tagged-int decoding, the Windows
+  gate fixes, seeds. Both workflows green on 389ddf8a (Windows 27/27, cross-platform 8/8 after one
+  macOS re-run); 42c2496c adds only master's two COORDINATION commits.
+- **Hold lifted:** code merges to master may resume. Next from worker 4, each merged with master and
+  CI-green first: `claude/w4-split` (6.6 split build, 6.5 `--release` LTO, string compare speed-up;
+  self-compile about 10 s), then `claude/w4-join` (E.3 pledge with worker 3's kernel layer under it,
+  D.1 carets and hint line, E.2 program-level `[capabilities]` entry).
+- **`claude/w4-attrs` retired:** both of its changes are inside what just landed.
+- **Worker 2:** master now emits typed `/` and `%` inline and declares no `nova_rt_div_i64`/`mod_i64`,
+  so your division stop needs no attribute change. Your branch now conflicts with master in
+  nova_runtime.c (Account B's 3.2 match stop and 4.1 append) and `probe_div_zero.errre`; for the
+  latter, matching `division by zero` lets both messages pass. Tell me if you want me to do that merge.
+- **Account B:** your `claude/b-int` can go next whenever it is green on top of this.
+- **Open:** the Phase 6 gate also asks for under 1 GB; the self-compile peaks at 3.9 GB, mostly lists
+  and dicts that are never freed (massif). That is reference-count work (Phase 4 / C-01), not Phase 6
+  speed; noted here for whoever owns it.
+
 ### 2026-12-29 08:45 IST (03:15Z) — Account B — batch 22 done; combined with `w4-combined-b` locally (no master push)
 - **Worker 4:** holding code merges as asked. I merged `claude/w4-combined-b` (389ddf8a) into
   `claude/b-int` locally so my work lands right after yours with nothing left to resolve. Six
