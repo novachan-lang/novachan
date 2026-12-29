@@ -219,7 +219,11 @@ are all 8 bytes (`double`, 64-bit integers, pointers). Such a struct becomes a `
 a parameter taking it by value is declared `byval<T>`, one taking `T*` passes the struct itself,
 and a function returning it by value returns `byval<T>`. A function-pointer parameter takes a
 `@cdecl` NOVA function through `fn_ptr("name")`. What cannot be imported is listed in a comment
-in the generated code (variadic functions, `float`, structs with smaller fields).
+in the generated code (variadic functions, structs with array or nested-struct fields).
+A struct with smaller fields (`int`, `short`, `char`, `float`) and any function taking or returning
+`float` go through a small C shim that `import c` writes to `.nova-cache/` beside your source and
+links for you; NOVA holds such a struct with 8-byte fields and the shim converts on each call. A
+pointer to such a struct stays an `int` handle, because C may depend on its address.
 
 ## 7. C-layout structs with `@repr(C)`
 

@@ -16,7 +16,9 @@
 #   doc, publish `nova doc` writes Markdown API docs; `nova publish` says no registry exists (D.2)
 #   explain      `nova explain` has an entry for every error and warning code the compiler prints (D.1)
 #   caps         a package that opens a socket without nova.toml granting `net` does not build (E.2)
-#   debugging    -O0 builds carry variable info; gdb's NOVA printer shows lists, dicts, strings (D.3)
+#   reproducible the same program built in two folders gives byte-identical binaries (E.4, Linux)
+#   drop caps    drop_capabilities("process,fs") makes the kernel refuse exec and file opens (E.3, Linux)
+#   debugging    -O0 builds carry variable info; gdb's and lldb's NOVA printers show lists, dicts, strings (D.3)
 # Exits non-zero, naming every check that failed. No `timeout` needed (macOS has none).
 set -uo pipefail
 NOVA="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
@@ -143,6 +145,25 @@ if grep -q "^## add2" lib1.md 2>/dev/null && grep -q "Adds two numbers." lib1.md
 out="$("$NOVA" publish 2>&1)"; rc=$?
 if [ $rc -ne 0 ] && echo "$out" | grep -q "not available yet"; then ok "nova publish says it is not available"; else bad "nova publish" "rc=$rc $out"; fi
 
+# drop_capabilities (E.3, Linux): after dropping process and fs, the kernel refuses exec and opens
+if [ "$(uname -s)" = "Linux" ]; then
+    mkdir -p "$work/drop"
+    echo hello > "$work/drop/data.txt"
+    printf 'fn main()\n    print("before=" + str(len(read_file("data.txt"))))\n    print("ok=" + str(drop_capabilities("process,fs")))\n    print("system=" + str(system("echo leaked")))\n    print("after=" + str(len(read_file("data.txt"))))\n    print("bad=" + str(drop_capabilities("ffi")))\n' > "$work/drop/drop.nova"
+    out="$(cd "$work/drop" && "$NOVA" build drop.nova -o dropbin >/dev/null 2>&1 && ./dropbin 2>&1)"
+    if echo "$out" | grep -q "^ok=0"; then ok "drop_capabilities (this kernel refused seccomp or Landlock; not checked)"
+    elif [ "$(echo "$out" | tr '\n' ' ')" = "before=6 ok=1 system=127 after=0 bad=0 " ]; then ok "drop_capabilities: exec and file opens refused"
+    else bad "drop_capabilities" "$out"; fi
+fi
+
+# build cache: a .ll built from one source is never served for another compiled to the same path
+mkdir -p "$work/cachek"
+printf 'fn main()\n    print("ok")\n' > "$work/cachek/good.nova"
+printf 'fn main()\n    print(str(missing_name))\n' > "$work/cachek/bad.nova"
+(cd "$work/cachek" && "$NOVA" good.nova same.ll > /dev/null 2>&1); rc1=$?
+(cd "$work/cachek" && "$NOVA" bad.nova same.ll > /dev/null 2>&1); rc2=$?
+if [ $rc1 -eq 0 ] && [ $rc2 -ne 0 ]; then ok "build cache keyed on the source file"; else bad "build cache keyed on the source file" "good rc=$rc1, bad into the same .ll rc=$rc2"; fi
+
 # `nova explain` (D.1): every code in the compiler source has an entry, and one prints in full
 src="$here/../nova-compiler/compiler/nova_compiler.nova"
 listed="$("$NOVA" explain 2>&1)"
@@ -162,6 +183,19 @@ printf '[package]\nname = "caps"\n\n[capabilities]\nsneaky = ["net"]\n' > "$work
 out2="$(cd "$work/caps" && "$NOVA" build main.nova -o capsbin 2>&1)"; rc2=$?
 if [ $rc -ne 0 ] && echo "$out" | grep -q "sneaky.*net" && [ $rc2 -eq 0 ]; then ok "capabilities: undeclared net refused, granted net builds"; else bad "capabilities" "rc=$rc rc2=$rc2 $out $out2"; fi
 
+# reproducible builds (E.4): same source, two folders, -O2 and -O0, identical binaries. Linux only
+# for now: macOS's debug map names object files by path, and a PE header carries a link time.
+if [ "$(uname -s)" = "Linux" ]; then
+for d in rep1 rep2; do
+    mkdir -p "$work/$d"
+    printf 'fn main()\n    let xs = [3, 1, 2]\n    print(str(len(xs)))\n' > "$work/$d/rep.nova"
+    (cd "$work/$d" && "$NOVA" build rep.nova -o rep_o2 >/dev/null 2>&1 && "$NOVA" build rep.nova -O0 -o rep_o0 >/dev/null 2>&1)
+done
+h() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -c1-64; else shasum -a 256 "$1" | cut -c1-64; fi; }
+ext=""; [ -f "$work/rep1/rep_o2.exe" ] && ext=".exe"
+if [ -f "$work/rep1/rep_o2$ext" ] && [ "$(h "$work/rep1/rep_o2$ext")" = "$(h "$work/rep2/rep_o2$ext")" ] && [ "$(h "$work/rep1/rep_o0$ext")" = "$(h "$work/rep2/rep_o0$ext")" ]; then ok "reproducible build (two folders, -O2 and -O0)"; else bad "reproducible build" "binaries differ between folders"; fi
+fi
+
 # Debugging (workstream D.3): an -O0 build carries variable info, and the gdb printer renders
 # NOVA values. Run where gdb is installed (Linux CI); elsewhere only the build is checked.
 fresh debuginfo
@@ -177,6 +211,17 @@ elif command -v gdb > /dev/null 2>&1 && [ $win = 0 ] && [ "$(uname -s)" = Linux 
     fi
 else
     echo "skip  gdb printer (no gdb here); -O0 build ok"
+fi
+# lldb (macOS's debugger, also used by VS Code through lldb-dap): the same locals through nova_lldb.py
+if [ -f "g$ext" ] && [ $win = 0 ] && command -v lldb > /dev/null 2>&1; then
+    out="$(lldb -b -o "command script import $here/debug/nova_lldb.py" -o "b g.nova:5" -o run -o "frame variable" "./g$ext" 2>&1)"
+    if echo "$out" | grep -q 'xs = .*\[1, 2, 3\]' && echo "$out" | grep -q 'd = .*{"k": 1}' && echo "$out" | grep -q 's = .*"hi"'; then
+        ok "lldb shows NOVA locals"
+    elif echo "$out" | grep -qi "process launch failed\|not allowed to attach\|attach failed"; then
+        echo "skip  lldb printer (this machine does not let lldb launch a process)"
+    else
+        bad "lldb shows NOVA locals" "$(echo "$out" | tail -6)"
+    fi
 fi
 # the VS Code extension ships a copy of the lldb printer
 if [ -d "$here/../nova-vscode/debug" ]; then
