@@ -236,12 +236,29 @@ static void nova_mvar_abandon(NovaTaskState* t);
    out of its park loop. A migrated task then writes the OLD carrier's nova_current_fiber and
    nova_current_task (the "pollution" and carrier wedge recorded in MN_PER_CARRIER_DEQUE_DESIGN.md,
    which is why tasks were pinned) and reads the old carrier's nova_sched_current.
-   NOVA_TLS(var) recomputes the address from the thread pointer at every use, in an asm volatile
-   the optimizer cannot merge or hoist. Linux x86-64 and AArch64 executables only (local-exec TLS;
-   the runtime is always linked into the program, never a shared object); everywhere else it is
-   the plain access and the scheduler never migrates a started task (see nova_steal_enabled). */
+   NOVA_TLS(var) recomputes the address on the CURRENT thread at every use, in a form the optimizer
+   cannot merge or hoist. Per target:
+   - Linux x86-64 / AArch64 executables (local-exec TLS; the runtime is always linked into the
+     program, never a shared object): an asm volatile that reads the thread pointer and adds the
+     variable's tp offset.
+   - Windows x86-64, clang (both the MSVC and the GNU/mingw targets; clang uses native TLS on
+     mingw, not emutls): an asm volatile with the exact sequence clang itself emits for a
+     __declspec(thread) access -- _tls_index, TEB.ThreadLocalStoragePointer (%gs:0x58), the
+     module's TLS block, + var@SECREL32. Plain register arithmetic, no call.
+   - macOS x86-64 / arm64: a thread-local is reached through its TLV descriptor's thunk call,
+     which the compiler also hoists (it reused the thunk's result across nova_asm_switch in
+     nova_rt_fiber_yield, measured). Calling the thunk from inline asm would have to respect the
+     red zone, stack alignment and the thunk's preserved-register contract by hand, so instead
+     each variable gets a noinline accessor (NOVA_TLS_ACCESSOR) that does the ordinary compiler-
+     generated TLV access. The empty asm volatile inside it keeps LLVM from inferring the accessor
+     memory(none), which is what would let it merge two calls or hoist one out of a loop; every
+     NOVA_TLS is then a real call made on whatever thread runs it. Cost: one extra call+ret per
+     access on top of the thunk call Darwin always makes.
+   Everywhere else (GCC on Windows, Windows on Arm, 32-bit, freestanding, NOVA_TLS_PLAIN) it is the
+   plain access and the scheduler never migrates a started task (g_steal_on stays 0). */
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__)) && !defined(NOVA_FREESTANDING) && !defined(NOVA_TLS_PLAIN)
 #define NOVA_TLS_FRESH 1
+#define NOVA_TLS_ACCESSOR(var)
 #if defined(__x86_64__)
 #define NOVA_TLS_ADDR(var) ({ __typeof__(&(var)) _nova_tls_p; \
     __asm__ volatile("movq %%fs:0, %0\n\tleaq " #var "@tpoff(%0), %0" : "=r"(_nova_tls_p)); _nova_tls_p; })
@@ -252,19 +269,33 @@ static void nova_mvar_abandon(NovaTaskState* t);
 #endif
 /* `used`: with every access in asm text, the compiler would otherwise drop the variable. */
 #define NOVA_TLS_DECL __attribute__((used))
+#elif defined(_WIN32) && defined(__x86_64__) && defined(__clang__) && !defined(NOVA_FREESTANDING) && !defined(NOVA_TLS_PLAIN)
+#define NOVA_TLS_FRESH 1
+#define NOVA_TLS_ACCESSOR(var)
+#define NOVA_TLS_ADDR(var) ({ __typeof__(&(var)) _nova_tls_p; unsigned long long _nova_tls_i; \
+    __asm__ volatile("movl _tls_index(%%rip), %k1\n\tmovq %%gs:0x58, %0\n\tmovq (%0,%1,8), %0\n\t" \
+                     "leaq " #var "@SECREL32(%0), %0" : "=r"(_nova_tls_p), "=&r"(_nova_tls_i)); _nova_tls_p; })
+#define NOVA_TLS_DECL __attribute__((used))
+#elif defined(__APPLE__) && (defined(__x86_64__) || defined(__aarch64__)) && defined(__clang__) && !defined(NOVA_FREESTANDING) && !defined(NOVA_TLS_PLAIN)
+#define NOVA_TLS_FRESH 1
+#define NOVA_TLS_ACCESSOR(var) static __attribute__((noinline, unused)) __typeof__(&(var)) nova_tlsa_##var(void) \
+    { __asm__ volatile(""); return &(var); }
+#define NOVA_TLS_ADDR(var) (nova_tlsa_##var())
+#define NOVA_TLS_DECL
 #else
 #define NOVA_TLS_FRESH 0
+#define NOVA_TLS_ACCESSOR(var)
 #define NOVA_TLS_ADDR(var) (&(var))
 #define NOVA_TLS_DECL
 #endif
 #define NOVA_TLS(var) (*NOVA_TLS_ADDR(var))
 
 #ifdef _WIN32
-static __declspec(thread) NovaTaskState nova_tls_task = {0, 0, 0};
-__declspec(thread) NovaTaskState* nova_current_task = 0;
+static NOVA_TLS_DECL __declspec(thread) NovaTaskState nova_tls_task = {0, 0, 0}; NOVA_TLS_ACCESSOR(nova_tls_task)
+NOVA_TLS_DECL __declspec(thread) NovaTaskState* nova_current_task = 0; NOVA_TLS_ACCESSOR(nova_current_task)
 #else
-static NOVA_TLS_DECL __thread NovaTaskState nova_tls_task = {0, 0, 0};
-NOVA_TLS_DECL __thread NovaTaskState* nova_current_task = 0;
+static NOVA_TLS_DECL __thread NovaTaskState nova_tls_task = {0, 0, 0}; NOVA_TLS_ACCESSOR(nova_tls_task)
+NOVA_TLS_DECL __thread NovaTaskState* nova_current_task = 0; NOVA_TLS_ACCESSOR(nova_current_task)
 #endif
 
 static NovaTaskState* nova_cur(void) {
@@ -730,10 +761,10 @@ typedef struct NovaOaMagazine {
 } NovaOaMagazine;
 
 #ifdef _WIN32
-static __declspec(thread) NovaOaMagazine* nova_oa_mag = NULL;
+static NOVA_TLS_DECL __declspec(thread) NovaOaMagazine* nova_oa_mag = NULL; NOVA_TLS_ACCESSOR(nova_oa_mag)
 static DWORD g_oa_mag_fls = 0;   /* set to a real index (or FLS_OUT_OF_INDEXES on failure) in nova_oa_do_init */
 #else
-static NOVA_TLS_DECL __thread NovaOaMagazine* nova_oa_mag = NULL;
+static NOVA_TLS_DECL __thread NovaOaMagazine* nova_oa_mag = NULL; NOVA_TLS_ACCESSOR(nova_oa_mag)
 #if !defined(NOVA_FREESTANDING)
 /* wasm/freestanding has no real pthread_key_t (there is exactly one execution context and no
    thread-exit event to hook), so the destructor-registration key exists only where it can matter. */
@@ -1636,9 +1667,9 @@ static inline NovaCycShard* nova_cyc_shard(void* p) {
 static int g_cyc_world = 0;                  /* threads that may run NOVA code right now */
 static int g_cyc_stw = 0;                    /* a collector is stopping (or has stopped) the world */
 #ifdef _WIN32
-static __declspec(thread) int nova_cyc_tls_world = 0;
+static NOVA_TLS_DECL __declspec(thread) int nova_cyc_tls_world = 0; NOVA_TLS_ACCESSOR(nova_cyc_tls_world)
 #else
-static NOVA_TLS_DECL __thread int nova_cyc_tls_world = 0;
+static NOVA_TLS_DECL __thread int nova_cyc_tls_world = 0; NOVA_TLS_ACCESSOR(nova_cyc_tls_world)
 #endif
 static void nova_cyc_candidate(void* p, NovaMemTag tag);
 static int  nova_cyc_forget(void* p, NovaMemTag tag);
@@ -11840,13 +11871,13 @@ static void* g_carrier_fiber_addr[64];   /* &nova_carrier_fiber per carrier id, 
 static volatile long g_pollution_count = 0;   /* times fiber_resume saw nova_current_fiber != own carrier */
 
 #ifdef _WIN32
-static __declspec(thread) NovaFiber* nova_current_fiber = NULL;
-static __declspec(thread) NovaFiber  nova_carrier_fiber;
-static __declspec(thread) int        nova_carrier_ready = 0;
+static NOVA_TLS_DECL __declspec(thread) NovaFiber* nova_current_fiber = NULL; NOVA_TLS_ACCESSOR(nova_current_fiber)
+static NOVA_TLS_DECL __declspec(thread) NovaFiber  nova_carrier_fiber; NOVA_TLS_ACCESSOR(nova_carrier_fiber)
+static NOVA_TLS_DECL __declspec(thread) int        nova_carrier_ready = 0; NOVA_TLS_ACCESSOR(nova_carrier_ready)
 #else
-static NOVA_TLS_DECL __thread NovaFiber* nova_current_fiber = NULL;
-static NOVA_TLS_DECL __thread NovaFiber  nova_carrier_fiber;
-static NOVA_TLS_DECL __thread int        nova_carrier_ready = 0;
+static NOVA_TLS_DECL __thread NovaFiber* nova_current_fiber = NULL; NOVA_TLS_ACCESSOR(nova_current_fiber)
+static NOVA_TLS_DECL __thread NovaFiber  nova_carrier_fiber; NOVA_TLS_ACCESSOR(nova_carrier_fiber)
+static NOVA_TLS_DECL __thread int        nova_carrier_ready = 0; NOVA_TLS_ACCESSOR(nova_carrier_ready)
 #endif
 
 /* Are we executing on a green-task / generator fiber (fixed 32KB stack) rather than
@@ -12605,8 +12636,8 @@ void nova_asm_switch(uint64_t* from_sp, uint64_t* to_sp) {
 /* 64-byte aligned: ASAN's PlatformUnpoisonStacks queries the installed sigaltstack and CHECKs
    that its address is shadow-granularity aligned. An unaligned __thread buffer aborted the
    sanitizer runtime outright ("CHECK failed: asan_poisoning.cpp AddrIsAlignedByGranularity"). */
-static NOVA_TLS_DECL __thread uint8_t nova_altstack[NOVA_ALTSTACK_SIZE] __attribute__((aligned(64)));
-static NOVA_TLS_DECL __thread int     nova_altstack_ready = 0;
+static NOVA_TLS_DECL __thread uint8_t nova_altstack[NOVA_ALTSTACK_SIZE] __attribute__((aligned(64))); NOVA_TLS_ACCESSOR(nova_altstack)
+static NOVA_TLS_DECL __thread int     nova_altstack_ready = 0; NOVA_TLS_ACCESSOR(nova_altstack_ready)
 static struct sigaction nova_prev_segv;
 static struct sigaction nova_prev_bus;
 static pthread_once_t   nova_segv_once = PTHREAD_ONCE_INIT;
@@ -13005,7 +13036,10 @@ typedef struct NovaSchedTask {
        (nova_sched_yield_runnable: reschedule, reduction preemption, select polling). Every other
        suspension (socket, sleep, offload) leaves it 0, so those tasks resume where they parked: their
        runtime frames read errno after the switch, and glibc's __errno_location is `const`, so the
-       compiler may reuse the OLD thread's errno address. Set by the task before it switches out,
+       compiler may reuse the OLD thread's errno address. The same exclusion covers macOS (__error())
+       and Windows, where errno, GetLastError and WSAGetLastError are per-thread too: every Windows
+       read of those sits directly after the call that failed, with no suspension in between, and
+       the socket waits that do suspend are the excluded io parks. Set by the task before it switches out,
        cleared by the carrier before every resume. pinned: placed by sched_spawn_on, never stolen. */
     int      steal_ok;
     int      pinned;
@@ -13056,11 +13090,11 @@ typedef struct NovaSleepWaiter {
 static NovaSchedTask* nova_rq_head = NULL;
 static NovaSchedTask* nova_rq_tail = NULL;
 #ifdef _WIN32
-static __declspec(thread) NovaSchedTask* nova_sched_current = NULL;
-static __declspec(thread) int nova_carrier_id = 0;
+static NOVA_TLS_DECL __declspec(thread) NovaSchedTask* nova_sched_current = NULL; NOVA_TLS_ACCESSOR(nova_sched_current)
+static NOVA_TLS_DECL __declspec(thread) int nova_carrier_id = 0; NOVA_TLS_ACCESSOR(nova_carrier_id)
 #else
-static NOVA_TLS_DECL __thread NovaSchedTask* nova_sched_current = NULL;
-static NOVA_TLS_DECL __thread int nova_carrier_id = 0;
+static NOVA_TLS_DECL __thread NovaSchedTask* nova_sched_current = NULL; NOVA_TLS_ACCESSOR(nova_sched_current)
+static NOVA_TLS_DECL __thread int nova_carrier_id = 0; NOVA_TLS_ACCESSOR(nova_carrier_id)
 #endif
 /* Scheduler-wide flags that several carriers, the poller and main_dispatch read and write. Plain
    int accesses were data races (ThreadSanitizer reported 3 to 5 in EVERY program, even print(1), at
@@ -13689,7 +13723,11 @@ static NovaSchedTask* nova_deque_pop_local(void) {
    never blocks on a busy victim and never takes more than one task per pop (NOVA tasks are heavy,
    so steal-one; it pops again next loop).
    Migration safety of the task's own stack rests on NOVA_TLS (fresh thread-local addresses), which
-   is why stealing exists only where NOVA_TLS_FRESH is 1. NOVA_STEAL=0 turns it off; NOVA_STEAL=2 drops
+   is why stealing exists only where NOVA_TLS_FRESH is 1: Linux x86-64/AArch64, macOS x86-64/arm64
+   and Windows x86-64 built with clang. Windows fibers may be resumed by SwitchToFiber on any
+   fiber-converted thread (every carrier is one, nova_ensure_carrier), and SwitchToFiber moves the
+   TEB stack bounds with the fiber, so the per-fiber SEH overflow boundary still holds after a
+   steal. NOVA_STEAL=0 turns it off; NOVA_STEAL=2 drops
    the backlog condition (stress testing: maximal migration). */
 static int g_steal_on = 0;                       /* 0 off, 1 on, 2 stress; set once in nova_rt_main_dispatch */
 static volatile int64_t g_steal_count = 0;       /* successful steals (NOVA_CARRIER_STATS) */
@@ -14053,9 +14091,9 @@ int64_t nova_rt_reschedule(void) {
 #endif
 static int64_t g_nova_reds_quantum = NOVA_REDS_DEFAULT;
 #ifdef _WIN32
-static __declspec(thread) int64_t g_nova_reds = NOVA_REDS_DEFAULT;
+static NOVA_TLS_DECL __declspec(thread) int64_t g_nova_reds = NOVA_REDS_DEFAULT; NOVA_TLS_ACCESSOR(g_nova_reds)
 #else
-static NOVA_TLS_DECL __thread int64_t g_nova_reds = NOVA_REDS_DEFAULT;
+static NOVA_TLS_DECL __thread int64_t g_nova_reds = NOVA_REDS_DEFAULT; NOVA_TLS_ACCESSOR(g_nova_reds)
 #endif
 
 /* Resolved EAGERLY from nova_rt_init, never per call: a getenv on a per-iteration path
@@ -25271,10 +25309,10 @@ static void nova_matmul_run_chunk(NovaMatmulChunk* c) {
 }
 #ifdef _WIN32
 static DWORD WINAPI nova_matmul_thread(LPVOID arg) { nova_matmul_run_chunk((NovaMatmulChunk*)arg); return 0; }
-static __declspec(thread) int nova_in_par_matmul = 0;
+static NOVA_TLS_DECL __declspec(thread) int nova_in_par_matmul = 0; NOVA_TLS_ACCESSOR(nova_in_par_matmul)
 #else
 static void* nova_matmul_thread(void* arg) { nova_matmul_run_chunk((NovaMatmulChunk*)arg); return NULL; }
-static NOVA_TLS_DECL __thread int nova_in_par_matmul = 0;
+static NOVA_TLS_DECL __thread int nova_in_par_matmul = 0; NOVA_TLS_ACCESSOR(nova_in_par_matmul)
 #endif
 #define NOVA_MATMUL_MAX_THREADS 64
 

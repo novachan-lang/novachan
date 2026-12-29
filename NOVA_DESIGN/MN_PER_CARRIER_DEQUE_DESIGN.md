@@ -295,3 +295,28 @@ migrating. glibc's `__errno_location` is `const`, so `errno` has the same proble
 - ThreadSanitizer builds announce every switch with `__tsan_switch_to_fiber` (each fiber has its own
   TSan context); without it a migrated fiber crashed libtsan.
 - `NOVA_STEAL=0` disables stealing; `NOVA_CARRIER_STATS=1` prints the steal count.
+
+## ★★★ 2026-12-29 — 5.2 stealing on macOS and Windows (NOVA_TLS per target)
+Measured first (clang 18 -O2, `-S` for each target): the same hoisting happens everywhere. macOS
+x86-64 `nova_rt_fiber_yield` called the TLV thunk for `nova_current_fiber` once, kept the result in
+`%rbx` and stored through it after `nova_asm_switch`; arm64 did the same with `x19`/`x20`;
+`nova_rt_channel_recv` called the thunks for `nova_current_fiber`, `nova_carrier_fiber` and
+`nova_current_task` before its park loop. Windows (mingw and MSVC targets alike; clang uses native
+TLS on mingw, not emutls) formed `nova_current_fiber@SECREL32(%rdi)` before `SwitchToFiber` and
+stored through it after, and hoisted `&nova_sched_current` out of channel_recv's loop.
+- **Windows x86-64, clang:** `NOVA_TLS` is an `asm volatile` with clang's own sequence
+  (`_tls_index`, `%gs:0x58` = TEB.ThreadLocalStoragePointer, `var@SECREL32`), recomputed per access.
+  All 3342 runtime TLS references in the generated assembly are inside those blocks (the only
+  others are the 27 of `g_npy_tl_attached`, which no switch crosses, as on Linux).
+- **macOS x86-64/arm64:** a noinline accessor per variable (`NOVA_TLS_ACCESSOR`) doing the ordinary
+  TLV access, with an empty `asm volatile` so LLVM cannot infer it `memory(none)` and merge or hoist
+  calls. Chosen over calling the thunk from inline asm, which would have to handle the red zone,
+  stack alignment and the thunk's preserved-register set by hand. Every `@TLVP` reference except
+  `g_npy_tl_attached`'s is inside the 13 accessors; after the switch the code calls them again.
+  Cost: one extra call per access (the thunk call was already there).
+- **Still pinned:** Windows built with GCC, Windows on Arm, 32-bit targets, freestanding/wasm.
+- errno: macOS and Windows tasks parked on sockets/sleep/offload stay unstealable as on Linux;
+  every Windows `GetLastError`/`WSAGetLastError` read directly follows its failing call.
+- CI: posix_full_suite.sh (shard 0, all four POSIX runners) and `_n_carriers_ci.ps1` (windows-subgates)
+  run the concurrency flagships at `NOVA_CARRIERS=4 NOVA_STEAL=2` and require `steals>0` from
+  steal_spread_test (`NOVA_CARRIER_STATS=1`), in every stress run and in at least one default run.
