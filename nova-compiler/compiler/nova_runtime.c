@@ -9443,18 +9443,25 @@ int64_t nova_rt_field_get(int64_t val, int64_t name) {
    was the raw 0 and read 0. Returning would let the read that follows index the 2-word box. */
 /* The struct type name of a uniform value that is a struct, else NULL; *is_int says whether it is a
    tagged int. C-01 §8.80: an odd value is a tagged int (a compiled type-hash read gives it 0); it is
-   named as one and never looked up as an address. */
-static const char* nova_uniform_struct_name(int64_t val, int* is_int) {
+   named as one and never looked up as an address. C-01 §8.100: `hash` is the slot-0 type hash the
+   compiled guard already read (0 when the caller read none). A struct the heap does not know is a
+   STACK struct (escape analysis puts one there when the guard's call is all that sees it), whose
+   type only that hash can name: the runtime cannot tell a stack address from any other, so it
+   never reads one itself. */
+static const char* nova_uniform_struct_name(int64_t val, int64_t hash, int* is_int) {
     *is_int = NOVA_TAGS_ACTIVE && (val & 1);
-    if (!*is_int && nova_rt_is_struct_value(val)) return nova_struct_meta_name(((const int64_t*)(uintptr_t)val)[0]);
+    if (*is_int) return NULL;
+    if (nova_rt_is_struct_value(val)) return nova_struct_meta_name(((const int64_t*)(uintptr_t)val)[0]);
+    if (hash != 0 && (uint64_t)val > 0x10000ULL && nova_mem_find_tag((void*)(uintptr_t)val) == (NovaMemTag)-1)
+        return nova_struct_meta_name(hash);
     return NULL;
 }
 
-int64_t nova_rt_field_missing(int64_t val, int64_t name) {
+int64_t nova_rt_field_missing(int64_t val, int64_t name, int64_t hash) {
     if (val == 0) return 0;   /* null: the field read that follows yields 0 (C-13c, null is absence) */
     const char* want = ((uint64_t)name > 0x10000ULL) ? (const char*)(uintptr_t)name : "?";
     int is_int;
-    const char* tn = nova_uniform_struct_name(val, &is_int);
+    const char* tn = nova_uniform_struct_name(val, hash, &is_int);
     char msg[256];
     if (tn) snprintf(msg, sizeof msg, "field '%s' does not exist on a value of type '%s'", want, tn);
     else if (is_int) snprintf(msg, sizeof msg, "field '%s' used on an int, which has no fields", want);
@@ -9471,11 +9478,11 @@ int64_t nova_rt_field_missing(int64_t val, int64_t name) {
    tagged int was loaded from as an address; this stops instead, naming the parameter (`what` is
    the compiled "parameter 'p' of f() expects a T") and what was passed. The null value and a raw 0
    pass: the callee's field read reports a read from null itself, and a null test in it still works. */
-int64_t nova_rt_param_check(int64_t val, int64_t what) {
+int64_t nova_rt_param_check(int64_t val, int64_t what, int64_t hash) {
     if (val == 0 || nova_is_null_value(val)) return 0;
     const char* want = ((uint64_t)what > 0x10000ULL) ? (const char*)(uintptr_t)what : "a parameter expects a struct";
     int is_int;
-    const char* tn = nova_uniform_struct_name(val, &is_int);
+    const char* tn = nova_uniform_struct_name(val, hash, &is_int);
     char msg[320];
     if (tn) snprintf(msg, sizeof msg, "%s, got a value of type '%s'", want, tn);
     else if (is_int) snprintf(msg, sizeof msg, "%s, got an int", want);
@@ -9496,7 +9503,7 @@ int64_t nova_rt_field_get_strict(int64_t val, int64_t name) {
        stack struct) keeps the lookup's answer. */
     if (!found && val != 0) {
         int is_int = NOVA_TAGS_ACTIVE && (val & 1);
-        if (is_int || nova_mem_find_tag((void*)(uintptr_t)val) != (NovaMemTag)-1) nova_rt_field_missing(val, name);
+        if (is_int || nova_mem_find_tag((void*)(uintptr_t)val) != (NovaMemTag)-1) nova_rt_field_missing(val, name, 0);
     }
     return v;
 }

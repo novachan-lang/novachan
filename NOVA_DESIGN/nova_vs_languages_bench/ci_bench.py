@@ -17,6 +17,9 @@ gate (bench/instr_gate.py) already guards NOVA against its own previous build by
 The table is the record that performance claims in the docs cite (roadmap 7.5).
 
 Usage: ci_bench.py --compiler NOVA --runtime-obj RT.o [--reps 3] [--work DIR] [--json OUT] [--only RE] [--cap-mb N]
+                   [--nova-dir nova_noann]
+--nova-dir picks the NOVA sources: nova/ (default, the study's programs) or nova_noann/ (the same
+programs with every parameter and return annotation removed; the Phase 2 gate runs both).
 """
 import argparse, json, os, re, select, shutil, signal, subprocess, sys, time
 
@@ -147,6 +150,7 @@ def main():
     ap.add_argument("--only", default="")
     ap.add_argument("--cc", default="clang")
     ap.add_argument("--cap-mb", type=int, default=MEM_CAP_MB)
+    ap.add_argument("--nova-dir", default="nova")
     a = ap.parse_args()
     os.makedirs(a.work, exist_ok=True)
     log = []
@@ -159,7 +163,7 @@ def main():
         rec = {"name": name, "known_wrong": known_wrong, "langs": {}}
         # NOVA
         base = os.path.join(a.work, os.path.splitext(src)[0])
-        rc, _, err, _, _ = run_timed([a.compiler, os.path.join(HERE, "nova", src), base + ".ll"], 600)
+        rc, _, err, _, _ = run_timed([a.compiler, os.path.join(HERE, a.nova_dir, src), base + ".ll"], 600)
         if rc == 0:
             rc, _, err, _, _ = run_timed([a.cc, "-O2", "-w", "-o", base + ".bin", base + ".ll",
                                           a.runtime_obj, "-lpthread", "-ldl", "-lm"], 600)
@@ -232,7 +236,7 @@ def main():
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a") as f:
-            f.write("### NOVA vs C, Rust, Go (roadmap 0.2; best of %d, wall time)\n\n%s\n\n" % (a.reps, table))
+            f.write("### NOVA (%s/) vs C, Rust, Go (roadmap 0.2; best of %d, wall time)\n\n%s\n\n" % (a.nova_dir, a.reps, table))
     if a.json:
         with open(a.json, "w") as f:
             json.dump({"reps": a.reps, "rows": results, "notes": log}, f, indent=1)
