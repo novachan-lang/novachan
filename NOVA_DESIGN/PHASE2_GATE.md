@@ -7,7 +7,9 @@ This page gives the measurement behind each one, how to repeat it, and what is o
 while measuring is C01 §8.100.
 
 **Verdict: not met.** Clauses 2 and 3 pass. Clause 1 fails on six of nine rows, but only two of
-those gaps belong to Phase 2's compiler work (float lists and structs, both now within 1.7 times);
+those gaps belong to Phase 2's compiler work (float lists and structs, both now within 1.7 times;
+the float lists' compiled code is 1.09x of C since §8.103, their wall time waits on the runtime's
+shutdown);
 the three large ones are string append (Phase 4 item 4.3), spawn and channels (Phase 5), and the
 generic row is too short to time. Clause 4 passes for test programs (1.10x) and is at the line for
 the compiler (file 1.29x, code 1.31x), from source growth, not cloning.
@@ -38,8 +40,8 @@ printed the reference answer in every run (the script fails on a wrong one).
 | Benchmark | C | annotated, base | annotated, final | no annotations, base | no annotations, final | gate (1.2x) |
 | --- | --- | --- | --- | --- | --- | --- |
 | fib(35) | 22 ms | 21 ms, 0.94x | 21 ms, 0.94x | 20 ms, 0.94x | 22 ms, 0.99x | pass |
-| float sum, `list<float>` | 31 ms | 48 ms, 1.58x | 52 ms, 1.66x | 45 ms, 1.48x | 46 ms, 1.50x | **fail** |
-| float sum, `xs: list` | 31 ms | 102 ms, 3.25x | 104 ms, 3.42x | 52 ms, 1.68x | 53 ms, 1.71x | **fail** |
+| float sum, `list<float>` | 31 ms | 48 ms, 1.58x | 52 ms, 1.66x | 45 ms, 1.48x | 46 ms, 1.50x | **fail**; compiled code 1.09x after §8.103 (below) |
+| float sum, `xs: list` | 31 ms | 102 ms, 3.25x | 104 ms, 3.42x | 52 ms, 1.68x | 53 ms, 1.71x | **fail**; compiled code 1.09x after §8.103 (below) |
 | dict, 500k string keys | 201 ms | 204 ms, 1.00x | 204 ms, 1.01x | 202 ms, 1.01x | 204 ms, 1.02x | pass |
 | string append, 50k | 1 ms | 694 ms, 1,771 MB | 663 ms, 1,771 MB | 698 ms, 1,771 MB | 714 ms, 1,771 MB | **fail (Phase 4)** |
 | structs, 20M `add(P, P)` | 11 ms | 13 ms, 1.12x | 13 ms, 1.13x | **1,320 ms, 919 MB** | **17 ms, 11 MB, 1.48x** | **fail** |
@@ -60,15 +62,35 @@ noise. The first base run of the morning measured the same rows within that nois
   struct per call. Now 17 ms and 11 MB. What is left (1.48x, annotated 1.13x) is the guard compares
   and the return-slot copy; removing the guards needs a proof that a plain parameter is the struct
   (§8.100, "feeds").
-- *Float sums.* `list<float>` (and the unannotated program, where the IR infers the float list) is
-  1.5 to 1.7x because each `xs[i]` is a call to `nova_rt_list_get_f` in the separately compiled
-  runtime; an inline bounds-checked load for a proven float list, or Phase 6's LTO into the runtime,
-  closes it. The `xs: list` row is 3.3x: a declared `list` gives the elements no kind, so the loop
-  runs through the §8.94 runtime-guarded copy. That is the second-largest compiler gap; not fixed.
+- *Float sums.* Fixed on the compiler side by C-01 §8.103 (see "Float sums after §8.103" below):
+  the inline read's list header is hoisted out of the loop, float pushes are inline, and a declared
+  `list` takes its callers' element kind. All three forms now run 1.09x of C in CPU time; what is
+  left of the wall-time gap (about 7 ms) is the runtime's shutdown, which waits for its scheduler
+  threads' 10 ms timeouts after the program's last statement (Phase 5).
 - *String append*: Phase 4 item 4.3 (reuse the buffer when the count is 1, free intermediates), with
   its own gate ("within 2 times of C"). It is a runtime routine and the counting model, not inference.
 - *Channel and spawn*: Phase 5 (work stealing, parking, moving sends), with its own gate (spawn
   within 2 times of Go, channels within 1.5 times).
+
+### Float sums after §8.103 (2026-12-29)
+
+Base: rc_e110 (batch 23 base, fixpoint 15820313ac9cc32f) with runtime rt80. Final: branch
+`h23_num23` (§8.103), fixpoint `RECONVERGED on 595297f8d150c96e`, its runtime. Same machine, quiet
+(load 0.1), tags on. Wall is `ci_bench.py --reps 5` (best of 5); CPU is user + system time of the
+same binaries, best of 11.
+
+| float sum 1M x 50 | C | base, wall | base, CPU | final, wall | final, CPU |
+| --- | --- | --- | --- | --- | --- |
+| `list<float>` (nova/floatsum2) | 32 ms | 53 ms, 1.70x | 47.6 ms, 1.49x | 42 ms, 1.32x | 34.8 ms, 1.09x |
+| `xs: list` (nova/floatsum) | 32 ms | 103 ms, 3.20x | 101.1 ms, 3.17x | 42 ms, 1.35x | 34.6 ms, 1.08x |
+| no annotations (nova_noann/floatsum) | 32 ms | 53 ms, 1.67x | 46.1 ms, 1.44x | 42 ms, 1.33x | 34.9 ms, 1.09x |
+
+The compiled code is within the gate in all three forms. The wall time is not, by about 7 ms that
+the process spends not running: after the program prints its answer, the runtime's scheduler
+threads leave only on their 10 ms futex timeouts (strace: 6.7 ms from the last write to
+`exit_group`). With rt80 the same wait shows in `fib` (32 ms wall, 24 ms CPU; with rt79 22 ms and
+21 ms): it belongs to the runtime's shutdown (Phase 5), not to these loops. The rest (about 3 ms)
+is the 1M-element build (startup, growth copies).
 
 ## Clause 2: generic `add()` prints 199999990000000
 
