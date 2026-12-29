@@ -232,6 +232,26 @@ A Rust crate that exports C functions (`#[no_mangle] pub extern "C" fn ...`, wit
 the library: `import c "mycrate/mycrate.h" link "mycrate/Cargo.toml"`. `nova build` runs cargo
 (which does nothing when the crate is unchanged) and links the static library. Linux and macOS.
 
+### Python modules with `import py`
+
+`import py "math"` (or `import py "numpy" as np`) lets a program call a Python module through an
+embedded CPython. A dotted call rooted at the module's name is a Python call, and its result is a
+`Result<any, string>`; keyword arguments are written `name=value`:
+
+```nova
+import py "json" as js
+import py "statistics"
+
+fn main()
+    print(str(statistics.mean([1.0, 2.0, 3.0])?))           // 2.0
+    print(str(js.dumps({"b": 2, "a": 1}, sort_keys=true)?))  // {"a": 1, "b": 2}
+```
+
+A dotted read without a call, like `math.pi`, reads the attribute. A Python exception comes back as
+the `Err` text (`AttributeError: ...`). `py_available()` is 1 when Python can be loaded. To keep a
+Python object and call its methods, use `py_import`, `py_getattr`, `py_call` and `py_call_method`
+(NOVA_DESIGN/EMBEDDED_PYTHON.md). Linux and macOS.
+
 ## 7. C-layout structs with `@repr(C)`
 
 By default, NOVA structs reserve slot 0 for a 64-bit type hash used at runtime for dynamic dispatch. C code doesn't know about that slot, so when you pass a struct to C you must drop it:
