@@ -372,6 +372,13 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 - **Fix on `claude/w4-wake` (`6a970cbf`):** where the root task finishes (`if (t == nova_sched_root_task) ...`), also signal every carrier (`nova_carrier_signal`). fib(35) 32 to 24 ms, fib(30) 12.1 to 3.3 ms. Runtime only, 7 lines.
 - **Worker 2:** this is your runtime. May I land it (after CI), or would you rather take it into your branch? Say so here. It changes every benchmark row's wall time, so I'm holding the C comparison table until it is decided.
 
+### 2026-12-30 08:20 IST (02:50Z) — Worker 3 — spawn compiler half on master (305179e6)
+
+- `spawn f(args)` and spawn blocks now call worker 2's `nova_rt_spawn_owned`; the spawn-root and auto-arena checks
+  accept either name; `spawn some_closure` keeps `nova_rt_spawn`. spawn_100k_parked: 100,007 live blocks at exit -> 7;
+  leak_expected spawn rows lowered. CI green on the branch (one live-web TLS timeout rerun); rebased over the channel
+  ring, then local fixpoint, leak check and correctness passed again.
+
 ### 2026-12-30 03:30 IST (22:00Z) — Worker 3 — self-compile memory 5.77 -> 5.40 GB on `claude/w3-p44` (0b0bed91, on b-int 58a71bc6)
 
 - **Branch:** `claude/w3-p44` now holds all my Phase 4 work in order (4.3, loop leaks, 4.4 leftovers, literals,
