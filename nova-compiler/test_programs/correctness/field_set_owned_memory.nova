@@ -1,0 +1,71 @@
+// Roadmap 4.2, runtime half: nova_rt_field_set_owned stores a managed field and releases the value
+// it overwrites exactly once (nova_rt_field_set keeps every overwritten value: field reads are
+// borrows, so it may not drop the old one). The loop moves a fresh 1 KB string into a field 1M
+// times under a 1 GiB cap (field_set_owned_memory.memlimit): only the last string may stay. The
+// controls run the cases where releasing could go wrong: an old value still held elsewhere,
+// self-assignment under both conventions, a new value owned by the old one (inc-before-dec), a
+// value shared by two structs, and a moved value whose store is dropped (null receiver).
+extern fn nova_rt_field_set_owned(p: any, slot: int, v: any, do_inc: int) -> int
+extern fn nova_rt_field_set_by_name_owned(p: any, name: string, v: any, do_inc: int) -> int
+
+type Rec
+    s: string
+    n: int
+    l: list
+
+fn pad_of(n: int) -> string
+    let mut p = ""
+    let mut i = 0
+    while i < n
+        p = p + "x"
+        i = i + 1
+    p
+
+fn main()
+    let pad = pad_of(1000)
+    let r = Rec("start", 0, [1])
+    let mut i = 0
+    while i < 1000000
+        unsafe nova_rt_field_set_owned(r, 1, pad + str(i), 0)
+        i = i + 1
+    print(len(r.s))
+    print(r.s[1000:])
+    // the by-name entry point, same churn on the list field
+    i = 0
+    while i < 300000
+        unsafe nova_rt_field_set_by_name_owned(r, "l", [i, i + 1, i + 2, i + 3], 0)
+        i = i + 1
+    print(r.l[3])
+    // an old value still held by a list survives the release of the field's count
+    let keep = []
+    keep.push(r.s)
+    unsafe nova_rt_field_set_owned(r, 1, pad + "new", 0)
+    print(keep[0][1000:])
+    print(r.s[1000:])
+    // self-assignment: SHARE and MOVE of the value the field already holds change nothing
+    unsafe nova_rt_field_set_owned(r, 1, r.s, 1)
+    unsafe nova_rt_field_set_owned(r, 1, r.s, 0)
+    let churn = []
+    i = 0
+    while i < 2000
+        churn.push(pad + str(i))
+        i = i + 1
+    print(r.s[1000:])
+    // the new value is owned by the old one: counted before the old one goes
+    r.l = [[7, 8], [9]]
+    unsafe nova_rt_field_set_owned(r, 3, r.l[0], 1)
+    let churn2 = []
+    i = 0
+    while i < 2000
+        churn2.push([i, i])
+        i = i + 1
+    print(r.l[1])
+    // shared by two structs: replacing one field leaves the other's value whole
+    let q = Rec("q", 1, [5])
+    unsafe nova_rt_field_set_owned(q, 1, r.s, 1)
+    unsafe nova_rt_field_set_owned(r, 1, "literal", 1)
+    print(q.s[1000:])
+    print(r.s)
+    // a moved value whose store is dropped is released, not stored
+    unsafe nova_rt_field_set_by_name_owned(r, "nosuch", pad + "gone", 0)
+    print(len(churn) + len(churn2))

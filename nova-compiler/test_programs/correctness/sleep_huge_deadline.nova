@@ -1,0 +1,44 @@
+// A huge timeout means "practically forever", never a deadline in the past. The deadline sum
+// now + ms in sleep, recv_timeout, select_timeout and `receive ... after` overflowed for a count near
+// 2^63 (signed overflow, which this row's runtime build traps on) and wrapped into the past, so
+// sleep(9223372036854775807) returned at once and recv_timeout(ch, 9223372036854775807) timed out at
+// once. Deadlines now saturate.
+fn send_later(ch, v, ms)
+    sleep(ms)
+    send(ch, v)
+
+fn echo_after(parent)
+    receive
+        m =>
+            send_msg(parent, m * 2)
+    after 9223372036854775807
+        send_msg(parent, -1)
+
+fn main()
+    // 1. a task in a huge sleep is still asleep 300 ms later
+    let a = channel()
+    spawn send_later(a, 1, 9223372036854775807)
+    print("huge sleep, recv_timeout(300): " + str(recv_timeout(a, 300)))
+    // 2. a huge recv_timeout waits for a value sent 50 ms later
+    let b = channel()
+    spawn send_later(b, 7, 50)
+    print("recv_timeout(huge): " + str(recv_timeout(b, 9223372036854775807)))
+    // 3. a huge select_timeout waits too
+    let c = channel()
+    let d = channel()
+    spawn send_later(d, 9, 50)
+    let r = select_timeout(c, d, 9223372036854775807)
+    print("select_timeout(huge): index " + str(r[0]) + " value " + str(r[1]))
+    // 4. receive ... after huge waits for the message
+    let me = self_pid()
+    let s = spawn echo_after(me)
+    sleep(50)
+    send_msg(mailbox_of(s), 21)
+    print("receive after huge: " + str(recv_msg()))
+    // 5. controls: a negative or zero sleep returns, a short one sleeps at least that long
+    let t0 = time_ms()
+    sleep(-5)
+    sleep(0)
+    sleep(20)
+    print("short sleeps ok: " + str(time_ms() - t0 >= 20))
+    print("done")

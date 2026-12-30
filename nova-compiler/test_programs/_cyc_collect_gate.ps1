@@ -11,7 +11,7 @@
 #   4. a reachable cycle stays READABLE afterwards -- values checked, not just "no crash",
 #      because freed-and-reused memory often still reads
 #   5. acyclic data is never touched
-#   6. it refuses outright (-1) when the detector is unarmed or >1 carrier is running
+#   6. without the detector (or at >1 carrier) only the 4.5 automatic collector's pass runs
 #
 # WHY MID-PROGRAM COLLECTION RARELY FIRES, so nobody later "fixes" the gate by loosening it:
 # the locals that build a cycle escape into each other's fields, and the compiler emits NO
@@ -89,16 +89,18 @@ if ($out -match "ACYCLIC ok:") {
     Write-Host "  FAIL an acyclic chain was damaged"; $fail++
 }
 
-# ---- REFUSAL when the detector is not armed ------------------------------------------
-# There is no live-object registry without it, so there is nothing to be correct about.
-# A collector that "did its best" here would be freeing on the basis of an empty graph.
+# ---- detector NOT armed ---------------------------------------------------------------
+# Since roadmap 4.5 cycle_collect() first runs the automatic collector (its own candidate set,
+# no live-object registry needed), so without the detector it no longer refuses: it collects
+# what that collector proves unreachable (the escaping locals here keep their counts, so 0)
+# and the reachable cycle must still SURVIVE intact.
 Remove-Item Env:NOVA_CYCLE_DETECT -ErrorAction SilentlyContinue
 $r0 = Invoke-Timed -FilePath $cc -Arguments "" -TimeoutMs 120000
 $out0 = $r0.StdOut + $r0.StdErr
-if ($out0 -match "FREE skip" -and $out0 -match "SURVIVE ok") {
-    Write-Host "  ok   refuses (returns -1) when the detector is not armed, program unaffected"
+if ($out0 -match "FREE (skip|collected=)" -and $out0 -match "SURVIVE ok") {
+    Write-Host "  ok   without the detector the automatic collector runs and the program is unaffected"
 } else {
-    Write-Host "  FAIL unarmed behaviour: expected a refusal and an intact program"; $fail++
+    Write-Host "  FAIL unarmed behaviour: expected the automatic collector's pass and an intact program"; $fail++
 }
 
 # ---- exit-time reclamation drives the live count DOWN --------------------------------

@@ -1,0 +1,51 @@
+// Roadmap 4.5 on four carriers under ThreadSanitizer (the .runtime sidecar builds the runtime with
+// -DNOVA_DEFAULT_CARRIERS=4). Eight tasks each make and release two-object cycles (the locals'
+// counts released as the compiler releases a dead local, nova_rt_rc_drop_temp), so candidates are
+// recorded and slices run on several carriers at once; a slice runs only after it has stopped the
+// world (every other carrier idle or parked at a safepoint). Each task also keeps every 50th cycle
+// in a list it checks at the end: a live member freed by a slice reads wrong or races. A report
+// whose first frame is in the collector, the counting or the scheduler fails the row.
+extern fn nova_rt_rc_drop_temp(x: any) -> int
+
+type Node
+    peer: Node
+    tag: int
+    name: string
+
+fn churn(id: int, n: int, out)
+    let keep = []
+    let mut i = 0
+    let mut s = 0
+    while i < n
+        let a = Node(null, i, "a" + str(i))
+        let b = Node(null, i + 1, "b" + str(i))
+        a.peer = b
+        b.peer = a
+        if i % 50 == 0
+            keep.push(a)
+        s = s + a.peer.tag - b.peer.tag
+        unsafe nova_rt_rc_drop_temp(a)
+        unsafe nova_rt_rc_drop_temp(b)
+        i = i + 1
+    let bad = 0
+    let j = 0
+    while j < len(keep)
+        let k = keep[j]
+        if k.tag != j * 50 or k.peer.peer.tag != j * 50 or k.peer.name != "b" + str(j * 50)
+            bad = bad + 1
+        j = j + 1
+    send(out, s * 1000 + bad)
+
+fn main()
+    let out = channel()
+    let t = 0
+    while t < 8
+        spawn churn(t, 20000, out)
+        t = t + 1
+    let total = 0
+    let got = 0
+    while got < 8
+        total = total + receive(out)
+        got = got + 1
+    print(total)
+    print(cycle_collect() >= 0)

@@ -388,6 +388,16 @@ strftime strlen strncmp strncpy strnlen strrchr strstr strtod strtof strtol strt
 strtoull symlink sysconf tan tanh time tolower toupper trunc umask unlink unsetenv usleep
 vsnprintf waitpid write
 """.split())
+# Worker 2, 2026-12-29: more external routines that never call back into the runtime (the stack pool,
+# select parking, the Windows AFD netpoller, the overflow filter, the TOML line reader), plus the three
+# ntdll entry points the AFD netpoller loads at run time (NtCreateFile as `create`, NtDeviceIoControlFile
+# as g_afd_ioctl, NtCancelIoFileEx as g_afd_cancel): system calls, never a callback into NOVA code.
+EXTERNAL_OK |= set("""
+CreateIoCompletionPort GetCurrentProcess GetExceptionInformation GetQueuedCompletionStatusEx
+GetStdHandle GetTickCount64 InterlockedExchange64 SetFileCompletionNotificationModes TerminateProcess
+TryEnterCriticalSection WSAIoctl closesocket create fgetc fscanf g_afd_cancel g_afd_ioctl getsockname
+madvise nanosleep pthread_mutex_trylock
+""".split())
 UNPARSED = " __unparsed_body__( "
 # Listed although the proof sees a release, each checked by hand: exit runs the runtime's cleanup and
 # never returns, so no borrowed value is read after it.

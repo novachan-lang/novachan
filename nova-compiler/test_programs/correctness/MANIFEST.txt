@@ -6,8 +6,8 @@
 # "Bugs found while reading" table; the roadmap row says which phase fixes what.
 #
 # The 5 study probes (roadmap 3.4 settles overflow: checked by default; 1.6 module variables)
-probe_oob               err  xfail  xs[10] on a 3-item list prints 0; must stop with an error
 probe_match_miss        err  pass   int match with no matching arm returned ""; now E1009 naming 0 (roadmap 3.2, C01 §8.86)
+probe_oob               err  pass   xs[10] on a 3-item list printed 0; now stops naming the index and the length (roadmap 3.1)
 probe_module_global     out  pass   module G = seed() read in a fn gave 0, not 42; fixed by module-variable storage (roadmap 1.6, §8.45)
 probe_div_zero          err  pass   10 / 0 printed 0; stops with an error since roadmap 3.3
 probe_overflow          err  pass   2^62 * 2 wrapped; checked arithmetic is the default since roadmap 3.4 (NOVA_FAIL_OPEN=1 restores wrapping)
@@ -30,11 +30,16 @@ hof_dict_filter         out  pass
 hof_dict_map_values     out  pass
 hof_for_each            out  pass
 hof_named_fn            out  pass   a named fn passed where a closure is expected
+hof_all_builtins        out  pass   72 closure-calling list, dict, iter and parallel builtins, each with a capturing closure (3.9)
+hof_typed_elems         out  pass   closure builtins over typed int, float, string and struct lists; named fns; nested; Result (3.9)
 # study: runtime bugs
 dict_clear              out  pass   fixed: entries released and the hash index reset
 flatten_all             out  pass   fixed: tests the memory tag, not a pointer bit
 flatten_once            out  pass   fixed: same helper as flatten_all
 format_spec             out  pass   fixed: format() and format_one() share one formatter
+format_long             out  pass   fixed: values past 255 bytes, output past 8,191 and specs past 511 were cut silently (3.9)
+format_specs_more       out  pass   fill/center/bases, precision past the 256-byte buffer, binary of INT64_MIN (3.9)
+flatten_kinds           out  pass   flatten family over typed int/float lists; dict_clear on int keys and a grown index (3.9)
 pmap_sum                out  pass   study: realloc on an arena pointer; this small case is correct
 # Regex quantifiers applied to one instruction, so (ab)* looped only the group's close. Fixed
 # 2026-12-14: the engine parses to a tree and runs a Pike VM (linear time, quantifiers on groups,
@@ -56,6 +61,7 @@ regex_iter_empty        out  pass   fixed: empty matches in find_all / split / r
 regex_iter_split        out  pass   fixed: split pieces at the ends, [""] for "", capture groups kept
 regex_iter_utf8         out  pass   empty matches step over whole UTF-8 characters
 toml_long_section       out  pass   fixed: section and key buffers sized from the line buffer
+toml_long_line          out  pass   fixed: lines past 1,023 bytes were read as two lines (3.9)
 # An `any` int equal to the address of a runtime string table was read AS that string (the
 # small-int text cache lived in .bss). Linked -no-pie on Linux so the image sits at 0x400000 and
 # the loop walks through it; fixed 2026-12-13 by moving the table into the high object area.
@@ -85,6 +91,7 @@ try_from_variable       out  pass   `r?` on a Result held in a variable unwraps 
 pmap_race               out  pass   pmap threads changed counts without atomics; ThreadSanitizer reported races in nova_pmap_worker (fixed: roadmap 5.1)
 par_builtins_race       out  pass   pfilter, pfor and async workers change counts atomically; ThreadSanitizer reports nothing in their workers (roadmap 5.1)
 sched_startup_tsan      out  pass   print(1) under ThreadSanitizer: the scheduler start-up/shutdown flags were plain ints (3 to 5 reports in every program); any report fails
+sched_mt_tsan           out  pass   spawn/channel/select/sleep on 4 carriers under ThreadSanitizer: park_committed, the carrier deque count and the waiter-list heads were plain (fixed: roadmap 5.2); a scheduler-frame report fails
 secure_random_fallback  err  pass   with the OS random source failing, random_bytes and uuid4 filled bytes from rand(); now a panic
 tls_verify              out  pass   fixed: OpenSSL tls_connect refused nothing; now verifies chain + name like http_get (stdlib gate: TLS verifies by default)
 tls_insecure_optout     out  pass   tls_connect_insecure is the explicit opt-out: the same self-signed server connects
@@ -121,6 +128,22 @@ memcap_start            out  pass   under a 1 GiB address cap (.memlimit) a prog
 # the FULLRC owned set); the runtime frees a Result box without touching its payload.
 try_loop_memory         out  pass   `s = s + step(i)?` in a loop kept every Ok box (460 MB at 10M); `?` releases it (C01 §8.75)
 result_rebind_memory    out  pass   `let r = step(i)` rebound each iteration kept every previous box; the rebind releases it (C01 §8.75)
+# Roadmap Phase 4 items 4.1 and 4.3, runtime side (2026-12-21). Each runs under a 1 GiB address
+# cap (.memlimit; at 320 MiB the program's own thread and heap reservations leave malloc almost
+# nothing). The `pass` rows call the runtime directly (extern), the way the compiler is to: they
+# fail on the old runtime (out of memory, or the entry point is missing) and need ~11 MB now.
+# The `xfail` rows are the same patterns as ordinary NOVA code; they flip when the compiler emits
+# the new entry points (hand-off in nova_runtime.c at nova_rt_list_append_owned and
+# nova_rt_str_append_owned).
+fresh_parts_memory      out  pass   split/splitlines/zip/enumerate/partition gave each new part a second count, so dropping the list kept every part
+append_owned_memory     out  pass   list_append_owned/dict_set_owned/_owned_kv store the caller's count: fresh elements go with their container; aliasing controls
+fresh_builtins_memory   out  pass   json_parse's nested values, regex_find_all/regex_split pieces, map_fbox boxes and the new callback-owning HOFs (map_owned...) gave each fresh value a second count
+str_append_owned_memory out  pass   str_append_owned extends a uniquely owned string in place (1M appends, linear); a string held by a list keeps its text; self-append
+push_fresh_list_memory  out  xfail  `outer.push([i, j])`: the fresh inner list keeps the temporary's count and outlives `outer` (compiler: move the temp)
+str_append_loop_memory  out  xfail  `s = s + "x"` 200k: every step copies and the old string is never freed (compiler: emit str_append_owned)
+# Roadmap 4.2, runtime side (hand-off at nova_rt_field_set_owned): same 1 GiB cap.
+field_set_owned_memory  out  pass   field_set_owned releases the overwritten field value once (1M moves of a 1 KB string); held-elsewhere, self-assign, owned-by-old, shared controls
+field_set_loop_memory   out  xfail  `r.s = pad + str(i)` 1M: nova_rt_field_set keeps every overwritten string (compiler: emit field_set_owned, count field reads that outlive their statement)
 # Module variables with real storage (roadmap 1.6, C01 §8.45; golden c01_modvar_storage_golden):
 modvar_before_let       err  pass   a function read a module variable before its top-level `let` ran; must stop naming it
 modvar_import_write     out  pass   an imported module's function writes its computed top-level variable; kept since §8.50 (first-use setup)
@@ -248,3 +271,53 @@ tshape_struct_field     err  pass   a struct field declared tensor<f64, [2, 3]> 
 pledge_keeps            out  pass   pledge keeps the listed capabilities working
 pledge_stops            err  pass   after pledge, a builtin of a dropped capability stops and names it
 drop_capability_stops   err  pass   drop_capability gives up one capability for the rest of the run
+# Integer division and modulo by zero stop (roadmap 3.3); float division keeps IEEE inf/nan:
+div_mod_zero_variants   err  pass   7 % zero() (a divisor from a function result) printed 0; now stops with "modulo by zero"
+div_zero_dynamic        err  pass   a dynamic `/` (list element by a dict value) by an int 0 printed 0; now stops with "division by zero"
+div_mod_nonzero         out  pass   control: float x/0.0 is inf/-inf/nan and nonzero int / and % (negative operands, INT64_MIN/-1, /=, %=, udiv, urem) are unchanged
+# Roadmap 3.1: every `[]` read and write that misses stops with "<container> index I out of range
+# for length N" (it used to give 0 / "" or drop the write and carry on):
+oob_list_write          err  pass   xs[5] = 99 on a 3-item list stored nothing and carried on
+oob_list_runtime_index  err  pass   an index computed at run time past the end read 0
+oob_string_index        err  xfail  s[i] past the end of a string gave ""; the typed string index now lowers to the str_char_at getter: xfail until the compiler emits nova_rt_str_index (3.1 compiler half)
+oob_bytes_index         err  pass   b[-1] on a bytes value read 0 (bytes have no from-the-end indexing)
+oob_float_list          err  pass   a typed float list read past the end (inlined fast path, runtime slow path) repeated the last sum
+oob_tarray_index        err  pass   a[3] = 1 on a 3-element typed array stored nothing and carried on
+oob_inrange             out  pass   control: in-range and negative positions unchanged; bytes_get/tarray_get/str_char_at/char_at/list_nth_or/dict_get_or keep 0, "" or the default
+# Worker 2 runtime bugs (2026-12-21):
+sort_stable             out  pass   sort()/sorted() used C qsort (not stable; the .preload.c shim is an unstable libc qsort) and dict_sorted_by_value an exchange sort: ties lost input order; now one stable merge sort
+weak_upgrade_count      out  pass   (ASan) weak_upgrade's strong value must hold a count (fixed C-01 §8.69, row added W2): the object outlives every other reference; an uncounted upgrade is a use-after-free
+fiber_ovf_mvar          err  pass   a green task's hardware stack overflow inside an imported module variable's initializer left the cell RUNNING, so its readers waited forever; now the cell is FAILED and they stop
+# Worker 2 roadmap 5.4 and the libc-overflow decision (2026-12-21):
+select_park_wake        out  pass   select parks and the channel wakes it: the last channel gets the only value later, a close while parked, select_timeout, 8x250 fan-in, two selects in opposite channel orders, a full bounded channel (its green sender was never woken by select/try_recv), recv_timeout
+select_idle_cpu         out  pass   a select waiting 1 s re-scanned and yielded in a loop (144 to 160 CPU ticks over 1.6 s at N=1..4); parked it uses about 3 to 6 (reads /proc/self/stat; elsewhere prints ok)
+select_park_tsan        out  pass   select_park_wake on 4 carriers under ThreadSanitizer; a report in a scheduler, select or channel frame fails
+recv_after_park_wake    out  pass   `receive ... after` parks on the mailbox like select (roadmap 5.4 follow-up): a message from another task late in the wait, unmatched messages then the match (deadline kept, deferred stay in order), a timeout, a huge timeout saturating, 40 timed receivers half of which time out
+recv_after_idle_cpu     out  pass   a `receive ... after` waiting 1.6 s polled the mailbox and yielded in a loop (160 CPU ticks at N=1..4); parked it uses a few (reads /proc/self/stat; elsewhere prints ok)
+recv_after_tsan         out  pass   recv_after_park_wake on 4 carriers under ThreadSanitizer; a report in a scheduler, select, channel or receive frame fails
+send_move_unique        out  pass   roadmap 5.5 runtime half: a move-send hands over the object only when every mutable part has count 1; an inner list, struct field or dict value the sender still holds made the receiver and sender share it (fixed: deep copy then); plain send unchanged
+send_move_borrowed      out  xfail  roadmap 5.5 compiler half: send(ch, param) as the only use of a parameter is emitted as a move, the caller's count-1 list is handed over and the receiver's push shows in it
+fiber_ovf_libc          err  pass   a fiber stack overflow whose faulting PC is inside the C library (float formatting in a module-variable initializer) is fatal with one line and status 1, instead of jumping back out of libc (a held malloc/stdio lock could hang the carrier); .runtime only makes the row Linux-only (the PC check is Linux x86-64/AArch64)
+# Worker 2 fz8 runtime fixes (2026-12-28):
+sleep_huge_deadline     out  pass   now + ms overflowed for a timeout near 2^63 (signed overflow; the .runtime build traps on it) and wrapped the deadline into the past: sleep(9223372036854775807) returned at once; sleep/recv_timeout/select_timeout/receive-after/io-park deadlines now saturate
+repeat_impossible_size  err  pass   "ha" * 9223372036854775807: the size check let len * count reach SIZE_MAX - 1, total + 1 and the heap header wrapped to a tiny block and the copy wrote through it (segfault); now stops with "string repeat: result too large"
+list_repeat_impossible_size err pass [1, 2] * 9223372036854775807 appended until the machine ran out of memory; now stops at once with "list repeat: result too large"
+repeat_size_ok          out  pass   (ASan) controls: ordinary string/list repeats, an empty operand with a huge count (looped 2^63 times before), count <= 0 gives an empty result, str_repeat
+store_overwrite_drop    out  xfail  (C01 §8.79 notes) h[0] = Res("a"); h[0] = 0 never runs the destructor: the runtime store releases the old value exactly once, but the compiler never releases the fresh temporary's own count after nova_rt_index_set / nova_rt_dict_set (needs an owned store or store + nova_rt_rc_drop_temp; with that emission patched into the IR the .out is produced, ASan clean)
+store_overwrite_alias   out  pass   (ASan) control: an object held by a local, another slot or the same slot (self-store) survives every overwrite with no early destructor and no use-after-free
+# A repeat count must be an int (found by the integration run: forge_pulse summed a name column as "Alice" * 1.0):
+repeat_float_count      err  pass   "Alice" * 1.0 repeated by the float box's address and silently gave 0; now stops naming the kinds
+list_repeat_float_count err  pass   a list * 2.5 the same; an int count (xs * 2) is unchanged
+# Roadmap 4.5 automatic cycle collection (Worker 2, 2026-12-28). nova_rt_rc_drop_temp in a row stands
+# for the drop the compiler emits for a dead local; the collector design is at nova_cyc_slice.
+cycle_pairs_auto_memory out pass   1M two-object cycles (500-byte strings) released by their locals ran out of memory under 1 GiB (reference counts never reach 0); the collector records candidates and frees them in slices (9 MB)
+cycle_pairs_memory      out  xfail  the same loop with no explicit release: `a`/`b` escape into each other and the compiler emits no scope-exit drop for an escaping local, so each pair keeps a dead local's count (compiler: release dead locals whether or not they escaped)
+cycle_drop_once         out  pass   every collected object's destructor runs exactly once (40000, no tag twice); a destructor that stores self keeps it and the peer it reaches, and their later collection runs neither destructor again (4.6)
+cycle_weak              out  pass   a weak ref to a collected cycle reads as gone (weak_alive false, weak_upgrade 0); one to a cycle still held stays alive and upgrades
+cycle_live_kept         out  pass   (ASan) control: cycles still reachable from a list, a dict, a struct in a variable and a list<->dict cycle are never collected while garbage cycles run many slices with them among the roots
+cycle_mt_tsan           out  pass   (TSan, 4 carriers) eight tasks make and drop cycles while slices stop the world; kept cycles read intact; a report in a collector, counting or scheduler frame fails
+cycle_mt_memory         out  pass   4 carriers, four tasks making 250k cycles each under 1 GiB: out of memory without the collector; slices stop the world (others park at a safepoint or sleep idle) and keep it at ~30 MB
+spawn_100k_parked       out  pass   100k green tasks parked at once (default carriers): each fiber stack was two memory mappings, so past ~32k (vm.max_map_count) spawn failed silently and the run ended with status 0 and no output; stacks now come from pooled slabs (roadmap 5)
+spawn_100k_parked_n4    out  pass   spawn_100k_parked on 4 carriers (.runtime -DNOVA_DEFAULT_CARRIERS=4): tasks park on other carriers while main still spawns
+spawn_100k_mprotect     out  pass   spawn_100k_parked on 4 carriers with mprotect guard pages (the pre-6.13 / macOS fallback, .runtime -DNOVA_FIBER_GUARD_MPROTECT=1): guards are budgeted against vm.max_map_count, so 100k live tasks still fit
+spawn_burst_trim        out  pass   after 100k parked tasks finish, idle carriers return their stack pages (MADV_DONTNEED down to 1024 warm stacks): resident memory falls below half of what the burst left (finished stacks go back to the pool warm, so a spawn takes no system call)

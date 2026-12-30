@@ -1,0 +1,114 @@
+// Roadmap 5.5 (runtime half): a send whose value the sender gives up (the compiler emits
+// nova_rt_channel_send_move) hands the receiver the sender's object without a copy when the whole
+// value is uniquely owned; when any part of it is still shared with the sender, the runtime deep
+// copies instead, so the receiver's changes never reach the sender and the sender's never reach
+// the receiver.
+type Holder
+    items: any
+    tag: string
+
+fn mk(n)
+    let xs = []
+    let i = 0
+    while i < n
+        push(xs, i * 3)
+        i = i + 1
+    return xs
+
+// moved whole: a fresh list, a nested list of lists and strings, a dict, a struct
+fn give_flat(ch)
+    let data = mk(1000)
+    send(ch, data)
+
+fn give_nested(ch)
+    let data = [[1, 2], [3, "four"], {"k": [5, 6]}]
+    send(ch, data)
+
+fn give_struct(ch)
+    let h = Holder(mk(5), "fresh")
+    send(ch, h)
+
+// the outer list is given up, but the inner list is still the sender's: a deep copy
+fn give_shared_child(ch)
+    let inner = [1, 2]
+    let outer = [inner, 3]
+    send(ch, outer)
+    push(inner, 99)
+    return inner
+
+fn give_shared_field(ch)
+    let inner = [7]
+    let h = Holder(inner, "shared")
+    send(ch, h)
+    push(inner, 8)
+    return inner
+
+fn give_shared_dict_val(ch)
+    let inner = ["a"]
+    let d = {"x": inner}
+    send(ch, d)
+    push(inner, "b")
+    return inner
+
+// a closure's captures carry no count of their own, so a closure is always copied
+fn give_closure(ch)
+    let xs = [1]
+    let f = fn() len(xs)
+    send(ch, f)
+    push(xs, 2)
+    return xs
+
+fn main()
+    let ch = channel()
+    give_flat(ch)
+    let r = receive(ch)
+    print("flat " + str(len(r)) + " " + str(r[0]) + " " + str(r[999]))
+    let ch1 = channel()
+    give_nested(ch1)
+    let n = receive(ch1)
+    print("nested " + str(n))
+    let ch2 = channel()
+    give_struct(ch2)
+    let s = receive(ch2)
+    print("struct " + str(s.items) + " " + s.tag)
+
+    let ch3 = channel()
+    let mine = give_shared_child(ch3)
+    let got = receive(ch3)
+    push(got[0], 55)
+    print("shared child: receiver " + str(got) + ", sender " + str(mine))
+
+    let ch4 = channel()
+    let mine2 = give_shared_field(ch4)
+    let got2 = receive(ch4)
+    push(got2.items, 9)
+    print("shared field: receiver " + str(got2.items) + ", sender " + str(mine2))
+
+    let ch5 = channel()
+    let mine3 = give_shared_dict_val(ch5)
+    let got3 = receive(ch5)
+    push(got3["x"], "c")
+    print("shared dict value: receiver " + str(got3["x"]) + ", sender " + str(mine3))
+
+    let ch7 = channel()
+    let mine7 = give_closure(ch7)
+    let g = receive(ch7)
+    print("closure: receiver's sees " + str(g()) + ", sender " + str(mine7))
+
+    // plain send (the value is used afterwards): always a deep copy
+    let ch6 = channel()
+    let keep = [10, 20]
+    send(ch6, keep)
+    let got4 = receive(ch6)
+    push(got4, 30)
+    push(keep, 40)
+    print("plain send: receiver " + str(got4) + ", sender " + str(keep))
+
+    // across tasks: a moved value is the receiver's alone
+    let res = channel()
+    spawn fn()
+        let mv = mk(3)
+        send(res, mv)
+    let got5 = receive(res)
+    push(got5, 100)
+    print("from a task " + str(got5))

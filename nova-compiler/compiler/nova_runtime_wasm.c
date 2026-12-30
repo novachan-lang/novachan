@@ -193,6 +193,7 @@ void   backtrace_symbols_fd(void* const* a, int n, int fd) { (void)a;(void)n;(vo
 int    pthread_mutex_init(pthread_mutex_t* m, const void* a) { (void)m;(void)a; return 0; }
 int    pthread_mutex_lock(pthread_mutex_t* m) { (void)m; return 0; }
 int    pthread_mutex_unlock(pthread_mutex_t* m) { (void)m; return 0; }
+int    pthread_mutex_trylock(pthread_mutex_t* m) { (void)m; return 0; }
 int    pthread_mutex_destroy(pthread_mutex_t* m) { (void)m; return 0; }
 int    pthread_mutexattr_init(pthread_mutexattr_t* a) { (void)a; return 0; }
 int    pthread_mutexattr_settype(pthread_mutexattr_t* a, int t) { (void)a;(void)t; return 0; }
@@ -208,6 +209,7 @@ int    pthread_detach(pthread_t th) { (void)th; return 0; }
 int    pthread_join(pthread_t th, void** r) { (void)th;(void)r; return 0; }
 int    sched_yield(void) { return 0; }
 int    usleep(unsigned int us) { (void)us; return 0; }
+int    nanosleep(const struct timespec* req, struct timespec* rem) { (void)req; if (rem){rem->tv_sec=0;rem->tv_nsec=0;} return 0; }
 unsigned int sleep(unsigned int s) { (void)s; return 0; }
 int    gettimeofday(struct timeval* tv, void* tz) { (void)tz; if (tv){tv->tv_sec=0;tv->tv_usec=0;} return 0; }
 int    clock_gettime(int clk, struct timespec* ts) { (void)clk; if (ts){ts->tv_sec=0;ts->tv_nsec=0;} return 0; }
@@ -395,6 +397,7 @@ int    getpid(void){return 1;}
 int    feof(FILE* f){(void)f;return 1;}
 int    ferror(FILE* f){(void)f;return 0;}
 int    getc(FILE* f){(void)f;return -1;}
+int    fgetc(FILE* f){(void)f;return -1;}
 struct tm* localtime(const time_t* t){(void)t; static struct tm _tm; return &_tm;}
 struct tm* gmtime(const time_t* t){(void)t; static struct tm _tm; return &_tm;}
 time_t mktime(struct tm* t){(void)t;return 0;}

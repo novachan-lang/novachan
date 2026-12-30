@@ -525,6 +525,45 @@ if [ -s "$OUT/_serial.txt" ]; then
   cat "$OUT/_serial.txt" >> "$OUT/_tests.txt"
 fi
 
+# ── 5.2 WORK-STEALING GATE (shard 0 only, ~10 s) ───────────────────────────────────────────
+# Work stealing between carriers is on by default on Linux x86-64/AArch64, macOS x86-64/arm64 and
+# Windows x86-64 (NOVA_TLS in nova_runtime.c). The parallel batch above runs everything at
+# NOVA_CARRIERS=1, so nothing there migrates a task. Here the flagship concurrency tests run at
+# NOVA_CARRIERS=4 with NOVA_STEAL=2 (steal without a backlog: maximal migration) under a kill-on-
+# timeout, and steal_spread_test (64 tasks homed on one carrier) must report steals > 0 on stderr
+# (NOVA_CARRIER_STATS=1) in every NOVA_STEAL=2 run and in at least one default run. A hang, a crash,
+# a wrong answer or zero steals fails the job after the tally (not a tally row: see below).
+if [ "$SHARD_I" = "0" ]; then
+  WS_RES="PASS"; WS_DEFAULT=0
+  for ws in steal_spread_test:"steal_spread_test: total=50176128" _mn_stress_test:MN_STRESS_OK \
+            green_scale_test:"GREEN SCALE PASS" _mn_churn:"MN CHURN OK" \
+            showcase_concurrency_test:"showcase_concurrency_test passed"; do
+    wt="${ws%%:*}"; wok="${ws#*:}"
+    wsrc="$NOVA_HOME/test_programs/$wt.nova"
+    [ -f "$wsrc" ] || { echo "WS-GATE: $wt missing"; WS_RES="FAIL"; continue; }
+    if ! TMO 150 "$NOVA" compile -o "$OUT/_ws_$wt.ll" "$wsrc" >"$OUT/_ws_$wt.log" 2>&1 || \
+       ! TMO 300 clang -O2 $EXTRA_CFLAGS -o "$OUT/_ws_$wt.bin" "$OUT/_ws_$wt.ll" "$OUT/nova_runtime.o" $LINKF -w >>"$OUT/_ws_$wt.log" 2>&1; then
+      echo "WS-GATE: $wt did not build"; WS_RES="FAIL"; continue
+    fi
+    for wmode in 2 2 2 1 1 1; do
+      wout=$(NOVA_CARRIERS=4 NOVA_STEAL=$wmode NOVA_CARRIER_STATS=1 TMO 60 "$OUT/_ws_$wt.bin" 2>"$OUT/_ws_$wt.err"); wrc=$?
+      wst=$(sed -n 's/.*steals=\([0-9][0-9]*\).*/\1/p' "$OUT/_ws_$wt.err" | head -1); wst=${wst:-0}
+      echo "WS-GATE: $wt NOVA_STEAL=$wmode rc=$wrc steals=$wst"
+      case "$wout" in *"$wok"*) ;; *) echo "WS-GATE: $wt NOVA_STEAL=$wmode wrong output / hang (rc=$wrc)"; WS_RES="FAIL" ;; esac
+      [ "$wrc" -eq 0 ] || WS_RES="FAIL"
+      if [ "$wt" = "steal_spread_test" ]; then
+        if [ "$wmode" = "2" ] && [ "$wst" -eq 0 ]; then echo "WS-GATE: steal_spread_test made no steals at NOVA_STEAL=2"; WS_RES="FAIL"; fi
+        [ "$wmode" = "1" ] && WS_DEFAULT=$((WS_DEFAULT + wst))
+      fi
+    done
+  done
+  [ "$WS_DEFAULT" -gt 0 ] || { echo "WS-GATE: steal_spread_test made no steals by default -- stealing is off on $(uname -s)/$(uname -m)"; WS_RES="FAIL"; }
+  # Not a tally row: the shard-totals jobs check that a shard's results cover exactly its SHARDLIST
+  # tests, so an extra row (895 of 894) failed them. A failing gate fails the job after the tally.
+  WS_GATE_RES="$WS_RES"
+  echo "::notice title=work-stealing gate::$WS_RES on $(uname -s)/$(uname -m) (default-mode steals in steal_spread_test: $WS_DEFAULT)"
+fi
+
 # ── tally ──────────────────────────────────────────────────────────────────────────────────
 PASS=0; FAIL=0; FAILED=""
 while read -r t; do
@@ -570,6 +609,10 @@ elif [ "$AW_TOTAL" -lt "$AW_BASE" ]; then
 fi
 echo "=== POSIX FULL SUITE: $PASS PASS, $FAIL FAIL (of $TOTAL) ==="
 echo "::notice title=posix full suite::$PASS PASS, $FAIL FAIL of $TOTAL on $(uname -s)"
+if [ "${WS_GATE_RES:-PASS}" != "PASS" ]; then
+  echo "::error title=work-stealing gate::FAIL on $(uname -s)/$(uname -m) (see the WS-GATE lines)"
+  [ "$FAIL" -gt 0 ] || exit 1
+fi
 if [ "$FAIL" -gt 0 ]; then
   SHOWN=$(echo "$FAILED" | tr ' ' '\n' | grep -v '^$' | head -40 | tr '\n' ' ')
   echo "::error title=posix full suite failures (first 40 of $FAIL)::$SHOWN"

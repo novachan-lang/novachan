@@ -1,0 +1,49 @@
+// `receive ... after N` with nothing ready PARKS. The receiving task waits about 1 s for a message
+// that a sleeping task sends, then 0.6 s for one that never comes; before, the receive polled the
+// mailbox and yielded in a loop, burning a whole CPU for that time. Reads the process CPU time from
+// /proc/self/stat (Linux; elsewhere the check is skipped). Ticks are 1/100 s; 1.6 s of spinning is ~160.
+fn cpu_ticks()
+    let h = file_open("/proc/self/stat", "rb")
+    if h == 0
+        return -1
+    let s = file_read_line(h)
+    file_close(h)
+    if len(s) == 0
+        return -1
+    let parts = split(s, ") ")
+    let rest = split(parts[len(parts) - 1], " ")
+    return int(rest[11]) + int(rest[12])
+
+fn late(box, ms)
+    sleep(ms)
+    send_msg(box, 42)
+
+fn waiter(parent)
+    let t0 = cpu_ticks()
+    let r = 0
+    receive
+        42 => r = 42
+    after 5000
+        r = -1
+    let r2 = 0
+    receive
+        43 => r2 = 43
+    after 600
+        r2 = -1
+    let t1 = cpu_ticks()
+    print("receive got " + str(r) + ", then " + str(r2))
+    if t0 < 0
+        print("idle receive cpu ok")
+    else
+        let used = t1 - t0
+        if used < 40
+            print("idle receive cpu ok")
+        else
+            print("idle receive burned " + str(used) + " ticks in 1.6 s")
+    send_msg(parent, 1)
+
+fn main()
+    let me = self_pid()
+    let w = spawn waiter(me)
+    spawn late(mailbox_of(w), 1000)
+    recv_msg()

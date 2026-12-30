@@ -3395,6 +3395,30 @@ alone was sufficient.
 
 ## Worker 2 log (second worker, branch `claude/w2-runtime-tooling`; Claims row in COORDINATION.md)
 
+### 2026-12-29 — combined batch (four to seven) on master (f4dfddef; CI runs 52610406462, 52610418744, 52603085861)
+- Runtime halves of 3.1, 3.3, 4.1, 4.2, 4.3, 4.5 and 5.5; 3.9; 5.2 stealing (Linux, macOS, Windows clang); 5.3; 5.4; 5.6 AFD (opt-in); fuzz overflow fixes; float repeat count stops; Phase 5 spawn work (stack slabs that start small, runnext); local measurements against Go are in bench/go_compare/README.md (not CI numbers); many-to-many channels are the gap left (next).
+- No Python bridge (owner's decision): parked unmerged on `claude/w2-wip-python`.
+- CI: Windows from source green on 3611bc03; cross-platform green on bc6fdb33 and on 3611bc03 except one macOS arm job GitHub never started. Rebased onto 4412371e (LSP change and seeds, no runtime overlap) and re-gated locally: FIXPOINT OK, correctness 230 rows (214 pass, 16 xfail) in both memory modes, wasm/IR/builtin checks pass.
+
+### 2026-12-29 — resumed; batch five
+- Saturating timer deadlines; repeat size overflow stops; `receive ... after` parks (idle CPU 160 -> a few ticks); 5.5 runtime half; 4.2 runtime half; json/regex/term/TOML fresh-value leaks moved, `*_owned` HOFs. Rows sleep_huge_deadline, repeat_*_size, recv_after_*, send_move_*, field_set_*_memory, fresh_builtins_memory, store_overwrite_*.
+- Combined gate (batch four + five): FIXPOINT OK 51bd8bec768f098c; correctness 148 (135 pass, 13 xfail) plain and NO_FULLRC; with tags on only probe_div_zero and div_mod_zero_variants fail (div_i64 stays total until worker 4's compiler half); Prism 134/134 both modes; wasm, IR attrs and builtin kinds checks pass.
+
+### 2026-12-21 evening — paused for the week
+- Added on the branch: 5.3 (g_sched_lock split into injector/io/per-carrier timer/offload locks; contended acquisitions 635 -> 10), 5.4 (select parks; idle select CPU 150 -> 5 ticks; fixed a lost wake of a sender parked on a full bounded channel), stack overflow inside libc now exits with a message. Rows select_park_wake, select_idle_cpu, select_park_tsan, fiber_ovf_libc. Local: fixpoint OK, correctness 134 in three modes, Prism both modes, 2560 stress runs.
+- CI red on 5451fc96 (see COORDINATION 2026-12-21 20:55): udiv/urem fixed in WIP; div_i64/mod_i64 readnone needs the compiler.
+- Open: mailbox `receive ... after` still polls; >32k live tasks at N>1 hang (mmap limit) on master too; stealing off on macOS/Windows.
+
+### 2026-12-21 — fourth batch (runtime side of Phases 3, 4, 5)
+- 3.1 `[]` out of range stops; 3.3 integer `/` `%` by zero stops (runtime halves; worker 4 does the compiler's inline paths, same message prefix).
+- 3.9 ticked: 78 closure builtins audited, all call closures properly; `format` and the TOML reader no longer cut long output.
+- 4.1/4.3 runtime halves: fresh parts get one count (split/zip/enumerate churn 1016 MB -> 11 MB); owned append/dict_set and in-place string append entry points ready for the compiler.
+- 5.2 work stealing (Linux), scheduler TSan races fixed (park_committed, deque count, waiter heads, offload start); row sched_mt_tsan.
+- Stable `sort()` (merge sort; MSVCRT qsort is unstable) and `dict_sorted_by_value`; Windows weak-lock init via InitOnce; a fiber overflow in a module-variable initializer fails its cells instead of hanging readers.
+- Decisions made: destructure/for-in on a shrunk list stop with the index error (same entry points as `[]`); `dict_sorted_by_value` orders strings/floats by content; stealing off on macOS/Windows until their TLS sequence is checked.
+- Open: an overflow inside libc (malloc) in an initializer can still hang; `dict_values_sorted`/`list_sort_desc` compare raw words; a missing `format` argument still prints 0 (Phase 3 policy); `_scale35k` hangs tags-on on master too.
+- Gates on the combined tree: FIXPOINT OK 62f8e4b988c954dd; correctness 130 (120 pass, 10 xfail) in three modes; Prism 134/134 both modes; each piece's quick sweep passed.
+
 - 2026-12-15: roadmap 0.3 rows fixed (runtime only, compiler untouched):
   - **Regex** (`regex_group_star`, `regex_group_plus`, `regex_backtrack` -> pass; 5 new rows): the engine
     in nova_runtime.c is now a parser plus Pike VM. Quantifiers (`* + ? {n,m}`, lazy forms) apply to

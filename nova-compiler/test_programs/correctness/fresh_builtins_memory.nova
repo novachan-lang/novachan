@@ -1,0 +1,104 @@
+// Roadmap 4.1 follow-up, runtime side: builtins that store a value they just made used the
+// retaining append / dict_set, so the value kept a second count and outlived its container. Here:
+// json_parse's nested values (every string, list, dict and float of a document), regex_find_all's
+// and regex_split's pieces, map over a named float function (the box it makes per element), and
+// the callback HOFs for a callback whose result they own (nova_rt_list_map_owned and friends, the
+// entry points the compiler is to call for a callback proven to return a fresh value). Each round
+// drops every result the way the compiler drops a fresh temporary; 300k rounds run under a 1 GiB
+// cap (fresh_builtins_memory.memlimit) and need ~12 MB. On the old runtime the same loop (with the
+// plain HOFs, the _owned entry points being new) kept ~1.9 GB. The checks after the loop read the
+// results back; the last one checks that the plain map still retains what its callback returns.
+extern fn nova_rt_rc_drop_temp(x: any) -> int
+extern fn nova_rt_list_map_owned(xs: list, f: any) -> list
+extern fn nova_rt_list_map_indexed_owned(xs: list, f: any) -> list
+extern fn nova_rt_list_zip_with_owned(a: list, b: list, f: any) -> list
+extern fn nova_rt_list_flat_map_owned(xs: list, f: any) -> list
+extern fn nova_rt_list_group_by_owned(xs: list, f: any) -> dict
+extern fn nova_rt_dict_map_values_owned(d: dict, f: any) -> dict
+
+fn half(x: int) -> float
+    float(x) / 2.0
+
+fn pair(v: int) -> list
+    [v, v + 1]
+
+fn pair2(i: int, v: int) -> list
+    [i, v]
+
+fn both(a: int, b: int) -> list
+    [a, b]
+
+fn label(v: int) -> string
+    "k" + str(v % 3)
+
+fn wrap(v: list) -> list
+    [len(v), 0]
+
+fn churn(n: int) -> int
+    let text = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu"
+    let xs = [1, 2, 3, 4, 5, 6]
+    let d = {"a": [1], "b": [2, 3]}
+    // the function values are made once: a fn passed by name allocates a closure record per call,
+    // which the compiler does not free yet (not what this row measures). `map(xs, half)` keeps the
+    // name, so that it goes to nova_rt_list_map_fbox (a variable goes to the plain map).
+    let f_pair = pair
+    let f_pair2 = pair2
+    let f_both = both
+    let f_label = label
+    let f_wrap = wrap
+    let mut total = 0
+    let mut i = 0
+    while i < n
+        let doc = json_parse("[\{\"o\": \"pppppppp\", \"o\": 5, \"q\": [1.5]}, [17, 2, \"three\", 4.5, [\"b\", \"cc\"], \"dddddddddddddddd\"], \"eeeeeeeeeeeeeeee\", 1e3]")
+        total = total + len(doc)
+        unsafe nova_rt_rc_drop_temp(doc)
+        let f = regex_find_all(text, "[a-z]+")
+        total = total + len(f)
+        unsafe nova_rt_rc_drop_temp(f)
+        let s = regex_split(text, " (e)")
+        total = total + len(s)
+        unsafe nova_rt_rc_drop_temp(s)
+        let h = map(xs, half)
+        total = total + len(h)
+        unsafe nova_rt_rc_drop_temp(h)
+        let m = unsafe nova_rt_list_map_owned(xs, f_pair)
+        total = total + len(m)
+        unsafe nova_rt_rc_drop_temp(m)
+        let mi = unsafe nova_rt_list_map_indexed_owned(xs, f_pair2)
+        total = total + len(mi)
+        unsafe nova_rt_rc_drop_temp(mi)
+        let z = unsafe nova_rt_list_zip_with_owned(xs, xs, f_both)
+        total = total + len(z)
+        unsafe nova_rt_rc_drop_temp(z)
+        let fm = unsafe nova_rt_list_flat_map_owned(xs, f_pair)
+        total = total + len(fm)
+        unsafe nova_rt_rc_drop_temp(fm)
+        let g = unsafe nova_rt_list_group_by_owned(xs, f_label)
+        total = total + len(g)
+        unsafe nova_rt_rc_drop_temp(g)
+        let mv = unsafe nova_rt_dict_map_values_owned(d, f_wrap)
+        total = total + len(mv)
+        unsafe nova_rt_rc_drop_temp(mv)
+        i = i + 1
+    total
+
+fn main()
+    print(churn(300000))
+    // the results are whole, independent values
+    let doc = json_parse("[\{\"k\": [1, \"two\", 3.5]}, 7, -8, true, null, \"s\"]")
+    print(doc[0]["k"][1] + str(doc[1] + doc[2]))
+    print(doc[0]["k"][2])
+    let m = unsafe nova_rt_list_map_owned([1, 2], pair)
+    print(m[1][1])
+    let fm = unsafe nova_rt_list_flat_map_owned([10, 20], pair)
+    print(fm)
+    let g = unsafe nova_rt_list_group_by_owned([1, 2, 3, 4], label)
+    print(g["k1"])
+    print(regex_split("a1b22c", "[0-9]+"))
+    print(map([1, 3], half))
+    // control: the plain map retains what the callback returns, so a value still held elsewhere
+    // stays alive after the result is dropped
+    let keep = [[9, 9]]
+    let ys = map([0], fn(v) keep[v])
+    unsafe nova_rt_rc_drop_temp(ys)
+    print(keep[0])
