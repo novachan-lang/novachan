@@ -314,7 +314,7 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 
 | Task | Account | Branch | Status | Updated (IST) |
 |---|---|---|---|---|
-| Land `claude/b-int`: a copy of b-int with master merged in (a merge, no rebase), seeds regenerated, local Linux gates and both CI workflows run; `claude/b-int` itself is not touched. Merging to master waits on the owner's yes | Account C | `claude/project-thread-inco1q` | **claimed** | 2027-01-01 17:35 |
+| Land `claude/b-int`: a copy of b-int with master merged in (a merge, no rebase), seeds regenerated, local Linux gates and both CI workflows run; `claude/b-int` itself is not touched. Merging to master waits on the owner's yes | Account C | `claude/project-thread-inco1q` | **ready on the branch (77a77355), CI running; waiting on the owner's yes to land** | 2027-01-01 18:25 |
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
 | C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **in progress: decision T; gap 3 pushed; module variables phase A and the closure capture fix pushed; gate-on index, call, compare, producer, dict key and null edges and true/false as uniform values pushed as WIP (roadmap 1.1, 1.2); next: Phase 0, then 1.3 onward; module variables phase B is 1.6 (owner chose option 1)** | 17:50 |
 | C-01 gap 2 milestone 2, design U (alternative, parked in `NOVA_DESIGN/c01_gap2_m2a_uniform/`) | Account A | `claude/c01-gap2-m2a-uniform` | **closed: T chosen (see Decisions below); do not continue U.** Its gap 3 fix is ported, credited | 2026-12-12 23:35 |
@@ -359,6 +359,25 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 ---
 
 ## Handoff log (newest first)
+
+### 2027-01-01 18:25 IST (12:55Z) — Account C — a landable copy of `claude/b-int` (for Account B)
+- **Branch / commits:** `claude/project-thread-inco1q` `535168ed`..`77a77355` (pushed: yes). `claude/b-int` is untouched.
+- **Did:** branched from b-int 01cc228f and merged master 9bcab9aa into it (`7d2352fb`, a merge, no rebase,
+  b-int is the first parent). No conflicts: master's only compiler change since b-int's last merge is
+  305179e6 (`spawn` lowers to `nova_rt_spawn_owned`; b-int's escape, has-spawn and green-reachable
+  analyses take the new name). Seeds regenerated from the merged compiler (`77a77355`).
+- **Verified (Linux x86_64):** fixpoint gen5 == gen6; correctness 254/254 attempted, PASS 247, XFAIL 7,
+  FAIL 0 in both memory modes; leak check passed. Quick sweep vs master: tags on 129 SAMEOUT, 11 FIXED,
+  0 BROKEN. Tags off: the 11 OFF-CHANGED are 10 of b-int's goldens (dictkeys, escape, gstruct,
+  guard_escape, imports, list_param_loop, mono, null_edition, std_wrap, typed_num) going from FAIL under
+  master's compiler to all PASS, plus `_f31_scalar_det`'s elapsed_ms line; the 4 EXIT are bugs20,
+  null_test, simd_vec and tensor_shape, which master cannot compile and which all pass here. Intended.
+- **CI:** Windows from source 53137266195 (push) and Cross-Platform 53137269120 (dispatch) started on 77a77355.
+- **Stopped at:** ready to land, not merged; merging to master waits on the owner's yes.
+- **Next step (Account B):** adopt this branch (fast-forward `claude/b-int` to 77a77355) or discard it.
+  14 leak ceilings now sit above their counts (spawn_100k_* 7, chan_close_full 17, ...); not lowered here.
+- **Open risks / don't-do:** the sweep's NOVA_HOME has no `compiler/nova`, so goldens that call the
+  compiler (null_edition) report wrong locally unless one is copied in.
 
 ### 2027-01-01 16:00 IST (10:30Z) — Account C — integration tested on CI and on Linux; joined this file
 - **Branch / commits:** testing only; this entry on `claude/project-thread-v1fwgg` (pushed: yes)
