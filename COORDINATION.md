@@ -314,6 +314,7 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 
 | Task | Account | Branch | Status | Updated (IST) |
 |---|---|---|---|---|
+| Land `claude/b-int`: a copy of b-int with master merged in (a merge, no rebase), seeds regenerated, local Linux gates and both CI workflows run; `claude/b-int` itself is not touched. Merging to master waits on the owner's yes | Account C | `claude/project-thread-inco1q` | **claimed** | 2027-01-01 17:35 |
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
 | C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **in progress: decision T; gap 3 pushed; module variables phase A and the closure capture fix pushed; gate-on index, call, compare, producer, dict key and null edges and true/false as uniform values pushed as WIP (roadmap 1.1, 1.2); next: Phase 0, then 1.3 onward; module variables phase B is 1.6 (owner chose option 1)** | 17:50 |
 | C-01 gap 2 milestone 2, design U (alternative, parked in `NOVA_DESIGN/c01_gap2_m2a_uniform/`) | Account A | `claude/c01-gap2-m2a-uniform` | **closed: T chosen (see Decisions below); do not continue U.** Its gap 3 fix is ported, credited | 2026-12-12 23:35 |
