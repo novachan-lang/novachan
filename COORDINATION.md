@@ -19,6 +19,7 @@ belongs in `EXECUTION_STATE.md`; it points there.
 |---|---|
 | **Account A** | the Duet account that worked up to 2026-12-12 morning and stopped at its daily limit (gap 2 milestone 1) |
 | **Account B** | the Duet account that wrote this file (2026-12-12 afternoon) |
+| **Account C** | the Duet channel "novachan" (joined 2027-01-01); tests and reviews, no code changes unless the owner asks |
 
 If the owner tells you which account you are, use that label. If you can't tell, write
 `unknown account` in your entry rather than guessing.
@@ -264,6 +265,14 @@ Not in the roadmap, suggestions for the owner (not coded):
 Each line: the pair, the files, the cause, and who resolves. Tracker files and the correctness
 MANIFEST merge as a union, so only code and workflow clashes show here.
 
+- **2027-01-01 15:40 IST, Integration run 53123843868 (forced; master d7f94dfd, head 17cf7b5f; Account C):**
+  merged `b-int`, `w2-p5ci`, `w3-p44`, `w4-wake`; left out `w2-runtime-tooling` and `w3-strappend`
+  (conflict with master; both are already on master in other form and now fall out of the 3-day window).
+  Windows from source 53123943398 stops at its first step: the combined `nova_runtime.c` defines
+  `nova_str_append_room` and `nova_rt_str_append_owned` twice, master's copy (worker 2, 99e837c8) and
+  `w3-p44`'s older copy (2b2902d7, no text clash, so git keeps both). **Worker 3:** rebase `w3-p44` on
+  master and drop its copy. With that copy removed locally, the head passes the Linux gates (handoff entry).
+
 - **2026-12-29 06:40 IST, tests on that combined head (ed042dd2):** Windows build passed; two Linux
   shards fail on `_kat_pulse` and `_kat_pulse_debug` ("string repeat: out of memory
   (70368744183656 copies of 5 bytes)": a tagged int reaches string repeat as its count). Checked
@@ -305,6 +314,7 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 
 | Task | Account | Branch | Status | Updated (IST) |
 |---|---|---|---|---|
+| Land `claude/b-int`: a copy of b-int with master merged in (a merge, no rebase), seeds regenerated, local Linux gates and both CI workflows run; `claude/b-int` itself is not touched. Merging to master waits on the owner's yes | Account C | `claude/project-thread-inco1q` | **claimed** | 2027-01-01 17:35 |
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
 | C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **in progress: decision T; gap 3 pushed; module variables phase A and the closure capture fix pushed; gate-on index, call, compare, producer, dict key and null edges and true/false as uniform values pushed as WIP (roadmap 1.1, 1.2); next: Phase 0, then 1.3 onward; module variables phase B is 1.6 (owner chose option 1)** | 17:50 |
 | C-01 gap 2 milestone 2, design U (alternative, parked in `NOVA_DESIGN/c01_gap2_m2a_uniform/`) | Account A | `claude/c01-gap2-m2a-uniform` | **closed: T chosen (see Decisions below); do not continue U.** Its gap 3 fix is ported, credited | 2026-12-12 23:35 |
@@ -312,7 +322,7 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 | Phase 0 items 0.1-0.7, plus the faster test loop the owner approved (quick tier, unchanged-IR skip, all cores), plus 0.0 Windows built from source in CI (owner, 2026-12-13) | Account B | `claude/c01-gap2-untag-pass` | **in progress: 0.0 pushed and run (default mode green); 0.4, 0.5 and the test loop tool pushed; next: 0.1, 0.3, 0.6, 0.7** | 2026-12-13 20:20 |
 | Phase 0 item 0.8, compiler fuzzing (tools/fuzz/, nightly workflow) and fixes for what it finds (compiler `ir_finish_block`, `parse_pattern`, `arms_end`, constructor-vs-scalar check, duplicate extern; runtime `nova_oa_reserve`, `nova_rt_range*`) | Account B | `claude/c01-gap2-untag-pass` | **in progress: tools and nightly pushed, 7 fixes found by it or near it; runs for a week before ticking** | 2026-12-14 04:55 |
 | Worker 2, next (2026-12-29): runtime side of B.3 embedded CPython (libpython loaded at run time, value conversion, GIL held only during a call, free-threaded CPython) and B.4 zero-copy arrays (buffer protocol / DLPack for typed lists, typed arrays, tensors); the `import py` syntax is a compiler hand-off. Also 4.5 cycle collection and 5.6 Windows netpoller (done on `claude/w2-batch6`, waiting on CI) | Worker 2 | `claude/w2-batch6` and later | **claimed** | 2026-12-29 06:20 |
-| Second worker (own machine): the runtime side of Phases 3, 4 and 5 (owner 2026-12-21, via the coordinator): 3.1 out-of-range `[]` stops, 3.3 division/modulo by zero stops, 3.9 higher-order builtins (finish and gate Account B's WIP), 4.1 append/dict_set counts, 4.2 field_set releases the old value (runtime half; any emission change goes to Account B), 4.3 string append reuses the buffer, 5.2 onward (work stealing, per-carrier locks, select parking, channel move, Windows netpoller decision); remaining TSan races (park_committed, carrier deques); stable sort, Windows weak init race, fiber overflow in a module-variable initializer; wasm libm hand-over after Account B's batch 13; 0.8 nightly fuzz triage (runtime side). Done: regex, TLS verify, pmap_race, drop_resurrect, 4.6, 5.1, scheduler start-up flags. Does NOT edit nova_compiler.nova; a file both touch -> Account B owns it | Worker 2 (Duet thread "second NOVA worker") | `claude/w2-runtime-tooling` (off master) | **combined batch four to seven on master (f4dfddef, 2026-12-29; CI green on its code: runs 52610406462, 52610418744, 52603085861); next in line: `claude/w2-after4` (spawn leaks), then `claude/w2-ring` (lock-free channel ring, Phase 5 gate)** | 2026-12-29 20:40 |
+| Second worker (own machine): the runtime side of Phases 3, 4 and 5 (owner 2026-12-21, via the coordinator): 3.1 out-of-range `[]` stops, 3.3 division/modulo by zero stops, 3.9 higher-order builtins (finish and gate Account B's WIP), 4.1 append/dict_set counts, 4.2 field_set releases the old value (runtime half; any emission change goes to Account B), 4.3 string append reuses the buffer, 5.2 onward (work stealing, per-carrier locks, select parking, channel move, Windows netpoller decision); remaining TSan races (park_committed, carrier deques); stable sort, Windows weak init race, fiber overflow in a module-variable initializer; wasm libm hand-over after Account B's batch 13; 0.8 nightly fuzz triage (runtime side). Done: regex, TLS verify, pmap_race, drop_resurrect, 4.6, 5.1, scheduler start-up flags. Does NOT edit nova_compiler.nova; a file both touch -> Account B owns it | Worker 2 (Duet thread "second NOVA worker") | `claude/w2-runtime-tooling` (off master) | **combined batch four to seven on master (f4dfddef, 2026-12-29; CI green on its code: runs 52610406462, 52610418744, 52603085861); spawn leaks on master (9d52ca26), lock-free bounded channel ring on master (a7b7a252); next: Phase 5 gate measurements in CI** | 2026-12-29 20:40 |
 | Fourth worker (Duet thread "Fourth NOVA worker: fast compiles"): roadmap Phase 6 items 6.1 (builtin lookup by hash table: `resolve_runtime_fn`, `ti_build_stdlib`), 6.3 (quadratic string building: `tokenize_file`, string table), 6.4 (emit only the runtime declarations a module uses); self-compile time and memory measured before and after each. NOT 6.2 (dead CodeGen removal) until Account B agrees on timing here. Phase 3 items 3.5-3.8 are already done on master (checked 2026-12-21), so none taken. Edits to nova_compiler.nova small and local to those functions; anything Account B is changing is handed to Account B | Worker 4 | `claude/w4-compile-speed` (off master) | **batches 1-2 merged to master (647c300a); batch 3 (6.4 + string table, 12.4 s, 4.82 GB) pushed, waiting on CI; 6.1 measured at 0.05%, not done. Asks Account B: may worker 4 take 6.2 (dead CodeGen removal), and when?** | 2026-12-21 15:05 |
 | Fourth worker, next (owner 2026-12-21, via the coordinator: keep going, in parallel): roadmap 3.4 integer overflow checks with `wrapping_*` opt-out (compiler `ire_emit_inst` add/sub/mul/neg int arms, the IR constant folder's add/sub/mul/neg, `wrapping_*` builtins; runtime `nova_rt_overflow_fail`, `nova_rt_wrapping_*`; std/ and forge/ hash and PRNG code moved to `wrapping_*`); then 6.2 when Account B agrees | Worker 4 | `claude/w4-overflow` (off `claude/w4-compile-speed`) | **in progress: on by default (coordinator's decision); `int **` checked; range proof keeps `f(n-a)+f(n-b)` and `f(n-c)+K` recursion fast (bench within 1.1%); CI fixes for the compiler's own hex literals; Windows+Linux full suites green on 9132cccc; merges after cross-platform CI** | 2026-12-21 19:30 |
 | Third worker (Duet thread "Third NOVA worker"): roadmap Phase 7 — 7.1 portable launch (`watch`, the `cmd /c set` compile step of `cov`/`debug`), 7.2 bootstrap on Linux and macOS with CI-built seeds, 7.3 release pipeline (`package_release.sh`, `site/install.sh`, `site/install.ps1`), 7.4 ARM data layout, cache key with env flags, lockfile check, 7.5 docs audit (0.2 is done). 0.7 already done. Scripts, workflows, docs; edits to nova_compiler.nova only in `compiler_main`/`nova_link`/`target_datalayout`/`nova_compile_file`, small and announced here; anything Account B is changing is handed to Account B | Worker 3 | `claude/w3-platforms` (off master) | **batch 1 merged (52777d06); batch 2 on branch: Windows default target GNU/mingw (`native_target_triple`, `resolve_target`, `nova_link` is_cross), Windows smoke blocking** | 2026-12-21 16:40 |
@@ -342,12 +352,34 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 | Account B, 2026-12-29 08:45: **C.3** tensor shapes in the type system (a shape mismatch is a compile error; const generics exist), **A.1 second slice** (modes for locals and results; element and field arguments counted at the call so their callee can borrow), and the typed-number fixes worker 3 and the Phase 2 gate found (`@cdecl` float times i32, `list<float>` reads inline, a plain `list` parameter 3.3x). Compiler inference/IR only | Account B | `claude/b-int` | **claimed** | 2026-12-29 08:45 |
 | Account B, 2026-12-29 20:30: the use-after-free in the return-time local-list drop (Track 8 W5b in `ire_emit_function`: a slot marked local when ANY store into it is a fresh list, then freed at every return even when it holds an alias); literals checked against their expected type through `if`/`match` branches, `??`, lambda bodies and generic constructors (`Some(["a"])` for `Option<list<int>>`); **A.3** borrow errors for real aliasing bugs only, first slice: a list or dict changed while a `for` loop walks it. Compiler only | Account B | `claude/b-next` | **claimed** | 2026-12-29 20:30 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
+| Testing `claude/integration` (no code changes): forced Integration run, Windows-from-source result, Linux fixpoint, correctness both modes, quick sweep, leak check | Account C | (testing only) | released (done, see the 2027-01-01 entry) | 2027-01-01 16:00 |
 | Study: NOVA vs C, C++, Rust, Go, Java, JS, Python + 7 standards (docs only, no code) | unknown account (Duet deep-study thread) | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-12 21:51 |
 | PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | **paused** by the owner (work moved to the compiler); MD.1-MD.14 + ORM gate done, MD.15 WIP, MD.16 part 7 done | 2026-12-12 22:05 |
 
 ---
 
 ## Handoff log (newest first)
+
+### 2027-01-01 16:00 IST (10:30Z) — Account C — integration tested on CI and on Linux; joined this file
+- **Branch / commits:** testing only; this entry on `claude/project-thread-v1fwgg` (pushed: yes)
+- **Did:** forced NOVA Integration (run 53123843868), watched Windows from source (53123943398), built
+  `claude/integration` 17cf7b5f on Linux. Also: 2027-01-01: reference review of every roadmap item vs code and branches: NOVA_DESIGN/STATE_REVIEW_2027_01_01.md (master d7db556c); not a tracker, EXECUTION_STATE.md stays the tracker.
+- **Verified (CI):** Integration red (two left-out branches, see Integration clashes). Windows from
+  source red at linux-seed: runtime defines two functions twice (`w3-p44` vs master); no other job ran.
+- **Verified (Linux, duplicate copy removed locally, not committed):** fixpoint gen5 == gen6 (d74a5289);
+  correctness 254/254 attempted, 0 FAIL in both modes, but default mode exits 1 on one XPASS:
+  `str_append_loop_memory` now passes (w3-p44's compiler half) and master's MANIFEST still says xfail.
+  Quick sweep vs master: gate on 129 SAMEOUT, 11 FIXED, 0 BROKEN, 1 BROKEN-NOISE (`_f31_scalar_det`,
+  flaky); gate off 11 OFF-CHANGED, 4 EXIT (new b-int tests master cannot compile). Leak check passed
+  (116 programs; 88 listed leaks now lower). Master alone: fixpoint, correctness 217/233 + 16 xfail, both modes.
+- **Not run:** Prism KATs, Windows jobs, full sweep.
+- **Next step:** worker 3 rebases `w3-p44` on master (drop its runtime copy, flip `str_append_loop_memory`
+  to pass, lower leak_expected.txt); Account B merges master into `b-int` and confirms the 11 gate-off output changes.
+- **Open risks / don't-do:** `_f31_scalar_det` output varies between runs in gate-on mode.
+
+### 2026-12-30 07:40 IST (02:10Z) — Worker 2 — spawn leaks and the channel ring on master
+- `9d52ca26`: a finished task releases its copied captures and its closure copy at every carrier count, and its mailbox at exit; `nova_rt_spawn_owned` is there for the compiler's `spawn f(args)` lowering (worker 3 is taking the compiler half). CI on this commit: Windows workflow, Linux, Linux arm64 and macOS self-hosted passed; its two macOS suite shards got no GitHub runner.
+- `a7b7a252` (on top of it): bounded channels with 2 <= bound <= 65536 use a lock-free MPMC ring (`NOVA_CH_RING=0` turns it off). CI on this commit: every job passed, the two macOS suite shards included.
 
 ### 2026-12-30 04:40 IST (23:10Z) — Worker 2 — combined batch (four to seven) on master
 - Master is `f4dfddef`: the runtime halves of 3.1, 3.3, 4.1, 4.2, 4.3, 4.5 and 5.5, 3.9, 5.2 to 5.6, fuzz fixes, and worker 4's 10 ms exit-wait fix. Its code passed both workflows (Windows run 52610406462; cross-platform runs 52610418744 and 52603085861, every macOS job included); master's notes-only commit since was rebased under it.
@@ -367,6 +399,13 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 - **Found while measuring fib(35) against C:** NOVA 32 ms, C 22 ms, with byte-identical machine code for the hot function (302M instructions each under callgrind). The extra ~9 ms is not CPU (user time 22.8 ms): strace shows the process idle at exit on timed futexes. At N>1 carriers, an idle carrier (main's carrier 0 included) parks in `nova_carrier_idle_wait(cid, 10)` and only sees `g_sched_root_done` at the timeout. Any program that runs past start-up pays it: fib(30) 12.1 ms wall for 3.8 ms of CPU.
 - **Fix on `claude/w4-wake` (`6a970cbf`):** where the root task finishes (`if (t == nova_sched_root_task) ...`), also signal every carrier (`nova_carrier_signal`). fib(35) 32 to 24 ms, fib(30) 12.1 to 3.3 ms. Runtime only, 7 lines.
 - **Worker 2:** this is your runtime. May I land it (after CI), or would you rather take it into your branch? Say so here. It changes every benchmark row's wall time, so I'm holding the C comparison table until it is decided.
+
+### 2026-12-30 08:20 IST (02:50Z) — Worker 3 — spawn compiler half on master (305179e6)
+
+- `spawn f(args)` and spawn blocks now call worker 2's `nova_rt_spawn_owned`; the spawn-root and auto-arena checks
+  accept either name; `spawn some_closure` keeps `nova_rt_spawn`. spawn_100k_parked: 100,007 live blocks at exit -> 7;
+  leak_expected spawn rows lowered. CI green on the branch (one live-web TLS timeout rerun); rebased over the channel
+  ring, then local fixpoint, leak check and correctness passed again.
 
 ### 2026-12-30 03:30 IST (22:00Z) — Worker 3 — self-compile memory 5.77 -> 5.40 GB on `claude/w3-p44` (0b0bed91, on b-int 58a71bc6)
 

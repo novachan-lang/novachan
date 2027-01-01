@@ -11354,6 +11354,46 @@ typedef struct NovaSelNode {
     int owned;                     /* the selector registered this node (read/written by it alone) */
 } NovaSelNode;
 
+/* 5.x MPMC ring (2026-12-29): a bounded channel with bound >= 2 keeps its items in a lock-free
+   bounded MPMC ring (Vyukov's queue: one sequence number per slot, a CAS on the enqueue or the
+   dequeue position), so senders and receivers on different carriers do not queue on ch->lock for
+   every item. ch->lock still guards the waiter lists (green_waiters, green_send_waiters,
+   sel_waiters), the condvars and `closed`; it is taken only on the slow path (the ring was full or
+   empty) and to wake a parked party.
+   No lost wakeups: a receiver that is about to park links itself (rwait += 1, seq_cst) under
+   ch->lock, issues a seq_cst fence and tries the ring once more before it sleeps; a sender publishes
+   its slot with a seq_cst exchange on the slot's sequence number, then reads rwait (seq_cst) and
+   takes ch->lock to wake one party when it is nonzero. In the seq_cst order one of the two comes
+   first, so either the receiver finds the item or the sender finds the waiter (and blocks on
+   ch->lock until the waiter is fully linked or asleep). Every woken party retries the ring before it
+   parks again, so a wake that lands on a party whose item a lock-free receiver took meanwhile loses
+   nothing. Senders parked on a full ring and swait mirror this. rwait counts parked green
+   receivers, select nodes and OS-thread receivers; whoever unlinks a waiter decrements it (an OS
+   thread itself). A parked select is not handed the item under ch->lock (nova_sel_handoff) but
+   claimed with index -2 and rescans, as on close. An OS thread's recv_timeout on a ring goes
+   through the select park as well.
+   Close sets CLOSED_BIT in enq_pos (under ch->lock), so a push either lands before the close (its
+   CAS saw no bit) or fails; a receiver reports closed only when the ring is empty and no push is in
+   flight (enq_pos == deq_pos), so no sent item is ever dropped by a close.
+   bound 1 (the stand-in for a rendezvous channel), bounds above 65536 and unbounded channels keep
+   the locked queue.
+   NOVA_CH_RING=0 in the environment turns the ring off (A/B measurements). */
+#define NOVA_CHR_CLOSED (1ULL << 63)
+typedef struct { uint64_t seq; int64_t val; } NovaChSlot;
+typedef struct NovaChRing {
+    NovaChSlot* slots;
+    uint64_t cap;
+    uint64_t mask;               /* cap-1 when cap is a power of two, else 0 (index = pos % cap) */
+    void*    raw;                /* malloc block (the struct is aligned up to 64 inside it) */
+    char     pad0[64 - 4 * sizeof(uint64_t)];
+    uint64_t enq_pos;            /* next position to fill; bit 63 = closed */
+    int64_t  rwait;              /* parked receivers (read by every sender after a push) */
+    char     pad1[64 - 2 * sizeof(uint64_t)];
+    uint64_t deq_pos;            /* next position to take */
+    int64_t  swait;              /* parked senders (read by every receiver after a take) */
+    char     pad2[64 - 2 * sizeof(uint64_t)];
+} NovaChRing;
+
 typedef struct {
     int64_t* buf;
     int64_t  cap;
@@ -11374,6 +11414,7 @@ typedef struct {
        genuinely inside a blocking OS wait on this channel's condvar/mutex RIGHT NOW, and
        destroying them out from under it is undefined behavior (UAF-class), not just a leak. */
     int64_t  os_waiters;
+    NovaChRing* ring;             /* 5.x: non-NULL for a bounded channel kept in the lock-free ring */
 #ifdef _WIN32
     CRITICAL_SECTION lock;
     CONDITION_VARIABLE not_empty;
@@ -11384,6 +11425,28 @@ typedef struct {
     pthread_cond_t not_full;
 #endif
 } NovaChannel;
+
+static inline void nova_ch_lock(NovaChannel* ch) {
+#ifdef _WIN32
+    EnterCriticalSection(&ch->lock);
+#else
+    pthread_mutex_lock(&ch->lock);
+#endif
+}
+static inline int nova_ch_trylock(NovaChannel* ch) {
+#ifdef _WIN32
+    return TryEnterCriticalSection(&ch->lock) ? 1 : 0;
+#else
+    return pthread_mutex_trylock(&ch->lock) == 0;
+#endif
+}
+static inline void nova_ch_unlock(NovaChannel* ch) {
+#ifdef _WIN32
+    LeaveCriticalSection(&ch->lock);
+#else
+    pthread_mutex_unlock(&ch->lock);
+#endif
+}
 
 /* Stage 2a green scheduler hooks (defined after the fiber primitive). When a
    green task (created by sched_spawn, running under sched_run) does a blocking
@@ -11413,6 +11476,8 @@ int64_t nova_rt_channel_create(void) {
     ch->green_send_waiters = NULL;
     ch->sel_waiters = NULL;
     ch->sel_tail = NULL;
+    ch->os_waiters = 0;
+    ch->ring = NULL;
 #ifdef _WIN32
     InitializeCriticalSection(&ch->lock);
     InitializeConditionVariable(&ch->not_empty);
@@ -11427,11 +11492,13 @@ int64_t nova_rt_channel_create(void) {
 
 /* Bounded channel: send() back-pressures (blocks) while `bound` items are queued,
    giving native flow control. bound<=0 behaves as an unbounded channel. */
+static NovaChRing* chr_new(int64_t cap);
 int64_t nova_rt_channel_bounded(int64_t bound) {
     int64_t h = nova_rt_channel_create();
     if (!h) return 0;
     NovaChannel* ch = (NovaChannel*)(uintptr_t)h;
     ch->bound = bound > 0 ? bound : 0;
+    if (ch->bound >= 2) ch->ring = chr_new(ch->bound);   /* 5.x: NULL (locked queue) if off or on OOM */
     return h;
 }
 
@@ -11465,6 +11532,270 @@ static int64_t channel_dequeue(NovaChannel* ch) {
     return value;
 }
 
+/* ── 5.x lock-free bounded MPMC ring (see NovaChRing) ── */
+/* Config, read once (racing first readers compute the same thing; atomics keep TSan quiet):
+   g_chr_cfg 0 = not yet read, 1 = ring off (NOVA_CH_RING=0), 2 = on. g_chr_backoff is the number of
+   pause instructions a push or pop waits after losing the CAS on its position to another party:
+   about 4 us, calibrated against the clock once (pause costs ~10 cycles on some x86 parts and ~140 on
+   others). Under contention the losers stepping aside for a few microseconds lets the winner stream
+   items with its cache lines local; without it chan_mpmc_4x4 (4 senders, 4 receivers, 4 carriers)
+   ran 2.0 s, slower than the locked queue (1.35 s); with it 0.3 s. An uncontended push or pop never
+   loses the CAS and never waits. */
+static int g_chr_cfg = 0;
+static unsigned g_chr_backoff = 0;
+#if defined(__x86_64__) || defined(__i386__)
+#define NOVA_CHR_PAUSE() __builtin_ia32_pause()
+#else
+#define NOVA_CHR_PAUSE() ((void)0)
+#endif
+static int chr_config(void) {
+    int c = __atomic_load_n(&g_chr_cfg, __ATOMIC_ACQUIRE);
+    if (c) return c;
+    const char* e = getenv("NOVA_CH_RING");
+    c = (e && e[0] == '0') ? 1 : 2;
+    unsigned n = 512;
+#if (defined(__x86_64__) || defined(__i386__)) && !defined(_WIN32)
+    {
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (int i = 0; i < 1024; i++) NOVA_CHR_PAUSE();
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        int64_t ns = (int64_t)(t1.tv_sec - t0.tv_sec) * 1000000000LL + (t1.tv_nsec - t0.tv_nsec);
+        if (ns > 0) {
+            int64_t per = 4000LL * 1024 / ns;   /* pauses in ~4 us */
+            n = per < 32 ? 32 : per > 4096 ? 4096 : (unsigned)per;
+        }
+    }
+#endif
+    __atomic_store_n(&g_chr_backoff, n, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_chr_cfg, c, __ATOMIC_RELEASE);
+    return c;
+}
+static inline void chr_backoff(void) {
+    unsigned n = __atomic_load_n(&g_chr_backoff, __ATOMIC_RELAXED);
+    for (unsigned i = 0; i < n; i++) NOVA_CHR_PAUSE();
+}
+static NovaChRing* chr_new(int64_t cap) {
+    /* A huge bound stays on the locked queue, which grows as items arrive (the ring is allocated
+       whole up front: 16 bytes a slot). */
+    if (chr_config() != 2 || cap < 2 || cap > 65536) return NULL;
+    void* raw = malloc(sizeof(NovaChRing) + 64);
+    if (!raw) return NULL;
+    NovaChRing* r = (NovaChRing*)(((uintptr_t)raw + 63) & ~(uintptr_t)63);
+    memset(r, 0, sizeof(NovaChRing));
+    r->raw = raw;
+    r->slots = (NovaChSlot*)malloc((size_t)cap * sizeof(NovaChSlot));
+    if (!r->slots) { free(raw); return NULL; }
+    r->cap = (uint64_t)cap;
+    r->mask = ((cap & (cap - 1)) == 0) ? (uint64_t)cap - 1 : 0;
+    for (uint64_t i = 0; i < r->cap; i++) { r->slots[i].seq = i; r->slots[i].val = 0; }
+    return r;
+}
+static void chr_free(NovaChRing* r) {
+    if (!r) return;
+    free(r->slots);
+    free(r->raw);
+}
+static inline NovaChSlot* chr_slot(NovaChRing* r, uint64_t pos) {
+    return &r->slots[r->mask ? (pos & r->mask) : (pos % r->cap)];
+}
+/* 1 pushed, 0 full, -1 closed. */
+static inline int chr_push(NovaChRing* r, int64_t v) {
+    uint64_t pos = __atomic_load_n(&r->enq_pos, __ATOMIC_RELAXED);
+    for (;;) {
+        if (pos & NOVA_CHR_CLOSED) return -1;
+        NovaChSlot* sl = chr_slot(r, pos);
+        uint64_t seq = __atomic_load_n(&sl->seq, __ATOMIC_ACQUIRE);
+        int64_t dif = (int64_t)(seq - pos);
+        if (dif == 0) {
+            if (__atomic_compare_exchange_n(&r->enq_pos, &pos, pos + 1, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                sl->val = v;
+                /* seq_cst RMW, not a release store: with the seq_cst load of rwait in chr_after_push it
+                   is the sender's half of the no-lost-wakeup handshake (on x86 one locked op on a line
+                   this core owns, much cheaper than an mfence) */
+                __atomic_exchange_n(&sl->seq, pos + 1, __ATOMIC_SEQ_CST);
+                return 1;
+            }
+            /* lost the race for this position: step aside, then go on from the reloaded pos (it
+               may now carry the closed bit) */
+            chr_backoff();
+        } else if (dif < 0) {
+            return 0;   /* the slot still holds the item from one lap ago: full */
+        } else {
+            pos = __atomic_load_n(&r->enq_pos, __ATOMIC_RELAXED);
+        }
+    }
+}
+/* 1 took an item, 0 empty (no push in flight), 2 empty but a push holds the next slot and has not
+   published it yet (that sender wakes a registered receiver after it publishes). */
+static inline int chr_pop(NovaChRing* r, int64_t* out) {
+    uint64_t pos = __atomic_load_n(&r->deq_pos, __ATOMIC_RELAXED);
+    for (;;) {
+        NovaChSlot* sl = chr_slot(r, pos);
+        uint64_t seq = __atomic_load_n(&sl->seq, __ATOMIC_ACQUIRE);
+        int64_t dif = (int64_t)(seq - (pos + 1));
+        if (dif == 0) {
+            if (__atomic_compare_exchange_n(&r->deq_pos, &pos, pos + 1, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                *out = sl->val;
+                __atomic_exchange_n(&sl->seq, pos + r->cap, __ATOMIC_SEQ_CST);   /* see chr_push */
+                return 1;
+            }
+            chr_backoff();   /* lost the race for this position (see g_chr_backoff) */
+        } else if (dif < 0) {
+            uint64_t e = __atomic_load_n(&r->enq_pos, __ATOMIC_ACQUIRE) & ~NOVA_CHR_CLOSED;
+            return (e == pos) ? 0 : 2;
+        } else {
+            pos = __atomic_load_n(&r->deq_pos, __ATOMIC_RELAXED);
+        }
+    }
+}
+/* An item is published at the dequeue position (a push still in flight does not count: it wakes). */
+static inline int chr_nonempty(NovaChRing* r) {
+    uint64_t pos = __atomic_load_n(&r->deq_pos, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&chr_slot(r, pos)->seq, __ATOMIC_ACQUIRE) == pos + 1;
+}
+/* Mark a channel closed (caller holds ch->lock): the flag, and for a ring the bit that stops pushes. */
+static inline void nova_ch_mark_closed(NovaChannel* ch) {
+    ch->closed = 1;
+    if (ch->ring) __atomic_fetch_or(&ch->ring->enq_pos, NOVA_CHR_CLOSED, __ATOMIC_SEQ_CST);
+}
+static inline void nova_ch_signal_not_empty(NovaChannel* ch) {
+#ifdef _WIN32
+    WakeConditionVariable(&ch->not_empty);
+#else
+    pthread_cond_signal(&ch->not_empty);
+#endif
+}
+static inline void nova_ch_signal_not_full(NovaChannel* ch) {
+#ifdef _WIN32
+    WakeConditionVariable(&ch->not_full);
+#else
+    pthread_cond_signal(&ch->not_full);
+#endif
+}
+static inline void nova_ch_wait(NovaChannel* ch, int not_full) {   /* caller holds ch->lock */
+    ch->os_waiters++;   /* R-14 */
+#ifdef _WIN32
+    SleepConditionVariableCS(not_full ? &ch->not_full : &ch->not_empty, &ch->lock, INFINITE);
+#else
+    pthread_cond_wait(not_full ? &ch->not_full : &ch->not_empty, &ch->lock);
+#endif
+    ch->os_waiters--;
+}
+static void chr_unpark_self_recv(NovaChannel* ch);   /* undo nova_sched_park_on before the yield */
+static void chr_unpark_self_send(NovaChannel* ch);   /* undo nova_sched_park_send before the yield */
+/* Wake one parked receiver / sender of a ring channel (caller holds ch->lock). */
+static inline void chr_wake_recv_locked(NovaChannel* ch) {
+    if (ch->os_waiters) nova_ch_signal_not_empty(ch);
+    nova_sched_wake_one(ch);   /* a green receiver, else (5.4) a parked select */
+}
+static inline void chr_wake_send_locked(NovaChannel* ch) {
+    if (ch->os_waiters) nova_ch_signal_not_full(ch);
+    nova_sched_wake_send_one(ch);
+}
+static inline void chr_after_push(NovaChannel* ch) {
+    if (__atomic_load_n(&ch->ring->rwait, __ATOMIC_SEQ_CST) > 0) {
+        nova_ch_lock(ch);
+        chr_wake_recv_locked(ch);
+        nova_ch_unlock(ch);
+    }
+}
+static inline void chr_after_pop(NovaChannel* ch) {
+    if (__atomic_load_n(&ch->ring->swait, __ATOMIC_SEQ_CST) > 0) {
+        nova_ch_lock(ch);
+        chr_wake_send_locked(ch);
+        nova_ch_unlock(ch);
+    }
+}
+/* Send v (already owned by the channel side: a copy or a moved value). 0 sent, -1 closed (the caller
+   still owns v). Parks a green task / blocks an OS thread while the ring is full. */
+static int chr_send(NovaChannel* ch, int64_t v) {
+    NovaChRing* r = ch->ring;
+    int rc = chr_push(r, v);
+    if (rc > 0) { chr_after_push(ch); return 0; }
+    if (rc < 0) return -1;
+    int green = nova_sched_in_task();
+    for (;;) {
+        nova_ch_lock(ch);
+        if (ch->closed) { nova_ch_unlock(ch); return -1; }
+        if (green) nova_sched_park_send(ch);   /* links and counts swait */
+        else __atomic_add_fetch(&r->swait, 1, __ATOMIC_SEQ_CST);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        rc = chr_push(r, v);
+        if (rc != 0) {
+            if (green) chr_unpark_self_send(ch);
+            else __atomic_sub_fetch(&r->swait, 1, __ATOMIC_SEQ_CST);
+            if (rc > 0) {
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                if (__atomic_load_n(&r->rwait, __ATOMIC_RELAXED) > 0) chr_wake_recv_locked(ch);
+            }
+            nova_ch_unlock(ch);
+            return rc > 0 ? 0 : -1;
+        }
+        if (green) {
+            nova_ch_unlock(ch);
+            nova_sched_yield_now();   /* a receiver's take (or the close) wakes us; retry */
+        } else {
+            nova_ch_wait(ch, 1);
+            __atomic_sub_fetch(&r->swait, 1, __ATOMIC_SEQ_CST);
+            nova_ch_unlock(ch);
+        }
+        rc = chr_push(r, v);
+        if (rc > 0) { chr_after_push(ch); return 0; }
+        if (rc < 0) return -1;
+    }
+}
+/* Receive: 1 with *out set, 0 when the channel is closed and empty. */
+static int chr_recv(NovaChannel* ch, int64_t* out) {
+    NovaChRing* r = ch->ring;
+    int rc = chr_pop(r, out);
+    if (rc == 1) { chr_after_pop(ch); return 1; }
+    int green = nova_sched_in_task();
+    for (;;) {
+        nova_ch_lock(ch);
+        if (green) nova_sched_park_on(ch);   /* links and counts rwait */
+        else __atomic_add_fetch(&r->rwait, 1, __ATOMIC_SEQ_CST);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        rc = chr_pop(r, out);
+        if (rc == 1 || (rc == 0 && ch->closed)) {
+            if (green) chr_unpark_self_recv(ch);
+            else __atomic_sub_fetch(&r->rwait, 1, __ATOMIC_SEQ_CST);
+            if (rc == 1) {
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                if (__atomic_load_n(&r->swait, __ATOMIC_RELAXED) > 0) chr_wake_send_locked(ch);
+            }
+            nova_ch_unlock(ch);
+            return rc == 1;
+        }
+        /* empty and open, or a push in flight: park; the sender (or the close) wakes us */
+        if (green) {
+            nova_ch_unlock(ch);
+            nova_sched_yield_now();
+        } else {
+            nova_ch_wait(ch, 0);
+            __atomic_sub_fetch(&r->rwait, 1, __ATOMIC_SEQ_CST);
+            nova_ch_unlock(ch);
+        }
+        if (chr_pop(r, out) == 1) { chr_after_pop(ch); return 1; }
+    }
+}
+
+/* 5.x: the copy a send hands the receiver. A value with nothing to copy (an int below 64K or a
+   tagged int, null, false, or a word nova_mem_find_tag does not own: a raw int, a float's bits)
+   goes as it is, without the arena switch and the copy map; the rest is nova_rt_deep_copy with the
+   active arena cleared (see nova_rt_channel_send). */
+static inline int64_t nova_send_copy(int64_t value) {
+    if ((uint64_t)value < 0x10000ULL) return value;
+    if (NOVA_TAGS_ACTIVE && (value & 1)) return value;
+    if (nova_mem_find_tag((void*)(uintptr_t)value) == (NovaMemTag)-1) return value;
+    NovaTaskState* t = nova_cur();
+    NovaArena* saved = t->active_arena;
+    t->active_arena = NULL;
+    int64_t copy = nova_rt_deep_copy(value);
+    t->active_arena = saved;
+    return copy;
+}
+
 /* Returns 0 on success, -1 if channel is closed (sets __nova_error_flag). */
 int64_t nova_rt_channel_send(int64_t handle, int64_t value) {
     NovaChannel* ch = (NovaChannel*)(uintptr_t)handle;
@@ -11476,11 +11807,11 @@ int64_t nova_rt_channel_send(int64_t handle, int64_t value) {
        by the receiver). Clear active_arena around the deep copy so it is rc=1 heap
        memory the receiver owns and rc_dec frees. (No-op when no arena is active;
        deep-copy of a non-heap scalar like an int allocates nothing either way.) */
-    NovaTaskState* _cs_t = nova_cur();
-    NovaArena* _cs_saved = _cs_t->active_arena;
-    _cs_t->active_arena = NULL;
-    int64_t copy = nova_rt_deep_copy(value);
-    _cs_t->active_arena = _cs_saved;
+    int64_t copy = nova_send_copy(value);
+    if (ch->ring) {   /* 5.x: lock-free bounded ring (bound >= 2) */
+        if (chr_send(ch, copy) < 0) { nova_rc_dec(copy); return -1; }
+        return 0;
+    }
     /* Stage 2a (F3): a green task sending to a FULL bounded channel PARKS
        (yields to the carrier) instead of blocking the OS thread; a receiver's
        dequeue unparks it. */
@@ -11588,6 +11919,7 @@ int64_t nova_rt_channel_send_move(int64_t handle, int64_t value) {
        so dropping the sender's reference here could free the caller's object. */
     if (!nova_send_movable(value))
         return nova_rt_channel_send(handle, value);
+    if (ch->ring) return chr_send(ch, value) < 0 ? -1 : 0;   /* 5.x; closed: no rc_dec, as below */
     /* Green task: PARK (yield to the carrier) on a full bounded channel instead of
        blocking the carrier OS thread — mirrors nova_rt_channel_send (INV-6 / RACE-19).
        Move semantics: enqueue `value` directly (no deep copy). On close, return -1
@@ -11680,6 +12012,7 @@ int64_t nova_rt_channel_send_move(int64_t handle, int64_t value) {
    the channel is closed and empty. */
 int64_t nova_rt_channel_recv(int64_t handle) {
     NovaChannel* ch = (NovaChannel*)(uintptr_t)handle;
+    if (ch->ring) { int64_t v = 0; return chr_recv(ch, &v) ? v : -1; }   /* 5.x */
     /* Stage 2a: a green task PARKS (yields to the carrier) instead of blocking
        the OS thread on the condvar, so one carrier drives many green tasks.
        5.x: the condvars are signalled only when ch->os_waiters says an OS thread sleeps on them
@@ -11740,14 +12073,14 @@ int64_t nova_rt_channel_close(int64_t handle) {
     NovaChannel* ch = (NovaChannel*)(uintptr_t)handle;
 #ifdef _WIN32
     EnterCriticalSection(&ch->lock);
-    ch->closed = 1;
+    nova_ch_mark_closed(ch);   /* 5.x: also stops ring pushes */
     WakeAllConditionVariable(&ch->not_empty);
     WakeAllConditionVariable(&ch->not_full);
     nova_sched_wake_all(ch);   /* Stage 2a: wake green receivers so they see closed */
     LeaveCriticalSection(&ch->lock);
 #else
     pthread_mutex_lock(&ch->lock);
-    ch->closed = 1;
+    nova_ch_mark_closed(ch);   /* 5.x: also stops ring pushes */
     pthread_cond_broadcast(&ch->not_empty);
     pthread_cond_broadcast(&ch->not_full);
     nova_sched_wake_all(ch);   /* Stage 2a: wake green receivers so they see closed */
@@ -11764,6 +12097,13 @@ int64_t nova_rt_channel_close(int64_t handle) {
 int64_t nova_rt_chan_for_recv(int64_t handle) {
     NovaChannel* ch = (NovaChannel*)(uintptr_t)handle;
     int64_t result = nova_rt_list_create();
+    if (ch->ring) {   /* 5.x */
+        int64_t v = 0;
+        int got = chr_recv(ch, &v);
+        nova_list_push_uniform_int(result, got ? 1 : 0);
+        nova_rt_list_append(result, got ? v : 0);
+        return result;
+    }
     if (nova_sched_in_task()) {
         for (;;) {
 #ifdef _WIN32
@@ -11857,6 +12197,11 @@ int64_t nova_rt_chan_for_recv(int64_t handle) {
 /* Non-blocking try-receive: returns 1 and stores value if available, 0 otherwise.
    Used internally by select. */
 static int channel_try_recv(NovaChannel* ch, int64_t* out_value) {
+    if (ch->ring) {   /* 5.x: a push still in flight counts as empty here (its sender wakes) */
+        if (chr_pop(ch->ring, out_value) != 1) return 0;
+        chr_after_pop(ch);
+        return 1;
+    }
 #ifdef _WIN32
     EnterCriticalSection(&ch->lock);
 #else
@@ -11886,7 +12231,14 @@ static int channel_try_recv(NovaChannel* ch, int64_t* out_value) {
     return 0;
 }
 
+/* For a ring channel: closed AND drained (no item left, none in flight), so a select never gives up
+   on a channel whose last push has claimed a slot but not yet published it. */
 static int channel_is_closed(NovaChannel* ch) {
+    if (ch->ring) {
+        uint64_t e = __atomic_load_n(&ch->ring->enq_pos, __ATOMIC_ACQUIRE);
+        if (!(e & NOVA_CHR_CLOSED)) return 0;
+        return (e & ~NOVA_CHR_CLOSED) == __atomic_load_n(&ch->ring->deq_pos, __ATOMIC_ACQUIRE);
+    }
 #ifdef _WIN32
     EnterCriticalSection(&ch->lock);
     int closed = (int)ch->closed;
@@ -11964,12 +12316,13 @@ int64_t nova_rt_try_send(int64_t handle, int64_t value) {
        across the task boundary, so it MUST land on the RC heap, not the sender's active per-request/message
        arena (freed wholesale at arena_exit -> the enqueued copy dangles = cross-task UAF). Clear active_arena
        around the copy so it is rc=1 heap memory the receiver owns. Inert when no arena is active. */
-    NovaTaskState* _ts_t = nova_cur();
-    NovaArena* _ts_saved = _ts_t->active_arena;
-    _ts_t->active_arena = NULL;
-    int64_t copy = nova_rt_deep_copy(value);
-    _ts_t->active_arena = _ts_saved;
+    int64_t copy = nova_send_copy(value);
     int sent = 0;
+    if (ch->ring) {   /* 5.x */
+        if (chr_push(ch->ring, copy) > 0) { chr_after_push(ch); return 1; }
+        nova_rc_dec(copy);
+        return 0;
+    }
 #ifdef _WIN32
     EnterCriticalSection(&ch->lock);
     if (!ch->closed && (ch->bound <= 0 || ch->count < ch->bound)) {
@@ -12025,6 +12378,16 @@ int64_t nova_rt_channel_recv_timeout(int64_t handle, int64_t timeout_ms) {
         int64_t v = 0;
         NovaChannel* one[1] = { ch };
         return (nova_select_park(one, 1, timeout_ms, &v) >= 0) ? v : -1;
+    }
+    if (ch->ring) {   /* 5.x: an OS thread waits on a ring channel through the select park too */
+        int64_t v = 0;
+        NovaChannel* one[1] = { ch };
+#ifdef _WIN32
+        int64_t tmo = timeout_ms;                      /* negative: a very long wait, as below */
+#else
+        int64_t tmo = (timeout_ms < 0) ? 0 : timeout_ms;   /* negative: drain or time out, as below */
+#endif
+        return (nova_select_park(one, 1, tmo, &v) >= 0) ? v : -1;
     }
 #ifdef _WIN32
     EnterCriticalSection(&ch->lock);
@@ -12168,6 +12531,7 @@ typedef struct NovaFiber {
                                        pollution-proof (never consults the per-thread resumer/TLS).
                                        0 = generator: yields/finishes to its resumer (the task). */
     int64_t           entry_fn;     /* NOVA closure */
+    uint64_t          entry_cap_mask; /* Phase 4: closure slots (1..63) the task owns and releases at finish */
     struct NovaFiber* resumer;
     int64_t           yield_value;  /* lazy generator: most recently yielded value */
     /* Lowest stack address this fiber may reach before nova_rt_stack_check() panics. Lives on the
@@ -14615,6 +14979,7 @@ static void nova_sched_park_on(NovaChannel* ch) {
     t->status = 2;
     t->next = (NovaSchedTask*)ch->green_waiters;   /* push front of the channel's recv-waiter list */
     ch->green_waiters = (void*)t;
+    if (ch->ring) __atomic_add_fetch(&ch->ring->rwait, 1, __ATOMIC_SEQ_CST);   /* 5.x: see NovaChRing */
 }
 static void nova_sched_park_send(NovaChannel* ch) {
     NovaSchedTask* t = NOVA_TLS(nova_sched_current);
@@ -14622,6 +14987,25 @@ static void nova_sched_park_send(NovaChannel* ch) {
     t->status = 2;
     t->next = (NovaSchedTask*)ch->green_send_waiters;  /* push front of the send-waiter list */
     ch->green_send_waiters = (void*)t;
+    if (ch->ring) __atomic_add_fetch(&ch->ring->swait, 1, __ATOMIC_SEQ_CST);
+}
+/* 5.x ring: the current task linked itself (park_on / park_send) and, still under ch->lock, found
+   the ring ready after all: unlink it again before it yields. Nobody else can have unlinked it,
+   since that needs ch->lock. */
+static void chr_unpark_self_list(void** head, NovaSchedTask* t) {
+    NovaSchedTask** pp = (NovaSchedTask**)head;
+    while (*pp && *pp != t) pp = &(*pp)->next;
+    if (*pp) *pp = t->next;
+    t->next = NULL;
+    t->status = 1;
+}
+static void chr_unpark_self_recv(NovaChannel* ch) {
+    chr_unpark_self_list(&ch->green_waiters, NOVA_TLS(nova_sched_current));
+    __atomic_sub_fetch(&ch->ring->rwait, 1, __ATOMIC_SEQ_CST);
+}
+static void chr_unpark_self_send(NovaChannel* ch) {
+    chr_unpark_self_list(&ch->green_send_waiters, NOVA_TLS(nova_sched_current));
+    __atomic_sub_fetch(&ch->ring->swait, 1, __ATOMIC_SEQ_CST);
 }
 static void nova_sched_yield_now(void) {
     NovaSchedTask* t = NOVA_TLS(nova_sched_current);
@@ -14830,6 +15214,7 @@ static void nova_sched_wake_one(NovaChannel* ch) {
     NovaSchedTask* t = (NovaSchedTask*)ch->green_waiters;
     if (!t) { if (ch->sel_waiters) nova_sel_handoff(ch); return; }   /* 5.4: else a parked select */
     ch->green_waiters = (void*)t->next;
+    if (ch->ring) __atomic_sub_fetch(&ch->ring->rwait, 1, __ATOMIC_SEQ_CST);
     t->next = NULL;
     t->status = 0;
     nova_trace(8, t, ch);
@@ -14850,6 +15235,7 @@ static void nova_sched_wake_send_one(NovaChannel* ch) {
     NovaSchedTask* t = (NovaSchedTask*)ch->green_send_waiters;
     if (!t) return;
     ch->green_send_waiters = (void*)t->next;
+    if (ch->ring) __atomic_sub_fetch(&ch->ring->swait, 1, __ATOMIC_SEQ_CST);
     t->next = NULL;
     t->status = 0;
     if (g_carrier_count > 1) {
@@ -15111,6 +15497,7 @@ static void nova_sel_unlink(NovaChannel* ch, NovaSelNode* nd) {   /* caller hold
     if (nd->next) nd->next->prev = nd->prev; else ch->sel_tail = nd->prev;
     nd->prev = nd->next = NULL;
     nd->linked = 0;
+    if (ch->ring) __atomic_sub_fetch(&ch->ring->rwait, 1, __ATOMIC_SEQ_CST);   /* 5.x */
 }
 
 /* Called under ch->lock right after an item was enqueued, when no plain green receiver is parked:
@@ -15118,6 +15505,17 @@ static void nova_sel_unlink(NovaChannel* ch, NovaSelNode* nd) {   /* caller hold
    claimed. Nodes of selects that something else already claimed are dropped on the way (their owner
    skips nodes that are no longer linked). Returns 1 if a select took the item. */
 static int nova_sel_handoff(NovaChannel* ch) {
+    if (ch->ring) {
+        /* 5.x ring: items do not pass under ch->lock (a lock-free receiver may take this one first),
+           so the first select that can still be claimed rescans instead (index -2, as on close). */
+        while (ch->sel_waiters) {
+            NovaSelNode* nd = ch->sel_waiters;
+            NovaSelWaiter* w = nd->w;
+            nova_sel_unlink(ch, nd);
+            if (nova_sel_fire(w)) { w->index = -2; nova_sel_wake(w); return 1; }
+        }
+        return 0;
+    }
     while (ch->count > 0 && ch->sel_waiters) {
         NovaSelNode* nd = ch->sel_waiters;
         NovaSelWaiter* w = nd->w;
@@ -15145,28 +15543,6 @@ static void nova_sel_wake_all_closed(NovaChannel* ch) {
         nova_sel_unlink(ch, nd);
         if (nova_sel_fire(w)) { w->index = -2; nova_sel_wake(w); }
     }
-}
-
-static inline void nova_ch_lock(NovaChannel* ch) {
-#ifdef _WIN32
-    EnterCriticalSection(&ch->lock);
-#else
-    pthread_mutex_lock(&ch->lock);
-#endif
-}
-static inline int nova_ch_trylock(NovaChannel* ch) {
-#ifdef _WIN32
-    return TryEnterCriticalSection(&ch->lock) ? 1 : 0;
-#else
-    return pthread_mutex_trylock(&ch->lock) == 0;
-#endif
-}
-static inline void nova_ch_unlock(NovaChannel* ch) {
-#ifdef _WIN32
-    LeaveCriticalSection(&ch->lock);
-#else
-    pthread_mutex_unlock(&ch->lock);
-#endif
 }
 
 /* The select core behind select(), select_timeout(), the raw channel_select and a green
@@ -15256,6 +15632,23 @@ static int64_t nova_select_park_until(NovaChannel** chs, int64_t n, int64_t dead
                 NOVA_CPU_PAUSE();
             }
             if (claimed) break;   /* already claimed: stop taking channel locks, go park */
+            if (ch->ring) {
+                /* 5.x ring: link first (rwait += 1), fence, then look: either we see the item or its
+                   sender sees rwait and wakes us. A closed ring with a push still in flight stays
+                   registered too (that push wakes us once it has published). */
+                if (channel_is_closed(ch)) { nova_ch_unlock(ch); continue; }
+                nodes[i].prev = ch->sel_tail; nodes[i].next = NULL;
+                if (ch->sel_tail) ch->sel_tail->next = &nodes[i]; else ch->sel_waiters = &nodes[i];
+                ch->sel_tail = &nodes[i];
+                nodes[i].linked = 1;
+                nodes[i].owned = 1;
+                nreg++;
+                __atomic_add_fetch(&ch->ring->rwait, 1, __ATOMIC_SEQ_CST);
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                if (chr_nonempty(ch->ring)) { nova_ch_unlock(ch); ready = 1; break; }
+                nova_ch_unlock(ch);
+                continue;
+            }
             if (ch->count > 0) { nova_ch_unlock(ch); ready = 1; break; }
             if (!ch->closed) {
                 nodes[i].prev = ch->sel_tail; nodes[i].next = NULL;
@@ -16121,8 +16514,15 @@ static void nova_sched_notify_channel(int64_t ch_handle, int64_t value) {
     /* R-04: value is always the scalar exit_status (0/1), never heap-managed, so a failed
        grow here just drops the monitor notification instead of corrupting anything -- report it,
        don't crash while holding ch->lock. */
-    if (!channel_enqueue(ch, value)) nova_set_error("channel_notify: out of memory");
-    nova_sched_wake_one(ch);   /* a parked receiver, or (5.4) a parked select */
+    if (ch->ring) {
+        /* 5.x: a ring cannot grow past its bound the way the locked queue does; a full or closed
+           ring drops the notification (reported, like the OOM case below). */
+        if (chr_push(ch->ring, value) <= 0) nova_set_error("channel_notify: channel full or closed");
+        else chr_wake_recv_locked(ch);
+    } else {
+        if (!channel_enqueue(ch, value)) nova_set_error("channel_notify: out of memory");
+        nova_sched_wake_one(ch);   /* a parked receiver, or (5.4) a parked select */
+    }
 #ifdef _WIN32
     LeaveCriticalSection(&ch->lock);
 #else
@@ -16235,6 +16635,17 @@ static NovaSchedTask* nova_task_deref(int64_t handle) {
     if (!t || t->generation != gen) return NULL;
     return t;
 }
+/* Phase 4 leak check: a finished task keeps its mailbox until its slot is reused (free-at-reuse,
+   above), so a run that never reuses a slot (all its tasks alive at once) ends with one live channel
+   per task. At exit the slots are never reused, so release each finished task's base reference.
+   A holder of the task's handle that messaged it holds its own reference, so the channel stays
+   valid for it. Only finished tasks (status 3); a task still running at exit keeps its mailbox. */
+static void nova_sched_release_finished_mailboxes(void) {
+    for (int64_t i = 0; i < g_task_slot_count; i++) {
+        NovaSchedTask* t = g_task_slots ? g_task_slots[i] : NULL;
+        if (t && t->status == 3 && t->mailbox) { int64_t mb = t->mailbox; t->mailbox = 0; nova_rc_dec(mb); }
+    }
+}
 /* Acquire a slot + its struct (reuse-if-enabled, else grow). CALLER HOLDS g_green_monitor_lock at N>1.
    Returns the slot index + sets *out_t, or -1 on OOM. */
 static int64_t nova_task_alloc_slot(NovaSchedTask** out_t) {
@@ -16285,7 +16696,9 @@ static void nova_task_free_slot(NovaSchedTask* t) {
     g_task_freelist[g_task_free_top++] = t->slot_index;
 }
 
-static int64_t nova_rt_sched_spawn_at(int64_t closure, int home) {
+static int64_t nova_rt_sched_spawn_at_mask(int64_t closure, int home, uint64_t cap_mask);
+static int64_t nova_rt_sched_spawn_at(int64_t closure, int home) { return nova_rt_sched_spawn_at_mask(closure, home, 0); }
+static int64_t nova_rt_sched_spawn_at_mask(int64_t closure, int home, uint64_t cap_mask) {
     NovaSchedTask* t = NULL;
     int _gml = (g_carrier_count > 1);
     if (_gml) NOVA_CS_LOCK(g_green_monitor_lock);
@@ -16313,6 +16726,7 @@ static int64_t nova_rt_sched_spawn_at(int64_t closure, int home) {
         return 0;
     }
     ((NovaFiber*)(uintptr_t)t->fiber)->is_task = 1;   /* scheduler task: yield/finish -> current carrier */
+    ((NovaFiber*)(uintptr_t)t->fiber)->entry_cap_mask = cap_mask;
     t->status = 0;
     t->monitors = NULL;
     t->monitor_count = 0;
@@ -16763,8 +17177,20 @@ int64_t nova_rt_sched_run(void) {
                observed leak-not-UAF proves the task is the sole owner), so it is never freed otherwise.
                Must run BEFORE reclaim_fiber frees the fiber struct. rc_dec no-ops on a 0 or non-RC
                (bare-fn-ptr) entry_fn (find_tag rejects it). Closes the residual ~76 B/req closure leak. */
-            if (g_reclaim_task && t->fiber) {
-                nova_rc_dec(((NovaFiber*)(uintptr_t)t->fiber)->entry_fn);
+            /* Phase 4 leak check: at every carrier count, not only with slot reuse on. At one carrier
+               (reuse off by default) each finished task kept its closure copy to the end of the run. The
+               fiber is reclaimed just below either way, so nothing reads entry_fn after this. */
+            if (t->fiber) {
+                NovaFiber* _ef = (NovaFiber*)(uintptr_t)t->fiber;
+                /* A closure record frees its header only (its captures are uncounted in the spawner's
+                   record), but a spawn's record is nova_rt_spawn's deep copy, whose captures it owns:
+                   release the slots that copy held as objects, recorded exactly at spawn. */
+                if (_ef->entry_cap_mask && _ef->entry_fn) {
+                    int64_t* _es = (int64_t*)(uintptr_t)_ef->entry_fn;
+                    for (int _i = 1; _i < 64; _i++)
+                        if ((_ef->entry_cap_mask >> _i) & 1ull) nova_rc_dec(_es[_i]);
+                }
+                nova_rc_dec(_ef->entry_fn);
             }
             nova_sched_reclaim_fiber(t);
             /* TASK-STRUCT RECLAIM (gated NOVA_SCHED_RECLAIM_TASK): return this slot to the freelist for
@@ -18168,7 +18594,20 @@ int64_t nova_rt_spawn(int64_t fn_ptr, int64_t ctx_ptr) {
     int64_t _sp_ctx = nova_rt_deep_copy(ctx_ptr);
     _sp_t->active_arena = _sp_saved;
     if (nova_green_enabled() && nova_flag_get(&nova_sched_running)) {
-        return nova_rt_sched_spawn(_sp_ctx);
+        /* Phase 4: the copy owns its captures (deep_copy_rec returns owned references), but a closure
+           record frees only its header. Record which slots hold objects now, while that is exact, so
+           the task releases them at finish. Only an unhashed (closure) copy; a hashed struct releases
+           its own fields. */
+        uint64_t _sp_mask = 0;
+        if ((uint64_t)_sp_ctx >= 0x10000ULL && nova_mem_find_tag((void*)(uintptr_t)_sp_ctx) == NOVA_MEM_STRUCT
+            && !NOVA_STRUCT_HASHED((void*)(uintptr_t)_sp_ctx)) {
+            int64_t _ns = NOVA_STRUCT_NSLOTS((void*)(uintptr_t)_sp_ctx);
+            int64_t* _sl = (int64_t*)(uintptr_t)_sp_ctx;
+            for (int64_t _i = 1; _i < _ns && _i < 64; _i++)
+                if ((uint64_t)_sl[_i] >= 0x10000ULL && nova_mem_find_tag((void*)(uintptr_t)_sl[_i]) != (NovaMemTag)-1)
+                    _sp_mask |= (1ull << _i);
+        }
+        return nova_rt_sched_spawn_at_mask(_sp_ctx, -1, _sp_mask);
     }
     nova_is_multithreaded = 1;
     if (!nova_pool) nova_pool_init();
@@ -18249,6 +18688,18 @@ int64_t nova_rt_spawn(int64_t fn_ptr, int64_t ctx_ptr) {
 #endif
 
     return (int64_t)(uintptr_t)proc;
+}
+
+/* Phase 4 compiler hand-off: `spawn f(args)` builds a fresh closure record at the spawn site and
+   never touches it again, but nova_rt_spawn borrows its record (a `spawn some_closure` passes one the
+   spawner still holds), so every such spawn left the record behind: one block per task. This entry
+   takes the record: the task gets its deep copy as before, and the record's header is freed (a
+   closure record frees only its header; its captures are the spawner's). For the compiler's
+   `spawn f(args)` lowering only. */
+int64_t nova_rt_spawn_owned(int64_t fn_ptr, int64_t ctx_ptr) {
+    int64_t r = nova_rt_spawn(fn_ptr, ctx_ptr);
+    nova_rc_dec(ctx_ptr);
+    return r;
 }
 
 int64_t nova_rt_monitor(int64_t proc_handle) {
@@ -20229,7 +20680,7 @@ static void nova_rc_free(void* ptr) {
             EnterCriticalSection(&ch->lock);
             ch_has_waiters = (ch->os_waiters > 0) || ch->green_waiters || ch->green_send_waiters || ch->sel_waiters;
             if (ch_has_waiters) {
-                ch->closed = 1;
+                nova_ch_mark_closed(ch);
                 WakeAllConditionVariable(&ch->not_empty);
                 WakeAllConditionVariable(&ch->not_full);
                 nova_sched_wake_all(ch);
@@ -20239,7 +20690,7 @@ static void nova_rc_free(void* ptr) {
             pthread_mutex_lock(&ch->lock);
             ch_has_waiters = (ch->os_waiters > 0) || ch->green_waiters || ch->green_send_waiters || ch->sel_waiters;
             if (ch_has_waiters) {
-                ch->closed = 1;
+                nova_ch_mark_closed(ch);
                 pthread_cond_broadcast(&ch->not_empty);
                 pthread_cond_broadcast(&ch->not_full);
                 nova_sched_wake_all(ch);
@@ -20263,6 +20714,12 @@ static void nova_rc_free(void* ptr) {
                 for (int64_t i = 0; i < ch->count; i++)
                     nova_rc_dec_internal(ch->buf[(ch->head + i) & mask]);
                 free(ch->buf);
+            }
+            if (ch->ring) {   /* 5.x: the same for items still in the ring */
+                int64_t v;
+                while (chr_pop(ch->ring, &v) == 1) nova_rc_dec_internal(v);
+                chr_free(ch->ring);
+                ch->ring = NULL;
             }
 #ifdef _WIN32
             DeleteCriticalSection(&ch->lock);
@@ -21947,6 +22404,7 @@ void nova_rt_cleanup(void) {
        directly above the "still-live objects = N" line it explains. */
     nova_cyc_report();
     nova_cyc_auto_report();   /* 4.5: NOVA_CYCLE_STATS=1 */
+    nova_sched_release_finished_mailboxes();
     /* #31 heap profiler: print the per-tag allocation breakdown at exit when requested. */
     if (getenv("NOVA_HEAP_PROFILE")) {
         const char* _hp_names[16] = {0};
