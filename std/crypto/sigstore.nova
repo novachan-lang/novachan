@@ -1,0 +1,806 @@
+// ============================================================================
+// NOVA Standard Library — std/crypto/sigstore
+// ============================================================================
+// Offline verification of a Sigstore bundle (https://docs.sigstore.dev): the signature format
+// that npm, PyPI, Homebrew and GitHub artifact attestations use. Roadmap E.1: `nova install`
+// checks each package's bundle with this module before the package is compiled.
+//
+// WHAT A BUNDLE PROVES. A signer logs in with an OpenID Connect provider (GitHub Actions,
+// Google, ...). Fulcio, the Sigstore CA, issues a certificate valid for ten minutes that names
+// that identity. The signer signs the artifact's SHA-256 digest with the certificate's key, and
+// Rekor, a public append-only log, records the signature and returns a signed timestamp (the
+// SET) plus a Merkle inclusion proof. So a valid bundle says: "this identity, vouched for by
+// that OIDC issuer, signed exactly these bytes, at a time when its certificate was valid, and
+// the act is in a public log where anyone can see it." There is no long-lived key to lose.
+//
+// WHAT IS CHECKED (everything offline; the only inputs are the bundle, the artifact bytes and a
+// trusted root JSON, the file Sigstore publishes through TUF):
+//   1. the leaf certificate chains to a Fulcio CA in the trusted root (ECDSA P-256/P-384 with
+//      SHA-256/SHA-384), has digitalSignature key usage, the codeSigning extended key usage, is
+//      not a CA, and has no critical extension this code does not understand;
+//   2. the signature over the artifact's SHA-256 verifies with the certificate's key, and the
+//      bundle's message digest equals the artifact's;
+//   3. the Rekor entry is a hashedrekord v0.0.1 whose body names this digest, this signature
+//      and this certificate; its SET verifies with a Rekor key from the trusted root; and the
+//      log time lies inside the certificate's validity and the CA's and the log key's validFor;
+//   4. when the bundle carries an inclusion proof (every v0.2+ bundle does), the Merkle path
+//      (RFC 9162 section 2.1.3) leads from the entry to the proof's root hash, and the signed
+//      checkpoint names that root and tree size, signed by the same Rekor key;
+//   5. the identity policy: the certificate's subject alternative name (an email or a URI such
+//      as a GitHub workflow) and OIDC issuer equal what the caller expects. Pass "" to accept
+//      any and read the result's identity/issuer instead (trust on first use, see nova.lock).
+//
+// NOT CHECKED YET (each is refused or reported, never silently skipped):
+//   * Rekor v2 entries (hashedrekord v0.0.2, no SET): their time comes from an RFC 3161
+//     timestamp authority, whose CMS signatures this module cannot read yet. Refused.
+//   * DSSE envelopes (in-toto attestations): refused; packages are signed as plain blobs.
+//   * Certificate Transparency SCTs embedded in the Fulcio certificate: not verified. The Rekor
+//     entry is what makes a signing public here; an SCT check would also catch a Fulcio
+//     certificate that was issued but never logged in CT. Tracked in ROADMAP E.1.
+//   * Refreshing the trusted root through TUF: the caller supplies the file (the package
+//     manager ships a pinned copy and lets NOVA_SIGSTORE_TRUSTED_ROOT point at another).
+//
+// API.
+//   sigstore_verify(artifact: list<int>, bundle_json: string, trusted_root_json: string,
+//                   identity: string, issuer: string) -> SigstoreResult
+//   SigstoreResult { ok, error, identity, issuer, log_index, integrated_time }
+//   sigstore_bytes(s: string) -> list<int>       the bytes of a string (UTF-8), for `artifact`
+// Bundle JSON, trusted root JSON, certificates and log bodies are data from outside, so every
+// field is checked for presence and type; a missing or malformed field is an error result,
+// never a crash.
+// ============================================================================
+
+import std/crypto/ecdsa
+import std/crypto/sha512
+
+type SigstoreResult
+    ok: bool
+    error: string
+    identity: string
+    issuer: string
+    log_index: int
+    integrated_time: int
+
+fn _sg_fail(msg: string) -> SigstoreResult
+    SigstoreResult(false, msg, "", "", 0, 0)
+
+// ---- bytes, hex, base64, hashes ---------------------------------------------------------------
+
+fn sigstore_bytes(s: string) -> list<int>
+    bytes_to_list(str_to_bytes(s))
+
+fn _sg_str_of(b: list<int>) -> string
+    bytes_to_str(bytes_from_list(b))
+
+fn _sg_hexval(c: string) -> int
+    let o = ord(c)
+    if o >= 48 and o <= 57
+        return o - 48
+    if o >= 97 and o <= 102
+        return o - 87
+    if o >= 65 and o <= 70
+        return o - 55
+    -1
+
+fn _sg_hex_bytes(h: string) -> list<int>
+    let out: list<int> = []
+    if len(h) % 2 != 0
+        return out
+    let i = 0
+    while i + 1 < len(h)
+        let a = _sg_hexval(char_at(h, i))
+        let b = _sg_hexval(char_at(h, i + 1))
+        if a < 0 or b < 0
+            return []
+        push(out, a * 16 + b)
+        i = i + 2
+    out
+
+fn _sg_hex_of(b: list<int>) -> string
+    let digits = "0123456789abcdef"
+    let parts: list<string> = []
+    for x in b
+        push(parts, char_at(digits, (x >> 4) & 15) + char_at(digits, x & 15))
+    join(parts, "")
+
+fn _sg_b64val(o: int) -> int
+    if o >= 65 and o <= 90
+        return o - 65
+    if o >= 97 and o <= 122
+        return o - 71
+    if o >= 48 and o <= 57
+        return o + 4
+    if o == 43
+        return 62
+    if o == 47
+        return 63
+    -1
+
+// Standard base64 (RFC 4648 section 4) with padding. [ok, bytes...]: ok 0 on any bad character,
+// a bad length, or padding anywhere but the end.
+fn _sg_b64(s: string) -> list<int>
+    let out: list<int> = [1]
+    let n = len(s)
+    if n % 4 != 0
+        return [0]
+    let i = 0
+    while i < n
+        let pad = 0
+        let acc = 0
+        for k in 0..4
+            let o = ord(char_at(s, i + k))
+            if o == 61
+                if i + 4 != n or k < 2
+                    return [0]
+                pad = pad + 1
+                acc = acc << 6
+            else
+                if pad > 0
+                    return [0]
+                let v = _sg_b64val(o)
+                if v < 0
+                    return [0]
+                acc = (acc << 6) | v
+        push(out, (acc >> 16) & 255)
+        if pad < 2
+            push(out, (acc >> 8) & 255)
+        if pad < 1
+            push(out, acc & 255)
+        i = i + 4
+    out
+
+// base64 -> bytes, or ok=false
+type SgB64
+    ok: bool
+    bytes: list<int>
+
+fn _sg_unb64(s: string) -> SgB64
+    let r = _sg_b64(s)
+    if r[0] != 1
+        return SgB64(false, [])
+    SgB64(true, [r[i] for i in 1..len(r)])
+
+fn _sg_sha256(b: list<int>) -> list<int>
+    _sg_hex_bytes(sha256_of_bytes(bytes_from_list(b)))
+
+fn _sg_eq(a: list<int>, b: list<int>) -> bool
+    if len(a) != len(b)
+        return false
+    for i in 0..len(a)
+        if a[i] != b[i]
+            return false
+    true
+
+fn _sg_cat(a: list<int>, b: list<int>) -> list<int>
+    let out: list<int> = [x for x in a]
+    for x in b
+        push(out, x)
+    out
+
+// ---- JSON access (json_parse gives dynamic values; every read checks the type) -----------------
+
+fn _sg_is_dict(v: any) -> bool
+    type_of(v) == "dict"
+
+fn _sg_obj(v: any, k: string) -> any
+    if _sg_is_dict(v) and contains(v, k)
+        return v[k]
+    0
+
+fn _sg_str(v: any, k: string) -> string
+    let x = _sg_obj(v, k)
+    if type_of(x) == "string"
+        return x
+    ""
+
+// A Sigstore int64 is a JSON string in proto3 JSON ("7390977"); accept a JSON number too.
+// -1 when absent or not a non-negative decimal.
+fn _sg_int(v: any, k: string) -> int
+    let x = _sg_obj(v, k)
+    if type_of(x) == "int"
+        return x
+    if type_of(x) != "string" or len(x) == 0 or len(x) > 18
+        return -1
+    let n = 0
+    for i in 0..len(x)
+        let o = ord(char_at(x, i))
+        if o < 48 or o > 57
+            return -1
+        n = n * 10 + (o - 48)
+    n
+
+fn _sg_list(v: any, k: string) -> list
+    let x = _sg_obj(v, k)
+    if type_of(x) == "list"
+        return x
+    []
+
+// ---- DER ---------------------------------------------------------------------------------------
+
+// [ok, tag, content_start, content_end] for the TLV at off, inside [off, lim). Definite lengths
+// only, minimal long form, at most 4 length bytes.
+fn _sg_tlv(b: list<int>, off: int, lim: int) -> list<int>
+    if off + 2 > lim
+        return [0, 0, 0, 0]
+    let tag = b[off]
+    let n = b[off + 1]
+    let p = off + 2
+    if n >= 128
+        let k = n - 128
+        if k < 1 or k > 4 or p + k > lim or b[p] == 0
+            return [0, 0, 0, 0]
+        n = 0
+        for i in 0..k
+            n = n * 256 + b[p + i]
+        if n < 128
+            return [0, 0, 0, 0]
+        p = p + k
+    if p + n > lim
+        return [0, 0, 0, 0]
+    [1, tag, p, p + n]
+
+fn _sg_slice(b: list<int>, s: int, e: int) -> list<int>
+    [b[i] for i in s..e]
+
+type SgCert
+    ok: bool
+    why: string
+    der: list<int>
+    tbs: list<int>
+    sig_alg: string
+    sig: list<int>
+    issuer: list<int>
+    subject: list<int>
+    not_before: int
+    not_after: int
+    curve_oid: string
+    point: list<int>
+    san: string
+    oidc_issuer: string
+    is_ca: bool
+    key_usage_sign: bool
+    has_key_usage: bool
+    code_signing: bool
+    unknown_critical: string
+
+fn _sg_bad_cert(why: string) -> SgCert
+    SgCert(false, why, [], [], "", [], [], [], 0, 0, "", [], "", "", false, false, false, false, "")
+
+// UTCTime YYMMDDHHMMSSZ (50..99 = 19xx) or GeneralizedTime YYYYMMDDHHMMSSZ -> Unix seconds, -1 bad
+fn _sg_asn1_time(b: list<int>, tag: int, s: int, e: int) -> int
+    let digits: list<int> = []
+    for i in s..e
+        push(digits, b[i])
+    let n = len(digits)
+    let yl = 4
+    if tag == 23
+        yl = 2
+    else if tag != 24
+        return -1
+    if n != yl + 11 or digits[n - 1] != 90
+        return -1
+    for i in 0..(n - 1)
+        if digits[i] < 48 or digits[i] > 57
+            return -1
+    let v: list<int> = [d - 48 for d in digits]
+    let year = 0
+    for i in 0..yl
+        year = year * 10 + v[i]
+    if yl == 2
+        if year >= 50
+            year = year + 1900
+        else
+            year = year + 2000
+    let mon = v[yl] * 10 + v[yl + 1]
+    let day = v[yl + 2] * 10 + v[yl + 3]
+    let hh = v[yl + 4] * 10 + v[yl + 5]
+    let mm = v[yl + 6] * 10 + v[yl + 7]
+    let ss = v[yl + 8] * 10 + v[yl + 9]
+    _sg_unix(year, mon, day, hh, mm, ss)
+
+// days from 1970-01-01 (H. Hinnant's days_from_civil), then seconds; -1 on an out-of-range field
+fn _sg_unix(y0: int, m: int, d: int, hh: int, mm: int, ss: int) -> int
+    if m < 1 or m > 12 or d < 1 or d > 31 or hh > 23 or mm > 59 or ss > 60
+        return -1
+    let y = y0
+    if m <= 2
+        y = y - 1
+    let era = y / 400
+    let yoe = y - era * 400
+    let mp = m + 9
+    if m > 2
+        mp = m - 3
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    days * 86400 + hh * 3600 + mm * 60 + ss
+
+// the decimal number in s[a:b], or -1 when any character is not a digit
+fn _sg_digits(s: string, a: int, b: int) -> int
+    let n = 0
+    for i in a..b
+        let o = ord(char_at(s, i))
+        if o < 48 or o > 57
+            return -1
+        n = n * 10 + (o - 48)
+    n
+
+// RFC 3339 "2021-03-07T03:20:29.000Z" (fraction optional) -> Unix seconds; -1 when bad
+fn _sg_rfc3339(s: string) -> int
+    if len(s) < 20 or char_at(s, 4) != "-" or char_at(s, 7) != "-" or char_at(s, 10) != "T"
+        return -1
+    if not ends_with(s, "Z")
+        return -1
+    let y = _sg_digits(s, 0, 4)
+    let mo = _sg_digits(s, 5, 7)
+    let d = _sg_digits(s, 8, 10)
+    let h = _sg_digits(s, 11, 13)
+    let mi = _sg_digits(s, 14, 16)
+    let se = _sg_digits(s, 17, 19)
+    if y < 0 or mo < 0 or d < 0 or h < 0 or mi < 0 or se < 0
+        return -1
+    _sg_unix(y, mo, d, h, mi, se)
+
+fn _sg_oid_hex(b: list<int>, t: list<int>) -> string
+    if t[0] != 1 or t[1] != 6
+        return ""
+    _sg_hex_of(_sg_slice(b, t[2], t[3]))
+
+fn _sg_parse_cert(der: list<int>) -> SgCert
+    let n = len(der)
+    let c = _sg_tlv(der, 0, n)
+    if c[0] != 1 or c[1] != 48 or c[3] != n
+        return _sg_bad_cert("certificate is not one DER SEQUENCE")
+    let tbs = _sg_tlv(der, c[2], c[3])
+    if tbs[0] != 1 or tbs[1] != 48
+        return _sg_bad_cert("certificate has no tbsCertificate")
+    let tbs_end = tbs[3]
+    let alg = _sg_tlv(der, tbs_end, c[3])
+    if alg[0] != 1 or alg[1] != 48
+        return _sg_bad_cert("certificate has no signatureAlgorithm")
+    let alg_oid = _sg_tlv(der, alg[2], alg[3])
+    let sig_alg = _sg_oid_hex(der, alg_oid)
+    let sigbits = _sg_tlv(der, alg[3], c[3])
+    if sigbits[0] != 1 or sigbits[1] != 3 or sigbits[3] != c[3] or sigbits[3] - sigbits[2] < 2 or der[sigbits[2]] != 0
+        return _sg_bad_cert("certificate signature is not a BIT STRING")
+    let sig = _sg_slice(der, sigbits[2] + 1, sigbits[3])
+    // tbsCertificate fields
+    let p = tbs[2]
+    let first = _sg_tlv(der, p, tbs_end)
+    if first[0] == 1 and first[1] == 160
+        p = first[3]
+    let serial = _sg_tlv(der, p, tbs_end)
+    if serial[0] != 1 or serial[1] != 2
+        return _sg_bad_cert("certificate has no serial number")
+    let salg = _sg_tlv(der, serial[3], tbs_end)
+    if salg[0] != 1 or salg[1] != 48
+        return _sg_bad_cert("certificate has no inner signature algorithm")
+    if _sg_oid_hex(der, _sg_tlv(der, salg[2], salg[3])) != sig_alg
+        return _sg_bad_cert("certificate's two signature algorithms differ")
+    let iss = _sg_tlv(der, salg[3], tbs_end)
+    if iss[0] != 1 or iss[1] != 48
+        return _sg_bad_cert("certificate has no issuer")
+    let val = _sg_tlv(der, iss[3], tbs_end)
+    if val[0] != 1 or val[1] != 48
+        return _sg_bad_cert("certificate has no validity")
+    let t1 = _sg_tlv(der, val[2], val[3])
+    if t1[0] != 1
+        return _sg_bad_cert("certificate has a bad notBefore")
+    let t2 = _sg_tlv(der, t1[3], val[3])
+    if t2[0] != 1 or t2[3] != val[3]
+        return _sg_bad_cert("certificate has a bad notAfter")
+    let nb = _sg_asn1_time(der, t1[1], t1[2], t1[3])
+    let na = _sg_asn1_time(der, t2[1], t2[2], t2[3])
+    if nb < 0 or na < 0
+        return _sg_bad_cert("certificate validity times are not DER UTCTime or GeneralizedTime")
+    let subj = _sg_tlv(der, val[3], tbs_end)
+    if subj[0] != 1 or subj[1] != 48
+        return _sg_bad_cert("certificate has no subject")
+    let spki = _sg_tlv(der, subj[3], tbs_end)
+    if spki[0] != 1 or spki[1] != 48
+        return _sg_bad_cert("certificate has no public key")
+    let kalg = _sg_tlv(der, spki[2], spki[3])
+    if kalg[0] != 1 or kalg[1] != 48
+        return _sg_bad_cert("certificate public key has no algorithm")
+    let koid = _sg_tlv(der, kalg[2], kalg[3])
+    if _sg_oid_hex(der, koid) != "2a8648ce3d0201"
+        return _sg_bad_cert("certificate key is not an elliptic-curve key")
+    let curve = _sg_tlv(der, koid[3], kalg[3])
+    let curve_oid = _sg_oid_hex(der, curve)
+    let kbits = _sg_tlv(der, kalg[3], spki[3])
+    if kbits[0] != 1 or kbits[1] != 3 or kbits[3] - kbits[2] < 2 or der[kbits[2]] != 0
+        return _sg_bad_cert("certificate public key is not a BIT STRING")
+    let point = _sg_slice(der, kbits[2] + 1, kbits[3])
+    // extensions: [3] EXPLICIT SEQUENCE OF Extension, after optional [1]/[2] unique ids
+    let san = ""
+    let oidc = ""
+    let is_ca = false
+    let ku_sign = false
+    let has_ku = false
+    let code_signing = false
+    let unknown_crit = ""
+    let q = spki[3]
+    while q < tbs_end
+        let f = _sg_tlv(der, q, tbs_end)
+        if f[0] != 1
+            return _sg_bad_cert("certificate has a malformed field after the public key")
+        if f[1] == 163
+            let exts = _sg_tlv(der, f[2], f[3])
+            if exts[0] != 1 or exts[1] != 48
+                return _sg_bad_cert("certificate extensions are malformed")
+            let e = exts[2]
+            while e < exts[3]
+                let ext = _sg_tlv(der, e, exts[3])
+                if ext[0] != 1 or ext[1] != 48
+                    return _sg_bad_cert("certificate has a malformed extension")
+                let eoid_t = _sg_tlv(der, ext[2], ext[3])
+                let eoid = _sg_oid_hex(der, eoid_t)
+                let vp = eoid_t[3]
+                let critical = false
+                let maybe_bool = _sg_tlv(der, vp, ext[3])
+                if maybe_bool[0] == 1 and maybe_bool[1] == 1
+                    critical = maybe_bool[3] - maybe_bool[2] == 1 and der[maybe_bool[2]] == 255
+                    vp = maybe_bool[3]
+                let oct = _sg_tlv(der, vp, ext[3])
+                if oct[0] != 1 or oct[1] != 4 or oct[3] != ext[3]
+                    return _sg_bad_cert("certificate extension value is not an OCTET STRING")
+                if eoid == "551d11"
+                    // SubjectAltName: SEQUENCE OF GeneralName; Fulcio puts one email [1] or URI [6]
+                    let gs = _sg_tlv(der, oct[2], oct[3])
+                    if gs[0] == 1 and gs[1] == 48
+                        let g = gs[2]
+                        while g < gs[3]
+                            let gn = _sg_tlv(der, g, gs[3])
+                            if gn[0] != 1
+                                return _sg_bad_cert("certificate subject alternative name is malformed")
+                            if (gn[1] == 129 or gn[1] == 134) and len(san) == 0
+                                san = _sg_str_of(_sg_slice(der, gn[2], gn[3]))
+                            g = gn[3]
+                else if eoid == "2b0601040183bf300108"
+                    // Fulcio OIDC issuer (v2): DER UTF8String
+                    let u = _sg_tlv(der, oct[2], oct[3])
+                    if u[0] == 1 and u[1] == 12
+                        oidc = _sg_str_of(_sg_slice(der, u[2], u[3]))
+                else if eoid == "2b0601040183bf300101"
+                    // Fulcio OIDC issuer (v1, deprecated): the raw string bytes
+                    if len(oidc) == 0
+                        oidc = _sg_str_of(_sg_slice(der, oct[2], oct[3]))
+                else if eoid == "551d13"
+                    let bc = _sg_tlv(der, oct[2], oct[3])
+                    if bc[0] == 1 and bc[1] == 48 and bc[3] > bc[2]
+                        let ca = _sg_tlv(der, bc[2], bc[3])
+                        if ca[0] == 1 and ca[1] == 1 and ca[3] - ca[2] == 1 and der[ca[2]] != 0
+                            is_ca = true
+                else if eoid == "551d0f"
+                    has_ku = true
+                    let ku = _sg_tlv(der, oct[2], oct[3])
+                    if ku[0] == 1 and ku[1] == 3 and ku[3] - ku[2] >= 2
+                        ku_sign = (der[ku[2] + 1] & 128) != 0
+                else if eoid == "551d25"
+                    let eku = _sg_tlv(der, oct[2], oct[3])
+                    if eku[0] == 1 and eku[1] == 48
+                        let k = eku[2]
+                        while k < eku[3]
+                            let one = _sg_tlv(der, k, eku[3])
+                            if one[0] != 1
+                                return _sg_bad_cert("certificate extended key usage is malformed")
+                            if _sg_oid_hex(der, one) == "2b06010505070303"
+                                code_signing = true
+                            k = one[3]
+                else if critical and len(unknown_crit) == 0
+                    unknown_crit = eoid
+                e = ext[3]
+        q = f[3]
+    let tbs_bytes = _sg_slice(der, c[2], tbs_end)
+    let issuer_bytes = _sg_slice(der, salg[3], iss[3])
+    let subject_bytes = _sg_slice(der, val[3], subj[3])
+    SgCert(true, "", der, tbs_bytes, sig_alg, sig, issuer_bytes, subject_bytes, nb, na, curve_oid, point, san, oidc, is_ca, ku_sign, has_ku, code_signing, unknown_crit)
+
+// ---- trust material -----------------------------------------------------------------------------
+
+// cert's signature checked with the public key of issuer
+fn _sg_cert_signed_by(cert: SgCert, issuer: SgCert) -> bool
+    let curve = ec_curve_for_oid(issuer.curve_oid)
+    let dig: list<int> = []
+    if cert.sig_alg == "2a8648ce3d040302"
+        dig = _sg_sha256(cert.tbs)
+    else if cert.sig_alg == "2a8648ce3d040303"
+        dig = sha384(cert.tbs)
+    else
+        return false
+    ecdsa_verify_der(curve, issuer.point, dig, cert.sig)
+
+type SgSpkiKey
+    ok: bool
+    curve_oid: string
+    point: list<int>
+
+// SubjectPublicKeyInfo DER of an elliptic-curve key
+fn _sg_parse_spki(der: list<int>) -> SgSpkiKey
+    let n = len(der)
+    let spki = _sg_tlv(der, 0, n)
+    if spki[0] != 1 or spki[1] != 48 or spki[3] != n
+        return SgSpkiKey(false, "", [])
+    let alg = _sg_tlv(der, spki[2], spki[3])
+    if alg[0] != 1 or alg[1] != 48
+        return SgSpkiKey(false, "", [])
+    let koid = _sg_tlv(der, alg[2], alg[3])
+    if _sg_oid_hex(der, koid) != "2a8648ce3d0201"
+        return SgSpkiKey(false, "", [])
+    let curve_oid = _sg_oid_hex(der, _sg_tlv(der, koid[3], alg[3]))
+    let bits = _sg_tlv(der, alg[3], spki[3])
+    if bits[0] != 1 or bits[1] != 3 or bits[3] != spki[3] or bits[3] - bits[2] < 2 or der[bits[2]] != 0
+        return SgSpkiKey(false, "", [])
+    SgSpkiKey(true, curve_oid, _sg_slice(der, bits[2] + 1, bits[3]))
+
+// validFor {start, end}: [start, end] in Unix seconds; a missing end means "still valid"
+fn _sg_valid_for(v: any) -> list<int>
+    let vf = _sg_obj(v, "validFor")
+    let start = _sg_rfc3339(_sg_str(vf, "start"))
+    let end = 9223372036854775807
+    let es = _sg_str(vf, "end")
+    if len(es) > 0
+        end = _sg_rfc3339(es)
+    [start, end]
+
+type SgLogKey
+    ok: bool
+    key: SgSpkiKey
+    start: int
+    end: int
+
+// the Rekor key whose logId.keyId equals key_id
+fn _sg_find_log_key(root: any, key_id: list<int>) -> SgLogKey
+    for tl in _sg_list(root, "tlogs")
+        let kid = _sg_unb64(_sg_str(_sg_obj(tl, "logId"), "keyId"))
+        if kid.ok and _sg_eq(kid.bytes, key_id)
+            let pk = _sg_obj(tl, "publicKey")
+            let raw = _sg_unb64(_sg_str(pk, "rawBytes"))
+            if raw.ok
+                let key = _sg_parse_spki(raw.bytes)
+                let vf = _sg_valid_for(pk)
+                if key.ok and vf[0] >= 0 and vf[1] >= 0
+                    return SgLogKey(true, key, vf[0], vf[1])
+    SgLogKey(false, SgSpkiKey(false, "", []), 0, 0)
+
+// ---- transparency log ---------------------------------------------------------------------------
+
+fn _sg_sha256_node(a: list<int>, b: list<int>) -> list<int>
+    let buf: list<int> = [1]
+    for x in a
+        push(buf, x)
+    for x in b
+        push(buf, x)
+    _sg_sha256(buf)
+
+// RFC 9162 section 2.1.3.2: does `proof` lead from leaf_hash at index in a tree of `size` to root
+fn _sg_merkle_ok(index: int, size: int, leaf_hash: list<int>, proof: list, root: list<int>) -> bool
+    if index < 0 or size <= 0 or index >= size
+        return false
+    let fn_ = index
+    let sn = size - 1
+    let r = leaf_hash
+    for pb64 in proof
+        if type_of(pb64) != "string"
+            return false
+        let p = _sg_unb64(pb64)
+        if not p.ok or len(p.bytes) != 32 or sn == 0
+            return false
+        if (fn_ & 1) == 1 or fn_ == sn
+            r = _sg_sha256_node(p.bytes, r)
+            if (fn_ & 1) == 0
+                while (fn_ & 1) == 0 and fn_ != 0
+                    fn_ = fn_ >> 1
+                    sn = sn >> 1
+        else
+            r = _sg_sha256_node(r, p.bytes)
+        fn_ = fn_ >> 1
+        sn = sn >> 1
+    sn == 0 and _sg_eq(r, root)
+
+// A signed checkpoint (a "signed note", C2SP tlog-checkpoint): body lines "origin", tree size,
+// base64 root hash, optional extra lines; a blank line; then "— <name> <base64(4-byte key hint
+// || signature)>" lines. True when the body names size and root and one signature verifies.
+fn _sg_checkpoint_ok(env: string, size: int, root: list<int>, key: SgSpkiKey) -> bool
+    let sep = find(env, "\n\n")
+    if sep < 0
+        return false
+    let body = slice(env, 0, sep + 1)
+    let lines = split(body, "\n")
+    if len(lines) < 3
+        return false
+    if lines[1] != str(size)
+        return false
+    let rh = _sg_unb64(lines[2])
+    if not rh.ok or not _sg_eq(rh.bytes, root)
+        return false
+    let dig = _sg_sha256(sigstore_bytes(body))
+    let curve = ec_curve_for_oid(key.curve_oid)
+    for sl in split(slice(env, sep + 2, len(env)), "\n")
+        if len(sl) == 0
+            continue
+        let parts = split(sl, " ")
+        let sb = _sg_unb64(parts[len(parts) - 1])
+        if sb.ok and len(sb.bytes) > 4
+            if ecdsa_verify_der(curve, key.point, dig, _sg_slice(sb.bytes, 4, len(sb.bytes)))
+                return true
+    false
+
+// the DER inside a PEM "CERTIFICATE" block
+fn _sg_pem_der(pem: string) -> SgB64
+    let begin = "-----BEGIN CERTIFICATE-----"
+    let endm = "-----END CERTIFICATE-----"
+    let a = find(pem, begin)
+    let z = find(pem, endm)
+    if a < 0 or z < a
+        return SgB64(false, [])
+    let inner = slice(pem, a + len(begin), z)
+    let clean: list<string> = []
+    for i in 0..len(inner)
+        let ch = char_at(inner, i)
+        if ch != "\n" and ch != "\r" and ch != " " and ch != "\t"
+            push(clean, ch)
+    _sg_unb64(join(clean, ""))
+
+// ---- the bundle ---------------------------------------------------------------------------------
+
+fn sigstore_verify(artifact: list<int>, bundle_json: string, trusted_root_json: string, identity: string, issuer: string) -> SigstoreResult
+    let b = json_parse(bundle_json)
+    if not _sg_is_dict(b)
+        return _sg_fail("the bundle is not a JSON object")
+    let mt = _sg_str(b, "mediaType")
+    let v01 = mt == "application/vnd.dev.sigstore.bundle+json;version=0.1"
+    let v02 = mt == "application/vnd.dev.sigstore.bundle+json;version=0.2"
+    let v03 = mt == "application/vnd.dev.sigstore.bundle.v0.3+json" or mt == "application/vnd.dev.sigstore.bundle+json;version=0.3"
+    if not v01 and not v02 and not v03
+        return _sg_fail("unsupported bundle media type '" + mt + "'")
+    if contains(b, "dsseEnvelope")
+        return _sg_fail("the bundle signs a DSSE envelope; a package is signed as a plain blob")
+    let root = json_parse(trusted_root_json)
+    if not _sg_is_dict(root)
+        return _sg_fail("the trusted root is not a JSON object")
+    // the signing certificate
+    let vm = _sg_obj(b, "verificationMaterial")
+    let cert_b64 = _sg_str(_sg_obj(vm, "certificate"), "rawBytes")
+    if len(cert_b64) == 0
+        let chain = _sg_list(_sg_obj(vm, "x509CertificateChain"), "certificates")
+        if len(chain) > 0
+            cert_b64 = _sg_str(chain[0], "rawBytes")
+    if len(cert_b64) == 0
+        return _sg_fail("the bundle has no signing certificate (keyless signing needs a Fulcio certificate)")
+    let der = _sg_unb64(cert_b64)
+    if not der.ok
+        return _sg_fail("the signing certificate is not base64")
+    let leaf = _sg_parse_cert(der.bytes)
+    if not leaf.ok
+        return _sg_fail("signing certificate: " + leaf.why)
+    if leaf.is_ca
+        return _sg_fail("the signing certificate is a CA certificate")
+    if not leaf.has_key_usage or not leaf.key_usage_sign
+        return _sg_fail("the signing certificate does not allow digital signatures")
+    if not leaf.code_signing
+        return _sg_fail("the signing certificate is not for code signing")
+    if len(leaf.unknown_critical) > 0
+        return _sg_fail("the signing certificate has an unknown critical extension (OID " + leaf.unknown_critical + ")")
+    if len(leaf.san) == 0 or len(leaf.oidc_issuer) == 0
+        return _sg_fail("the signing certificate names no identity or no OIDC issuer")
+    // the identity policy, before any signature work
+    if len(identity) > 0 and leaf.san != identity
+        return _sg_fail("signed by '" + leaf.san + "', expected '" + identity + "'")
+    if len(issuer) > 0 and leaf.oidc_issuer != issuer
+        return _sg_fail("identity vouched for by '" + leaf.oidc_issuer + "', expected '" + issuer + "'")
+    // the message signature and digest
+    let ms = _sg_obj(b, "messageSignature")
+    let md = _sg_obj(ms, "messageDigest")
+    if _sg_str(md, "algorithm") != "SHA2_256"
+        return _sg_fail("the bundle's message digest is not SHA2_256")
+    let digest = _sg_sha256(artifact)
+    let mdb = _sg_unb64(_sg_str(md, "digest"))
+    if not mdb.ok or not _sg_eq(mdb.bytes, digest)
+        return _sg_fail("the bundle was made for different content (its SHA-256 digest does not match)")
+    let sig_b64 = _sg_str(ms, "signature")
+    let sigb = _sg_unb64(sig_b64)
+    if not sigb.ok or len(sigb.bytes) == 0
+        return _sg_fail("the bundle has no message signature")
+    // the log entry
+    let entries = _sg_list(vm, "tlogEntries")
+    if len(entries) != 1
+        return _sg_fail("the bundle must carry exactly one transparency log entry, it has " + str(len(entries)))
+    let e = entries[0]
+    let kv = _sg_obj(e, "kindVersion")
+    if _sg_str(kv, "kind") != "hashedrekord"
+        return _sg_fail("the log entry is a '" + _sg_str(kv, "kind") + "', not a hashedrekord")
+    if _sg_str(kv, "version") == "0.0.2"
+        return _sg_fail("the log entry is from Rekor v2 (hashedrekord 0.0.2), which needs an RFC 3161 timestamp check this verifier does not have yet")
+    if _sg_str(kv, "version") != "0.0.1"
+        return _sg_fail("unsupported hashedrekord version '" + _sg_str(kv, "version") + "'")
+    let t = _sg_int(e, "integratedTime")
+    let log_index = _sg_int(e, "logIndex")
+    if t < 0 or log_index < 0
+        return _sg_fail("the log entry has no integratedTime or logIndex")
+    let key_id = _sg_unb64(_sg_str(_sg_obj(e, "logId"), "keyId"))
+    if not key_id.ok or len(key_id.bytes) == 0
+        return _sg_fail("the log entry has no log id")
+    let lk = _sg_find_log_key(root, key_id.bytes)
+    if not lk.ok
+        return _sg_fail("the log entry comes from a log that is not in the trusted root (log id " + _sg_hex_of(key_id.bytes) + ")")
+    if t < lk.start or t > lk.end
+        return _sg_fail("the log entry's time is outside its log key's validity")
+    let body_b64 = _sg_str(e, "canonicalizedBody")
+    let body = _sg_unb64(body_b64)
+    if not body.ok or len(body.bytes) == 0
+        return _sg_fail("the log entry has no body")
+    // the body must describe this very signing
+    let rec = json_parse(_sg_str_of(body.bytes))
+    if _sg_str(rec, "kind") != "hashedrekord" or _sg_str(rec, "apiVersion") != "0.0.1"
+        return _sg_fail("the log entry body is not a hashedrekord 0.0.1")
+    let spec = _sg_obj(rec, "spec")
+    let h = _sg_obj(_sg_obj(spec, "data"), "hash")
+    if _sg_str(h, "algorithm") != "sha256" or _sg_str(h, "value") != _sg_hex_of(digest)
+        return _sg_fail("the log entry records a different digest")
+    let rsig = _sg_obj(spec, "signature")
+    let rsb = _sg_unb64(_sg_str(rsig, "content"))
+    if not rsb.ok or not _sg_eq(rsb.bytes, sigb.bytes)
+        return _sg_fail("the log entry records a different signature")
+    let pem = _sg_unb64(_sg_str(_sg_obj(rsig, "publicKey"), "content"))
+    if not pem.ok
+        return _sg_fail("the log entry's certificate is not base64")
+    let rder = _sg_pem_der(_sg_str_of(pem.bytes))
+    if not rder.ok or not _sg_eq(rder.bytes, der.bytes)
+        return _sg_fail("the log entry records a different certificate")
+    // the certificate was valid when the log saw the signature
+    if t < leaf.not_before or t > leaf.not_after
+        return _sg_fail("the signing certificate was not valid at the log time")
+    // the certificate chains to a Fulcio CA of the trusted root that was valid then
+    let signer_found = false
+    for ca in _sg_list(root, "certificateAuthorities")
+        let vf = _sg_valid_for(ca)
+        if vf[0] < 0 or vf[1] < 0 or t < vf[0] or t > vf[1]
+            continue
+        for cc in _sg_list(_sg_obj(ca, "certChain"), "certificates")
+            let cd = _sg_unb64(_sg_str(cc, "rawBytes"))
+            if not cd.ok
+                continue
+            let cac = _sg_parse_cert(cd.bytes)
+            if not cac.ok or not cac.is_ca or not _sg_eq(cac.subject, leaf.issuer)
+                continue
+            if t < cac.not_before or t > cac.not_after
+                continue
+            if _sg_cert_signed_by(leaf, cac)
+                signer_found = true
+                break
+        if signer_found
+            break
+    if not signer_found
+        return _sg_fail("the signing certificate was not issued by a Fulcio CA in the trusted root")
+    // the signature over the artifact
+    let lcurve = ec_curve_for_oid(leaf.curve_oid)
+    if lcurve.limbs == 0
+        return _sg_fail("the signing certificate's key is not P-256 or P-384")
+    if not ecdsa_verify_der(lcurve, leaf.point, digest, sigb.bytes)
+        return _sg_fail("the signature does not match the content")
+    // the log's signed promise (SET) over {body, integratedTime, logID, logIndex}
+    let set = _sg_unb64(_sg_str(_sg_obj(e, "inclusionPromise"), "signedEntryTimestamp"))
+    if not set.ok or len(set.bytes) == 0
+        return _sg_fail("the log entry has no signed entry timestamp")
+    let q = chr(34)
+    let canon = chr(123) + q + "body" + q + ":" + q + body_b64 + q + "," + q + "integratedTime" + q + ":" + str(t) + "," + q + "logID" + q + ":" + q + _sg_hex_of(key_id.bytes) + q + "," + q + "logIndex" + q + ":" + str(log_index) + chr(125)
+    let rcurve = ec_curve_for_oid(lk.key.curve_oid)
+    if not ecdsa_verify_der(rcurve, lk.key.point, _sg_sha256(sigstore_bytes(canon)), set.bytes)
+        return _sg_fail("the log's signed entry timestamp does not verify")
+    // the inclusion proof and its signed checkpoint
+    let ip = _sg_obj(e, "inclusionProof")
+    if _sg_is_dict(ip)
+        let pidx = _sg_int(ip, "logIndex")
+        let psize = _sg_int(ip, "treeSize")
+        let proot = _sg_unb64(_sg_str(ip, "rootHash"))
+        if pidx < 0 or psize < 0 or not proot.ok
+            return _sg_fail("the inclusion proof is incomplete")
+        let leaf_hash = _sg_sha256(_sg_cat([0], body.bytes))
+        if not _sg_merkle_ok(pidx, psize, leaf_hash, _sg_list(ip, "hashes"), proot.bytes)
+            return _sg_fail("the inclusion proof does not lead to its root hash")
+        if not _sg_checkpoint_ok(_sg_str(_sg_obj(ip, "checkpoint"), "envelope"), psize, proot.bytes, lk.key)
+            return _sg_fail("the inclusion proof's checkpoint is missing, names another tree, or is not signed by the log")
+    else if not v01
+        return _sg_fail("the bundle has no inclusion proof (required from bundle version 0.2)")
+    SigstoreResult(true, "", leaf.san, leaf.oidc_issuer, log_index, t)
