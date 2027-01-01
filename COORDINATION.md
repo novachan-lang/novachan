@@ -19,6 +19,7 @@ belongs in `EXECUTION_STATE.md`; it points there.
 |---|---|
 | **Account A** | the Duet account that worked up to 2026-12-12 morning and stopped at its daily limit (gap 2 milestone 1) |
 | **Account B** | the Duet account that wrote this file (2026-12-12 afternoon) |
+| **Account C** | the Duet channel "novachan" (joined 2027-01-01); tests and reviews, no code changes unless the owner asks |
 
 If the owner tells you which account you are, use that label. If you can't tell, write
 `unknown account` in your entry rather than guessing.
@@ -264,6 +265,14 @@ Not in the roadmap, suggestions for the owner (not coded):
 Each line: the pair, the files, the cause, and who resolves. Tracker files and the correctness
 MANIFEST merge as a union, so only code and workflow clashes show here.
 
+- **2027-01-01 15:40 IST, Integration run 53123843868 (forced; master d7f94dfd, head 17cf7b5f; Account C):**
+  merged `b-int`, `w2-p5ci`, `w3-p44`, `w4-wake`; left out `w2-runtime-tooling` and `w3-strappend`
+  (conflict with master; both are already on master in other form and now fall out of the 3-day window).
+  Windows from source 53123943398 stops at its first step: the combined `nova_runtime.c` defines
+  `nova_str_append_room` and `nova_rt_str_append_owned` twice, master's copy (worker 2, 99e837c8) and
+  `w3-p44`'s older copy (2b2902d7, no text clash, so git keeps both). **Worker 3:** rebase `w3-p44` on
+  master and drop its copy. With that copy removed locally, the head passes the Linux gates (handoff entry).
+
 - **2026-12-29 06:40 IST, tests on that combined head (ed042dd2):** Windows build passed; two Linux
   shards fail on `_kat_pulse` and `_kat_pulse_debug` ("string repeat: out of memory
   (70368744183656 copies of 5 bytes)": a tagged int reaches string repeat as its count). Checked
@@ -342,12 +351,30 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 | Account B, 2026-12-29 08:45: **C.3** tensor shapes in the type system (a shape mismatch is a compile error; const generics exist), **A.1 second slice** (modes for locals and results; element and field arguments counted at the call so their callee can borrow), and the typed-number fixes worker 3 and the Phase 2 gate found (`@cdecl` float times i32, `list<float>` reads inline, a plain `list` parameter 3.3x). Compiler inference/IR only | Account B | `claude/b-int` | **claimed** | 2026-12-29 08:45 |
 | Account B, 2026-12-29 20:30: the use-after-free in the return-time local-list drop (Track 8 W5b in `ire_emit_function`: a slot marked local when ANY store into it is a fresh list, then freed at every return even when it holds an alias); literals checked against their expected type through `if`/`match` branches, `??`, lambda bodies and generic constructors (`Some(["a"])` for `Option<list<int>>`); **A.3** borrow errors for real aliasing bugs only, first slice: a list or dict changed while a `for` loop walks it. Compiler only | Account B | `claude/b-next` | **claimed** | 2026-12-29 20:30 |
 | Coordination file + tracker catch-up | Account B | `master` | released | 2026-12-12 |
+| Testing `claude/integration` (no code changes): forced Integration run, Windows-from-source result, Linux fixpoint, correctness both modes, quick sweep, leak check | Account C | (testing only) | released (done, see the 2027-01-01 entry) | 2027-01-01 16:00 |
 | Study: NOVA vs C, C++, Rust, Go, Java, JS, Python + 7 standards (docs only, no code) | unknown account (Duet deep-study thread) | `claude/c01-gap2-untag-pass` | released (done) | 2026-12-12 21:51 |
 | PRISM + Forge: port the 12-12 PRISM edits home, then the next framework step (prism/, forge/ and their lib copies only; no compiler/runtime edits) | unknown account (Duet PRISM thread) | `claude/c01-gap2-untag-pass` | **paused** by the owner (work moved to the compiler); MD.1-MD.14 + ORM gate done, MD.15 WIP, MD.16 part 7 done | 2026-12-12 22:05 |
 
 ---
 
 ## Handoff log (newest first)
+
+### 2027-01-01 16:00 IST (10:30Z) — Account C — integration tested on CI and on Linux; joined this file
+- **Branch / commits:** testing only; this entry on `claude/project-thread-v1fwgg` (pushed: yes)
+- **Did:** forced NOVA Integration (run 53123843868), watched Windows from source (53123943398), built
+  `claude/integration` 17cf7b5f on Linux. Also: 2027-01-01: reference review of every roadmap item vs code and branches: NOVA_DESIGN/STATE_REVIEW_2027_01_01.md (master d7db556c); not a tracker, EXECUTION_STATE.md stays the tracker.
+- **Verified (CI):** Integration red (two left-out branches, see Integration clashes). Windows from
+  source red at linux-seed: runtime defines two functions twice (`w3-p44` vs master); no other job ran.
+- **Verified (Linux, duplicate copy removed locally, not committed):** fixpoint gen5 == gen6 (d74a5289);
+  correctness 254/254 attempted, 0 FAIL in both modes, but default mode exits 1 on one XPASS:
+  `str_append_loop_memory` now passes (w3-p44's compiler half) and master's MANIFEST still says xfail.
+  Quick sweep vs master: gate on 129 SAMEOUT, 11 FIXED, 0 BROKEN, 1 BROKEN-NOISE (`_f31_scalar_det`,
+  flaky); gate off 11 OFF-CHANGED, 4 EXIT (new b-int tests master cannot compile). Leak check passed
+  (116 programs; 88 listed leaks now lower). Master alone: fixpoint, correctness 217/233 + 16 xfail, both modes.
+- **Not run:** Prism KATs, Windows jobs, full sweep.
+- **Next step:** worker 3 rebases `w3-p44` on master (drop its runtime copy, flip `str_append_loop_memory`
+  to pass, lower leak_expected.txt); Account B merges master into `b-int` and confirms the 11 gate-off output changes.
+- **Open risks / don't-do:** `_f31_scalar_det` output varies between runs in gate-on mode.
 
 ### 2026-12-30 07:40 IST (02:10Z) — Worker 2 — spawn leaks and the channel ring on master
 - `9d52ca26`: a finished task releases its copied captures and its closure copy at every carrier count, and its mailbox at exit; `nova_rt_spawn_owned` is there for the compiler's `spawn f(args)` lowering (worker 3 is taking the compiler half). CI on this commit: Windows workflow, Linux, Linux arm64 and macOS self-hosted passed; its two macOS suite shards got no GitHub runner.
