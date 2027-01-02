@@ -53,8 +53,20 @@ fn _ec_mask() -> int
 
 // ---- limb helpers -------------------------------------------------------------------------------
 
+// List building goes through push loops, not comprehensions: today a comprehension leaves three
+// blocks behind per evaluation and a pushed list one (Phase 4 emission leaks, see
+// tools/leak_expected.txt), and _ec_mont_mul runs thousands of times per verification.
 fn _ec_zero(l: int) -> list<int>
-    [0 for i in 0..l]
+    let out: list<int> = []
+    for i in 0..l
+        push(out, 0)
+    out
+
+fn _ec_part(b: list<int>, s: int, e: int) -> list<int>
+    let out: list<int> = []
+    for i in s..e
+        push(out, b[i])
+    out
 
 // big-endian bytes -> l limbs of 30 bits. Bytes past the width are dropped by the caller's range
 // checks (a value that does not fit in l limbs is rejected before it is used).
@@ -189,18 +201,29 @@ fn _ec_mont_mul(a: list<int>, b: list<int>, m: list<int>, minv: int) -> list<int
         let y1 = t[l] + c2
         t[l - 1] = y1 & 1073741823
         t[l] = t[l + 1] + (y1 >> 30)
-    let out = [t[i] for i in 0..l]
-    if t[l] != 0 or _ec_cmp(out, m) >= 0
+    // t[0..l] < 2m: subtract m once when it is >= m, then drop the two spare limbs
+    let ge = t[l] != 0
+    if not ge
+        ge = true
+        let k = l - 1
+        while k >= 0
+            if t[k] != m[k]
+                ge = t[k] > m[k]
+                break
+            k = k - 1
+    if ge
         let br = 0
         for i in 0..l
-            let v = out[i] - m[i] - br
+            let v = t[i] - m[i] - br
             if v < 0
-                out[i] = v + 1073741824
+                t[i] = v + 1073741824
                 br = 1
             else
-                out[i] = v
+                t[i] = v
                 br = 0
-    out
+    pop(t)
+    pop(t)
+    t
 
 // R^2 mod m, by doubling 1 (2 * 30 * l) times
 fn _ec_r2(m: list<int>) -> list<int>
@@ -370,7 +393,7 @@ fn _ec_hash_to_e(c: EcCurve, hash: list<int>) -> list<int>
     let nb = c.nbits / 8
     let hb: list<int> = hash
     if len(hash) > nb
-        hb = [hash[i] for i in 0..nb]
+        hb = _ec_part(hash, 0, nb)
     let e = _ec_from_be(hb, c.limbs)
     if _ec_cmp(e, c.n) >= 0
         e = _ec_sub_mod(e, c.n, c.n)
@@ -461,8 +484,8 @@ fn ecdsa_verify_der(c: EcCurve, spki_point: list<int>, hash: list<int>, sig: lis
     let cl = c.nbits / 8
     if len(spki_point) != 1 + 2 * cl or spki_point[0] != 4
         return false
-    let qx = [spki_point[1 + i] for i in 0..cl]
-    let qy = [spki_point[1 + cl + i] for i in 0..cl]
+    let qx = _ec_part(spki_point, 1, 1 + cl)
+    let qy = _ec_part(spki_point, 1 + cl, 1 + 2 * cl)
     if len(sig) < 8 or sig[0] != 48
         return false
     let sl = sig[1]
@@ -482,6 +505,6 @@ fn ecdsa_verify_der(c: EcCurve, spki_point: list<int>, hash: list<int>, sig: lis
     let si = _ec_der_uint(sig, ri[3])
     if si[0] == 0 or si[3] != len(sig)
         return false
-    let r = [sig[k] for k in ri[1]..ri[2]]
-    let s = [sig[k] for k in si[1]..si[2]]
+    let r = _ec_part(sig, ri[1], ri[2])
+    let s = _ec_part(sig, si[1], si[2])
     ecdsa_verify(c, qx, qy, hash, r, s)

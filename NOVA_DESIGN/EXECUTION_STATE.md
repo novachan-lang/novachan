@@ -812,6 +812,20 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     type clash itself is a compiler bug handed to Account B (COORDINATION). `nova add` (alias of
     `get`), `nova doc <file>` (Markdown: each public fn and type with its comment) and a plain
     `nova publish` message (no registry exists yet) added; all checked by platform_smoke.sh.
+  - [~] Workstream E.1 signed packages (2027-01-02, Account C, branch `claude/c-e1-signing`; design
+    [`E1_SIGNED_PACKAGES.md`](E1_SIGNED_PACKAGES.md)): `nova install` verifies each package's
+    Sigstore bundle (`<pkg>.nova.sigstore.json` beside the source) offline before writing it, pins
+    the signer in nova.lock (or takes it from nova.toml `[signers]`), and refuses another signer, a
+    dropped signature, a bundle for other content, and content nova.lock does not pin (the lock
+    hash is now checked on install, not only at build); `[trust] require_signatures = true` refuses
+    unsigned packages; `nova build` also checks the bundle's hash. The verifier is NOVA:
+    std/crypto/ecdsa (P-256/P-384), sha512, sigstore, sigstore_root (public-good trusted root),
+    run as a program `nova install` builds once per project. Checked: std_ecdsa_kat (430
+    Wycheproof vectors; all 1,460 pass), std_sha512_kat, std_sigstore_kat (35 real and synthetic
+    bundles; each of its 17 checks disabled alone fails a case), platform_smoke.sh 15 E.1 checks
+    (all fail on the previous compiler), both memory modes and tags off; fixpoint and CI in the
+    handoff entry. Open: Rekor v2 bundles (RFC 3161 time) are refused, no native `nova sign`,
+    CT SCTs not checked, trusted root pinned (no TUF refresh).
   - [x] 7.3 release pipeline (2026-12-21, worker 3): `nova-compiler/scripts/package_release.sh`,
     `site/install.sh`, `site/install.ps1`; release.yml dry run 50753088317 green on Linux, macOS and
     Windows (each bundle runs hello with no NOVA_* set). Master 52777d06 CI green: cross-platform
