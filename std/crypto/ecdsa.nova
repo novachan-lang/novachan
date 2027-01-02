@@ -1,0 +1,510 @@
+// ============================================================================
+// NOVA Standard Library — std/crypto/ecdsa
+// ============================================================================
+// ECDSA signature VERIFICATION over the NIST prime curves P-256 (secp256r1) and P-384 (secp384r1),
+// FIPS 186-5 section 6.4.2 / SEC 1 v2 section 4.1.4. Used by std/crypto/sigstore to check Sigstore
+// bundles (Fulcio certificates are signed with P-384, Rekor and most signers use P-256).
+//
+// WHY A SECOND ECDSA. forge_p256 already verifies P-256, but (a) it has no P-384, and (b) it spends
+// about 1.1 s per verification on base-2^16 limbs in untyped lists, so checking one package (four
+// signatures, two of them P-384) would take seconds. This module is generic over the curve and
+// runs on typed list<int> limbs with Montgomery multiplication.
+//
+// VERIFICATION ONLY, VARIABLE TIME ON PURPOSE. Every input (public key, message hash, signature)
+// is public, so there is no secret for a timing side channel to leak; the code branches on data
+// freely. Never use these field routines for SIGNING or key agreement: those handle secrets and
+// need constant-time code.
+//
+// NUMBERS. An element is a list<int> of L little-endian limbs of 30 bits (L = 9 for P-256, 13
+// for P-384). A limb product is < 2^60 and a CIOS Montgomery step adds one product, one limb and
+// a carry < 2^31, so every intermediate stays < 2^61: nothing here can overflow a 64-bit int, and
+// checked arithmetic (roadmap 3.4) never fires. Montgomery radix R = 2^(30 L) > modulus.
+//
+// API.
+//   ec_p256() / ec_p384()                         the curve parameters (EcCurve)
+//   ecdsa_verify(curve, qx, qy, hash, r, s) -> bool
+//       qx, qy: the public key's affine coordinates, big-endian bytes (list<int>, each 0..255)
+//       hash:   the message digest, big-endian bytes, any length (FIPS 186-5: leftmost bits used)
+//       r, s:   the signature integers, big-endian bytes (leading zeros allowed)
+//   ecdsa_verify_der(curve, spki_point, hash, der_sig) -> bool
+//       spki_point: the uncompressed point 04 || X || Y, as found in a SubjectPublicKeyInfo
+//       der_sig:    Ecdsa-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }, strict DER
+//   ec_curve_for_oid(oid_hex) -> EcCurve  ("" name when the curve OID is not P-256 or P-384)
+// Every malformed input (wrong lengths, r or s out of [1, n-1], a point off the curve, bad DER)
+// returns false; nothing here raises.
+// ============================================================================
+
+type EcCurve
+    name: string
+    nbits: int
+    limbs: int
+    p: list<int>
+    n: list<int>
+    pinv: int
+    ninv: int
+    r2p: list<int>
+    r2n: list<int>
+    bm: list<int>
+    gx: list<int>
+    gy: list<int>
+
+fn _ec_mask() -> int
+    1073741823
+
+// ---- limb helpers -------------------------------------------------------------------------------
+
+// List building goes through push loops, not comprehensions: today a comprehension leaves three
+// blocks behind per evaluation and a pushed list one (Phase 4 emission leaks, see
+// tools/leak_expected.txt), and _ec_mont_mul runs thousands of times per verification.
+fn _ec_zero(l: int) -> list<int>
+    let out: list<int> = []
+    for i in 0..l
+        push(out, 0)
+    out
+
+fn _ec_part(b: list<int>, s: int, e: int) -> list<int>
+    let out: list<int> = []
+    for i in s..e
+        push(out, b[i])
+    out
+
+// big-endian bytes -> l limbs of 30 bits. Bytes past the width are dropped by the caller's range
+// checks (a value that does not fit in l limbs is rejected before it is used).
+fn _ec_from_be(b: list<int>, l: int) -> list<int>
+    let out = _ec_zero(l)
+    let bit = 0
+    let i = len(b) - 1
+    while i >= 0
+        let limb = bit / 30
+        let off = bit - limb * 30
+        let v = b[i] & 255
+        if limb < l
+            out[limb] = out[limb] | ((v << off) & 1073741823)
+        if off > 22 and limb + 1 < l
+            out[limb + 1] = out[limb + 1] | (v >> (30 - off))
+        bit = bit + 8
+        i = i - 1
+    out
+
+// true when the big-endian bytes hold a value wider than cap bytes (leading zero bytes are fine)
+fn _ec_too_wide(b: list<int>, cap: int) -> bool
+    if len(b) <= cap
+        return false
+    for i in 0..(len(b) - cap)
+        if b[i] != 0
+            return true
+    false
+
+fn _ec_from_hex(h: string, l: int) -> list<int>
+    let b: list<int> = []
+    let i = 0
+    while i + 1 < len(h)
+        push(b, _ec_hexval(char_at(h, i)) * 16 + _ec_hexval(char_at(h, i + 1)))
+        i = i + 2
+    _ec_from_be(b, l)
+
+fn _ec_hexval(c: string) -> int
+    let o = ord(c)
+    if o >= 48 and o <= 57
+        return o - 48
+    if o >= 97 and o <= 102
+        return o - 87
+    if o >= 65 and o <= 70
+        return o - 55
+    0
+
+fn _ec_cmp(a: list<int>, b: list<int>) -> int
+    let i = len(a) - 1
+    while i >= 0
+        if a[i] != b[i]
+            if a[i] < b[i]
+                return -1
+            return 1
+        i = i - 1
+    0
+
+fn _ec_is_zero(a: list<int>) -> bool
+    for x in a
+        if x != 0
+            return false
+    true
+
+// a + b - m when a + b >= m (a, b < m)
+fn _ec_add_mod(a: list<int>, b: list<int>, m: list<int>) -> list<int>
+    let l = len(m)
+    let out = _ec_zero(l)
+    let c = 0
+    for i in 0..l
+        let t = a[i] + b[i] + c
+        out[i] = t & 1073741823
+        c = t >> 30
+    if c > 0 or _ec_cmp(out, m) >= 0
+        let br = 0
+        for i in 0..l
+            let t = out[i] - m[i] - br
+            if t < 0
+                out[i] = t + 1073741824
+                br = 1
+            else
+                out[i] = t
+                br = 0
+    out
+
+// a - b, adding m back when a < b (a, b < m)
+fn _ec_sub_mod(a: list<int>, b: list<int>, m: list<int>) -> list<int>
+    let l = len(m)
+    let out = _ec_zero(l)
+    let br = 0
+    for i in 0..l
+        let t = a[i] - b[i] - br
+        if t < 0
+            out[i] = t + 1073741824
+            br = 1
+        else
+            out[i] = t
+            br = 0
+    if br == 1
+        let c = 0
+        for i in 0..l
+            let t = out[i] + m[i] + c
+            out[i] = t & 1073741823
+            c = t >> 30
+    out
+
+// -m^-1 mod 2^30 for odd m0 (Newton: each step doubles the correct low bits)
+fn _ec_mont_inv(m0: int) -> int
+    let x = 1
+    for k in 0..5
+        x = (x * ((2 - ((m0 * x) & 1073741823)) & 1073741823)) & 1073741823
+    (1073741824 - x) & 1073741823
+
+// Montgomery product a * b * R^-1 mod m (CIOS). a, b < m; result < m.
+fn _ec_mont_mul(a: list<int>, b: list<int>, m: list<int>, minv: int) -> list<int>
+    let l = len(m)
+    let t = _ec_zero(l + 2)
+    for i in 0..l
+        let bi = b[i]
+        let c = 0
+        for j in 0..l
+            let x = t[j] + a[j] * bi + c
+            t[j] = x & 1073741823
+            c = x >> 30
+        let x1 = t[l] + c
+        t[l] = x1 & 1073741823
+        t[l + 1] = x1 >> 30
+        let q = (t[0] * minv) & 1073741823
+        let c2 = (t[0] + q * m[0]) >> 30
+        for j in 1..l
+            let y = t[j] + q * m[j] + c2
+            t[j - 1] = y & 1073741823
+            c2 = y >> 30
+        let y1 = t[l] + c2
+        t[l - 1] = y1 & 1073741823
+        t[l] = t[l + 1] + (y1 >> 30)
+    // t[0..l] < 2m: subtract m once when it is >= m, then drop the two spare limbs
+    let ge = t[l] != 0
+    if not ge
+        ge = true
+        let k = l - 1
+        while k >= 0
+            if t[k] != m[k]
+                ge = t[k] > m[k]
+                break
+            k = k - 1
+    if ge
+        let br = 0
+        for i in 0..l
+            let v = t[i] - m[i] - br
+            if v < 0
+                t[i] = v + 1073741824
+                br = 1
+            else
+                t[i] = v
+                br = 0
+    pop(t)
+    pop(t)
+    t
+
+// R^2 mod m, by doubling 1 (2 * 30 * l) times
+fn _ec_r2(m: list<int>) -> list<int>
+    let l = len(m)
+    let v = _ec_zero(l)
+    v[0] = 1
+    for k in 0..(60 * l)
+        v = _ec_add_mod(v, v, m)
+    v
+
+fn _ec_to_mont(a: list<int>, m: list<int>, minv: int, r2: list<int>) -> list<int>
+    _ec_mont_mul(a, r2, m, minv)
+
+fn _ec_from_mont(a: list<int>, m: list<int>, minv: int) -> list<int>
+    let one = _ec_zero(len(m))
+    one[0] = 1
+    _ec_mont_mul(a, one, m, minv)
+
+// a^e (Montgomery form in, Montgomery form out); e is plain limbs, scanned high bit first
+fn _ec_mont_pow(a: list<int>, e: list<int>, m: list<int>, minv: int, r2: list<int>) -> list<int>
+    let one = _ec_zero(len(m))
+    one[0] = 1
+    let acc = _ec_to_mont(one, m, minv, r2)
+    let i = len(e) * 30 - 1
+    while i >= 0
+        acc = _ec_mont_mul(acc, acc, m, minv)
+        if ((e[i / 30] >> (i - (i / 30) * 30)) & 1) == 1
+            acc = _ec_mont_mul(acc, a, m, minv)
+        i = i - 1
+    acc
+
+fn _ec_minus_two(m: list<int>) -> list<int>
+    let two = _ec_zero(len(m))
+    two[0] = 2
+    _ec_sub_mod(m, two, m)
+
+// ---- curves -------------------------------------------------------------------------------------
+
+fn _ec_make_curve(name: string, nbits: int, l: int, ph: string, nh: string, bh: string, gxh: string, gyh: string) -> EcCurve
+    let p = _ec_from_hex(ph, l)
+    let n = _ec_from_hex(nh, l)
+    let pinv = _ec_mont_inv(p[0])
+    let ninv = _ec_mont_inv(n[0])
+    let r2p = _ec_r2(p)
+    let r2n = _ec_r2(n)
+    let bm = _ec_to_mont(_ec_from_hex(bh, l), p, pinv, r2p)
+    let gx = _ec_to_mont(_ec_from_hex(gxh, l), p, pinv, r2p)
+    let gy = _ec_to_mont(_ec_from_hex(gyh, l), p, pinv, r2p)
+    EcCurve(name, nbits, l, p, n, pinv, ninv, r2p, r2n, bm, gx, gy)
+
+// SEC 2 v2 section 2.4.2 (secp256r1) and 2.5.1 (secp384r1); FIPS 186-5 / SP 800-186 section 3.2.1
+fn ec_p256() -> EcCurve
+    let ph = "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff"
+    let nh = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
+    let bh = "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b"
+    let gxh = "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+    let gyh = "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+    _ec_make_curve("P-256", 256, 9, ph, nh, bh, gxh, gyh)
+
+fn ec_p384() -> EcCurve
+    let ph = "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff"
+    let nh = "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973"
+    let bh = "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef"
+    let gxh = "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7"
+    let gyh = "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f"
+    _ec_make_curve("P-384", 384, 13, ph, nh, bh, gxh, gyh)
+
+// id-ecPublicKey's namedCurve parameter (the OID's DER content bytes, in hex)
+fn ec_curve_for_oid(oid_hex: string) -> EcCurve
+    if oid_hex == "2a8648ce3d030107"
+        return ec_p256()
+    if oid_hex == "2b81040022"
+        return ec_p384()
+    EcCurve("", 0, 0, [], [], 0, 0, [], [], [], [], [])
+
+// ---- points (Jacobian, Montgomery form; Z == 0 is the point at infinity) ------------------------
+
+type EcJac
+    x: list<int>
+    y: list<int>
+    z: list<int>
+
+fn _ec_fm(c: EcCurve, a: list<int>, b: list<int>) -> list<int>
+    _ec_mont_mul(a, b, c.p, c.pinv)
+
+fn _ec_fa(c: EcCurve, a: list<int>, b: list<int>) -> list<int>
+    _ec_add_mod(a, b, c.p)
+
+fn _ec_fs(c: EcCurve, a: list<int>, b: list<int>) -> list<int>
+    _ec_sub_mod(a, b, c.p)
+
+// dbl-2001-b (a = -3)
+fn _ec_jdouble(c: EcCurve, pt: EcJac) -> EcJac
+    if _ec_is_zero(pt.z)
+        return pt
+    let delta = _ec_fm(c, pt.z, pt.z)
+    let gamma = _ec_fm(c, pt.y, pt.y)
+    let beta = _ec_fm(c, pt.x, gamma)
+    let t = _ec_fm(c, _ec_fs(c, pt.x, delta), _ec_fa(c, pt.x, delta))
+    let alpha = _ec_fa(c, _ec_fa(c, t, t), t)
+    let beta2 = _ec_fa(c, beta, beta)
+    let beta4 = _ec_fa(c, beta2, beta2)
+    let beta8 = _ec_fa(c, beta4, beta4)
+    let x3 = _ec_fs(c, _ec_fm(c, alpha, alpha), beta8)
+    let yz = _ec_fa(c, pt.y, pt.z)
+    let z3 = _ec_fs(c, _ec_fs(c, _ec_fm(c, yz, yz), gamma), delta)
+    let gg = _ec_fm(c, gamma, gamma)
+    let gg2 = _ec_fa(c, gg, gg)
+    let gg4 = _ec_fa(c, gg2, gg2)
+    let gg8 = _ec_fa(c, gg4, gg4)
+    let y3 = _ec_fs(c, _ec_fm(c, alpha, _ec_fs(c, beta4, x3)), gg8)
+    EcJac(x3, y3, z3)
+
+// add-2007-bl, with the doubling and inverse cases handled
+fn _ec_jadd(c: EcCurve, p1: EcJac, p2: EcJac) -> EcJac
+    if _ec_is_zero(p1.z)
+        return p2
+    if _ec_is_zero(p2.z)
+        return p1
+    let z1z1 = _ec_fm(c, p1.z, p1.z)
+    let z2z2 = _ec_fm(c, p2.z, p2.z)
+    let u1 = _ec_fm(c, p1.x, z2z2)
+    let u2 = _ec_fm(c, p2.x, z1z1)
+    let s1 = _ec_fm(c, _ec_fm(c, p1.y, p2.z), z2z2)
+    let s2 = _ec_fm(c, _ec_fm(c, p2.y, p1.z), z1z1)
+    if _ec_cmp(u1, u2) == 0
+        if _ec_cmp(s1, s2) == 0
+            return _ec_jdouble(c, p1)
+        return EcJac(_ec_zero(c.limbs), _ec_zero(c.limbs), _ec_zero(c.limbs))
+    let h = _ec_fs(c, u2, u1)
+    let h2 = _ec_fa(c, h, h)
+    let i = _ec_fm(c, h2, h2)
+    let j = _ec_fm(c, h, i)
+    let t = _ec_fs(c, s2, s1)
+    let rr = _ec_fa(c, t, t)
+    let v = _ec_fm(c, u1, i)
+    let x3 = _ec_fs(c, _ec_fs(c, _ec_fm(c, rr, rr), j), _ec_fa(c, v, v))
+    let s1j = _ec_fm(c, s1, j)
+    let y3 = _ec_fs(c, _ec_fm(c, rr, _ec_fs(c, v, x3)), _ec_fa(c, s1j, s1j))
+    let zs = _ec_fa(c, p1.z, p2.z)
+    let z3 = _ec_fm(c, _ec_fs(c, _ec_fs(c, _ec_fm(c, zs, zs), z1z1), z2z2), h)
+    EcJac(x3, y3, z3)
+
+fn _ec_bit(k: list<int>, i: int) -> int
+    (k[i / 30] >> (i - (i / 30) * 30)) & 1
+
+// ---- verification -------------------------------------------------------------------------------
+
+fn _ec_in_range_1_n(c: EcCurve, v: list<int>) -> bool
+    if _ec_is_zero(v)
+        return false
+    _ec_cmp(v, c.n) < 0
+
+// y^2 == x^3 - 3x + b, with x, y < p (affine, plain limbs)
+fn _ec_on_curve(c: EcCurve, x: list<int>, y: list<int>) -> bool
+    if _ec_cmp(x, c.p) >= 0 or _ec_cmp(y, c.p) >= 0
+        return false
+    let xm = _ec_to_mont(x, c.p, c.pinv, c.r2p)
+    let ym = _ec_to_mont(y, c.p, c.pinv, c.r2p)
+    let y2 = _ec_fm(c, ym, ym)
+    let x3 = _ec_fm(c, _ec_fm(c, xm, xm), xm)
+    let x3m = _ec_fs(c, _ec_fs(c, _ec_fs(c, x3, xm), xm), xm)
+    _ec_cmp(y2, _ec_fa(c, x3m, c.bm)) == 0
+
+// the leftmost nbits of the digest as an integer, reduced once mod n (it is < 2^nbits < 2n)
+fn _ec_hash_to_e(c: EcCurve, hash: list<int>) -> list<int>
+    let nb = c.nbits / 8
+    let hb: list<int> = hash
+    if len(hash) > nb
+        hb = _ec_part(hash, 0, nb)
+    let e = _ec_from_be(hb, c.limbs)
+    if _ec_cmp(e, c.n) >= 0
+        e = _ec_sub_mod(e, c.n, c.n)
+    e
+
+fn ecdsa_verify(c: EcCurve, qx: list<int>, qy: list<int>, hash: list<int>, r: list<int>, s: list<int>) -> bool
+    if c.limbs == 0
+        return false
+    let cb = c.nbits / 8
+    if _ec_too_wide(qx, cb) or _ec_too_wide(qy, cb) or _ec_too_wide(r, cb) or _ec_too_wide(s, cb)
+        return false
+    let rv = _ec_from_be(r, c.limbs)
+    let sv = _ec_from_be(s, c.limbs)
+    if not _ec_in_range_1_n(c, rv) or not _ec_in_range_1_n(c, sv)
+        return false
+    let x = _ec_from_be(qx, c.limbs)
+    let y = _ec_from_be(qy, c.limbs)
+    if not _ec_on_curve(c, x, y)
+        return false
+    let e = _ec_hash_to_e(c, hash)
+    // w = s^-1 mod n (Fermat: n is prime), u1 = e w, u2 = r w
+    let sm = _ec_to_mont(sv, c.n, c.ninv, c.r2n)
+    let wm = _ec_mont_pow(sm, _ec_minus_two(c.n), c.n, c.ninv, c.r2n)
+    let u1 = _ec_from_mont(_ec_mont_mul(_ec_to_mont(e, c.n, c.ninv, c.r2n), wm, c.n, c.ninv), c.n, c.ninv)
+    let u2 = _ec_from_mont(_ec_mont_mul(_ec_to_mont(rv, c.n, c.ninv, c.r2n), wm, c.n, c.ninv), c.n, c.ninv)
+    // R = u1 G + u2 Q, one shared double-and-add pass (Shamir's trick)
+    let one = _ec_to_mont(_ec_from_hex("01", c.limbs), c.p, c.pinv, c.r2p)
+    let g = EcJac(c.gx, c.gy, one)
+    let q = EcJac(_ec_to_mont(x, c.p, c.pinv, c.r2p), _ec_to_mont(y, c.p, c.pinv, c.r2p), one)
+    let gq = _ec_jadd(c, g, q)
+    let acc = EcJac(_ec_zero(c.limbs), _ec_zero(c.limbs), _ec_zero(c.limbs))
+    let i = c.nbits - 1
+    while i >= 0
+        acc = _ec_jdouble(c, acc)
+        let b1 = _ec_bit(u1, i)
+        let b2 = _ec_bit(u2, i)
+        if b1 == 1 and b2 == 1
+            acc = _ec_jadd(c, acc, gq)
+        else if b1 == 1
+            acc = _ec_jadd(c, acc, g)
+        else if b2 == 1
+            acc = _ec_jadd(c, acc, q)
+        i = i - 1
+    if _ec_is_zero(acc.z)
+        return false
+    // x(R) mod n == r, without an inversion: X == r' Z^2 for r' in {r, r + n} with r' < p
+    let z2 = _ec_fm(c, acc.z, acc.z)
+    if _ec_cmp(_ec_fm(c, _ec_to_mont(rv, c.p, c.pinv, c.r2p), z2), acc.x) == 0
+        return true
+    let carry = 0
+    let rn = _ec_zero(c.limbs)
+    for k in 0..c.limbs
+        let t = rv[k] + c.n[k] + carry
+        rn[k] = t & 1073741823
+        carry = t >> 30
+    if carry == 0 and _ec_cmp(rn, c.p) < 0
+        if _ec_cmp(_ec_fm(c, _ec_to_mont(rn, c.p, c.pinv, c.r2p), z2), acc.x) == 0
+            return true
+    false
+
+// ---- DER / SPKI forms ---------------------------------------------------------------------------
+
+// one strict-DER INTEGER at off: [ok, value_start, value_end, next_off]. Positive values only
+// (a signature integer is never negative), minimal encoding, short or long length form.
+fn _ec_der_uint(b: list<int>, off: int) -> list<int>
+    if off + 2 > len(b) or b[off] != 2
+        return [0, 0, 0, 0]
+    let n = b[off + 1]
+    let p = off + 2
+    if n >= 128
+        if n != 129 or p >= len(b)
+            return [0, 0, 0, 0]
+        n = b[p]
+        if n < 128
+            return [0, 0, 0, 0]
+        p = p + 1
+    if n == 0 or p + n > len(b)
+        return [0, 0, 0, 0]
+    if b[p] >= 128
+        return [0, 0, 0, 0]
+    if n > 1 and b[p] == 0 and b[p + 1] < 128
+        return [0, 0, 0, 0]
+    [1, p, p + n, p + n]
+
+fn ecdsa_verify_der(c: EcCurve, spki_point: list<int>, hash: list<int>, sig: list<int>) -> bool
+    if c.limbs == 0
+        return false
+    let cl = c.nbits / 8
+    if len(spki_point) != 1 + 2 * cl or spki_point[0] != 4
+        return false
+    let qx = _ec_part(spki_point, 1, 1 + cl)
+    let qy = _ec_part(spki_point, 1 + cl, 1 + 2 * cl)
+    if len(sig) < 8 or sig[0] != 48
+        return false
+    let sl = sig[1]
+    let body = 2
+    if sl >= 128
+        if sl != 129 or len(sig) < 3
+            return false
+        sl = sig[2]
+        if sl < 128
+            return false
+        body = 3
+    if body + sl != len(sig)
+        return false
+    let ri = _ec_der_uint(sig, body)
+    if ri[0] == 0
+        return false
+    let si = _ec_der_uint(sig, ri[3])
+    if si[0] == 0 or si[3] != len(sig)
+        return false
+    let r = _ec_part(sig, ri[1], ri[2])
+    let s = _ec_part(sig, si[1], si[2])
+    ecdsa_verify(c, qx, qy, hash, r, s)

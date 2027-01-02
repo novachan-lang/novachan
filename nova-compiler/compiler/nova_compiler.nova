@@ -38670,6 +38670,10 @@ fn nova_lock_check_build() -> int
     let locked = nova_lock_read_versions("nova.lock")
     let bad = 0
     for pkg_name in keys(locked)
+        if not nova_pkg_name_ok(pkg_name)
+            print("error: nova.lock lists '" + pkg_name + "', which is not a valid package name")
+            bad = bad + 1
+            continue
         let marker = path_join(path_join("nova_packages", pkg_name), pkg_name + ".nova")
         if path_exists(marker) == 0
             print("error: " + pkg_name + " is in nova.lock but not installed")
@@ -38684,6 +38688,29 @@ fn nova_lock_check_build() -> int
                     print("    recorded: " + recorded)
                     print("    actual:   " + actual)
                     print("  Fix: delete nova_packages/" + pkg_name + " and run `nova install`, or update nova.lock if this change is expected.")
+                    bad = bad + 1
+            // E.1: a package installed signed keeps the bundle that was verified, unchanged, and a
+            // signer rule added to nova.toml after install must agree with what was installed
+            let rules = nova_lock_read_section("nova.toml", "signers")
+            let sec = nova_lock_read_section("nova.lock", pkg_name)
+            if contains(rules, pkg_name)
+                let rule_id = nova_sig_stable_id(split(trim(rules[pkg_name]), " ")[0])
+                if nova_sig_field(sec, "signer") != rule_id
+                    let now_by = "unsigned"
+                    if contains(sec, "signer")
+                        now_by = "signed by " + sec["signer"]
+                    print("error: nova.toml [signers] says " + pkg_name + " is signed by " + rule_id + ", but the installed copy is " + now_by)
+                    print("  Fix: delete nova_packages/" + pkg_name + " and run `nova install`.")
+                    bad = bad + 1
+            if contains(sec, "bundle")
+                let bp = nova_sig_bundle_path(pkg_name)
+                if path_exists(bp) == 0
+                    print("error: " + pkg_name + " is signed in nova.lock but its signature is not installed")
+                    print("  Fix: delete nova_packages/" + pkg_name + " and run `nova install`.")
+                    bad = bad + 1
+                else if "sha256:" + sha256(read_file(bp)) != sec["bundle"]
+                    print("error: the signature of " + pkg_name + " on disk does not match nova.lock")
+                    print("  Fix: delete nova_packages/" + pkg_name + " and run `nova install`.")
                     bad = bad + 1
     bad
 
@@ -38924,10 +38951,314 @@ fn nova_caps_check_build(input_file: string) -> int
 // PkgFetchResult: nova_pkg_download used to return a bare int (ok/fail), which lost two things
 // nova_pkg_install needs for C-19: the REF actually fetched (may differ from the request -- see
 // below) and a content hash to pin. `ok` is 1/0 exactly like the old int return.
+// Roadmap E.1 adds `pin`: who signed the package (all "" for an unsigned package).
 type PkgFetchResult
     ok: int
     ref: string
     hash: string
+    pin: SigPin
+
+// ── Roadmap E.1: signed packages ────────────────────────────────────────────
+// A registry can serve a Sigstore bundle beside each package source, at the source's path plus
+// ".sigstore.json". `nova install` verifies it before the package is written to nova_packages:
+// the Fulcio certificate, the signature over the exact bytes installed, and the Rekor log entry,
+// all offline (std/crypto/sigstore, against the public-good trusted root in
+// std/crypto/sigstore_root, or the file NOVA_SIGSTORE_TRUSTED_ROOT names). Who may sign comes
+// from nova.toml, and from nova.lock:
+//     [signers]
+//     greet = "https://github.com/acme/greet/.github/workflows/release.yml"
+// The first install of a signed package pins its signer in nova.lock (trust on first use), so a
+// later version signed by anyone else, or served without a signature, is refused. `[trust]
+// require_signatures = true` (or NOVA_REQUIRE_SIGNED=1) refuses every unsigned package.
+// The verifier is NOVA code, so it runs as a small program built from std once per project and
+// compiler (nova_packages/.nova-verify), not inside the compiler.
+
+// Who signed a package, as nova.lock records it (NOVA_DESIGN/E1_SIGNED_PACKAGES.md):
+//   signer    the certificate identity without its git ref (nova_sig_stable_id)
+//   issuer    the OIDC provider that vouched for it
+//   repo, repo_id  Fulcio's Source Repository URI and immutable numeric id, when the certificate
+//             has them (GitHub Actions). A shared (reusable) workflow gives every repository that
+//             calls it the same identity, so the repository that ran it is pinned too.
+//   ref_kind  "tags", "heads" or "other": a package first signed from a tag must stay tag-signed,
+//             so a push to any branch that runs the release workflow cannot sign a release
+//   bundle    "sha256:<hex>" of the bundle, checked at build like the package's own hash
+type SigPin
+    signer: string
+    issuer: string
+    repo: string
+    repo_id: string
+    ref_kind: string
+    bundle: string
+
+fn nova_sig_nopin() -> SigPin
+    SigPin("", "", "", "", "", "")
+
+// A GitHub Actions identity names the workflow and the git ref it ran at
+// (https://github.com/o/r/.github/workflows/release.yml@refs/tags/v1.2.0). The ref changes with
+// every release, so the part before "@" is what is pinned and compared. Owner and repository
+// names cannot contain "@", so nobody else can get an identity with the same part before it.
+// Email identities are compared whole.
+fn nova_sig_stable_id(san: string) -> string
+    if starts_with(san, "https://") or starts_with(san, "http://")
+        let at = find(san, "@")
+        if at > 0
+            return slice(san, 0, at)
+    san
+
+fn nova_sig_ref_kind(ref: string) -> string
+    if len(ref) == 0
+        return ""
+    if starts_with(ref, "refs/tags/")
+        return "tags"
+    if starts_with(ref, "refs/heads/")
+        return "heads"
+    "other"
+
+// The git ref a signature was made from: Fulcio's Source Repository Ref, else the part of a
+// workflow identity after "@"; "" for an email identity.
+fn nova_sig_ref_of(san: string, source_ref: string) -> string
+    if len(source_ref) > 0
+        return source_ref
+    if starts_with(san, "https://") or starts_with(san, "http://")
+        let at = find(san, "@")
+        if at > 0
+            return slice(san, at + 1, len(san))
+    ""
+
+// What nova.lock records about pkg_name's signer (all "" when nothing)
+fn nova_sig_field(sec: dict, k: string) -> string
+    if contains(sec, k)
+        return sec[k]
+    ""
+
+fn nova_sig_lock_pin(pkg_name: string) -> SigPin
+    let sec = nova_lock_read_section("nova.lock", pkg_name)
+    SigPin(nova_sig_field(sec, "signer"), nova_sig_field(sec, "signer_issuer"), nova_sig_field(sec, "signer_repo"), nova_sig_field(sec, "signer_repo_id"), nova_sig_field(sec, "signer_ref_kind"), nova_sig_field(sec, "bundle"))
+
+type SigPolicy
+    ok: int
+    pin: SigPin
+    where: string
+
+// Who may sign pkg_name: nova.toml [signers] ("identity" or "identity issuer") merged with what
+// nova.lock pinned. The toml identity wins only when the lock pins none or the same one; an
+// issuer left out of the rule comes from the lock, else for a GitHub workflow identity it is
+// GitHub Actions' own. ok 0 (reason printed) when nova.toml and nova.lock name different signers.
+fn nova_sig_policy(pkg_name: string) -> SigPolicy
+    let lock = nova_sig_lock_pin(pkg_name)
+    let rules = nova_lock_read_section("nova.toml", "signers")
+    if not contains(rules, pkg_name)
+        if len(lock.signer) > 0
+            return SigPolicy(1, lock, "nova.lock")
+        return SigPolicy(1, nova_sig_nopin(), "")
+    let words = split(trim(rules[pkg_name]), " ")
+    let ident = nova_sig_stable_id(words[0])
+    let iss = ""
+    if len(words) > 1
+        iss = words[len(words) - 1]
+    if len(lock.signer) > 0 and lock.signer != ident
+        print("  error: nova.toml [signers] says " + pkg_name + " is signed by " + ident + ", but nova.lock pinned " + lock.signer)
+        print("  Fix: if the package really moved, delete the signer lines from the [" + pkg_name + "] section of nova.lock.")
+        return SigPolicy(0, nova_sig_nopin(), "")
+    if len(iss) == 0
+        iss = lock.issuer
+    if len(iss) == 0 and starts_with(ident, "https://github.com/")
+        iss = "https://token.actions.githubusercontent.com"
+    if len(lock.issuer) > 0 and iss != lock.issuer
+        print("  error: nova.toml [signers] expects " + pkg_name + "'s identity from " + iss + ", but nova.lock pinned " + lock.issuer)
+        return SigPolicy(0, nova_sig_nopin(), "")
+    SigPolicy(1, SigPin(ident, iss, lock.repo, lock.repo_id, lock.ref_kind, lock.bundle), "nova.toml [signers]")
+
+fn nova_sig_required() -> bool
+    if env("NOVA_REQUIRE_SIGNED") == "1"
+        return true
+    let trust = nova_lock_read_section("nova.toml", "trust")
+    contains(trust, "require_signatures") and trust["require_signatures"] == "true"
+
+// A Sigstore bundle, not an error page a registry returned for a missing file.
+fn nova_sig_is_bundle(text: string) -> bool
+    let t = trim(text)
+    len(t) > 0 and starts_with(t, chr(123)) and find(t, "application/vnd.dev.sigstore.bundle") >= 0
+
+// One shell command: program and arguments, each quoted for the shell system()/exec() start.
+// The arguments are paths built from package names nova_pkg_name_ok allows.
+fn nova_sig_cmd(exe: string, args: list) -> string
+    let out = nova_run_exe_cmd(exe)
+    for a in args
+        if os_name() == "windows"
+            out = out + " " + chr(34) + a + chr(34)
+        else
+            out = out + " '" + replace(a, "'", "'\\''") + "'"
+    _win_wrap_cmd(out)
+
+fn nova_sig_driver() -> string
+    let q = chr(34)
+    let tab = " + chr(9) + "
+    let lines = ["// Built by `nova install` (roadmap E.1) to check Sigstore bundles; safe to delete.",
+        "import std/crypto/sigstore",
+        "import std/crypto/sigstore_root",
+        "",
+        "fn main()",
+        "    let a = args()",
+        "    if len(a) < 3",
+        "        print(" + q + "FAIL" + q + tab + q + "usage: verify <artifact> <bundle>" + q + ")",
+        "        return",
+        "    let root = sigstore_public_good_root()",
+        "    let custom = env(" + q + "NOVA_SIGSTORE_TRUSTED_ROOT" + q + ")",
+        "    if len(custom) > 0",
+        "        root = read_file(custom)",
+        "    let r = sigstore_verify(bytes_to_list(read_bytes(a[1])), read_file(a[2]), root, " + q + q + ", " + q + q + ")",
+        "    if r.ok",
+        "        print(" + q + "OK" + q + tab + "r.identity" + tab + "r.issuer" + tab + "str(r.log_index)" + tab + "r.source_repo" + tab + "r.source_repo_id" + tab + "r.source_ref)",
+        "    else",
+        "        print(" + q + "FAIL" + q + tab + "r.error)"]
+    join(lines, "\n") + "\n"
+
+// Path of the bundle verifier for this project, built on first use and again whenever the
+// compiler or the std modules it is made of change. "" (with the reason printed) when it
+// cannot be built; the caller then refuses the package.
+fn nova_sig_verifier() -> string
+    let dir = path_join("nova_packages", ".nova-verify")
+    mkdir_p(dir)
+    let src = path_join(dir, "verify.nova")
+    let ll = path_join(dir, "verify.ll")
+    let exe = path_join(dir, "verify")
+    if os_name() == "windows"
+        exe = exe + ".exe"
+    let driver = nova_sig_driver()
+    let self_exe = self_exe_path()
+    let key = "nova-sig-verifier 2\n" + sha256(driver) + "\n" + self_exe + " " + str(build_file_mtime(self_exe)) + "\n" + env("NOVA_EMIT_TAGS") + "\n"
+    for m in ["std/crypto/sigstore", "std/crypto/sigstore_root", "std/crypto/ecdsa", "std/crypto/sha512"]
+        let mp = resolve_module_file(m, "")
+        if len(mp) == 0
+            print("  error: cannot check signatures: " + m + ".nova is not installed with this compiler")
+            return ""
+        key = key + m + " " + sha256(read_file(mp)) + "\n"
+    let key_path = path_join(dir, "verify.key")
+    if path_exists(exe) == 1 and read_file(key_path) == key
+        return exe
+    write_file(src, driver)
+    print("  Building the signature checker (once per project and compiler)...")
+    let crc = system(nova_self_cmd("nova", ["compile", src, "-o", ll]))
+    if crc != 0 or path_exists(ll) == 0
+        print("  error: cannot check signatures: compiling " + src + " failed")
+        return ""
+    if nova_link(ll, exe, "-O2", "") != 0
+        print("  error: cannot check signatures: linking " + exe + " failed")
+        return ""
+    write_file(key_path, key)
+    exe
+
+type PkgSig
+    ok: int
+    pin: SigPin
+
+// Decides whether `content` (what would be installed as pkg_name) may be installed, given the
+// `bundle` text the registry served for it ("" when it served none). Prints why when not.
+fn nova_sig_check(pkg_name: string, content: string, bundle: string) -> PkgSig
+    let pol = nova_sig_policy(pkg_name)
+    if pol.ok != 1
+        return PkgSig(0, nova_sig_nopin())
+    let want = pol.pin
+    if not nova_sig_is_bundle(bundle)
+        if len(want.signer) > 0
+            print("  error: " + pkg_name + " is not signed, but " + pol.where + " says it is signed by " + want.signer)
+            print("  This means the registry dropped the signature or serves a different package.")
+            print("  Fix: install a signed copy, or remove the signer from " + pol.where + " if you trust this one.")
+            return PkgSig(0, nova_sig_nopin())
+        if nova_sig_required()
+            print("  error: " + pkg_name + " is not signed, and signatures are required ([trust] require_signatures in nova.toml, or NOVA_REQUIRE_SIGNED=1)")
+            return PkgSig(0, nova_sig_nopin())
+        print("  warning: " + pkg_name + " is not signed (the registry serves no Sigstore bundle for it)")
+        return PkgSig(1, nova_sig_nopin())
+    let verifier = nova_sig_verifier()
+    if len(verifier) == 0
+        return PkgSig(0, nova_sig_nopin())
+    let dir = path_join(path_join("nova_packages", ".nova-verify"), "check")
+    mkdir_p(dir)
+    let art = path_join(dir, pkg_name + ".nova")
+    let bun = path_join(dir, pkg_name + ".nova.sigstore.json")
+    write_file(art, content)
+    write_file(bun, bundle)
+    let out = trim(exec(nova_sig_cmd(verifier, [art, bun])))
+    remove_file(art)
+    remove_file(bun)
+    let parts = split(out, chr(9))
+    if len(parts) != 7 or parts[0] != "OK"
+        let why = out
+        if len(parts) >= 2 and parts[0] == "FAIL"
+            why = parts[1]
+        if len(why) == 0
+            why = "the checker printed nothing"
+        print("  error: the signature of " + pkg_name + " does not verify: " + why)
+        print("  Nothing was installed for " + pkg_name + ".")
+        return PkgSig(0, nova_sig_nopin())
+    let san = parts[1]
+    let got = SigPin(nova_sig_stable_id(san), parts[2], parts[4], parts[5], nova_sig_ref_kind(nova_sig_ref_of(san, parts[6])), "sha256:" + sha256(bundle))
+    let refused = ""
+    if len(want.signer) > 0 and got.signer != want.signer
+        refused = "is signed by " + san + ", but " + pol.where + " says its signer is " + want.signer
+    else if len(want.issuer) > 0 and got.issuer != want.issuer
+        refused = "has its identity vouched for by " + got.issuer + ", but " + pol.where + " expects " + want.issuer
+    else if len(want.repo_id) > 0 and got.repo_id != want.repo_id
+        refused = "was signed by a workflow run in repository " + got.repo + " (id " + got.repo_id + "), but nova.lock pinned " + want.repo + " (id " + want.repo_id + ")"
+    else if len(want.repo_id) == 0 and len(want.repo) > 0 and got.repo != want.repo
+        refused = "was signed by a workflow run in repository " + got.repo + ", but nova.lock pinned " + want.repo
+    else if len(want.ref_kind) > 0 and got.ref_kind != want.ref_kind
+        refused = "was signed from a git ref of kind '" + got.ref_kind + "' (" + nova_sig_ref_of(san, parts[6]) + "), but its earlier versions were signed from " + want.ref_kind
+    if len(refused) > 0
+        print("  error: " + pkg_name + " " + refused)
+        print("  Nothing was installed for " + pkg_name + ". If this change is expected, update " + pol.where + ".")
+        return PkgSig(0, nova_sig_nopin())
+    print("  Verified " + pkg_name + ": signed by " + san + " (" + got.issuer + "), Rekor log entry " + parts[3])
+    if len(nova_sig_lock_pin(pkg_name).signer) == 0
+        let from = got.signer
+        if len(got.repo) > 0
+            from = got.signer + " run by " + got.repo
+        print("  Pinning in nova.lock: later versions of " + pkg_name + " must be signed by " + from)
+    PkgSig(1, got)
+
+// The path a package's bundle is kept at once installed
+fn nova_sig_bundle_path(pkg_name: string) -> string
+    path_join(path_join("nova_packages", pkg_name), pkg_name + ".nova.sigstore.json")
+
+// Checks `content` against `bundle` and installs both; the PkgFetchResult to return.
+fn nova_pkg_accept(pkg_name: string, ref_name: string, content: string, bundle: string, note: string) -> PkgFetchResult
+    let hash = "sha256:" + sha256(content)
+    // E.1: the lockfile's hash is checked on install too, not only on a package already on disk
+    // and at build: a registry that now serves other bytes for a pinned package is refused here.
+    let pinned = nova_pkg_lock_hash(pkg_name)
+    if len(pinned) > 0 and pinned != hash
+        print("  error: the registry serves " + pkg_name + " with content nova.lock does not pin")
+        print("    nova.lock: " + pinned)
+        print("    served:    " + hash)
+        print("  Fix: if the new content is expected, remove the [" + pkg_name + "] section from nova.lock and install again; nothing was installed.")
+        return PkgFetchResult(0, ref_name, hash, nova_sig_nopin())
+    let sig = nova_sig_check(pkg_name, content, bundle)
+    if sig.ok != 1
+        return PkgFetchResult(0, ref_name, hash, nova_sig_nopin())
+    let marker = path_join(path_join("nova_packages", pkg_name), pkg_name + ".nova")
+    write_file(marker, content)
+    let bpath = nova_sig_bundle_path(pkg_name)
+    if len(sig.pin.bundle) > 0
+        write_file(bpath, bundle)
+    else if path_exists(bpath) == 1
+        remove_file(bpath)
+    print("  Downloaded " + pkg_name + note)
+    PkgFetchResult(1, ref_name, hash, sig.pin)
+
+// A package name becomes a folder and file name under nova_packages/, so it may hold only
+// letters, digits, `_` and `-`: a name with `/`, `\` or `..` from nova.toml, nova.lock or a
+// registry's dependency list would read, write or delete files outside nova_packages/.
+fn nova_pkg_name_ok(name: string) -> bool
+    if len(name) == 0 or len(name) > 100
+        return false
+    for i in 0..len(name)
+        let o = ord(char_at(name, i))
+        let ok = (o >= 48 and o <= 57) or (o >= 65 and o <= 90) or (o >= 97 and o <= 122) or o == 95 or o == 45
+        if not ok
+            return false
+    true
 
 // Downloads (and, via the caller, compiles+executes) third-party source -- security-critical.
 // C-19 fixes three defects here, all in code that previously trusted its input completely:
@@ -38947,6 +39278,9 @@ type PkgFetchResult
 // "" when it could not be computed -- never a reason to fail (see nova_pkg_install: a missing
 // hash is simply omitted from the lockfile, not an error).
 fn nova_pkg_download(pkg_name: string, pkg_version: string) -> PkgFetchResult
+    if not nova_pkg_name_ok(pkg_name)
+        print("  error: '" + pkg_name + "' is not a valid package name (letters, digits, _ and - only); nothing was installed")
+        return PkgFetchResult(0, pkg_version, "", nova_sig_nopin())
     let pkg_dir = path_join("nova_packages", pkg_name)
     let marker = path_join(pkg_dir, pkg_name + ".nova")
     if path_exists(marker) == 1
@@ -38960,8 +39294,28 @@ fn nova_pkg_download(pkg_name: string, pkg_version: string) -> PkgFetchResult
             print("    actual:   " + actual_hash)
             print("  This means a corrupted download, a tampered package, or a local edit nova.lock doesn't know about.")
             print("  Fix: delete nova_packages/" + pkg_name + " and reinstall, or update nova.lock if this change is expected.")
-            return PkgFetchResult(0, pkg_version, actual_hash)
-        return PkgFetchResult(1, pkg_version, actual_hash)
+            return PkgFetchResult(0, pkg_version, actual_hash, nova_sig_nopin())
+        // E.1: the copy on disk keeps the bundle nova.lock pinned, and still meets the signer rule
+        // of nova.toml and nova.lock; an unsigned copy is not accepted once one requires a signer
+        let lock = nova_sig_lock_pin(pkg_name)
+        let pol = nova_sig_policy(pkg_name)
+        if pol.ok != 1
+            return PkgFetchResult(0, pkg_version, actual_hash, nova_sig_nopin())
+        if len(lock.bundle) == 0
+            if len(pol.pin.signer) > 0 or nova_sig_required()
+                let why = "nova.toml requires signatures"
+                if len(pol.pin.signer) > 0
+                    why = pol.where + " names its signer"
+                print("  error: the installed copy of " + pkg_name + " is unsigned, but " + why)
+                print("  Fix: delete nova_packages/" + pkg_name + " and run `nova install` again.")
+                return PkgFetchResult(0, pkg_version, actual_hash, nova_sig_nopin())
+            return PkgFetchResult(1, pkg_version, actual_hash, nova_sig_nopin())
+        let bp = nova_sig_bundle_path(pkg_name)
+        if path_exists(bp) == 0 or "sha256:" + sha256(read_file(bp)) != lock.bundle
+            print("  error: the signature of " + pkg_name + " on disk is missing or does not match nova.lock")
+            print("  Fix: delete nova_packages/" + pkg_name + " and reinstall.")
+            return PkgFetchResult(0, pkg_version, actual_hash, nova_sig_nopin())
+        return PkgFetchResult(1, pkg_version, actual_hash, lock)
     mkdir_p(path_join("nova_packages", pkg_name))
     let has_version = 0
     if len(pkg_version) > 0 and pkg_version != "*"
@@ -38978,9 +39332,8 @@ fn nova_pkg_download(pkg_name: string, pkg_version: string) -> PkgFetchResult
         if len(src_url) > 0
             let content = nova_registry_fetch_source(src_url, pkg_name)
             if nova_pkg_is_valid_source(content) == 1
-                write_file(marker, content)
-                print("  Downloaded " + pkg_name)
-                return PkgFetchResult(1, pkg_version, "sha256:" + sha256(content))
+                let sbundle = nova_registry_fetch_source(src_url + ".sigstore.json", pkg_name)
+                return nova_pkg_accept(pkg_name, pkg_version, content, sbundle, "")
             else
                 print("  warning: " + pkg_name + " source '" + src_url + "' returned invalid content")
         // No `source` key: fall back to the convention that a registry vendors the package
@@ -38988,14 +39341,12 @@ fn nova_pkg_download(pkg_name: string, pkg_version: string) -> PkgFetchResult
         if has_version == 1
             let versioned_vendored = nova_registry_fetch(pkg_name + "/" + pkg_version + "/" + pkg_name + ".nova")
             if nova_pkg_is_valid_source(versioned_vendored) == 1
-                write_file(marker, versioned_vendored)
-                print("  Downloaded " + pkg_name)
-                return PkgFetchResult(1, pkg_version, "sha256:" + sha256(versioned_vendored))
+                let vbundle = nova_registry_fetch(pkg_name + "/" + pkg_version + "/" + pkg_name + ".nova.sigstore.json")
+                return nova_pkg_accept(pkg_name, pkg_version, versioned_vendored, vbundle, "")
         let vendored = nova_registry_fetch(pkg_name + "/" + pkg_name + ".nova")
         if nova_pkg_is_valid_source(vendored) == 1
-            write_file(marker, vendored)
-            print("  Downloaded " + pkg_name)
-            return PkgFetchResult(1, pkg_version, "sha256:" + sha256(vendored))
+            let ubundle = nova_registry_fetch(pkg_name + "/" + pkg_name + ".nova.sigstore.json")
+            return nova_pkg_accept(pkg_name, pkg_version, vendored, ubundle, "")
     // C-19(c): fetch the REQUESTED ref (tag or commit) -- never a hardcoded branch head. No
     // version given still defaults to "main", but the actual ref used is returned for pinning.
     let ref_name = pkg_version
@@ -39004,12 +39355,11 @@ fn nova_pkg_download(pkg_name: string, pkg_version: string) -> PkgFetchResult
     let gh_url = "https://bitbucket.org/manemangesh/pkg-" + pkg_name + "/raw/" + ref_name + "/" + pkg_name + ".nova"
     let content = http_get(gh_url)
     if nova_pkg_is_valid_source(content) == 1
-        write_file(marker, content)
-        print("  Downloaded " + pkg_name + " (direct repo @ " + ref_name + ")")
-        return PkgFetchResult(1, ref_name, "sha256:" + sha256(content))
+        let dbundle = http_get(gh_url + ".sigstore.json")
+        return nova_pkg_accept(pkg_name, ref_name, content, dbundle, " (direct repo @ " + ref_name + ")")
     print("  error: could not download " + pkg_name + " — not found in registry " + nova_registry_url())
     print("  Set NOVA_REGISTRY to a reachable registry, or place " + pkg_name + ".nova in nova_packages/" + pkg_name + "/ manually")
-    return PkgFetchResult(0, pkg_version, "")
+    return PkgFetchResult(0, pkg_version, "", nova_sig_nopin())
 
 // Transitive closure of `direct` over each package's declared dependencies.
 // Worklist, not recursion: a package already in `seen` is never revisited, so a dependency
@@ -39026,6 +39376,8 @@ fn nova_pkg_resolve_all(direct: dict) -> dict
     while qi < len(queue)
         let name = queue[qi]
         qi = qi + 1
+        if not nova_pkg_name_ok(name)
+            continue
         let sub = nova_pkg_deps_of(name)
         for dep in keys(sub)
             if not contains(seen, dep)
@@ -39072,13 +39424,29 @@ fn nova_lock_read_versions(path: string) -> dict
 // (when known), replacing the builtin lockfile_write (which only ever understood `version`).
 // `hashes` may have fewer keys than `versions` -- a package with no computable hash simply gets
 // no `hash` line, matching what nova_lock_read_section tolerates on the way back in.
-fn nova_lock_write(path: string, versions: dict, hashes: dict) -> int
+// E.1: `sigs` maps a signed package to its SigPin; each field becomes a line of its section
+// (signer, signer_issuer, signer_repo, signer_repo_id, signer_ref_kind, bundle), which
+// nova_sig_lock_pin and nova_lock_check_build read back. Values come from certificates that
+// std/crypto/sigstore already refused when they held a quote, backslash or control character.
+fn nova_lock_write(path: string, versions: dict, hashes: dict, sigs: dict) -> int
+    let q = chr(34)
     let out = "# nova.lock — auto-generated, do not edit\n# Generated by NOVA package manager\n\n"
     for pkg in keys(versions)
         out = out + "[" + pkg + "]\n"
-        out = out + "version = " + chr(34) + versions[pkg] + chr(34) + "\n"
+        out = out + "version = " + q + versions[pkg] + q + "\n"
         if contains(hashes, pkg)
-            out = out + "hash = " + chr(34) + hashes[pkg] + chr(34) + "\n"
+            out = out + "hash = " + q + hashes[pkg] + q + "\n"
+        if contains(sigs, pkg)
+            let sg: SigPin = sigs[pkg]
+            out = out + "signer = " + q + sg.signer + q + "\n"
+            out = out + "signer_issuer = " + q + sg.issuer + q + "\n"
+            if len(sg.repo) > 0
+                out = out + "signer_repo = " + q + sg.repo + q + "\n"
+            if len(sg.repo_id) > 0
+                out = out + "signer_repo_id = " + q + sg.repo_id + q + "\n"
+            if len(sg.ref_kind) > 0
+                out = out + "signer_ref_kind = " + q + sg.ref_kind + q + "\n"
+            out = out + "bundle = " + q + sg.bundle + q + "\n"
         out = out + "\n"
     write_file(path, out)
     1
@@ -39111,6 +39479,10 @@ fn nova_pkg_install()
         if extra > 0
             print("Resolved " + str(extra) + " transitive dependency(ies)")
     let dep_keys = keys(deps)
+    for dn in dep_keys
+        if not nova_pkg_name_ok(dn)
+            print("error: '" + dn + "' is not a valid package name (letters, digits, _ and - only); nothing was installed")
+            exit(1)
     if len(dep_keys) == 0
         print("No dependencies to install")
         return
@@ -39119,6 +39491,8 @@ fn nova_pkg_install()
     let installed = 0
     let resolved = {}
     let resolved_hashes = {}
+    let resolved_sigs = {}
+    let lock_fill = 0
     for pkg_name in dep_keys
         let version = deps[pkg_name]
         let fetch = nova_pkg_download(pkg_name, version)
@@ -39127,11 +39501,42 @@ fn nova_pkg_install()
             resolved[pkg_name] = fetch.ref
             if len(fetch.hash) > 0
                 resolved_hashes[pkg_name] = fetch.hash
+            let lsec = nova_lock_read_section("nova.lock", pkg_name)
+            if len(fetch.hash) > 0 and not contains(lsec, "hash")
+                lock_fill = lock_fill + 1
+            if len(fetch.pin.signer) > 0
+                resolved_sigs[pkg_name] = fetch.pin
+                // a new bundle for the same pinned bytes and signer (a re-signed release) replaces
+                // the recorded one, or the next build would refuse a bundle that verified
+                if nova_sig_field(lsec, "bundle") != fetch.pin.bundle or nova_sig_field(lsec, "signer_repo_id") != fetch.pin.repo_id or nova_sig_field(lsec, "signer_ref_kind") != fetch.pin.ref_kind
+                    lock_fill = lock_fill + 1
     print("Installed " + str(installed) + "/" + str(len(dep_keys)) + " packages")
     // Pin the resolution so the next install is byte-reproducible (only when we resolved from toml).
     if use_lock == 0 and installed > 0
-        if nova_lock_write("nova.lock", resolved, resolved_hashes) == 1
+        if nova_lock_write("nova.lock", resolved, resolved_hashes, resolved_sigs) == 1
             print("Wrote nova.lock (" + str(len(keys(resolved))) + " packages pinned)")
+    // E.1: installing from nova.lock changes no version and no recorded value, but what nova.lock
+    // does not record yet (the hash of an older lockfile, the signer and bundle of a package signed
+    // for the first time) is filled in, once every package installed.
+    if use_lock == 1 and lock_fill > 0 and installed == len(dep_keys)
+        let keep_hashes = {}
+        let keep_sigs = {}
+        for pn in dep_keys
+            let sec = nova_lock_read_section("nova.lock", pn)
+            if contains(sec, "hash")
+                keep_hashes[pn] = sec["hash"]
+            else if contains(resolved_hashes, pn)
+                keep_hashes[pn] = resolved_hashes[pn]
+            // a fetched pin passed every check against the recorded one (nova_sig_check), so it
+            // only adds what the lock lacked or a re-signed bundle; the recorded pin stays otherwise
+            if contains(resolved_sigs, pn)
+                keep_sigs[pn] = resolved_sigs[pn]
+            else if contains(sec, "signer") and contains(sec, "bundle")
+                keep_sigs[pn] = nova_sig_lock_pin(pn)
+        if nova_lock_write("nova.lock", deps, keep_hashes, keep_sigs) == 1
+            print("Updated nova.lock: " + str(lock_fill) + " hash or signature value(s) it did not record yet")
+    if installed < len(dep_keys)
+        exit(1)
 
 // Roadmap D.1: `nova explain <code>` prints the long form of each error and warning code.
 // tools/check_error_codes.py checks that every code the compiler can print has an entry.

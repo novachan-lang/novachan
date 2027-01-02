@@ -18,8 +18,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # NOVA_LSP_FULL: read only by the language server (a full check on every edit), never by a build.
 # NOVA_NO_SPLIT, NOVA_SPLIT_MIN, NOVA_JOBS, NOVA_RELEASE: read only by nova_link, after the .ll is
 # written (6.6, 6.5).
+# NOVA_REQUIRE_SIGNED: read only by `nova install` (E.1), which decides whether an unsigned package
+# may be installed; it never reaches a compile.
 NOT_KEYED = {"NOVA_HOME", "NOVA_SYSROOT", "NOVA_RUNTIME", "NOVA_REGISTRY", "NOVA_CLANG", "NOVA_NO_CACHE",
-             "NOVA_NO_SPLIT", "NOVA_SPLIT_MIN", "NOVA_JOBS", "NOVA_RELEASE", "NOVA_LSP_FULL"}
+             "NOVA_NO_SPLIT", "NOVA_SPLIT_MIN", "NOVA_JOBS", "NOVA_RELEASE", "NOVA_LSP_FULL",
+             "NOVA_REQUIRE_SIGNED"}
 PROGRAM = "fn main()\n    let xs = [1, 2, 3]\n    let d = {}\n    d[\"k\"] = xs[1]\n    print(str(d[\"k\"]) + \" \" + str(len(xs)))\n"
 
 

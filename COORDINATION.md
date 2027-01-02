@@ -314,6 +314,7 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 
 | Task | Account | Branch | Status | Updated (IST) |
 |---|---|---|---|---|
+| Roadmap E.1, signed packages (owner asked 2027-01-01): Sigstore keyless bundles verified offline at `nova install` in pure NOVA (new forge module beside forge_x509/forge_p256, plus P-384), signer pinned in nova.lock, bundle digest checked with the hash on every build. Compiler edits only in the package functions (`nova_pkg_download`, `nova_pkg_install`, `nova_lock_*`, one `nova sign` command in `compiler_main`); no runtime change planned | Account C | `claude/c-e1-signing` | **done on branch, not merged (owner's call): verification, install/lock/build checks, tests; open: Rekor v2, `nova sign`, SCTs, TUF (see handoff)** | 2027-01-02 14:40 |
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
 | C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **in progress: decision T; gap 3 pushed; module variables phase A and the closure capture fix pushed; gate-on index, call, compare, producer, dict key and null edges and true/false as uniform values pushed as WIP (roadmap 1.1, 1.2); next: Phase 0, then 1.3 onward; module variables phase B is 1.6 (owner chose option 1)** | 17:50 |
 | C-01 gap 2 milestone 2, design U (alternative, parked in `NOVA_DESIGN/c01_gap2_m2a_uniform/`) | Account A | `claude/c01-gap2-m2a-uniform` | **closed: T chosen (see Decisions below); do not continue U.** Its gap 3 fix is ported, credited | 2026-12-12 23:35 |
@@ -358,6 +359,16 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 ---
 
 ## Handoff log (newest first)
+
+### 2027-01-02 14:40 IST (09:10Z) — Account C — roadmap E.1 signed packages on `claude/c-e1-signing` (after review)
+- **Branch / commits:** `claude/c-e1-signing` `2620981d`..(this commit) off master `9bcab9aa` (pushed: yes). Not merged: owner's call.
+- **Did:** `nova install` verifies each package's Sigstore bundle offline before writing it and pins identity, issuer, the repository that ran the workflow (id) and tag vs branch in nova.lock (or nova.toml `[signers]`); refuses another signer/repository/issuer/ref kind, a dropped signature, a bundle for other content and content nova.lock does not pin; `[trust] require_signatures`; `nova build` checks the bundle hash and `[signers]`. Verifier in NOVA: std/crypto/{ecdsa,sha512,sigstore,sigstore_root}. Design: `NOVA_DESIGN/E1_SIGNED_PACKAGES.md`.
+- **Compiler edits (announced):** only package functions: `PkgFetchResult` (field `pin: SigPin`), `nova_pkg_download`, `nova_pkg_install`, `nova_pkg_resolve_all` (skips invalid names), `nova_lock_write` (+1 param), `nova_lock_check_build`, new `nova_sig_*`, `nova_pkg_accept`, `nova_pkg_name_ok`. No runtime change. `nova install` now exits 1 when a package fails to install.
+- **Verified:** bootstrap.sh --check RECONVERGED (gen5 == gen6, Linux x86_64) on the final source; quick sweep vs master's source: PASS, 124 SAME in both memory modes and gate-on; the three KAT rows pass in both memory modes and tags off; platform_smoke.sh green with 22 E.1 checks (cross-platform CI 53266506270 on `cef6a94f`: Linux x86_64, arm64, macOS smoke green with the first 15); check_cache_key, check_perf_claims pass. An independent adversarial review found no forged bundle that passes and 8 policy findings; all fixed and tested (design doc, "Independent review"). Not run locally: full correctness suite and full sweep (CI on this push).
+- **Leaks:** the three KATs are in `tools/leak_expected.txt`: Phase 4 emission leaks (a list built by push in a function leaks one block per call, a comprehension three, `a = f()` in a loop one). The modules use push loops, which cut the count 3x.
+- **Found for worker 4 (6.3):** compiling one n-character string literal takes O(n^2) memory: 10 KB 158 MB, 20 KB 590 MB, 40 KB 2.3 GB. Also: two std modules defining the same private (`_`) name cannot be imported together (E1012).
+- **Next step:** Rekor v2 support (RFC 3161 timestamp + Ed25519 checkpoint): the public-good root already lists a Rekor v2 log, and its bundles are refused today. Then native `nova sign`.
+- **Open risks / don't-do:** the pinned trusted root came from sigstore-python 1f2754f2 (2026-12-31); it could not be compared with the live TUF repository from this host.
 
 ### 2027-01-01 16:00 IST (10:30Z) — Account C — integration tested on CI and on Linux; joined this file
 - **Branch / commits:** testing only; this entry on `claude/project-thread-v1fwgg` (pushed: yes)
