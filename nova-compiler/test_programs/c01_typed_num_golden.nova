@@ -1,0 +1,266 @@
+// Golden for three typed-number gaps (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.103).
+// 1. A sized int parameter (`k: u64`, `k: i64`, `usize`, `isize`) of a @cdecl function is a C
+//    integer. The body read it uniform, so with tags on a C caller's raw 7 was the tagged 3:
+//    `x * k` answered 7.5 for 2.5 * 7, and `k * 2` returned 6. The C host
+//    (c01_typed_num_host.c) calls each function through its true C prototype.
+// 2. `xs[i]` on a typed float or int list is an inline, bounds-checked load whose list header
+//    reads LLVM may hoist out of a loop. The checks here are the cases where it must NOT keep a
+//    stale header: a loop that grows the list it reads (the data buffer moves), a callee that does,
+//    a list stored as boxed floats (kind 0), negative indices, an int list that holds a big int, and
+//    an int written into a float list through an alias (the runtime read now converts it).
+// 3. A bare `list` parameter takes its element kind from its callers (and a clone per kind when
+//    they disagree) instead of reading every element as `any`; its body may still mix kinds. A
+//    typed float such a body reads and a closure captures is boxed for the closure.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+@link_source("c01_typed_num_host.c")
+extern fn tn_c_mul_i8(x: float, k: int) -> float
+extern fn tn_c_mul_u16(x: float, k: int) -> float
+extern fn tn_c_mul_i32(x: float, k: int) -> float
+extern fn tn_c_mul_i64(x: float, k: int) -> float
+extern fn tn_c_mul_u64(x: float, k: int) -> float
+extern fn tn_c_add_usize(x: float, k: int) -> float
+extern fn tn_c_sub_isize(x: float, k: int) -> float
+extern fn tn_c_mul_f32_u32(x: float, k: int) -> float
+extern fn tn_c_div_u64_rev(x: float, k: int) -> float
+extern fn tn_c_twice_i64(k: int) -> int
+extern fn tn_c_twice_u64(k: int) -> int
+extern fn tn_c_twice_i32(k: int) -> int
+
+@cdecl
+fn tn_mul_i8(x: float, k: i8) -> float
+    return x * k
+
+@cdecl
+fn tn_mul_u16(x: float, k: u16) -> float
+    return x * k
+
+@cdecl
+fn tn_mul_i32(x: float, k: i32) -> float
+    return x * k
+
+@cdecl
+fn tn_mul_i64(x: float, k: i64) -> float
+    return x * k
+
+@cdecl
+fn tn_mul_u64(x: float, k: u64) -> float
+    return x * k
+
+@cdecl
+fn tn_add_usize(x: float, k: usize) -> float
+    return x + k
+
+@cdecl
+fn tn_sub_isize(x: float, k: isize) -> float
+    return x - k
+
+@cdecl
+fn tn_mul_f32_u32(x: f32, k: u32) -> f32
+    return x * k
+
+@cdecl
+fn tn_div_u64_rev(x: float, k: u64) -> float
+    return k / x
+
+@cdecl
+fn tn_twice_i64(k: i64) -> i64
+    return k * 2
+
+@cdecl
+fn tn_twice_u64(k: u64) -> u64
+    return k * 2
+
+@cdecl
+fn tn_twice_i32(k: i32) -> i32
+    return k * 2
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 34
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+fn build_f(n: int) -> list<float>
+    let xs = []
+    let i = 0
+    while i < n
+        xs.push(i * 0.5)
+        i = i + 1
+    return xs
+
+fn build_i(n: int) -> list<int>
+    let xs = []
+    let i = 0
+    while i < n
+        xs.push(i * 3 - 7)
+        i = i + 1
+    return xs
+
+fn sum_f(xs: list<float>, n: int) -> float
+    let s = 0.0
+    let i = 0
+    while i < n
+        s = s + xs[i]
+        i = i + 1
+    return s
+
+fn sum_i(xs: list<int>, n: int) -> int
+    let s = 0
+    let i = 0
+    while i < n
+        s = s + xs[i]
+        i = i + 1
+    return s
+
+// Grows the list it reads: every push may move the data buffer, so a hoisted data pointer or size
+// would read freed memory or stop early.
+fn grow_sum_f(xs: list<float>) -> float
+    let s = 0.0
+    let i = 0
+    while i < len(xs)
+        let x = xs[i]
+        s = s + x
+        if i < 40
+            xs.push(x + 1.0)
+        i = i + 1
+    return s
+
+fn push_f(xs: list<float>, v: float)
+    xs.push(v)
+
+// The same through a user function the loop calls.
+fn grow_call_f(xs: list<float>) -> float
+    let s = 0.0
+    let i = 0
+    while i < len(xs)
+        s = s + xs[i]
+        if i < 30
+            push_f(xs, 0.25)
+        i = i + 1
+    return s
+
+fn grow_sum_i(xs: list<int>) -> int
+    let s = 0
+    let i = 0
+    while i < len(xs)
+        let x = xs[i]
+        s = s + x
+        if i < 25
+            xs.push(x * 2)
+        i = i + 1
+    return s
+
+// ys may be xs: an int written through it into the float list is read back as a number. The read
+// of a non-raw element used to hand the int's value back as double bits (2.0 for 12.0).
+fn alias_u(xs, ys) -> float
+    let s = 0.0
+    let i = 0
+    while i < len(xs)
+        if i == 0
+            ys[2] = 10
+        s = s + xs[i]
+        i = i + 1
+    return s
+
+fn alias_t(xs: list<float>, ys: list) -> float
+    let s = 0.0
+    let i = 0
+    while i < len(xs)
+        if i == 0
+            ys[2] = 10
+        s = s + xs[i]
+        i = i + 1
+    return s
+
+// Bare `list` parameters: the element kind comes from the callers.
+fn work(xs: list, n: int) -> float
+    let s = 0.0
+    let i = 0
+    while i < n
+        let x = xs[i]
+        s = s + x * x * 0.5
+        i = i + 1
+    return s
+
+fn total(xs: list, n: int)
+    let s = 0
+    let i = 0
+    while i < n
+        s = s + xs[i]
+        i = i + 1
+    return s
+
+// `m` is a typed float read; the closure captures it for a body that reads it uniform, so it is
+// boxed (stored raw, `x - m` subtracted the bits of 1.0 as an int: softmax gave nan).
+fn shift(xs: list) -> list
+    let m = xs[0]
+    return xs.map(fn(x) x - m)
+
+// A bare `list` parameter still holds elements of any kind.
+fn mixed(xs: list) -> string
+    xs.push("tail")
+    xs.push(2.5)
+    return str(len(xs)) + ":" + str(xs[0]) + ":" + str(xs[len(xs) - 2]) + ":" + str(xs[len(xs) - 1])
+
+fn main()
+    // 1. @cdecl sized ints from a real C caller, and the same functions called from NOVA.
+    check("i8 from C", str(unsafe tn_c_mul_i8(2.5, -7)), "-17.5")
+    check("u16 from C", str(unsafe tn_c_mul_u16(2.5, 60000)), "150000.0")
+    check("i32 from C", str(unsafe tn_c_mul_i32(1.5, 3)), "4.5")
+    check("i64 from C", str(unsafe tn_c_mul_i64(2.5, -5000000001)), "-12500000002.5")
+    check("u64 from C", str(unsafe tn_c_mul_u64(2.5, 7)), "17.5")
+    check("usize from C", str(unsafe tn_c_add_usize(1.5, 9)), "10.5")
+    check("isize from C", str(unsafe tn_c_sub_isize(1.5, 9)), "-7.5")
+    check("f32 u32 from C", str(unsafe tn_c_mul_f32_u32(1.5, 4000000000)), "6000000000.0")
+    check("u64 / float from C", str(unsafe tn_c_div_u64_rev(2.0, 7)), "3.5")
+    check("-> i64 from C", str(unsafe tn_c_twice_i64(-5000000001)), "-10000000002")
+    check("-> u64 from C", str(unsafe tn_c_twice_u64(7)), "14")
+    check("-> i32 from C", str(unsafe tn_c_twice_i32(-7)), "-14")
+    check("u64 from NOVA", str(tn_mul_u64(2.5, 7)), "17.5")
+    let ks = [7, 9]
+    check("u64 uniform arg from NOVA", str(tn_mul_u64(2.5, ks[0]) + tn_add_usize(0.5, ks[1])), "27.0")
+    check("-> u64 from NOVA", str(tn_twice_u64(7) + 1), "15")
+
+    // 2. Inline typed list reads.
+    let f = build_f(1000)
+    check("float sum", str(sum_f(f, 1000)), "249750.0")
+    check("float negative index", str(f[-1] + f[-1000]), "499.5")
+    let fb: list<float> = [1.5, 2.25, 3.0]
+    check("boxed float list", str(sum_f(fb, 3)), "6.75")
+    let gi = build_i(500)
+    check("int sum", str(sum_i(gi, 500)), "370750")
+    check("int negative index", str(gi[-1] + gi[-500]), "1483")
+    let big: list<int> = [5000000000000000000, 1, 2]
+    check("int list big element", str(sum_i(big, 3)), "5000000000000000003")
+    check("float read grows list", str(grow_sum_f([1.0, 2.0])), "483.0")
+    check("float read callee grows list", str(grow_call_f([1.0, 2.0])), "10.5")
+    check("int read grows list", str(grow_sum_i([1, 2])), "32765")
+    let a1 = build_f(4)
+    check("aliased int write, untyped", str(alias_u(a1, a1)), "12.0")
+    let a2 = build_f(4)
+    check("aliased int write, list<float>", str(alias_t(a2, a2)), "12.0")
+    let e: list<float> = []
+    check("empty float list", str(sum_f(e, 0)), "0.0")
+
+    // 3. Bare `list` parameters.
+    check("list param floats", str(work(f, 1000)), "41604187.5")
+    check("list param floats again", str(work(build_f(10), 10)), "35.625")
+    check("list param ints", str(work(gi, 4)), "35.0")
+    check("list param int total", str(total(gi, 500)), "370750")
+    check("list param float total", str(total(fb, 3)), "6.75")
+    check("captured float read", str(shift([1.0, 2.0, 3.5])), "[0.0, 1.0, 2.5]")
+    check("list param mixed kinds", mixed([1, 2]), "4:1:tail:2.5")
+
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

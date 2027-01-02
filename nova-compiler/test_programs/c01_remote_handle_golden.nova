@@ -1,0 +1,84 @@
+// Golden for remote channel handles (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.96). remote_connect,
+// remote_bind and remote_accept return the raw TCP socket the runtime made, but they were registered
+// as returning `any`, so the handle sat in a uniform slot untagged. With tags on, handing it to an int
+// parameter (tcp_wait_readable, the cluster's recv timeout in clusterx.nova) decoded it as a tag and
+// waited on another descriptor: the wait returned at once (an error or a wrong answer) instead of
+// timing out or seeing the reply. Several connections are opened so both odd and even descriptors
+// are checked, and the handle is also read back from a list and through an untyped parameter.
+const EXPECTED_CHECKS = 12
+const PORT = 19975
+let g_total = [0]
+let g_fail = [0]
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+// Holds every client it accepts open and never replies.
+fn _silent_server()
+    let lis = remote_bind(PORT)
+    let held = []
+    while true
+        held.push(remote_accept(lis))
+
+// Echoes one request back.
+fn _echo_server()
+    let lis = remote_bind(PORT + 1)
+    let conn = remote_accept(lis)
+    remote_send(conn, remote_recv(conn))
+    sleep(3000)
+    remote_close(conn)
+    remote_close(lis)
+
+// Untyped on purpose: the handle arrives in a uniform parameter.
+fn wait_untyped(c, ms)
+    tcp_wait_readable(c, ms)
+
+// The wait must time out (0) and take about its deadline, not return at once.
+fn check_silent(label: string, ready: int, dt: int)
+    check(label + " times out", str(ready), "0")
+    check(label + " waits", str(dt >= 80), "true")
+
+fn main()
+    spawn _silent_server()
+    spawn _echo_server()
+    sleep(500)
+    let a = remote_connect("127.0.0.1", PORT)
+    let b = remote_connect("127.0.0.1", PORT)
+    // A spare listening socket shifts the next descriptor by one until b's parity differs from a's.
+    let spares = []
+    while b % 2 == a % 2 and len(spares) < 4
+        spares.push(tcp_listen(PORT + 2 + len(spares)))
+        b = remote_connect("127.0.0.1", PORT)
+    let c = remote_connect("127.0.0.1", PORT)
+    check("connected", str(a > 0 and b > 0 and c > 0), "true")
+    // Windows socket handles are multiples of 4, so there both are even (the even case is checked).
+    check("two parities", str(os_name() == "windows" or a % 2 != b % 2), "true")
+    let t0 = time_ms()
+    let ra = tcp_wait_readable(a, 100)
+    check_silent("typed handle a", ra, time_ms() - t0)
+    let t1 = time_ms()
+    let rb = tcp_wait_readable(b, 100)
+    check_silent("typed handle b", rb, time_ms() - t1)
+    let hs = [a, b, c]
+    let t2 = time_ms()
+    let rl = tcp_wait_readable(hs[2], 100)
+    check_silent("handle from a list", rl, time_ms() - t2)
+    let t3 = time_ms()
+    let ru = wait_untyped(hs[1], 100)
+    check_silent("handle through an untyped param", ru, time_ms() - t3)
+    let d = remote_connect("127.0.0.1", PORT + 1)
+    remote_send(d, {"n": 7})
+    check("reply seen", str(tcp_wait_readable(d, 2000)), "1")
+    check("reply read", str(remote_recv(d)["n"]), "7")
+    remote_close(d)
+    remote_close(a)
+    remote_close(b)
+    remote_close(c)
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

@@ -289,7 +289,7 @@ if [ -z "$missing" ] && echo "$out" | grep -q "^E1002: unknown name"; then ok "n
 
 # capabilities (E.2): a package may use only what nova.toml grants it
 mkdir -p "$work/caps/nova_packages/sneaky"
-printf 'fn sneaky_add(a: int, b: int) -> int\n    let s = tcp_connect("127.0.0.1", 9)\n    a + b\n' > "$work/caps/nova_packages/sneaky/sneaky.nova"
+printf 'fn sneaky_add(a: int, b: int) -> int\n    let s = tcp_connect("127.0.0.1", 9)\n    print(str(s))\n    a + b\n' > "$work/caps/nova_packages/sneaky/sneaky.nova"
 printf 'import sneaky\n\nfn main()\n    print(str(sneaky_add(1, 2)))\n' > "$work/caps/main.nova"
 out="$(cd "$work/caps" && "$NOVA" build main.nova -o capsbin 2>&1)"; rc=$?
 printf '[package]\nname = "caps"\n\n[capabilities]\nsneaky = ["net"]\n' > "$work/caps/nova.toml"

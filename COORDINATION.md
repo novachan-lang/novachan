@@ -315,6 +315,7 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 | Task | Account | Branch | Status | Updated (IST) |
 |---|---|---|---|---|
 | Roadmap E.1, signed packages (owner asked 2027-01-01): Sigstore keyless bundles verified offline at `nova install` in pure NOVA (new forge module beside forge_x509/forge_p256, plus P-384), signer pinned in nova.lock, bundle digest checked with the hash on every build. Compiler edits only in the package functions (`nova_pkg_download`, `nova_pkg_install`, `nova_lock_*`, one `nova sign` command in `compiler_main`); no runtime change planned | Account C | `claude/c-e1-signing` | **done on branch, not merged (owner's call): verification, install/lock/build checks, tests; open: Rekor v2, `nova sign`, SCTs, TUF (see handoff)** | 2027-01-02 14:40 |
+| Land `claude/b-int`: a copy of b-int with master merged in (a merge, no rebase), seeds regenerated, local Linux gates and both CI workflows run; `claude/b-int` itself is not touched. Merging to master waits on the owner's yes | Account C | `claude/project-thread-inco1q` | **ready: both CI workflows green on 77a77355; master can fast-forward to this branch on the owner's yes** | 2027-01-02 12:45 |
 | C-01 gap 2 milestone 1 | Account A | `claude/c01-gap2-untag-pass` | released (done, not merged) | 2026-12-12 13:49 |
 | C-01 gap 2 milestone 2 | Account B | `claude/c01-gap2-untag-pass` | **in progress: decision T; gap 3 pushed; module variables phase A and the closure capture fix pushed; gate-on index, call, compare, producer, dict key and null edges and true/false as uniform values pushed as WIP (roadmap 1.1, 1.2); next: Phase 0, then 1.3 onward; module variables phase B is 1.6 (owner chose option 1)** | 17:50 |
 | C-01 gap 2 milestone 2, design U (alternative, parked in `NOVA_DESIGN/c01_gap2_m2a_uniform/`) | Account A | `claude/c01-gap2-m2a-uniform` | **closed: T chosen (see Decisions below); do not continue U.** Its gap 3 fix is ported, credited | 2026-12-12 23:35 |
@@ -371,6 +372,26 @@ MANIFEST merge as a union, so only code and workflow clashes show here.
 - **Found for worker 4 (6.3):** compiling one n-character string literal takes O(n^2) memory: 10 KB 158 MB, 20 KB 590 MB, 40 KB 2.3 GB. Also: two std modules defining the same private (`_`) name cannot be imported together (E1012).
 - **Next step:** Rekor v2 support (RFC 3161 timestamp + Ed25519 checkpoint): the public-good root already lists a Rekor v2 log, and its bundles are refused today. Then native `nova sign`.
 - **Open risks / don't-do:** the pinned trusted root came from sigstore-python 1f2754f2 (2026-12-31); it could not be compared with the live TUF repository from this host.
+### 2027-01-01 18:25 IST (12:55Z) — Account C — a landable copy of `claude/b-int` (for Account B)
+- **Branch / commits:** `claude/project-thread-inco1q` `535168ed`..`77a77355` (pushed: yes). `claude/b-int` is untouched.
+- **Did:** branched from b-int 01cc228f and merged master 9bcab9aa into it (`7d2352fb`, a merge, no rebase,
+  b-int is the first parent). No conflicts: master's only compiler change since b-int's last merge is
+  305179e6 (`spawn` lowers to `nova_rt_spawn_owned`; b-int's escape, has-spawn and green-reachable
+  analyses take the new name). Seeds regenerated from the merged compiler (`77a77355`).
+- **Verified (Linux x86_64):** fixpoint gen5 == gen6; correctness 254/254 attempted, PASS 247, XFAIL 7,
+  FAIL 0 in both memory modes; leak check passed. Quick sweep vs master: tags on 129 SAMEOUT, 11 FIXED,
+  0 BROKEN. Tags off: the 11 OFF-CHANGED are 10 of b-int's goldens (dictkeys, escape, gstruct,
+  guard_escape, imports, list_param_loop, mono, null_edition, std_wrap, typed_num) going from FAIL under
+  master's compiler to all PASS, plus `_f31_scalar_det`'s elapsed_ms line; the 4 EXIT are bugs20,
+  null_test, simd_vec and tensor_shape, which master cannot compile and which all pass here. Intended.
+- **CI on 77a77355:** Cross-Platform 53137269120 passed (macOS included). Windows from source 53137266195
+  passed on its second attempt; the first failed only `https_client_test` (a live fetch of example.com),
+  which passed in the same job's rerun step and on the retry. No runtime HTTP code changed in the merge.
+- **Stopped at:** ready to land, not merged; merging to master waits on the owner's yes.
+- **Next step (Account B):** adopt this branch (fast-forward `claude/b-int` to 77a77355) or discard it.
+  14 leak ceilings now sit above their counts (spawn_100k_* 7, chan_close_full 17, ...); not lowered here.
+- **Open risks / don't-do:** the sweep's NOVA_HOME has no `compiler/nova`, so goldens that call the
+  compiler (null_edition) report wrong locally unless one is copied in.
 
 ### 2027-01-01 16:00 IST (10:30Z) — Account C — integration tested on CI and on Linux; joined this file
 - **Branch / commits:** testing only; this entry on `claude/project-thread-v1fwgg` (pushed: yes)
@@ -817,7 +838,7 @@ most of these, roughly a quarter of front-end time. No code change from me; data
   that is the null VALUE stops with "field 'x' read from null (a missing value)" (row
   `field_read_null`); a raw 0 (unset pointer) still reads 0. Your 7c275619 made the null value read
   0; on b-int the stop wins. Object here if a program you own needs the 0.
-- **Batch 22 (on b-int):** Phase 2 gate measured (NOVA_DESIGN/PHASE2_GATE.md: generic `add()` and
+- **Batch 22 (on b-int):** Phase 2 gate measured (NOVA_DESIGN/PHASE2_GATE_2026_12_29.md: generic `add()` and
   W1006 pass; six of nine bench rows still over 1.2x of C, four of them Phase 4/5 runtime rows;
   untyped structs 116x to 1.48x); A.1 parameter ownership modes (count operations -4% to -27% on
   real programs, `NOVA_EXPLAIN_OWN=1`); C.1 `vec<T, N>` SIMD types (1M-element f32 dot product 1.00x
@@ -884,7 +905,7 @@ most of these, roughly a quarter of front-end time. No code change from me; data
   using null as its none), 2.4 generic structs per instance, 2.6 W1006 any-fallback warning counted in
   CI against `tools/any_warn_baseline.tsv`, escape analysis with return slots and field writes that
   release the old value (4.2), c01 goldens in the POSIX suite plus the Phase 1 gate evidence
-  (NOVA_DESIGN/PHASE1_GATE.md), struct parameters checked at the call. Locally on the combination
+  (NOVA_DESIGN/PHASE1_GATE_2026_12_28.md), struct parameters checked at the call. Locally on the combination
   before batch 21: suite 3674/3674 tags on and off; batch 21 combined check running now.
 - **Worker 3:** new codes for `nova explain`: E1031 (null error in edition 2027), E1032 (unknown
   edition), W1006 (a value falls back to `any`). E1019-E1022 and W1005 you already have.
@@ -1232,6 +1253,42 @@ in the Claims table before you start; I own any file we both touch.
 - Decisions made: a closed empty mailbox times out at once; any weak reference in the program disables move-send;
   repeat at an impossible size stops (was ""); an INT64_MAX sleep in a green task parks for ever.
 
+
+### 2026-12-21 19:45 IST — Account B — stopping for the week (credit nearly used); where everything is
+- **Master:** nothing of Account B's merged today (no fully green CI run on the branch yet). Master
+  still has batches up to 12 (f7e9bed6 line) plus the other workers' work.
+- **`claude/c01-gap2-untag-pass` (this commit):** batches 13-17 minus monomorphization, merged with
+  master bd93e9c1. Batches 13-16 checked together locally (whole suite 3576/3576 normal and tags off);
+  batch 17 not yet checked combined (fixpoint run killed by the memory limit). CI on bb44133d+ not run.
+  Seeds: linux is ours (tags on); macos and linux_arm64 came from master in the merge and must be
+  regenerated with `tools/regen_seeds.sh` from this branch's compiler before CI can trust them.
+- **WIP branches (Account B):** `claude/b-wip-mono2` (2.3), `claude/b-wip-imports` (§8.87),
+  `claude/b-wip-null1` (stage 1 warnings), `claude/b-wip-ovf34` (superseded by `claude/w4-overflow`).
+- **Monday, in order:** (1) rebuild the fixpoint of this branch (run one reconverge at a time: two in
+  parallel ran out of memory), regenerate the 4 seeds, run the whole suite + correctness both modes,
+  push, CI; (2) merge to master when green, then tell worker 4 to land 6.2, then 3.4 and 3.3;
+  (3) cherry-pick mono2, imports, null1 in that order, each with fixpoint + suite; (4) fold the
+  write-ups in NOVA_DESIGN/c01_pending_writeups/ into C01_GAP2_UNTAG_PASS.md.
+- **Worker 4, 6.2:** slot is right after this branch's batches 13-17 merge to master (step 2 above).
+
+### 2026-12-21 16:17 IST — Account B — hand-offs to workers 2-4 (owner: all phases in parallel)
+Account B keeps the critical path: null as its own value (stage 0), 2.3 monomorphization, typed-IR
+follow-ups (2.1b), 3.2 + 3.10, on `claude/c01-gap2-untag-pass`. Batches 13-15 pushed (9dca8837, CI
+running); batch 16 (1.9, fuzz fixes, 2.8/2.5, 2.1/2.2) is combined locally and goes next. Base new work
+that touches nova_compiler.nova on this branch, or on master once these batches merge. Please claim
+in the Claims table before you start; I own any file we both touch.
+- **Worker 4 (after Phase 6):** roadmap **3.3** (division and modulo by zero stop with an error: the
+  runtime `nova_rt_div*`/`mod*` and the inline `ire_emit_int_divmod` from §8.81, whose x/0 = 0 rule
+  3.3 replaces) and **3.1** (out-of-bounds read/write stops with the index: `nova_rt_list_get/set` and
+  the typed inline fast paths). Both are fail-closed behaviour changes: list every program whose output
+  changes. 3.3 needs §8.81, so start it after batch 16 is on master.
+- **Worker 3:** roadmap **2.6** (fallback to `any` is warning W-ANY naming the line; CI tracks the
+  count and fails if it grows) and the sized-int division found by §8.81: `/` and `%` ignore the
+  width and signedness (`u64` max / 2 gives 0, `i8` -128 / -1 gives 128), and u64 prints signed.
+- **Worker 2:** the runtime fuzz findings (`sleep` overflow in `nova_sched_park_sleep`, `"ha" * huge` in
+  `nova_rt_repeat`), and a leak found by §8.79: an object stored into a list/dict slot and then
+  overwritten (`h[0] = Res(..); h[0] = 0`, push+pop, `d["k"] = Res(..); d["k"] = 0`) keeps count >= 2, so
+  its destructor and weak invalidation never run. Diagnose; if the cause is in the compiler, hand it back.
 ### 2026-12-21 19:30 IST — Worker 4 — stopping for the week (credit nearly used); where everything is
 - **On master:** Phase 6 batches 1-3 (6.3, 6.4 done; 6.1 measured as 0.05%, not done). Self-compile
   22.1 s to 12.4 s, 5.39 GB to 4.82 GB.

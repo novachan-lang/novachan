@@ -1,0 +1,181 @@
+// Golden for W-ANY (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.99, roadmap 2.6): with NOVA_WARN_ANY=1
+// or `nova check --any`, every parameter, return value and local that the compiler holds in the
+// uniform `any` form although its source did not write `any` gets warning W1006, naming the line and
+// the reason; the warning never changes the code.
+//
+// Three parts. At run time, the functions below compute their values (a warning changes nothing).
+// At compile time, this program runs the compiler's `check --any` on its own source and compares
+// the W1006 lines with the lines whose end comment names W1006 and a reason: every marked
+// line must warn with that reason in its message, and no other line may (the functions under "no
+// warning" are the cases that are typed, written `any`, boxes by nature, or never used uniformly).
+// Last, it compiles itself with and without NOVA_WARN_ANY=1 and checks the two .ll files are equal.
+// The compiler is NOVA_REGRESSION_COMPILER (relative to this directory, as the Windows regression
+// sets it), else $NOVA_HOME/compiler/nova (as the POSIX suite builds it).
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any failure
+// or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+import _c01_anywarn_mod
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 25
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+// ── warns ──
+fn mixed_ret(flag: bool)  // W1006: its returns have different kinds (int on line 36, str on line 37)
+    if flag
+        return 1
+    "one"
+
+fn pick(k: int)  // W1006: local 'v', which is `any`
+    let v = null  // W1006: null (line 40), joined with str on line 42
+    if k > 2
+        v = "big"
+    v
+
+fn twice(x)  // W1006: the function is used as a value
+    x + x
+
+// first_of's and half_first's callers pass mixed lists: a bare `list` parameter whose callers agree
+// on an int or float list takes that kind (C-01 §8.103), and its element reads are then typed.
+fn first_of(xs: list) -> int
+    let e = xs[0]  // W1006: an element of 'xs', whose element type is not known
+    if e == 3
+        return 1
+    0
+
+fn half(n)  // W1006: a call site passes a value whose type is not known
+    n / 2
+
+fn half_first(xs: list) -> int
+    half(xs[1])
+
+fn decoded(s: string) -> string
+    let j = json_decode(s)  // W1006: the result of the dynamic builtin 'json_decode'
+    str(j)
+
+// ── no warning ──
+fn add(a: int, b: int) -> int
+    a + b
+
+fn ident(x)
+    x
+
+fn dyn_len(x: any) -> int
+    len(str(x))
+
+fn safe_div(a: int, b: int)
+    if b == 0
+        return err("zero")
+    ok(a / b)
+
+fn square_all(xs: list<int>) -> list<int>
+    let sq = fn(z) z * z
+    map(xs, sq)
+
+// An imported function's written `-> int` / `-> string` reaches its callers (§8.99), so these
+// locals are an int and a string, not `any`.
+fn imported_kinds() -> int
+    let n = aw_first([40, 2])
+    let s = aw_second(["a", "two"])
+    n + len(s)
+
+fn unused_result(flag: bool)
+    if flag
+        return 1
+    "one"
+
+// ── the compile-time half: this file's own W1006 lines against its markers ──
+fn compiler_cmd() -> string
+    let rc = env("NOVA_REGRESSION_COMPILER")
+    if rc != ""
+        return rc
+    env("NOVA_HOME") + "/compiler/nova"
+
+fn check_warnings()
+    let me = "c01_any_warn_golden.nova"
+    let marker = "// W" + "1006: "
+    let src = split(read_file(me), "\n")
+    let want = {}
+    let i = 0
+    while i < len(src)
+        let at = find(src[i], marker)
+        if at > 0
+            want[str(i + 1)] = slice(src[i], at + len(marker), len(src[i]))
+        i = i + 1
+    let out = split(shell(compiler_cmd() + " check --any " + me), "\n")
+    let got = {}
+    let j = 0
+    while j + 1 < len(out)
+        if starts_with(out[j], "warning[W1006]")
+            let loc = trim(out[j + 1])
+            let p = find(loc, me + ":")
+            if p >= 0
+                let gl = slice(loc, p + len(me) + 1, len(loc))
+                let prev = ""
+                if contains(got, gl)
+                    prev = got[gl] + " | "
+                got[gl] = prev + out[j]
+        j = j + 1
+    for w in keys(want)
+        let msg = ""
+        if contains(got, w)
+            msg = got[w]
+        check("line " + w + " warns: " + want[w], str(find(msg, want[w]) >= 0), "true")
+    let extra = []
+    for g in keys(got)
+        if not contains(want, g)
+            push(extra, g + ": " + got[g])
+    check("no other line warns", str(extra), "[]")
+
+// The warning pass only reads: the .ll is the same with NOVA_WARN_ANY=1 and without it.
+fn check_same_ll()
+    let me = "c01_any_warn_golden.nova"
+    let a = "_c01_any_warn_a.ll"
+    let b = "_c01_any_warn_b.ll"
+    set_env("NOVA_NO_CACHE", "1")
+    set_env("NOVA_WARN_ANY", "1")
+    shell(compiler_cmd() + " compile -o " + a + " " + me)
+    set_env("NOVA_WARN_ANY", "")
+    shell(compiler_cmd() + " compile -o " + b + " " + me)
+    let la = read_file(a)
+    check("ll written", str(len(la) > 1000), "true")
+    check("ll same with and without NOVA_WARN_ANY", str(la == read_file(b)), "true")
+    remove_file(a)
+    remove_file(b)
+    remove_file(a + ".key")
+    remove_file(b + ".key")
+
+fn main()
+    // Run-time half: the values, unchanged by the warnings.
+    check("mixed int", str(mixed_ret(true)), "1")
+    check("mixed str", str(mixed_ret(false)), "one")
+    check("pick big", str(pick(3)), "big")
+    check("pick null", str(pick(1)), "null")
+    let g = twice
+    check("twice via value", str(g(21)), "42")
+    check("twice direct", str(twice(5)), "10")
+    check("first_of", str(first_of([3, "x"])), "1")
+    check("decoded", decoded("[1, 2]"), "[1, 2]")
+    check("half_first", str(half_first([3, 8, "x"])), "4")
+    check("typed add", str(add(2, 3)), "5")
+    check("ident", str(ident(7)) + ident("x"), "7x")
+    check("dyn_len", str(dyn_len(12345)), "5")
+    unused_result(true)
+    check("imported kinds", str(imported_kinds()), "43")
+    check("safe_div", str(is_ok(safe_div(6, 2))), "true")
+    check("square_all", str(square_all([1, 2, 3])), "[1, 4, 9]")
+    check_warnings()
+    check_same_ll()
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

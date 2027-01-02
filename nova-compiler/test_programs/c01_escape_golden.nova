@@ -1,0 +1,143 @@
+// Golden for sound escape analysis and return slots (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.95,
+// roadmap 4.4). A struct that does not leave its function lives in an alloca of the entry block,
+// and a function returning a struct it built writes it into its caller's buffer. Each check is a
+// way a stack struct could be observed after its buffer was reused or its frame died, or reach
+// code that reads the heap header it lacks. The first three failed before: another variable kept
+// last trip's value in a loop (it printed the last trip's fields), an address-taken function's own
+// struct was read by name through the heap tag (0), and `!=` compared equal stack structs as
+// different. The rest guard the return slot: a result kept across a loop, two returns of one
+// function, recursion, writes through an alias, and results leaving through a list, a closure, an
+// equality test and a return.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+type P
+    x: float
+    y: float
+
+type Q
+    a: int
+    b: int
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 15
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+fn add(a: P, b: P) -> P
+    return P { x: a.x + b.x, y: a.y + b.y }
+
+fn qstep(q: Q, k: int) -> Q
+    if k % 2 == 0
+        return Q { a: q.a + k, b: q.b }
+    return Q { a: q.a, b: q.b + k }
+
+fn qsum(n: int) -> Q
+    if n == 0
+        return Q { a: 0, b: 0 }
+    let r = qsum(n - 1)
+    return Q { a: r.a + n, b: r.b + 1 }
+
+fn sumsq(n: int) -> int
+    let q = Q { a: n, b: n * 2 }
+    return q.a * q.a + q.b
+
+fn saved_in_loop() -> int
+    let saved = Q { a: 0, b: 0 }
+    let i = 0
+    while i < 3
+        let s = Q { a: i, b: i * 10 }
+        if i == 1
+            saved = s
+        i = i + 1
+    return saved.a * 100 + saved.b
+
+fn prev_and_cur() -> string
+    let d = P { x: 1.0, y: 2.0 }
+    let cur = P { x: 0.0, y: 0.0 }
+    let prev = cur
+    let i = 0
+    while i < 4
+        prev = cur
+        cur = add(cur, d)
+        i = i + 1
+    return str(prev.x) + "," + str(cur.x)
+
+fn bench_loop(n: int) -> float
+    let p = P { x: 0.0, y: 0.0 }
+    let d = P { x: 1.0, y: 2.0 }
+    let i = 0
+    while i < n
+        p = add(p, d)
+        i = i + 1
+    return p.x + p.y
+
+fn collect(n: int) -> list
+    let xs = []
+    let p = P { x: 0.0, y: 0.0 }
+    let d = P { x: 1.0, y: 1.0 }
+    let i = 0
+    while i < n
+        p = add(p, d)
+        push(xs, p)
+        i = i + 1
+    return xs
+
+fn alias_write() -> string
+    let q = qstep(Q { a: 1, b: 1 }, 2)
+    let r = q
+    r.a = 9
+    return str(q.a) + "," + str(r.a)
+
+fn make_reader(k: int)
+    let q = qstep(Q { a: k, b: 0 }, 1)
+    return fn() q.a + q.b
+
+fn give(k: int) -> Q
+    let q = qstep(Q { a: k, b: k }, 4)
+    return q
+
+fn main()
+    check("loop keeps an earlier trip", str(saved_in_loop()), "110")
+    let f = sumsq
+    check("address-taken builds a struct", str(f(5)), "35")
+    check("direct call of the same fn", str(sumsq(7)), "63")
+    check("previous result kept across a loop", prev_and_cur(), "3.0,4.0")
+    check("return slot in a loop", str(bench_loop(1000)), "3000.0")
+    let xs = collect(3)
+    check("results kept in a list", str(xs[0].x) + "," + str(xs[2].x), "1.0,3.0")
+    let a = qstep(Q { a: 1, b: 1 }, 2)
+    let b = qstep(Q { a: 1, b: 1 }, 3)
+    check("two returns of one fn", str(a.a) + "," + str(a.b) + "," + str(b.a) + "," + str(b.b), "3,1,1,4")
+    let s = qsum(10)
+    check("recursive return slot", str(s.a) + "," + str(s.b), "55,10")
+    check("writes through an alias", alias_write(), "9,9")
+    let rd = make_reader(5)
+    check("captured by a closure", str(rd()), "6")
+    let ea = Q { a: 1, b: 2 }
+    let eb = Q { a: 1, b: 2 }
+    check("!= of equal structs", str(ea != eb), "false")
+    check("equality on a result", str(qstep(Q { a: 0, b: 0 }, 2) == Q { a: 2, b: 0 }), "true")
+    let g = give(3)
+    check("result returned again", str(g.a) + "," + str(g.b), "7,3")
+    let t = add(P { x: 0.5, y: 0.25 }, P { x: 0.5, y: 0.25 })
+    t.x = t.x + 10.0
+    check("field write on a result", str(t.x) + "," + str(t.y), "11.0,0.5")
+    let h = 0
+    let k = 0
+    while k < 5
+        let u = qstep(Q { a: k, b: k }, k)
+        h = h + u.a * 10 + u.b
+        k = k + 1
+    check("unused-later results in a loop", str(h), "174")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

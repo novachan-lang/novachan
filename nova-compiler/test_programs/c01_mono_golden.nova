@@ -1,0 +1,132 @@
+// Golden for monomorphization (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.84, roadmap 2.3). An untyped
+// function called with different argument kinds used to have each disagreeing parameter collapsed
+// to `any` for EVERY caller; a parameter only one caller typed kept that caller's kind while the
+// others passed values the IR could not type: `add(1.5, 2.5)` beside `s = add(s, i)` made `a` a
+// float, so `s` (an int) was unboxed as a float and run() printed a heap address. Each call site
+// now goes to a clone keyed by the kinds it passes; a site the checks cannot prove keeps the
+// uniform version. Covers chains, recursion, mutual recursion, function values, closures, a
+// reassigned parameter, the clone limit and an imported generic.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+import _c01_genimport_mod as gm
+import _c01_mono_mod
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 33
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+type Pt
+    x: float
+    y: float
+
+type Cell
+    n: int
+
+fn add(a, b)
+    return a + b
+
+fn run(n: int) -> int
+    s = 0
+    i = 0
+    while i < n
+        s = add(s, i)
+        i = i + 1
+    return s
+
+fn runf(n: int) -> float
+    s = 0.0
+    i = 0
+    while i < n
+        s = add(s, 0.5)
+        i = i + 1
+    return s
+
+// A generic calling a generic: each level specialises in its own round.
+fn twice(x)
+    return add(x, x)
+
+// Recursion through a generic accumulator.
+fn sum_to(n: int, acc)
+    if n == 0
+        return acc
+    return sum_to(n - 1, add(acc, n))
+
+// Mutual recursion carrying a generic value.
+fn ping(n: int, v)
+    if n == 0
+        return v
+    return pong(n - 1, add(v, v))
+
+fn pong(n: int, v)
+    if n == 0
+        return v
+    return ping(n - 1, v)
+
+// The parameter is reassigned with another kind inside the body (an int key meets a float).
+fn bump(x)
+    x = x + 0.5
+    return x
+
+fn kind(v)
+    return type_of(v)
+
+// Called with more type sets than the clone limit (8): the rest use the uniform version.
+fn show(v)
+    return str(v)
+
+fn apply(f, a, b)
+    return f(a, b)
+
+fn main()
+    check("add floats", str(add(1.5, 2.5)), "4.0")
+    check("run ints", str(run(20000)), "199990000")
+    check("run floats", str(runf(10)), "5.0")
+    check("add strings", add("ab", "cd"), "abcd")
+    check("twice int", str(twice(21)), "42")
+    check("twice float", str(twice(1.25)), "2.5")
+    check("twice string", twice("ha"), "haha")
+    check("sum_to int", str(sum_to(100, 0)), "5050")
+    check("sum_to float", str(sum_to(4, 0.5)), "10.5")
+    check("ping int", str(ping(5, 1)), "8")
+    check("ping float", str(ping(3, 0.25)), "1.0")
+    check("bump int", str(bump(1)), "1.5")
+    check("bump float", str(bump(2.5)), "3.0")
+    check("kind int", kind(3), "int")
+    check("kind float", kind(3.5), "float")
+    check("kind string", kind("s"), "string")
+    check("kind list", kind([1, 2]), "list")
+    let g = add
+    check("fn value int", str(g(2, 3)), "5")
+    check("fn value float", str(g(2.5, 0.25)), "2.75")
+    check("hof", str(apply(add, 40, 2)) + " " + str(apply(add, 0.5, 0.25)), "42 0.75")
+    let k = 10
+    let addk = fn(x) add(x, k)
+    check("closure", str(addk(5)), "15")
+    let shown = show(1) + "|" + show(1.5) + "|" + show("s") + "|" + show([1, 2]) + "|" + show(true) + "|" + show(Pt { x: 1.0, y: 2.0 }.x) + "|" + show(Cell { n: 4 }.n) + "|" + show([0.5]) + "|" + show({"a": 1}) + "|" + show(Cell { n: 9 }) + "|" + show(Pt { x: 0.5, y: 2.0 })
+    check("clone limit", shown, "1|1.5|s|[1, 2]|true|1.0|4|[0.5]|\{\"a\":1\}|Cell \{ n: 9 \}|Pt \{ x: 0.5, y: 2.0 \}")
+    check("imported generic int", str(gm.gi_id(4) + 1), "5")
+    check("imported generic string", gm.gi_id("x") + "y", "xy")
+    check("list elements", str(add([1], [2])), "[1, 2]")
+    let mixed = [1, 2.5, "z"]
+    check("uniform site", str(add(mixed[0], mixed[0])) + " " + str(add(mixed[1], mixed[1])), "2 5.0")
+    check("big run", str(run(2000000)), "1999999000000")
+    check("dynamic beside list", str(pick([1, 2], {"k": 5}) + 1), "6")
+    check("dynamic beside int", str(pick(4, {"k": 5}) + 1), "5")
+    check("tree of lists", str(tree_max([[3, 5], [2, 9], [0, 1]], 1)), "3")
+    check("tree leaf", str(tree_max(8, 1)), "8")
+    check("float append", str(halves([1, 3])) + " " + str(halves([0.5])), "[0.5, 1.5] [0.25]")
+    // Last: the old build stops here with "'+' with a list requires both operands to be lists".
+    check("dynamic beside list, one caller", str(pick_list_only([1], {"k": 7}) + 1), "8")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

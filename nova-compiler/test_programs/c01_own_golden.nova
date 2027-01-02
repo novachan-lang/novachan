@@ -1,0 +1,233 @@
+// Golden for roadmap A.1's first slice, parameter ownership modes (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md
+// §8.101). For every non-scalar parameter the compiler infers a mode from how the body uses it:
+// borrowed (only read), shared (stored, returned or sent) or owned (not proven: dynamic, captured,
+// written through, rebound, ...). A borrowed parameter whose callers all pass a value that stays alive
+// for the whole call takes no count at entry and gives none back at exit; a caller that passes a borrow
+// it holds no count of keeps the parameter counted.
+//
+// Two halves. Compile time: this file is compiled with NOVA_EXPLAIN_OWN=1 and the mode, reason and
+// count decision printed for each own_* parameter must be the expected one. Run time: the cases where
+// a wrong "no count" would free live memory (a borrowed argument whose container the callee releases,
+// a module variable the callee rebinds, an element read kept in a local, a dict value, a struct field,
+// a chain of borrowed parameters below a counted one, recursion) must still read the right values; run
+// under ASan in both memory modes, a wrong elision is a use-after-free report.
+// The compiler is NOVA_REGRESSION_COMPILER (relative to this directory, as the Windows regression sets
+// it), else $NOVA_HOME/compiler/nova (as the POSIX suite builds it).
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any failure or
+// on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 30
+
+let G_NAMES = ["", ""]
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+type Bag
+    items: list
+    tag: string
+
+// ── functions whose modes the compile-time half checks ──
+
+// Borrowed and elided: only read, and its one caller (own_scan) passes its own parameter, which is
+// elided too (alive by induction). The element write is a release while xs is live, so before
+// §8.101 xs took a count on every call.
+fn own_read(xs: list<int>, k: int) -> int
+    let buf = ["", ""]
+    let n = 0
+    for x in xs
+        buf[0] = "v" + str(x)
+        if x == k
+            n = n + 1
+    n
+
+// Borrowed; main passes a user call's result (a possible borrow). Before §8.105 that kept it counted
+// (for the whole body, as own_read relies on it); now main counts the argument around the call.
+fn own_scan(xs: list<int>, k: int) -> int
+    let t = 0
+    let i = 0
+    while i < k
+        t = t + own_read(xs, i)
+        i = i + 1
+    t
+
+fn own_keep(xs: list) -> list
+    xs
+
+fn own_store(xs: list, into: list)
+    into.push(xs)
+
+fn own_dyn(x: any) -> string
+    "<" + str(x) + ">"
+
+fn own_capture(xs: list) -> int
+    let f = fn(k) k + len(xs)
+    f(1)
+
+fn own_rebind(xs: list) -> int
+    xs = [7, 8, 9, 10]
+    len(xs)
+
+// Borrowed, but callers pass an element of the list this function releases: before §8.105 it stayed
+// counted; now each caller counts that argument around the call (the run-time half reads it after).
+fn own_after_release(holder: list, item: string) -> string
+    holder[0] = "gone-" + str(len(holder))
+    item + "|" + str(len(item))
+
+// Borrowed string, elided below a counted caller (own_words, which main hands an element);
+// writes list elements (releases) while s is live.
+fn own_count_char(s: string, c: string) -> int
+    let n = 0
+    let i = 0
+    let parts = ["", ""]
+    while i < len(s)
+        parts[0] = "at" + str(i)
+        if s[i] == c
+            n = n + 1
+        i = i + 1
+    n
+
+fn own_words(text: string) -> int
+    own_count_char(text, " ") + own_count_char(text, "a")
+
+// ── run-time cases ──
+
+fn mk_tokens(n: int) -> list<int>
+    let r: list<int> = []
+    let i = 0
+    while i < n
+        r.push(i % 5)
+        i = i + 1
+    r
+
+// The run-time cases hand over strings built at run time and stored by an element, field or
+// dict write: the container then holds the string's only count (a constant is immortal, and a
+// user call's result put in a list keeps an extra count), so a wrong "no count" frees live text.
+fn rebind_global_then_read(s: string) -> string
+    G_NAMES = ["z" + str(len(s))]
+    s + "!"
+
+fn dict_value_then_read(d: dict, v: string) -> string
+    d["k"] = "replaced-" + str(len(d))
+    v + "!"
+
+fn field_then_read(b: Bag, t: string) -> string
+    b.tag = "new-" + str(len(t))
+    t + "!"
+
+fn alias_read(xs: list<int>) -> int
+    let ys = xs
+    let junk = ["", ""]
+    let s = 0
+    for v in ys
+        junk[1] = "j" + str(v)
+        s = s + v
+    s
+
+fn rec_sum(xs: list, i: int, scratch: list) -> int
+    if i >= len(xs)
+        return 0
+    scratch[0] = "r" + str(i)
+    xs[i] + rec_sum(xs, i + 1, scratch)
+
+fn rec_total(xs: list) -> int
+    rec_sum(xs, 0, ["", ""])
+
+// The callee releases the element its caller was handed, while its own (elided) parameter names it:
+// alive only because main counts chain_outer's argument around the call (§8.105; before, chain_outer
+// counted xs for its whole body).
+fn chain_inner(holder: list, xs: string) -> string
+    holder[0] = "gone-" + str(len(holder))
+    xs + "#"
+
+fn chain_outer(holder: list, xs: string) -> string
+    chain_inner(holder, xs) + str(len(xs))
+
+// ── the compile-time half ──
+fn compiler_cmd() -> string
+    let rc = env("NOVA_REGRESSION_COMPILER")
+    if rc != ""
+        return rc
+    env("NOVA_HOME") + "/compiler/nova"
+
+fn own_line(out: list<string>, fname: string, pname: string) -> string
+    let head = "[own] " + fname + "(" + pname + "): "
+    for line in out
+        if starts_with(line, head)
+            return slice(line, len(head), len(line))
+    "(no line)"
+
+fn check_modes()
+    let tmp = "_c01_own_tmp.ll"
+    set_env("NOVA_EXPLAIN_OWN", "1")
+    set_env("NOVA_NO_CACHE", "1")
+    // the explanation goes to stderr (write_raw)
+    let out = split(shell(compiler_cmd() + " c01_own_golden.nova " + tmp + " 2>&1"), "\n")
+    set_env("NOVA_EXPLAIN_OWN", "")
+    remove_file(tmp)
+    remove_file(tmp + ".key")
+    check("read elided", own_line(out, "own_read", "xs"), "borrowed -- only read; count elided")
+    // C-01 §8.105: a caller that passes a borrow now keeps it alive itself (c01_own_sites_golden.nova)
+    check("scan held", own_line(out, "own_scan", "xs"), "borrowed -- only read; count elided")
+    check("keep returned", own_line(out, "own_keep", "xs"), "shared -- returned; counted when a release can reach it")
+    check("store kept", own_line(out, "own_store", "xs"), "shared -- stored into a container (list_append); counted when a release can reach it")
+    check("store written", own_line(out, "own_store", "into"), "owned -- written through (list_append); counted when a release can reach it")
+    check("any dynamic", own_line(out, "own_dyn", "x"), "owned -- dynamic type; counted when a release can reach it")
+    check("captured", own_line(out, "own_capture", "xs"), "owned -- captured by a closure; counted when a release can reach it")
+    check("rebound", own_line(out, "own_rebind", "xs"), "owned -- rebound in the body; counted when a release can reach it")
+    check("borrow arg counted", own_line(out, "own_after_release", "item"), "borrowed -- only read; count elided")
+    check("string elided", own_line(out, "own_count_char", "s"), "borrowed -- only read; count elided")
+    check("recursion elided", own_line(out, "rec_sum", "xs"), "borrowed -- only read; count elided")
+    check("recursion scratch", own_line(out, "rec_sum", "scratch"), "owned -- written through (index_set); counted when a release can reach it")
+    check("chain inner elided", own_line(out, "chain_inner", "xs"), "borrowed -- only read; count elided")
+    check("chain outer held", own_line(out, "chain_outer", "xs"), "borrowed -- only read; count elided")
+
+fn main()
+    check_modes()
+    // own_scan(xs, 5): own_read counts each of 0..4 among 50 values of i % 5, ten each
+    let toks = mk_tokens(50)
+    check("chain below a counted parameter", str(own_scan(toks, 5)), "50")
+    check("chain again (fresh list)", str(own_scan(mk_tokens(20), 3)), "12")
+    check("keep", str(len(own_keep([1, 2]))), "2")
+    let box = []
+    own_store(["a"], box)
+    check("store", str(len(box[0])), "1")
+    check("dyn", own_dyn(5), "<5>")
+    check("capture", str(own_capture([1, 2, 3])), "4")
+    check("rebind", str(own_rebind([1])), "4")
+    // the callee releases the element it was handed (holder[0]) before reading it
+    let holder: list<string> = ["", ""]
+    holder[0] = "alpha-" + str(1)
+    check("element arg the callee releases", own_after_release(holder, holder[0]), "alpha-1|7")
+    let holder2: list<string> = ["", ""]
+    holder2[0] = "beta-" + str(2)
+    let first = holder2[0]
+    check("element kept in a local", own_after_release(holder2, first), "beta-2|6")
+    G_NAMES = ["", "n" + str(len(holder2))]
+    G_NAMES[0] = "gamma-" + str(3)
+    check("module variable the callee rebinds", rebind_global_then_read(G_NAMES[0]), "gamma-3!")
+    let d = {}
+    d["k"] = "orig-" + str(7)
+    check("dict value the callee replaces", dict_value_then_read(d, d["k"]), "orig-7!")
+    let b = Bag { items: [1], tag: "" }
+    b.tag = "tag-" + str(4)
+    check("struct field the callee replaces", field_then_read(b, b.tag), "tag-4!")
+    check("alias in the callee", str(alias_read(mk_tokens(7))), "11")
+    let holder3: list<string> = ["", ""]
+    holder3[0] = "delta-" + str(5)
+    check("chain: the inner callee releases the outer argument", chain_outer(holder3, holder3[0]), "delta-5#7")
+    check("recursion", str(rec_total(mk_tokens(9))), "16")
+    let sentences = ["a banana and a pear", "x"]
+    check("string chain", str(own_words(sentences[0])), "11")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

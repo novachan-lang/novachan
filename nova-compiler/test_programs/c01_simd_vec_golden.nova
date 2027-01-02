@@ -1,0 +1,144 @@
+// Golden for SIMD vector types vec<T, N> (roadmap C.1, NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.102).
+// Exact answers for each lane type (f32, f64, i32, i64): construction (splat, of a literal, of a
+// list value, load from a typed array), lane-wise + - * /, comparisons to a mask, select, any/all,
+// sum/min/max, store, v[i] and len(v). The float sums pin the reduction order, which is the
+// pairwise halving tree (lane i of the first half plus lane i of the second, repeatedly): a
+// left-to-right sum gives 3.0 and 1.0 for the two "pairwise" checks below, the tree 6.0 and 2.0.
+// Integer lanes wrap at their width and divide as NOVA's scalar ints do (x / 0 is 0, MIN / -1 is MIN).
+// Scalars read from lists (uniform values, tagged ints with tags on) are splatted too.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 40
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+fn f32_checks()
+    let a = vec<f32, 8>.of([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
+    let half = vec<f32, 8>.splat(0.5)
+    check("f32 a*b+b sum", str((a * half + half).sum()), "22.0")
+    check("f32 pairwise sum", str(vec<f32, 8>.of([100000000.0, 1.0, 1.0, 1.0, -100000000.0, 1.0, 1.0, 1.0]).sum()), "6.0")
+    let third = vec<f32, 8>.splat(1.0) / vec<f32, 8>.splat(3.0)
+    check("f32 lane rounds to f32", str(third[5]), "0.333333343267441")
+    let mixed = vec<f32, 8>.of([3.0, -1.0, 4.0, 1.0, -5.0, 9.0, 2.0, 6.0])
+    check("f32 min", str(mixed.min()), "-5.0")
+    check("f32 max", str(mixed.max()), "9.0")
+    let m = a > vec<f32, 8>.splat(4.0)
+    check("f32 select", str(m.select(a, vec<f32, 8>.splat(0.0)).sum()), "26.0")
+    check("f32 any all", str(m.any()) + " " + str(m.all()), "true false")
+    check("f32 mask lanes", str(m[3]) + " " + str(m[4]), "false true")
+    let xs = tarray_new(8, 16)
+    let i = 0
+    while i < 16
+        tarray_setf(xs, i, float(i) * 0.5)
+        i = i + 1
+    let v = vec<f32, 8>.load(xs, 3)
+    check("f32 load", str(v.sum()), "26.0")
+    (v - vec<f32, 8>.splat(1.0)).store(xs, 8)
+    check("f32 store", str(tarray_getf(xs, 8)) + " " + str(tarray_getf(xs, 15)) + " " + str(tarray_getf(xs, 7)), "0.5 4.0 3.5")
+    check("f32 len", str(len(v)), "8")
+    let ks = [6, 2]
+    check("f32 lane by runtime index", str(v[ks[0]]), "4.5")
+    let fl = [0.25, 2.5]
+    check("f32 splat of a list element", str(vec<f32, 8>.splat(fl[0]).sum()), "2.0")
+    // A dot product over a typed array, 8 lanes at a time.
+    let p = tarray_new(8, 64)
+    let q = tarray_new(8, 64)
+    let j = 0
+    while j < 64
+        tarray_setf(p, j, float(j % 5))
+        tarray_setf(q, j, float(j % 3) - 1.0)
+        j = j + 1
+    let mut acc = vec<f32, 8>.splat(0.0)
+    let k = 0
+    while k < 64
+        acc += vec<f32, 8>.load(p, k) * vec<f32, 8>.load(q, k)
+        k = k + 8
+    check("f32 dot", str(acc.sum()), "-1.0")
+
+fn f64_checks()
+    check("f64 pairwise sum", str(vec<f64, 4>.of([10000000000000000.0, 1.0, -10000000000000000.0, 1.0]).sum()), "2.0")
+    let q = vec<f64, 4>.of([1.0, 2.0, 3.0, 4.0]) / vec<f64, 4>.splat(4.0)
+    check("f64 div sum", str(q.sum()), "2.5")
+    check("f64 lane", str(q[1]), "0.5")
+    let tenth = vec<f64, 4>.splat(1.0) / vec<f64, 4>.splat(10.0)
+    check("f64 lane is f64", str(tenth[0] * 3.0), "0.3")
+    let w = vec<f64, 4>.of([-2.5, 7.25, 0.0, -9.0])
+    check("f64 min max", str(w.min()) + " " + str(w.max()), "-9.0 7.25")
+    let le = w <= vec<f64, 4>.splat(7.25)
+    check("f64 <= all", str(le.all()), "true")
+    let ne = w != vec<f64, 4>.splat(0.0)
+    check("f64 != select", str(ne.select(w, vec<f64, 4>.splat(100.0)).sum()), "95.75")
+    let ys: f64[] = [1.5, 2.5, 3.5, 4.5, 5.5, 6.5]
+    let mut v = vec<f64, 4>.load(ys, 2)
+    v *= vec<f64, 4>.splat(2.0)
+    v.store(ys, 0)
+    check("f64 load store", str(tarray_getf(ys, 0)) + " " + str(tarray_getf(ys, 3)) + " " + str(tarray_getf(ys, 4)), "7.0 13.0 5.5")
+    let lst = [0.5, 1.0, 1.5, 2.0]
+    check("f64 of a list value", str(vec<f64, 4>.of(lst).sum()), "5.0")
+
+fn lanes_str(v: string, n: int) -> string
+    v + "/" + str(n)
+
+fn i32_checks()
+    let big = vec<i32, 8>.splat(2147483647) + vec<i32, 8>.splat(1)
+    check("i32 add wraps", str(big[0]), "-2147483648")
+    check("i32 mul wraps", str((vec<i32, 8>.splat(65536) * vec<i32, 8>.splat(65536))[7]), "0")
+    let num = vec<i32, 8>.of([7, -8, 9, 10, -2147483648, 5, 0, -7])
+    let den = vec<i32, 8>.of([2, 0, -1, 3, -1, -2, 5, 2])
+    let qt = num / den
+    let s = ""
+    let j = 0
+    while j < 8
+        s = s + str(qt[j]) + ","
+        j = j + 1
+    check("i32 div lanes", s, "3,0,-9,3,-2147483648,-2,0,-3,")
+    check("i32 sum wraps", str(vec<i32, 8>.splat(1073741824).sum()), "0")
+    check("i32 min max", str(num.min()) + " " + str(num.max()), "-2147483648 10")
+    let eq = num == vec<i32, 8>.of([7, 0, 9, 0, 0, 5, 0, -7])
+    check("i32 == select", str(eq.select(num, vec<i32, 8>.splat(0)).sum()), "14")
+    let zs: i32[] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    let v = vec<i32, 8>.load(zs, 1)
+    check("i32 load", str(v.sum()), "44")
+    (v - vec<i32, 8>.splat(100)).store(zs, 2)
+    check("i32 store", str(tarray_get(zs, 2)) + " " + str(tarray_get(zs, 9)) + " " + str(tarray_get(zs, 1)), "-98 -91 2")
+    let il = [11, 12]
+    check("i32 splat of a list element", str(vec<i32, 8>.splat(il[1]).sum()), "96")
+    check("i32 lane is i32", str(big[1] - 1), "2147483647")
+
+fn i64_checks()
+    let big = vec<i64, 4>.splat(9223372036854775807) + vec<i64, 4>.splat(1)
+    check("i64 add wraps", str(big[3]), "-9223372036854775808")
+    let d = vec<i64, 4>.of([100, -9223372036854775807 - 1, 9, -9]) / vec<i64, 4>.of([0, -1, 4, 2])
+    check("i64 div", str(d[0]) + " " + str(d[1]) + " " + str(d[2]) + " " + str(d[3]), "0 -9223372036854775808 2 -4")
+    let w = vec<i64, 4>.of([5, -3, 8, 1])
+    check("i64 min max sum", str(w.min()) + " " + str(w.max()) + " " + str(w.sum()), "-3 8 11")
+    let lt = w < vec<i64, 4>.splat(2)
+    check("i64 < any", str(lt.any()) + " " + str(lt[1]) + " " + str(lt[2]), "true true false")
+    let ws: i64[] = [10, 20, 30, 40, 50]
+    let mut acc = vec<i64, 4>.load(ws, 1)
+    acc -= vec<i64, 4>.splat(5)
+    acc.store(ws, 0)
+    check("i64 load store", str(tarray_get(ws, 0)) + " " + str(tarray_get(ws, 3)) + " " + str(tarray_get(ws, 4)), "15 45 50")
+    let lst = [3, 1, 4, 1]
+    check("i64 of a list value", str(vec<i64, 4>.of(lst).max()), "4")
+    check("i64 len", lanes_str(str(len(w)), len(big)), "4/4")
+
+fn main()
+    f32_checks()
+    f64_checks()
+    i32_checks()
+    i64_checks()
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

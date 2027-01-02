@@ -1907,10 +1907,30 @@ static int      nova_int_str_cache_inited;
    nova_rc_inc_count/nova_rc_dec_count ("debug-only stat" -- approximately right is enough). */
 static int64_t g_findtag_ambiguous_count = 0;
 static int     g_findtag_diag_on = 0;
+/* C-01 §8.96 (the Phase 1 gate, roadmap: "a runtime counter shows 0 calls to nova_mem_find_tag
+   from code whose types are known"): two more tallies under the same flag. g_probe_call_count
+   counts every call of nova_mem_probe_tag, the full header probe that guesses whether an
+   arbitrary word is an object; g_strlit_walk_count counts every nova_is_readable_str that has to
+   walk the loaded-module ranges to decide whether a header-less word is a static literal. With
+   tags on, a native runtime reaches neither from typed code (§8.79), so a whole-suite run with the
+   flag set must print 0 for both; a tags-off runtime prints the probe's real traffic, which is the
+   counter's negative control. Both sit behind tests the hot paths do not reach with tags on, so
+   the flag costs nothing there when unset. Relaxed atomic adds: the counters are bumped from every
+   carrier, and a plain ++ would be a data race (MSVC has no __atomic builtins; there it stays a
+   plain add, approximate like nova_rc_inc_count). */
+static int64_t g_probe_call_count = 0;
+static int64_t g_strlit_walk_count = 0;
+#if defined(__GNUC__) || defined(__clang__)
+#define NOVA_DIAG_COUNT(c) ((void)__atomic_fetch_add(&(c), 1, __ATOMIC_RELAXED))
+#else
+#define NOVA_DIAG_COUNT(c) ((void)((c)++))
+#endif
 static void nova_findtag_ambiguity_dump(void) {
     fprintf(stderr, "=== NOVA find_tag ambiguity stats ===\n");
     fprintf(stderr, "  ambiguous (plausible-object, unconfirmed) probes: %lld\n",
             (long long)g_findtag_ambiguous_count);
+    fprintf(stderr, "  header probe calls (nova_mem_probe_tag): %lld\n", (long long)g_probe_call_count);
+    fprintf(stderr, "  string module-range walks (nova_is_readable_str): %lld\n", (long long)g_strlit_walk_count);
 }
 
 /* NOVA_TAGS_ACTIVE: see the C-01 tagged-int block below for the convention and its history. Its
@@ -1932,6 +1952,7 @@ const int nova_debug_tags_active = NOVA_TAGS_ACTIVE;
    (structural bounds per kind, the envelope, the int-str cache). Used by nova_mem_find_tag in a
    tags-off build and under NOVA_FREESTANDING, whose objects live outside the object space. */
 static NovaMemTag nova_mem_probe_tag(void* ptr) {
+    if (g_findtag_diag_on) NOVA_DIAG_COUNT(g_probe_call_count);
     if (!ptr) return (NovaMemTag)-1;
     uintptr_t addr = (uintptr_t)ptr;
     if (addr < 0x10000ULL) return (NovaMemTag)-1;
@@ -2043,7 +2064,7 @@ static NovaMemTag nova_mem_probe_tag(void* ptr) {
        reaches this line has passed every "plausibly an object" test without yet being confirmed
        -- exactly the ambiguity this counter exists to measure. See its declaration for why the
        tally itself, not just the report, stays behind the flag. */
-    if (g_findtag_diag_on) g_findtag_ambiguous_count++;
+    if (g_findtag_diag_on) NOVA_DIAG_COUNT(g_findtag_ambiguous_count);
     if (!NOVA_RC_VALID(ptr)) return (NovaMemTag)-1;
     /* A live object reachable as an operand always carries a positive reference
        count (every allocator path initializes rc=1). A stray integer that happens
@@ -3482,6 +3503,7 @@ static int nova_is_readable_str(const void* ptr) {
        strict. With tags on, an odd word (a tagged int) is never a string either. */
     if (g_strlit_strict && g_lit_relocated) return 0;
     if (NOVA_TAGS_ACTIVE && (a & 1)) return 0;
+    if (g_findtag_diag_on) NOVA_DIAG_COUNT(g_strlit_walk_count);
 #if defined(_WIN32) || defined(NOVA_FREESTANDING) || defined(__linux__) || defined(__APPLE__)
     /* Exact module ranges on every supported target: PE header (Windows), __heap_base (wasm),
        dl_iterate_phdr (Linux), dyld LC_SEGMENT_64 (Darwin). No scanning anywhere. */
@@ -4452,14 +4474,24 @@ int64_t nova_rt_list_append_fraw(int64_t handle, int64_t bits) {
 /* S4.2: typed float READ. Returns raw IEEE-754 double bits regardless of storage mode -> no
    compile-time consistency requirement and no box-chase for kind=2. kind=2: the inline bits ARE
    the double; else: unbox the boxed float. The compiler emits this for a NON-TAINTED floatlist
-   read and types the result float (downstream uses fadd/fcmp/float_to_str). */
+   read and types the result float (downstream uses fadd/fcmp/float_to_str).
+   CONTRACT (C-01 §8.103): never writes a NovaList header. The compiler's inline read
+   (ire_emit_list_read_inline) marks this call !noalias to the header loads, so LLVM hoists them
+   out of a loop past it; a write to any list's data/size/cap/elem_kind here would be missed. */
 int64_t nova_rt_list_get_f(int64_t handle, int64_t index) {
     NovaList* list = (NovaList*)(uintptr_t)handle;
     int64_t i = index < 0 ? index + list->size : index;
     if (i < 0 || i >= list->size) nova_index_oob("list", index, list->size);   /* 3.1: stops */
     index = i;
     if (list->elem_kind == 2) return list->data[index];   /* raw double bits, no deref */
-    return nova_rt_unbox(list->data[index]);              /* boxed float -> raw double bits */
+    /* C-01 §8.103: any other element as a double. An int stored into a float list (through an
+       alias the compiler cannot see: `ys[2] = 10` where ys is xs) is a number, not a bit pattern;
+       nova_rt_unbox handed its int value (10, or a bool box's 0/1) back as double bits, 4.9e-323.
+       nova_elem_to_double reads a float box's payload exactly as before and converts the rest. */
+    double d = nova_elem_to_double(list->data[index]);
+    int64_t bits;
+    memcpy(&bits, &d, sizeof bits);
+    return bits;
 }
 /* S4.2 escape-survival helpers. list_is_kind2: SOUND runtime guard — true iff the list is still the
    raw-double homogeneous mode (elem_kind==2). Any conflicting write deopts kind 2->0 and every alias
@@ -4581,7 +4613,10 @@ int64_t nova_rt_list_get(int64_t handle, int64_t index) {
    Kind 1 -> the raw int as stored. Kind 0 -> the uniform element decoded to a raw int; sound only
    because, under the gate, kind 0 never holds a raw int (§7.3). Kind 2 cannot reach a typed int
    read; it is handled like the generic path's float egress for totality. Emitted only behind
-   NOVA_EMIT_TAGS. Same bounds/negative-index behaviour as nova_rt_list_get. */
+   NOVA_EMIT_TAGS. Same bounds/negative-index behaviour as nova_rt_list_get.
+   CONTRACT (C-01 §8.103): like nova_rt_list_get_f, never writes a NovaList header (the inline
+   int read hoists the header loads past this call). nova_rt_list_get's kind-2 egress allocates a
+   fresh box, which is not a header of any existing list. */
 int64_t nova_rt_list_get_i(int64_t handle, int64_t index) {
     void* p = (void*)(uintptr_t)handle;
     if (!p || nova_mem_find_tag(p) != NOVA_MEM_LIST) return 0;
@@ -9329,6 +9364,8 @@ static int64_t nova_struct_meta_drop(int64_t hash);              /* L10 Drop */
 static const char* nova_struct_meta_ftype(int64_t hash, int idx);
 static const char* nova_struct_meta_name(int64_t hash);
 static int nova_struct_meta_is_variant(int64_t hash);           /* C-01 §8.71 */
+static int64_t nova_struct_base_hash(int64_t hash);              /* C-01 §8.90 */
+static int64_t nova_struct_slot_uniform(const int64_t* s, int64_t i);   /* C-01 §8.90 */
 
 typedef struct NovaResult NovaResult;
 static int nova_result_probe(int64_t handle, NovaResult** out);   /* with the Result accessors */
@@ -10271,21 +10308,56 @@ int64_t nova_rt_field_get(int64_t val, int64_t name) {
    time, a value whose type does not declare that field (the compiled guard compares slot 0
    against every declaring type first). Reading the flat-map slot anyway was an out-of-bounds or
    foreign-field read; this names the field and the receiver's type and panics instead. A null
-   receiver returns, so the guarded read keeps its documented null -> 0 result. */
-int64_t nova_rt_field_missing(int64_t val, int64_t name) {
-    /* null: the read or write that follows goes through the 0 returned here and yields 0 (C-13c,
-       null is absence). C-01 §8.83 made null the NOVA_BOX_NULL cell, which is null as much as raw 0. */
-    if (val == 0 || nova_is_null_value(val)) return 0;
+   receiver (the raw 0 of an unset pointer) returns, so the guarded read keeps its documented
+   0 result. The null VALUE (C-01 §8.83, its own singleton since null stage 0) is a missing value
+   read as a struct: it stops here and says so (null safety, roadmap Phase 3), where before §8.83 it
+   was the raw 0 and read 0. Returning would let the read that follows index the 2-word box. */
+/* The struct type name of a uniform value that is a struct, else NULL; *is_int says whether it is a
+   tagged int. C-01 §8.80: an odd value is a tagged int (a compiled type-hash read gives it 0); it is
+   named as one and never looked up as an address. C-01 §8.100: `hash` is the slot-0 type hash the
+   compiled guard already read (0 when the caller read none). A struct the heap does not know is a
+   STACK struct (escape analysis puts one there when the guard's call is all that sees it), whose
+   type only that hash can name: the runtime cannot tell a stack address from any other, so it
+   never reads one itself. */
+static const char* nova_uniform_struct_name(int64_t val, int64_t hash, int* is_int) {
+    *is_int = NOVA_TAGS_ACTIVE && (val & 1);
+    if (*is_int) return NULL;
+    if (nova_rt_is_struct_value(val)) return nova_struct_meta_name(((const int64_t*)(uintptr_t)val)[0]);
+    if (hash != 0 && (uint64_t)val > 0x10000ULL && nova_mem_find_tag((void*)(uintptr_t)val) == (NovaMemTag)-1)
+        return nova_struct_meta_name(hash);
+    return NULL;
+}
+
+int64_t nova_rt_field_missing(int64_t val, int64_t name, int64_t hash) {
+    if (val == 0) return 0;   /* null: the field read that follows yields 0 (C-13c, null is absence) */
     const char* want = ((uint64_t)name > 0x10000ULL) ? (const char*)(uintptr_t)name : "?";
-    const char* tn = NULL;
-    /* C-01 §8.80: an odd value is a tagged int (the compiled guard reads its type hash as 0); it
-       is named as one and never looked up as an address. */
-    int is_int = NOVA_TAGS_ACTIVE && (val & 1);
-    if (!is_int && nova_rt_is_struct_value(val)) tn = nova_struct_meta_name(((const int64_t*)(uintptr_t)val)[0]);
+    int is_int;
+    const char* tn = nova_uniform_struct_name(val, hash, &is_int);
     char msg[256];
     if (tn) snprintf(msg, sizeof msg, "field '%s' does not exist on a value of type '%s'", want, tn);
     else if (is_int) snprintf(msg, sizeof msg, "field '%s' used on an int, which has no fields", want);
+    else if (nova_is_null_value(val)) snprintf(msg, sizeof msg, "field '%s' read from null (a missing value)", want);
     else snprintf(msg, sizeof msg, "field '%s' read from a value that is not a struct (a dict is read with x[\"%s\"])", want, want);
+    fprintf(stderr, "nova: panic: %s\n", msg);
+    nova_panic(msg);
+    return 0;                                 /* unreachable */
+}
+
+/* C-01 §8.97: an argument for a parameter declared as a struct, which the compiler could not prove
+   is one (a dict value, an untyped parameter), did not carry that struct's type hash (the compiled
+   check compares slot 0 first). The callee reads it at that struct's field slots unguarded, so a
+   tagged int was loaded from as an address; this stops instead, naming the parameter (`what` is
+   the compiled "parameter 'p' of f() expects a T") and what was passed. The null value and a raw 0
+   pass: the callee's field read reports a read from null itself, and a null test in it still works. */
+int64_t nova_rt_param_check(int64_t val, int64_t what, int64_t hash) {
+    if (val == 0 || nova_is_null_value(val)) return 0;
+    const char* want = ((uint64_t)what > 0x10000ULL) ? (const char*)(uintptr_t)what : "a parameter expects a struct";
+    int is_int;
+    const char* tn = nova_uniform_struct_name(val, hash, &is_int);
+    char msg[320];
+    if (tn) snprintf(msg, sizeof msg, "%s, got a value of type '%s'", want, tn);
+    else if (is_int) snprintf(msg, sizeof msg, "%s, got an int", want);
+    else snprintf(msg, sizeof msg, "%s, got a value that is not a struct", want);
     fprintf(stderr, "nova: panic: %s\n", msg);
     nova_panic(msg);
     return 0;                                 /* unreachable */
@@ -10302,7 +10374,7 @@ int64_t nova_rt_field_get_strict(int64_t val, int64_t name) {
        stack struct) keeps the lookup's answer. */
     if (!found && val != 0) {
         int is_int = NOVA_TAGS_ACTIVE && (val & 1);
-        if (is_int || nova_mem_find_tag((void*)(uintptr_t)val) != (NovaMemTag)-1) nova_rt_field_missing(val, name);
+        if (is_int || nova_mem_find_tag((void*)(uintptr_t)val) != (NovaMemTag)-1) nova_rt_field_missing(val, name, 0);
     }
     return v;
 }
@@ -10379,6 +10451,89 @@ static inline int64_t nova_from_double(double d) {
    as it is and a typed int through nova_rt_int_to_float. Before, the uniform int's own bits were
    read as a double: sqrt of a list element 9 gave 6.7e-162. */
 int64_t nova_rt_uniform_to_float(int64_t v) { return nova_from_double(nova_to_double(v)); }
+
+/* ── C-01 §8.102 (roadmap C.1): vec<T, N> ─────────────────────────────────────────────────────
+   Vectors are LLVM vector values in compiled code; the runtime only checks their array accesses
+   and reports failures.
+
+   A load or store of N lanes at `pos` is checked ONCE, not per lane: nova_rt_vec_view returns the
+   typed array `h` if it is one of element kind `kind`, else a static empty view, and the compiled
+   code tests pos >= 0 && pos <= view->size - N (size <= 2^40, so the subtraction cannot overflow)
+   before one vector access to data + pos. The view writes nothing and always returns, which is what
+   lets LLVM hoist it (and the size/data loads after it) out of a loop that stores nothing; it is
+   declared readonly for that, listed in tools/ir_attrs_debt.txt because find_tag hides it from
+   clang. Thread safety: it reads an array header like every other typed-array read; the sentinel
+   is never written. */
+static const NovaTypedArray nova_vec_empty_view = { NULL, 0, 0, -1 };
+
+int64_t nova_rt_vec_view(int64_t h, int64_t kind) {
+    NovaTypedArray* a = nova_ta_of(h);
+    if (!a || a->kind != kind || !a->data) return (int64_t)(uintptr_t)&nova_vec_empty_view;
+    return (int64_t)(uintptr_t)a;
+}
+
+static const char* nova_vec_kind_name(int64_t k) {
+    static const char* const names[NOVA_TA_KINDS] = { "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64", "f32", "f64" };
+    return (k >= 0 && k < NOVA_TA_KINDS) ? names[k] : "?";
+}
+
+static void nova_vec_fail(const char* msg) {
+    fprintf(stderr, "nova: panic: %s\n", msg);
+    nova_panic(msg);                          /* contained if spawned, fatal in main */
+    abort();                                  /* not reached: nova_panic exits or longjmps */
+}
+
+/* A failed check of nova_rt_vec_view's caller, named: not a typed array, the wrong element kind,
+   or the lanes past either end. Never returns. */
+void nova_rt_vec_oob(int64_t h, int64_t pos, int64_t lanes, int64_t kind, int64_t line) {
+    char msg[256];
+    NovaTypedArray* a = nova_ta_of(h);
+    const char* want = nova_vec_kind_name(kind);
+    if (!a)
+        snprintf(msg, sizeof msg, "line %lld: vec<%s, %lld> load/store needs a %s[] typed array, and this value is not a typed array",
+                 (long long)line, want, (long long)lanes, want);
+    else if (a->kind != kind)
+        snprintf(msg, sizeof msg, "line %lld: vec<%s, %lld> load/store needs a %s[] typed array, and this one is %s[]",
+                 (long long)line, want, (long long)lanes, want, nova_vec_kind_name(a->kind));
+    else
+        snprintf(msg, sizeof msg, "line %lld: vec<%s, %lld> load/store at index %lld needs %lld elements from there, and the %s[] has length %lld",
+                 (long long)line, want, (long long)lanes, (long long)pos, (long long)lanes, want, (long long)a->size);
+    nova_vec_fail(msg);
+}
+
+void nova_rt_vec_lane_oob(int64_t idx, int64_t lanes, int64_t line) {
+    char msg[160];
+    snprintf(msg, sizeof msg, "line %lld: lane index %lld is out of range for a vec of %lld lanes (0 to %lld)",
+             (long long)line, (long long)idx, (long long)lanes, (long long)(lanes - 1));
+    nova_vec_fail(msg);
+}
+
+/* Lane `i` of `vec<T, n>.of(lst)` for a list that is not a literal (a literal's elements are
+   lowered one by one): the list must have exactly n elements. A float lane (kind f32/f64) comes
+   back as raw double bits, an int lane as the int. Reads every storage kind of NovaList in place,
+   without deopting it: kind 2 holds raw doubles, kind 1 raw ints, kind 0 uniform values. */
+int64_t nova_rt_vec_list_lane(int64_t lst, int64_t i, int64_t n, int64_t kind, int64_t line) {
+    char msg[200];
+    const char* want = nova_vec_kind_name(kind);
+    NovaList* l = (lst && nova_mem_find_tag((void*)(uintptr_t)lst) == NOVA_MEM_LIST) ? (NovaList*)(uintptr_t)lst : NULL;
+    if (!l || l->size != n || i < 0 || i >= n) {
+        snprintf(msg, sizeof msg, "line %lld: vec<%s, %lld>.of needs a list of %lld elements, and this %s",
+                 (long long)line, want, (long long)n, (long long)n, l ? "list has a different length" : "value is not a list");
+        nova_vec_fail(msg);
+    }
+    int64_t v = l->data[i];
+    int is_float = (kind == NOVA_TA_F32 || kind == NOVA_TA_F64);
+    if (l->elem_kind == 1)
+        return is_float ? nova_from_double((double)v) : v;
+    if (is_float)
+        return l->elem_kind == 2 ? v : nova_from_double(nova_to_double(v));
+    if (l->elem_kind == 2 || (nova_is_box(v) && ((NovaBox*)(uintptr_t)v)->kind == NOVA_BOX_FLOAT)) {
+        snprintf(msg, sizeof msg, "line %lld: element %lld of vec<%s, %lld>.of is a float; int lanes take ints (convert with int(x))",
+                 (long long)line, (long long)i, want, (long long)n);
+        nova_vec_fail(msg);
+    }
+    return nova_rt_unbox(v);
+}
 
 /* C-01 §8.52: `a ** b` where an operand is a uniform value (`any`), answered by the operands'
    kinds as the typed forms answer: two ints give the exact int nova_rt_int_pow gives (uniform:
@@ -11023,7 +11178,15 @@ int64_t nova_rt_eq(int64_t a, int64_t b) {
         if (na != nb) return 0;
         const int64_t* sa = (const int64_t*)pa;
         const int64_t* sb = (const int64_t*)pb;
-        if (na > 0 && sa[0] != sb[0]) return 0;
+        if (na > 0 && sa[0] != sb[0]) {
+            /* C-01 §8.90: two layouts of one generic struct (an instance and the generic one, or
+               two instances) are equal when their fields are, compared as uniform values. */
+            if (nova_struct_base_hash(sa[0]) != nova_struct_base_hash(sb[0])) return 0;
+            for (int64_t i = 1; i < na; i++) {
+                if (!nova_rt_eq(nova_struct_slot_uniform(sa, i), nova_struct_slot_uniform(sb, i))) return 0;
+            }
+            return 1;
+        }
         for (int64_t i = 1; i < na; i++) {
             if (!nova_rt_eq(sa[i], sb[i])) return 0;
         }
@@ -11043,7 +11206,7 @@ int64_t nova_rt_type_hash(int64_t val) {
     void* ptr = (void*)(uintptr_t)val;
     NovaMemTag tag = nova_mem_find_tag(ptr);
     switch (tag) {
-        case NOVA_MEM_STRUCT: return ((int64_t*)ptr)[0]; /* slot 0 = type hash */
+        case NOVA_MEM_STRUCT: return nova_struct_base_hash(((int64_t*)ptr)[0]); /* slot 0 = type hash; §8.90 an instance's is its generic struct's */
         case NOVA_MEM_LIST:    return 6385440353LL;       /* djb2("list") */
         case NOVA_MEM_DICT:    return 6385152329LL;       /* djb2("dict") */
         case NOVA_MEM_RAW:     return 6954031493116LL;    /* djb2("string") */
@@ -26086,8 +26249,11 @@ int64_t nova_rt_hash(int64_t val) {
         const int64_t* s = (const int64_t*)ptr;
         int64_t n = NOVA_STRUCT_NSLOTS(ptr);
         uint64_t h = (n > 0) ? (uint64_t)s[0] : 14695981039346656037ULL;
+        /* C-01 §8.90: an instance hashes as its generic struct with uniform fields, as == compares it. */
+        int inst = n > 0 && nova_struct_base_hash(s[0]) != s[0];
+        if (inst) h = (uint64_t)nova_struct_base_hash(s[0]);
         for (int64_t i = 1; i < n; i++) {
-            h ^= (uint64_t)nova_rt_hash(s[i]);
+            h ^= (uint64_t)nova_rt_hash(inst ? nova_struct_slot_uniform(s, i) : s[i]);
             h *= 1099511628211ULL;
         }
         return (int64_t)h;
@@ -26126,10 +26292,16 @@ typedef struct {
     int64_t  size;      /* total element count */
 } NovaTensor;
 
+/* Element count of a shape. C-01 §8.108: the product of the dimensions is checked; a shape
+   whose element count does not fit in int64 returns -1 (signed overflow in C is UB and a
+   wrapped count could match a short data list or under-allocate). Every caller already
+   treats a negative count as a bad shape and returns the null tensor (0). */
 static int64_t nova_tensor_size_from_shape(NovaList* shape) {
     if (!shape || shape->size == 0) return 0;
     int64_t s = 1;
-    for (int64_t i = 0; i < shape->size; i++) s *= nova_list_int_at(shape, i);   /* §8.19: a shape list is uniform */
+    for (int64_t i = 0; i < shape->size; i++) {
+        if (__builtin_mul_overflow(s, nova_list_int_at(shape, i), &s)) return -1;   /* §8.19: a shape list is uniform */
+    }
     return s;
 }
 
@@ -27730,8 +27902,12 @@ static int nova_sum_is_option(const NovaResult* r) {
 
 /* C-01 §8.71: a new cell of the same kind (Result or Option) as `like`, for map / map_err / error
    context, so mapping an Option keeps it an Option. */
+int64_t nova_rt_some(int64_t value);
+int64_t nova_rt_none(void);
 static int64_t nova_sum_repack(const NovaResult* like, int64_t tag, int64_t value) {
-    return nova_sum_pack(tag, value, nova_sum_is_option(like));
+    if (like == NULL || nova_sum_is_option(like))   /* C-01 §8.98: an Option is built as some() builds it */
+        return tag == 0 ? nova_rt_some(value) : nova_rt_none();
+    return nova_sum_pack(tag, value, 0);
 }
 
 int64_t nova_rt_ok(int64_t value) {
@@ -27744,14 +27920,46 @@ int64_t nova_rt_err(int64_t value) {
     return nova_result_pack(1, value);
 }
 
+/* C-01 §8.98 (null safety stage 3, the niche layout): an optional of a heap value is that value or
+   null, as Kotlin's and Swift's optional references are, so a checked `T?` IS the value (`r.x` after
+   `if r != null`). `some(v)` is v itself when v is a heap object the object space knows -- a string,
+   list, dict, byte buffer, channel, iterator or user struct; not a float/bool box and not an
+   unhashed runtime struct such as a Result/Option cell -- and `none` is the null singleton for every
+   T (null is the one word for a missing value, §8.83). A scalar payload (an int, float or bool, which
+   has no spare value to mean "none" with tags off) and anything that could be read as an optional
+   itself (null, the absent raw 0, a Result/Option cell) keep the Some cell, so `some(none)` is still
+   Some(null).
+   Every reader takes both forms: nova_rt_option_tag answers Some for a present plain value and
+   None for null, nova_rt_option_value gives the value itself, and unwrap, `?`, unwrap_or, map,
+   and_then, or_else and is_some/is_none do the same (nova_opt_view).
+   Ownership: the compiler treats some()'s result as a fresh box with a count of its own, released
+   once its match or `?` has read it (C-01 §8.75), and such a release of a cell never touches the
+   payload. A bare v must survive that release, so it gets one count here: the release gives it
+   back, and where a cell would have been kept (stored, returned, passed on) v keeps that count,
+   which never frees anything early. */
+static int nova_opt_niche(int64_t v) {
+    if (v == 0 || nova_is_null_value(v)) return 0;
+    NovaMemTag t = nova_mem_find_tag((void*)(uintptr_t)v);
+    if ((int32_t)t < 0 || t == NOVA_MEM_BOX) return 0;
+    if (t == NOVA_MEM_STRUCT) return NOVA_STRUCT_HASHED((void*)(uintptr_t)v) ? 1 : 0;
+    return 1;
+}
+
+/* v with one more count, which the caller owns (see Ownership above). */
+static int64_t nova_opt_retain(int64_t v) {
+    nova_rc_inc(v);
+    return v;
+}
+
 int64_t nova_rt_some(int64_t value) {
     nova_cur()->is_result = 1;
+    if (nova_opt_niche(value)) return nova_opt_retain(value);
     return nova_sum_pack(0, value, 1);
 }
 
 int64_t nova_rt_none(void) {
     nova_cur()->is_result = 1;
-    return nova_sum_pack(1, 0, 1);
+    return nova_rt_null();
 }
 
 /* parse_int_safe(s) -> Result<int,string>: ok(n) iff the whole string (modulo
@@ -27896,16 +28104,50 @@ static int64_t nova_result_tag_is(int64_t handle, int64_t tag) {
 int64_t nova_rt_is_ok(int64_t handle) { return nova_result_tag_is(handle, 0); }
 int64_t nova_rt_is_err(int64_t handle) { return nova_result_tag_is(handle, 1); }
 /* C-01 §8.83: null is the None of every optional (`T?` is `Option<T>`), so is_none(null) holds. */
-int64_t nova_rt_is_some(int64_t handle) { return !nova_is_null_value(handle) && nova_result_tag_is(handle, 0); }
-int64_t nova_rt_is_none(int64_t handle) { return nova_is_null_value(handle) || nova_result_tag_is(handle, 1); }
-
-/* C-01 §8.83: the tag a Some/None match compares (the compiler's ir_emit_match_tag). null and the
-   missing value (raw 0) are None; anything else reads slot 0 as the inline read does (a tagged int
-   reads as 0 there, as the inline read's low-bit test answers). */
+/* C-01 §8.83: the tag a Some/None match compares (the compiler's ir_emit_match_tag). null is None,
+   and so is raw 0 with tags on, where no value is 0 (an int is tagged) and 0 is the old missing
+   value; with tags off 0 is the int 0, a present value. C-01 §8.93: a Result/Option cell answers its
+   own tag; any other value is present, so it is Some(itself) (nova_rt_option_value gives the
+   payload). This read slot 0 of every non-null value as a cell before, so `{"a": 1}["a"] ?? 9` read
+   the payload slot of the int and crashed (both modes; a string's first bytes decided its arm), and
+   `{"z": 0}["z"] ?? 9` was 9 with tags off. nova_result_probe asks the object space first, so a
+   plain int, a string, a box or a foreign pointer is never read. */
 int64_t nova_rt_option_tag(int64_t v) {
-    if (v == 0 || nova_is_null_value(v)) return 1;
-    if (v & 1) return 0;
-    return ((const NovaResult*)(uintptr_t)v)->tag;
+#if NOVA_TAGS_ACTIVE
+    if (v == 0) return 1;
+#endif
+    if (nova_is_null_value(v)) return 1;
+    NovaResult* r = NULL;
+    if (!nova_result_probe(v, &r)) return 0;
+    return r->tag;
+}
+
+/* C-01 §8.93: the payload a Some arm binds: a cell's slot 1, or a present plain value itself (the
+   Some(itself) of nova_rt_option_tag). It neither keeps nor counts what it returns (a reader, as
+   the slot read it replaces). */
+int64_t nova_rt_option_value(int64_t v) {
+    NovaResult* r = NULL;
+    if (nova_result_probe(v, &r)) return r->value;
+    return v;
+}
+
+/* C-01 §8.83: null is the None of every optional (`T?` is `Option<T>`), so is_none(null) holds.
+   C-01 §8.93: the same answer as a Some/None match (nova_rt_option_tag): a present plain value is
+   Some, and no value is read as a cell unless it is one. */
+int64_t nova_rt_is_some(int64_t handle) { return nova_rt_option_tag(handle) == 0; }
+int64_t nova_rt_is_none(int64_t handle) { return nova_rt_option_tag(handle) == 1; }
+
+/* C-01 §8.98: a Result/Option-shaped value as (tag, payload) for the accessors below: a cell answers
+   its own slots, null is None (payload 0), and any other value is the niche layout's Some(itself).
+   The cell, or NULL for the two plain forms, is returned for a caller that rebuilds one of its kind.
+   A handle of 0 (a function that ended without a value) still panics by name (nova_result_need). */
+static NovaResult* nova_opt_view(int64_t handle, const char* op, int64_t* tag, int64_t* value) {
+    NovaResult* r = NULL;
+    if (nova_is_null_value(handle)) { *tag = 1; *value = 0; return NULL; }
+    if (nova_result_probe(handle, &r)) { *tag = r->tag; *value = r->value; return r; }
+    (void)nova_result_need(handle, op);
+    *tag = 0; *value = handle;
+    return NULL;
 }
 
 int64_t nova_rt_unwrap(int64_t handle) {
@@ -27913,7 +28155,9 @@ int64_t nova_rt_unwrap(int64_t handle) {
         fprintf(stderr, "nova: unwrap called on None\n");
         nova_panic("unwrap called on Err/None");
     }
-    NovaResult* r = nova_result_need(handle, "unwrap");
+    NovaResult* r = NULL;
+    if (handle != 0 && !nova_result_probe(handle, &r)) return handle;   /* C-01 §8.98: Some(itself) */
+    r = nova_result_need(handle, "unwrap");
     if (r->tag != 0) {
         if (r->value != 0) {
             void* vp = (void*)(uintptr_t)r->value;
@@ -28018,8 +28262,9 @@ int64_t nova_rt_unwrap_or(int64_t handle, int64_t default_val) {
 }
 
 int64_t nova_rt_result_tag(int64_t handle) {
-    NovaResult* r = nova_result_need(handle, "result_tag");
-    return r->tag;
+    int64_t tag, value;
+    (void)nova_opt_view(handle, "result_tag", &tag, &value);
+    return tag;
 }
 
 /* `x?`. The answer is decided by what `handle` IS, not by the is_result flag.
@@ -28035,6 +28280,13 @@ int64_t nova_rt_try_unwrap_value(int64_t handle) {
     NovaTaskState* t = nova_cur();
     t->is_result = 0;
     NovaResult* r = NULL;
+    if (nova_is_null_value(handle)) {
+        /* C-01 §8.98: null is the None of every optional (none is null), so `x?` returns it. */
+        t->error_flag = 1;
+        t->error_msg = 0;
+        t->error_is_raw = 1;
+        return handle;
+    }
     if (nova_result_probe(handle, &r)) {
         if (r->tag == 0) {
             t->error_flag = 0;
@@ -28051,6 +28303,9 @@ int64_t nova_rt_try_unwrap_value(int64_t handle) {
             return handle;
         }
     }
+    /* C-01 §8.98: a plain value is its own Some (the niche layout), so no error: an error flag left
+       by an earlier `?` on a None must not make this one return early. */
+    t->error_flag = 0;
     return handle;
 }
 
@@ -28080,36 +28335,42 @@ int64_t nova_rt_wrap_error_context(int64_t result_handle, int64_t fn_name, int64
     return nova_result_pack(1, (int64_t)(uintptr_t)nova_fat_str_create(m, strlen(m)));
 }
 
+/* C-01 §8.98: the four combinators read through nova_opt_view, so a plain value is Some(itself) and
+   null is None; a mapped plain value is an Option again (nova_sum_repack with no cell). */
 int64_t nova_rt_result_map(int64_t handle, int64_t closure) {
-    NovaResult* r = nova_result_need(handle, "result_map");
-    if (r->tag != 0) return handle;
+    int64_t tag, value;
+    NovaResult* r = nova_opt_view(handle, "result_map", &tag, &value);
+    if (tag != 0) return handle;
     int64_t* rec = (int64_t*)(uintptr_t)closure;
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
-    return nova_sum_repack(r, 0, fn(closure, r->value));
+    return nova_sum_repack(r, 0, fn(closure, value));
 }
 
 int64_t nova_rt_result_map_err(int64_t handle, int64_t closure) {
-    NovaResult* r = nova_result_need(handle, "result_map_err");
-    if (r->tag == 0) return handle;
+    int64_t tag, value;
+    NovaResult* r = nova_opt_view(handle, "result_map_err", &tag, &value);
+    if (tag == 0 || r == NULL) return handle;
     int64_t* rec = (int64_t*)(uintptr_t)closure;
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
-    return nova_sum_repack(r, 1, fn(closure, r->value));
+    return nova_sum_repack(r, 1, fn(closure, value));
 }
 
 int64_t nova_rt_result_and_then(int64_t handle, int64_t closure) {
-    NovaResult* r = nova_result_need(handle, "result_and_then");
-    if (r->tag != 0) return handle;
+    int64_t tag, value;
+    (void)nova_opt_view(handle, "result_and_then", &tag, &value);
+    if (tag != 0) return handle;
     int64_t* rec = (int64_t*)(uintptr_t)closure;
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
-    return fn(closure, r->value);
+    return fn(closure, value);
 }
 
 int64_t nova_rt_result_or_else(int64_t handle, int64_t closure) {
-    NovaResult* r = nova_result_need(handle, "result_or_else");
-    if (r->tag == 0) return handle;
+    int64_t tag, value;
+    (void)nova_opt_view(handle, "result_or_else", &tag, &value);
+    if (tag == 0) return handle;
     int64_t* rec = (int64_t*)(uintptr_t)closure;
     nova_fn1 fn = (nova_fn1)(uintptr_t)rec[0];
-    return fn(closure, r->value);
+    return fn(closure, value);
 }
 
 /* ── String formatting: format(template, args_list) ─────────────────────── */
@@ -30162,12 +30423,26 @@ static uint64_t nova_struct_bitmap_for_hash(int64_t hash) {
 /* CORE_GAP 0.8 — mutable managed-struct field write with correct ownership. Self-classifies the
    target slot via the type's managed-slot bitmap (slot-0 hash), so it is consistent with nova_rc_free
    BY CONSTRUCTION and needs no compile-time field type at the call site (handles arr[i].f = x where
-   the receiver's static type is unknown). do_inc=1 => SHARE (new value came from a slot, may alias):
-   inc-BEFORE-dec so a self-assign s.f=s.f or an aliased new==old survives. do_inc=0 => MOVE (new value
-   is a fresh uniquely-owned temp): store then release the old. Non-managed slots and unhashed/closure
-   objects: plain store. Arena structs are immortal (freed wholesale) -> no per-field RC, matching
-   rc_dec's arena no-op. */
-int64_t nova_rt_field_set(int64_t struct_val, int64_t slot, int64_t newv, int64_t do_inc) {
+   the receiver's static type is unknown). Bit 1 of `mode` (SHARE: the new value came from a slot or
+   may be a borrow, so it may alias) takes a count of the new value, inc-BEFORE-dec so a self-assign
+   s.f = s.f or an aliased new == old survives; without it the new value is MOVEd (a fresh temp whose
+   count the struct takes). Non-managed slots and unhashed/closure objects: plain store. Arena
+   structs are immortal (freed wholesale) -> no per-field RC, matching rc_dec's arena no-op.
+
+   C-01 §8.95 (roadmap 4.2): bit 2 (RELEASE) gives back the struct's count of the OLD value, so a
+   field rebound in a loop no longer keeps every value it held. The struct owns one count of each
+   managed field (make_struct takes it, nova_rc_free gives it back); after the store it owns one of
+   the new value, so the old one's is released, also when old == new (the inc above or the moved
+   count made it two). The compiler sets RELEASE only with FULLRC, where a field read held in a
+   variable across this write is COUNTED (C-01 §8.76 treats every non-scalar field write as a
+   release point), so the save/restore idiom `saved = obj.f; obj.f = new; ...; obj.f = saved` keeps
+   its own count of the old value; before §8.76 that idiom held an uncounted borrow, which is why
+   this used to store without releasing (the self-compile reconverge caught the use-after-free in
+   ti_infer_stmt_inner's ret_var save/restore). NO_FULLRC counts no variable, so it still leaks the
+   old value instead (safe, bounded by the number of writes). */
+#define NOVA_FS_SHARE   1
+#define NOVA_FS_RELEASE 2
+int64_t nova_rt_field_set(int64_t struct_val, int64_t slot, int64_t newv, int64_t mode) {
     int64_t* slots = (int64_t*)(uintptr_t)struct_val;
     if (!slots) return 0;
     /* Only a HASHED struct has a managed-slot bitmap; anything else is a plain store. */
@@ -30175,22 +30450,38 @@ int64_t nova_rt_field_set(int64_t struct_val, int64_t slot, int64_t newv, int64_
     if (NOVA_RC_COUNT((void*)slots) & NOVA_RC_ARENA_BIT) { slots[slot] = newv; return 0; }
     uint64_t mask = nova_struct_bitmap_for_hash(slots[0]);
     if (slot >= 1 && slot < 64 && ((mask >> (uint64_t)slot) & 1ull)) {
-        /* CORE_GAP 0.8: inc-NEW only (do_inc = new value is slot-sourced / may alias; a fresh temp is
-           MOVEd, so the struct takes its existing rc=1). We deliberately do NOT dec the OLD value:
-           NOVA field reads are BORROW-based -- field_get returns the field WITHOUT rc_inc -- so the
-           ubiquitous save/restore idiom `saved = obj.f; obj.f = new; ...; obj.f = saved` holds a LIVE,
-           un-counted borrow of the old value in `saved`. Dec'ing the old here would free it out from
-           under that borrow -> use-after-free (the self-compile reconverge caught exactly this in
-           ti_infer_stmt_inner's ret_var save/restore). Net: rc_free still releases the CURRENT field on
-           drop (inc-new balances that dec); a value that is REASSIGNED away leaks (safe, bounded by the
-           reassignment count) until field_get-inc / borrow tracking lands (tracked follow-on). This keeps
-           the headline 0.8 win -- managed fields are released on struct DROP -- while staying UAF-safe. */
-        if (do_inc) nova_rc_inc(newv);
+        int64_t oldv = slots[slot];
+        if (mode & NOVA_FS_SHARE) nova_rc_inc(newv);
         slots[slot] = newv;
+        if (mode & NOVA_FS_RELEASE) nova_rc_dec(oldv);
     } else {
         slots[slot] = newv;
     }
     return 0;
+}
+
+/* C-01 §8.90: a write of uniform value `newv` to slot `slot` of a generic struct's type-parameter
+   field, through a receiver whose layout the compiler did not prove. `base` is the generic
+   struct's hash: an object with that hash keeps the uniform slot (nova_rt_field_set); an instance
+   declares the slot int or float, and takes the value converted to its raw form, as the compiled
+   instance store would hold it. base 0 (the by-name write) checks every object's field type. */
+int64_t nova_rt_field_set_u(int64_t struct_val, int64_t slot, int64_t newv, int64_t mode, int64_t base) {
+    int64_t* slots = (int64_t*)(uintptr_t)struct_val;
+    if (slots && slot >= 1 && slots[0] != base) {
+        const char* ft = nova_struct_meta_ftype(slots[0], (int)(slot - 1));
+        if (ft && strcmp(ft, "int") == 0) {
+            slots[slot] = NOVA_TAGS_ACTIVE ? nova_rt_untag_int(newv) : newv;
+            return 0;
+        }
+        if (ft && strcmp(ft, "float") == 0) {
+            /* A float is boxed in a uniform value; anything else is an int (tagged with the gate). */
+            double d = nova_is_box(newv) ? nova_float_arg(newv)
+                     : (double)(NOVA_TAGS_ACTIVE ? nova_rt_untag_int(newv) : newv);
+            memcpy(&slots[slot], &d, 8);
+            return 0;
+        }
+    }
+    return nova_rt_field_set(struct_val, slot, newv, mode);
 }
 
 /* Write a field by NAME, resolved against the object's OWN slot-0 type hash.
@@ -30208,14 +30499,12 @@ int64_t nova_rt_field_set(int64_t struct_val, int64_t slot, int64_t newv, int64_
 
    WHY IT DELEGATES instead of storing directly: nova_rt_field_set above carries
    semantics that must not be duplicated -- the managed-slot bitmap test, the
-   arena-bit bypass, and above all inc-NEW-only. It deliberately does NOT dec the
-   old value, because NOVA field reads are BORROW-based (field_get returns without
-   an rc_inc), so the ubiquitous `saved = obj.f; obj.f = new; ...; obj.f = saved`
-   idiom holds a live un-counted borrow that a dec here would free out from under
-   -- the self-compile reconverge caught exactly that. A second copy of that
-   reasoning is a second place for it to drift, so: resolve the name, hand off. */
+   arena-bit bypass, and the SHARE/RELEASE ownership of its `mode` (C-01 §8.95: the
+   old value is released only when the compiler counted the borrows that could still
+   name it). A second copy of that reasoning is a second place for it to drift, so:
+   resolve the name, hand off. */
 int64_t nova_rt_field_set_by_name(int64_t struct_val, int64_t name,
-                                  int64_t newv, int64_t do_inc) {
+                                  int64_t newv, int64_t mode) {
     if (!nova_rt_is_struct_value(struct_val)) return 0;   /* null / non-struct: no-op */
     if ((uint64_t)name <= 0x10000ULL) return 0;           /* not a real string pointer */
     const char* want = (const char*)(uintptr_t)name;      /* NOVA string: NUL-terminated */
@@ -30224,9 +30513,26 @@ int64_t nova_rt_field_set_by_name(int64_t struct_val, int64_t name,
     for (int i = 0; i < fc; i++) {
         const char* fn = nova_struct_meta_fname(h, i);
         if (fn && strcmp(want, fn) == 0)
-            return nova_rt_field_set(struct_val, (int64_t)(i + 1), newv, do_inc);
+            return nova_rt_field_set(struct_val, (int64_t)(i + 1), newv, mode);
     }
     return 0;   /* unknown field -> no-op, mirroring field_get's "unknown -> null" */
+}
+
+/* C-01 §8.90: the by-name write of a UNIFORM value (a field name some generic struct declares as a
+   type parameter): resolved like nova_rt_field_set_by_name, then stored as nova_rt_field_set_u
+   stores it, converted to the raw int or double a slot declared int or float holds. */
+int64_t nova_rt_field_set_by_name_u(int64_t struct_val, int64_t name, int64_t newv, int64_t mode) {
+    if (!nova_rt_is_struct_value(struct_val)) return 0;
+    if ((uint64_t)name <= 0x10000ULL) return 0;
+    const char* want = (const char*)(uintptr_t)name;
+    int64_t h = ((const int64_t*)(uintptr_t)struct_val)[0];
+    int fc = nova_rt_field_count(struct_val, h);
+    for (int i = 0; i < fc; i++) {
+        const char* fn = nova_struct_meta_fname(h, i);
+        if (fn && strcmp(want, fn) == 0)
+            return nova_rt_field_set_u(struct_val, (int64_t)(i + 1), newv, mode, 0);
+    }
+    return 0;
 }
 
 /* Roadmap 4.2, runtime half: a managed-field store that RELEASES THE OLD VALUE, exactly once.
@@ -30341,6 +30647,9 @@ typedef struct {
     /* C-01 §8.71: an enum variant (nova_rt_register_struct_variant). Rendering only: a variant with
        no payload prints as its bare name, a record with no fields as "Name {}" (its __show). */
     int32_t       is_variant;
+    /* C-01 §8.90: an instance of a generic struct (`Box$g$int`, raw slots) records its generic
+       struct's hash here (nova_rt_register_struct_base); 0 for every other type. */
+    int64_t       base_hash;
 } NovaStructMeta;
 static NovaStructMeta g_struct_meta[NOVA_MAX_STRUCT_TYPES];
 static int            g_struct_meta_count = 0;
@@ -30364,6 +30673,7 @@ void nova_rt_register_struct_meta(int64_t hash, int64_t name_val, int64_t fcount
     g_struct_meta[idx].redact_mask = 0;
     g_struct_meta[idx].drop_fn = 0;
     g_struct_meta[idx].is_variant = 0;
+    g_struct_meta[idx].base_hash = 0;
 }
 void nova_rt_register_struct_field(int64_t hash, int64_t idx, int64_t fname_val, int64_t ftype_val) {
     for (int i = 0; i < g_struct_meta_count; i++) {
@@ -30392,6 +30702,32 @@ void nova_rt_register_struct_variant(int64_t hash) {
     for (int i = 0; i < g_struct_meta_count; i++) {
         if (g_struct_meta[i].hash == hash) { g_struct_meta[i].is_variant = 1; return; }
     }
+}
+/* C-01 §8.90: generic structs specialised per instance. A `type Box<T>  v: T` value built from raw
+   ints is an instance with its own type hash (its own field types and managed-slot bitmap above),
+   whose slot holds the raw int; one built from anything else keeps the generic (uniform) layout.
+   Identity is the generic struct's: dynamic dispatch, ==, hash and the compiled constructor tests
+   map an instance's hash to its base. g_struct_inst_count is 0 in a program with no instance, so
+   nothing else pays for the lookup. */
+static int g_struct_inst_count = 0;
+void nova_rt_register_struct_base(int64_t hash, int64_t base) {
+    for (int i = 0; i < g_struct_meta_count; i++) {
+        if (g_struct_meta[i].hash == hash) {
+            if (g_struct_meta[i].base_hash == 0) g_struct_inst_count++;
+            g_struct_meta[i].base_hash = base;
+            return;
+        }
+    }
+}
+static int64_t nova_struct_base_hash(int64_t hash) {
+    if (g_struct_inst_count == 0) return hash;
+    for (int i = 0; i < g_struct_meta_count; i++)
+        if (g_struct_meta[i].hash == hash) return g_struct_meta[i].base_hash ? g_struct_meta[i].base_hash : hash;
+    return hash;
+}
+/* Slot i (>= 1) of struct s as the uniform value an untyped reader holds. */
+static int64_t nova_struct_slot_uniform(const int64_t* s, int64_t i) {
+    return nova_field_slot_uniform(nova_struct_meta_ftype(s[0], (int)(i - 1)), s[i]);
 }
 static const NovaStructMeta* nova_struct_meta_for_hash(int64_t hash) {
     for (int i = 0; i < g_struct_meta_count; i++)

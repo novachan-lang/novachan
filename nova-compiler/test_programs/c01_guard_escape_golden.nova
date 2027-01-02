@@ -1,0 +1,108 @@
+// Golden for C-01 §8.100 (the Phase 2 gate's largest compiler gap): a struct passed to a function
+// that reads it through UNTYPED parameters (`fn add(a, b)`). Each such field read is guarded by a
+// type-hash compare whose failure path calls nova_rt_field_missing (or, for a parameter declared
+// as a struct, nova_rt_param_check). The IR's escape analysis took that call as one that may keep
+// its argument, so every struct reaching the guard went on the heap, and the count analysis took
+// it as a release, so `a` was counted, its count kept, and one struct leaked per call. The
+// return-slot reuse rule also refused a buffer read after the loop through a guard (a read split
+// into blocks). The study's structs benchmark without annotations took 1.3 s and 919 MB (with
+// annotations 15 ms). The allocation counts below are the guard: they are exact, unlike a time.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 10
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+type P
+    x: float
+    y: float
+
+// Untyped on purpose: these are the reads the guard covers.
+fn add(a, b)
+    return P { x: a.x + b.x, y: a.y + b.y }
+
+fn run(n)
+    p = P { x: 0.0, y: 0.0 }
+    d = P { x: 1.0, y: 2.0 }
+    i = 0
+    while i < n
+        p = add(p, d)
+        i = i + 1
+    return p.x + p.y
+
+// A struct parameter declared, called with values whose type the caller cannot prove (§8.97's
+// check at the call, nova_rt_param_check on its failure path).
+fn addp(a: P, b: P) -> P
+    return P { x: a.x + b.x, y: a.y + b.y }
+
+fn run_declared(n, start, step)
+    p = start
+    i = 0
+    while i < n
+        p = addp(p, step)
+        i = i + 1
+    return p.x + p.y
+
+// The reuse rule still holds: a value kept in a second variable inside the loop is a second slot,
+// so the buffer is not rebuilt under it.
+fn run_saved(n)
+    p = P { x: 0.0, y: 0.0 }
+    d = P { x: 1.0, y: 0.0 }
+    saved = p
+    i = 0
+    while i < n
+        p = add(p, d)
+        if i == 2
+            saved = p
+        i = i + 1
+    return str(saved.x) + " " + str(p.x)
+
+// A value read before the loop and after it (defined in a block that reaches the loop).
+fn run_before_after(n)
+    p = P { x: 5.0, y: 0.0 }
+    d = P { x: 1.0, y: 0.0 }
+    q = add(p, d)
+    i = 0
+    while i < n
+        p = add(p, d)
+        i = i + 1
+    return str(q.x) + " " + str(p.x)
+
+fn getx(v)
+    v.x
+
+fn main()
+    let a0 = alloc_count()
+    let l0 = live_count()
+    check("untyped add, answer", str(run(100000)), "300000.0")
+    let ad = alloc_count() - a0
+    let ld = live_count() - l0
+    // Base: one heap struct per call (100,000+), every one still live.
+    check("untyped add, no heap struct per call", str(ad < 100), "true")
+    check("untyped add, nothing left live", str(ld < 100), "true")
+    let a1 = alloc_count()
+    check("declared add, unproven args, answer", str(run_declared(100000, P { x: 0.0, y: 0.0 }, P { x: 0.5, y: 0.5 })), "100000.0")
+    check("declared add, no heap struct per call", str(alloc_count() - a1 < 100), "true")
+    check("saved value kept", run_saved(10), "3.0 10.0")
+    check("value from before the loop", run_before_after(4), "6.0 9.0")
+    check("guarded read of a heap struct", str(getx(P { x: 7.5, y: 0.0 })), "7.5")
+    let ps = [P { x: 1.0, y: 0.0 }, P { x: 2.0, y: 0.0 }]
+    check("guarded read of list elements", str(getx(ps[0]) + getx(ps[1])), "3.0")
+    let s = 0.0
+    for e in ps
+        s = s + getx(add(e, e))
+    check("guarded reads of results", str(s), "6.0")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

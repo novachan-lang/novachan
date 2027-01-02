@@ -45,12 +45,13 @@ if ($nfast -ge 1) { Write-Host "  ok   inlined fast path present ($nfast site(s)
 else { Write-Host "  FAIL no inlined fast path -- the per-element call is back (1.60x C)"; $fail++ }
 
 # 2. bounds check present -- the safety half of the design
-if ($ll | Where-Object { $_ -match "icmp ult i64 .*, %fasz" }) {
+# (§8.103: the length comes from the header load %lhv*, read through a null-safe select)
+if ($ll | Where-Object { $_ -match "icmp ult i64 .*, %(fasz|lhv)\d*" }) {
     Write-Host "  ok   bounds check present (icmp ult covers negative AND >= size)"
 } else { Write-Host "  FAIL bounds check missing -- inlining must not drop it"; $fail++ }
 
 # 3. elem_kind guard present -- a kind=0 boxed list MUST take the slow path
-if ($ll | Where-Object { $_ -match "icmp eq i64 %faek\d+, 2" }) {
+if ($ll | Where-Object { $_ -match "icmp eq i64 %(faek|lhv)\d+, 2" }) {
     Write-Host "  ok   elem_kind==2 guard present (boxed lists route to the runtime)"
 } else { Write-Host "  FAIL elem_kind guard missing -- a boxed list would be read as raw doubles"; $fail++ }
 

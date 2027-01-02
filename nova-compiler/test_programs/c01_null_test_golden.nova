@@ -1,0 +1,80 @@
+// Golden for null/presence tests on values whose type is still unresolved (NOVA_DESIGN/
+// C01_GAP2_UNTAG_PASS.md §8.91; owner decision 2026-12-28). `x == 0` / `x != 0` / `x == null` /
+// `x != null` on such a value is a presence test, not an int constraint: the checker bound x to int,
+// so a value received from a channel and tested `!= 0` before its field read did not compile
+// ("expected Pt, found int"), and `fn nz(v) v != 0` accepted only ints. Against a resolved type
+// the test still constrains (an int stays an int). The checker also resolves pending constraints
+// before an index read now, so `split(...)` results and channel values are read with their types.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+type Pt
+    x: int
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 14
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+// Unannotated on purpose: `v != 0` must not make v an int.
+fn nz(v) -> bool
+    v != 0
+
+fn present(v) -> bool
+    v != null
+
+// Resolved int: the test still constrains, and the comparison is a plain int compare.
+fn count_nonzero(xs: list<int>) -> int
+    let n = 0
+    for x in xs
+        if x != 0
+            n = n + 1
+    n
+
+fn first_field(line: string) -> string
+    let parts = split(line, ",")
+    let head = parts[0]
+    if head == ""
+        return "empty"
+    head
+
+fn main()
+    let ch = channel()
+    send(ch, Pt(7))
+    let m = receive(ch)
+    if m != 0
+        check("channel struct after != 0", str(m.x), "7")
+    let ch2 = channel()
+    send(ch2, {"type": "join", "from": "a"})
+    let msg = receive(ch2)
+    if msg != 0
+        check("channel dict after != 0", msg["type"] + "/" + msg["from"], "join/a")
+    let ch3 = channel()
+    send(ch3, {"type": "leave"})
+    let msg2 = receive(ch3)
+    if msg2 != null
+        check("channel dict after != null", msg2["type"], "leave")
+    check("nz int", str(nz(5)), "true")
+    check("nz zero", str(nz(0)), "false")
+    check("nz string", str(nz("s")), "true")
+    check("nz list", str(nz([1])), "true")
+    check("present string", str(present("s")), "true")
+    check("present null", str(present(null)), "false")
+    check("present int", str(present(3)), "true")
+    check("resolved int != 0", str(count_nonzero([0, 4, 0, 9])), "2")
+    check("split read", first_field("ab,cd"), "ab")
+    check("split read empty", first_field(",cd"), "empty")
+    let words = split("x y z", " ")
+    check("split index len", str(len(words[2]) + len(words[0])), "2")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

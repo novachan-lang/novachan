@@ -27,6 +27,14 @@ hand-kept kinds are the commented exceptions in ir_builtin_kind_exception. This 
      closure, or an external routine not on EXTERNAL_OK). Compiled code holds no count of a borrowed
      element across such a call, so a listed name that releases would free a value still in use.
 
+  7. (C-01 §8.97) a builtin registered to return a uniform value (`any` or a type variable) whose
+     runtime returns a raw int on some path (RAWANY), or one that passes a parameter registered
+     `any` straight to a runtime symbol registered to take an int there (ANYPARAM). With tags on a
+     uniform slot holds an int tagged, so a raw int is misread: an even one as an address, an odd
+     one halved (the §8.96c remote sockets). raw_int_form() below says what counts as raw; a handle
+     odd by construction (`... | 1`, nova_task_encode) is a valid tag and passes. Such a builtin is
+     registered `int` (its consumers too) or its runtime returns nova_int_to_uniform(n).
+
 Usage: python3 tools/check_builtin_kinds.py [--compiler-src F] [--runtime F]
 Prints one line per problem and PASS / FAIL. Exit 0 on PASS, 1 on FAIL.
 """
@@ -206,7 +214,10 @@ def is_bool_form(expr, bool_syms, bodies, seen=()):
 # fresh, a cast of one of those, or a local variable every assignment of which is fresh, whose
 # address is never taken and which is never stepped (++, +=). A parameter, a literal, a cache slot
 # or anything else fails, so the proof is fail-closed.
-BOX_BASE = {"nova_sum_pack", "nova_result_pack"}  # a new Result/Option cell (exits on OOM)
+# C-01 §8.98 (the niche layout): some(v) of a heap value is v with a count the caller owns
+# (nova_opt_retain), and none is the null singleton (nova_rt_null), which RC never moves; a drop of
+# either gives back only what the call gave, so it never frees a value still named elsewhere.
+BOX_BASE = {"nova_sum_pack", "nova_result_pack", "nova_opt_retain", "nova_rt_null"}
 STR_BASE = {"nova_fat_str_create"}                # a new fat string, or NULL on OOM
 CAST = re.compile(r"^\((?:const\s+)?(?:unsigned\s+)?\w+\s*\**\s*\)\s*")
 
@@ -456,6 +467,126 @@ def list_names(src, fn):
 NON_INT = re.compile(r"\bf2i\s*\(|nova_rt_box_float|nova_box_|g_true_box|g_false_box")
 
 
+# C-01 §8.97: what a runtime `return` gives a uniform (`any`) slot. RAW: an integer literal other than
+# 0 (null) and -1 (whose tag is itself), a 0/1 comparison, top-level arithmetic, a call to a function
+# registered int or bool or proven raw below or a libc call returning a descriptor, or a local every
+# assignment of which is raw. Not raw: a parameter (handed back as received), a field or element read
+# (a uniform slot), a pointer cast, a call to anything else, and an odd handle (`... | 1`). Fail-open
+# by design: it finds the class; it cannot prove a body right.
+LIBC_RAW = {"socket", "accept", "open", "getpid", "fileno", "dup", "dup2"}
+UNIFORM_RET = {"nt_any()", "T", "U", "RT"}
+
+
+def top_level(e):
+    """e with every parenthesized or bracketed part removed, and `->` written `.`."""
+    depth, out = 0, []
+    for c in e.replace("->", "."):
+        if c in "([":
+            depth += 1
+        elif c in ")]":
+            depth -= 1
+        elif depth == 0:
+            out.append(c)
+    return "".join(out)
+
+
+def is_odd_handle(e):
+    return re.search(r"\|\s*1$", top_level(e).strip()) is not None
+
+
+def raw_int_form(expr, params, body, rawfns, seen=frozenset()):
+    e = strip_outer(expr)
+    if e in ("0", "NULL", "-1") or is_odd_handle(e):
+        return False
+    if re.fullmatch(r"-?\d+[LlUu]*", e):
+        return True
+    t = split_ternary(e)
+    if t:
+        return any(raw_int_form(x, params, body, rawfns, seen) for x in t)
+    if is_bool_form(e.replace("->", "."), set(), {}):
+        return True
+    c = CAST.match(e)
+    if c:
+        return "*" not in c.group(0) and "intptr_t" not in c.group(0) and \
+            raw_int_form(CAST.sub("", e, count=1), params, body, rawfns, seen)
+    m = re.match(r"(\w+)\s*\(", e)
+    if m and balanced(e, m.end() - 1) == len(e) - 1:
+        return m.group(1) in rawfns or m.group(1) in LIBC_RAW
+    if re.fullmatch(r"[A-Za-z_]\w*", e):
+        if e in params or e in seen:
+            return False
+        rhs = re.findall(r"(?<![\w.>])" + e + r"\s*=(?!=)\s*([^;]*);", body)
+        return any(raw_int_form(r, params, body, rawfns, seen | {e}) for r in rhs)
+    return re.search(r"[-+*/%&|^]", top_level(e).lstrip("-")) is not None
+
+
+def raw_functions(defs, kinds):
+    """Runtime functions (least fixpoint) that return a raw int on some path and nothing else but
+    0/-1: the int/bool registered symbols `kinds`, plus helpers proven so, not those registered
+    to return anything else (`other`)."""
+    raw, other, more = set(kinds["int"]), kinds["x"], True
+    while more:
+        more = False
+        for f, variants in defs.items():
+            if f in raw or f in other:
+                continue
+            rs = [(p, b, r) for p, b in variants for r in returns(b) if strip_outer(r) not in ("0", "-1", "NULL")]
+            if rs and all(raw_int_form(r, p, b, raw) for p, b, r in rs):
+                raw.add(f)
+                more = True
+    return raw
+
+
+def registered_params(src):
+    """surface name -> its registered parameter type texts."""
+    text = fn_text(src, "ti_build_stdlib") + fn_text(src, "ti_build_stdlib_ext")
+    out = {}
+    for m in re.finditer(r'reg\["(\w+)"\]\s*=\s*NTypeScheme\(', text):
+        body = text[m.end():balanced(text, m.end() - 1)]
+        k = body.find("nt_fn(")
+        args = split_top(body[k + 6:balanced(body, k + 5)]) if k >= 0 else []
+        if args and args[0].startswith("["):
+            out[m.group(1)] = split_top(args[0].strip()[1:-1])
+    return out
+
+
+def uniform_raw_problems(src, rt, regs, amap, verdict, exc):
+    defs = c_defs(rt)
+    kinds = {"int": {s for s, k in list(verdict.items()) + list(exc.items()) if k in ("int", "bool")},
+             "x": {s for s, k in verdict.items() if k == "x"}}
+    raw = raw_functions(defs, kinds)
+    out, seen = [], set()
+    for name, ret in sorted(regs.items()):
+        sym = amap.get(name, "nova_rt_" + name)
+        if ret not in UNIFORM_RET or sym in seen or sym in exc or sym not in defs:
+            continue
+        seen.add(sym)
+        for params, body in defs[sym]:
+            for r in returns(body):
+                if raw_int_form(r, params, body, raw):
+                    out.append(f"RAWANY {sym}: `{name}` is registered to return a uniform value, but "
+                               f"returns `{r[:70]}`, a raw int")
+    pregs, done = registered_params(src), set()
+    symp = {}
+    for n, ps in pregs.items():
+        symp.setdefault(amap.get(n, "nova_rt_" + n), ps)
+    for m in re.finditer(r"^(?:static\s+)?(?:inline\s+)?int64_t\s+(\w+)\s*\(([^;{)]*)\)\s*\{", strip_c(rt), re.M):
+        sym, ps = m.group(1), symp.get(m.group(1))
+        if not ps or sym in done:
+            continue
+        names = [(re.findall(r"\w+", p) or [""])[-1] for p in m.group(2).split(",")]
+        anyp = {names[i] for i, p in enumerate(ps) if p == "nt_any()" and i < len(names)}
+        for _, body in defs.get(sym, []):
+            for c in re.finditer(r"\b(nova_rt_\w+)\s*\(", body):
+                cps = symp.get(c.group(1), [])
+                for i, a in enumerate(split_top(body[c.end():balanced(body, c.end() - 1)])):
+                    if a in anyp and i < len(cps) and cps[i] == "nt_int()":
+                        out.append(f"ANYPARAM {sym}: passes its `any` parameter `{a}` as argument "
+                                   f"{i + 1} of {c.group(1)}, which is registered int")
+        done.add(sym)
+    return sorted(set(out))
+
+
 def check(src, rt):
     problems = []
     regs = registrations(src)
@@ -552,6 +683,9 @@ def check(src, rt):
             elif sym in bad and sym not in REL_NORETURN_OK:
                 problems.append(f"RELEASES {sym}: on _eh_rt_release_free_names, but a path can release a "
                                 "count (or makes a call the proof cannot follow)")
+
+    # 7. (C-01 §8.97) uniform results and parameters that are raw ints
+    problems.extend(uniform_raw_problems(src, rt, regs, amap, verdict, exc))
     return problems, len(regs), sum(1 for k in verdict.values() if k in ("int", "bool")), len(exc)
 
 

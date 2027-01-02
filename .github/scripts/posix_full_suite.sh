@@ -214,6 +214,11 @@ if os.path.isfile(mf):
         n = line.strip()
         if n and not n.startswith('#'):
             names.append(n)
+# C-01 goldens (C01 §8.96): every c01_*_golden.nova is a test, found by name like the Windows
+# harness's $c01_golden_tests, so a new golden is gated the day it lands. Each one prints
+# `attempted=N expected=N` as its last count line, which run_one checks below. They run in every
+# lane this script runs in: tags on and the tagsoff lane, both memory modes.
+names += sorted(f[:-5] for f in os.listdir(tp) if re.fullmatch(r'c01_.+_golden\.nova', f))
 # Excluded on Windows too (see _remote_gate.ps1): these hang or assume a spawn-dispatch
 # protocol node_recv does not provide. Keeping them out means this job measures THE PORT
 # rather than re-reporting a defect Windows already tracks separately.
@@ -298,7 +303,12 @@ run_one() {
   # hang and eat their 60s/150s caps". Those need completely different fixes -- a faster linker
   # versus finding the hang -- so the slowest-test list is the measurement that actually decides.
   local t0=$SECONDS
-  if ! TMO 150 "$NOVA" compile -o "$ll" "$t.nova" >"$log" 2>&1; then echo "COMPILE" >"$OUT/$t.res"; echo "$((SECONDS-t0)) $t COMPILE" >>"$OUT/_times.txt"; return; fi
+  # NOVA_WARN_ANY=1 (C-01 §8.99, roadmap 2.6): the compile also prints W1006, each fallback to `any`;
+  # the .ll is the same with and without it.
+  if ! TMO 150 env NOVA_WARN_ANY=1 "$NOVA" compile -o "$ll" "$t.nova" >"$log" 2>&1; then echo "COMPILE" >"$OUT/$t.res"; echo "$((SECONDS-t0)) $t COMPILE" >>"$OUT/_times.txt"; return; fi
+  # Null safety stage 1 (C-01 §8.88): W1005 warnings this program's compile printed (tallied below).
+  grep -c '^warning\[W1005\]' "$log" >"$OUT/$t.nullw" 2>/dev/null || true
+  grep -c '^warning\[W1006\]' "$log" >"$OUT/$t.anyw" 2>/dev/null || true
 
   # HONOUR THE FFI LINK DIRECTIVES the compiler emits into the .ll. The regression links
   # manually rather than shelling to nova_link, so it must obey the same markers -- exactly as
@@ -362,7 +372,10 @@ run_one() {
   TMO "$rtmo" "./$exe" >"$OUT/$t.out" 2>>"$log"; local rc=$?
   cat "$OUT/$t.out" >>"$log" 2>/dev/null
   if [ "$rc" -eq 0 ]; then
-    if grep -q "FAIL assert" "$log" 2>/dev/null; then
+    # A C-01 golden is judged by its own verdict (exit status, PASS/FAIL lines, the count line
+    # below), not by assert text on stderr: c01_eq_repr_golden's subject is assert_eq itself, and
+    # its negative controls print "FAIL assert_eq" by design.
+    if ! is_c01_golden "$t" && grep -q "FAIL assert" "$log" 2>/dev/null; then
       # Carry the assertion text. "ASSERT" alone cannot distinguish a slightly-wrong number from
       # a wildly-wrong one, and that difference is the whole diagnosis: a corrupted large integer
       # looks nothing like an off-by-one. Two theories have already died for want of this.
@@ -376,6 +389,8 @@ run_one() {
       # token), so they must carry the WHOLE comparison. A diagnostic that invents a symptom is
       # worse than no diagnostic.
       echo "ASSERT[$(grep -m1 'FAIL assert' "$log" 2>/dev/null | tr '\n\r' '  ' | cut -c1-400)]" >"$OUT/$t.res"
+    elif ! golden_count_ok "$t" "$OUT/$t.out"; then
+      echo "COUNT[$(grep -E 'attempted=' "$OUT/$t.out" | tail -1 | tr '\n\r' '  ' | cut -c1-200)]" >"$OUT/$t.res"
     elif [ "${NOVA_STRICT_OUTFAIL:-0}" = "1" ] && outfail "$t" "$OUT/$t.out"; then
       # Exit 0 while printing a failure report: the Windows harness's SUSPECT-OUTFAIL rule, made a
       # failure here. Off unless the job sets NOVA_STRICT_OUTFAIL=1 (the branch from-source jobs do).
@@ -396,7 +411,22 @@ run_one() {
     else echo "RUN($c)[$(grep -m1 -iE 'fail|expect|got|error' "$log" 2>/dev/null | tr '\n\r' '  ' | cut -c1-400)]" >"$OUT/$t.res"; fi
     echo "$((SECONDS-t0)) $t rc=$c" >>"$OUT/_times.txt"
   fi
-  rm -f "$ll" "$exe" "$OUT/$t.out"
+  rm -f "$ll" "$exe"
+  # NOVA_SUITE_KEEP_OUT=1 keeps each program's stdout as $OUT/<name>.out, so two runs (tags on and
+  # the tags-off reference) can be compared program by program (the Phase 1 gate, C01 §8.96).
+  [ "${NOVA_SUITE_KEEP_OUT:-0}" = "1" ] || rm -f "$OUT/$t.out"
+}
+# A C-01 golden (C01 §8.96) passes only when its stdout's last count line is `attempted=N
+# expected=N` with equal numbers: a golden that exits 0 having run fewer checks than it lists
+# (an early return, a skipped block) is not a pass. Every other test passes this check.
+is_c01_golden() { case "$1" in c01_*_golden) return 0 ;; *) return 1 ;; esac; }
+golden_count_ok() {
+  is_c01_golden "$1" || return 0
+  local l a e
+  l="$(grep -E '^attempted=[0-9]+ expected=[0-9]+$' "$2" 2>/dev/null | tail -1)"
+  [ -n "$l" ] || return 1
+  a="${l#attempted=}"; a="${a%% *}"; e="${l##*expected=}"
+  [ "$a" = "$e" ]
 }
 # Same rule as $_of in nova-compiler/test_programs/_test_worker.ps1: an uppercase FAIL word or
 # "Assertion failed" on stdout, unless the only FAIL is a zero-count summary like "FAIL=0", and
@@ -410,7 +440,7 @@ outfail() {
      && ! grep -q 'Assertion failed' "$f"; then return 1; fi
   return 0
 }
-export -f outfail
+export -f outfail golden_count_ok is_c01_golden
 export -f run_one
 export OUT NOVA LINKF EXTRA_CFLAGS SQLITE_OBJ
 export -f TMO 2>/dev/null || true
@@ -546,6 +576,37 @@ if [ -s "$OUT/_times.txt" ]; then
   TOTSEC=$(awk '{s+=$1} END {print s+0}' "$OUT/_times.txt")
   echo "::notice title=posix slowest tests::cumulative ${TOTSEC}s across $(wc -l < "$OUT/_times.txt" | tr -d ' ') tests | slowest: $SLOW"
 fi
+# Null safety stage 1 (C-01 §8.88): one row per program (name, W1005 count, or - when it did not
+# compile) in $OUT/_null_warnings.tsv, and the total as an annotation. Warnings never fail the suite.
+NW_TOTAL=0; NW_PROGS=0
+while read -r t; do
+  n="$(cat "$OUT/$t.nullw" 2>/dev/null || echo -)"
+  printf '%s\t%s\n' "$t" "$n"
+  case "$n" in ''|-|0) ;; *) NW_TOTAL=$((NW_TOTAL+n)); NW_PROGS=$((NW_PROGS+1)) ;; esac
+done < "$OUT/_tests.txt" > "$OUT/_null_warnings.tsv"
+echo "::notice title=null warnings (stage 1)::$NW_TOTAL W1005 warnings in $NW_PROGS of $TOTAL programs ($OUT/_null_warnings.tsv)"
+# W-ANY (C-01 §8.99, roadmap 2.6): one row per program (name, W1006 count, or - when it did not
+# compile) in $OUT/_any_warnings.tsv. The total over this shard's programs must not grow over the
+# checked-in baseline (tools/any_warn_baseline.tsv; a program not in it counts 0 there): a new
+# fallback to `any` is a regression. tools/any_census.py lists the reasons and rewrites the baseline.
+AW_TOTAL=0; AW_BASE=0; AW_GROWN=""
+AW_BASEF="$REPO_ROOT/tools/any_warn_baseline.tsv"
+[ -f "$AW_BASEF" ] || AW_BASEF=/dev/null
+while read -r t; do
+  n="$(cat "$OUT/$t.anyw" 2>/dev/null || echo -)"
+  printf '%s\t%s\n' "$t" "$n"
+done < "$OUT/_tests.txt" > "$OUT/_any_warnings.tsv"
+read -r AW_TOTAL AW_BASE AW_GROWN < <(awk -F'\t' 'FILENAME == ARGV[1] { if ($1 !~ /^#/ && $2 ~ /^[0-9]+$/) b[$1]=$2; next }
+  { n = ($2 ~ /^[0-9]+$/) ? $2 : 0; t += n; bb += b[$1]; if (n > b[$1]+0) g = g " " $1 "(" b[$1]+0 "->" n ")" }
+  END { printf "%d %d %s\n", t, bb, (g == "" ? "-" : substr(g, 2)) }' "$AW_BASEF" "$OUT/_any_warnings.tsv")
+echo "::notice title=any fallbacks (W1006)::$AW_TOTAL W1006 warnings against a baseline of $AW_BASE ($OUT/_any_warnings.tsv)"
+AW_FAIL=0
+if [ "$AW_TOTAL" -gt "$AW_BASE" ]; then
+  AW_FAIL=1
+  echo "::error title=W1006 count grew::$AW_TOTAL fallbacks to \`any\` against a baseline of $AW_BASE; programs that grew: $AW_GROWN (see C-01 §8.99; if a fallback is intended, rewrite the baseline with tools/any_census.py --baseline)"
+elif [ "$AW_TOTAL" -lt "$AW_BASE" ]; then
+  echo "::notice title=W1006 count fell::$AW_TOTAL against a baseline of $AW_BASE; lower the baseline with tools/any_census.py --baseline"
+fi
 echo "=== POSIX FULL SUITE: $PASS PASS, $FAIL FAIL (of $TOTAL) ==="
 echo "::notice title=posix full suite::$PASS PASS, $FAIL FAIL of $TOTAL on $(uname -s)"
 if [ "${WS_GATE_RES:-PASS}" != "PASS" ]; then
@@ -558,3 +619,4 @@ if [ "$FAIL" -gt 0 ]; then
   echo "FAILURES:$FAILED"
   exit 1
 fi
+[ "$AW_FAIL" -eq 0 ] || exit 1

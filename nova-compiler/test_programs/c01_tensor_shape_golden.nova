@@ -1,0 +1,150 @@
+// Golden for tensor shapes in the type system (roadmap C.3, NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.104).
+// A tensor's shape is part of its type: `tensor<f64, [2, 3]>`, a named dimension (`n`) that unifies
+// like a type variable, or `?` for a dimension known only at run time. Every program here must
+// COMPILE (the shape checker accepts it) and compute the exact answers below; the programs the
+// checker must reject are the tshape_* rows of test_programs/correctness (E1035).
+// Covered: shapes from constructors, through matmul / transpose / reshape / elementwise ops /
+// add_bias, through functions whose signatures name their dimensions (annotated and inferred
+// returns), a variable rebound to a tensor of another shape (straight-line, in a loop, in a branch),
+// run-time dimensions (the run-time check still catches a mismatch the compiler cannot see), `?`
+// in an annotation, f32 annotations on builtin results, tensors beside other values in a list, and
+// calls above the declaration of the function they call.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 20
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+fn shape_of(t) -> string
+    str(tensor_shape(t))
+
+fn vals(t) -> string
+    str(tensor_to_list(t))
+
+// [n, k] times [k, m]: the return type is written and must agree with what matmul gives.
+fn mm(a: tensor<f64, [n, k]>, b: tensor<f64, [k, m]>) -> tensor<f64, [n, m]>
+    tensor_matmul(a, b)
+
+// The same with the return type inferred: [n, m] from the parameters' dimensions.
+fn mm_inferred(a: tensor<f64, [n, k]>, b: tensor<f64, [k, m]>)
+    tensor_matmul(a, b)
+
+// One dense layer: x [b, i] times w [i, o] plus a bias of o values, then relu.
+fn dense(x: tensor<f64, [b, i]>, w: tensor<f64, [i, o]>, bias: tensor<f64, [o]>) -> tensor<f64, [b, o]>
+    tensor_relu(tensor_add_bias(tensor_matmul(x, w), bias))
+
+// A run-time first dimension, a fixed second one.
+fn rows_of(t: tensor<f64, [?, 3]>) -> int
+    tensor_shape(t)[0]
+
+// Different shapes on different paths: the joined return type has a run-time shape.
+fn pick(flag: bool, a: tensor<f64, [2, 3]>, b: tensor<f64, [3, 2]>)
+    if flag
+        return a
+    b
+
+fn constructors()
+    let a = tensor_from_list([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3])
+    let z: tensor<f64, [2, 3]> = tensor_zeros([2, 3])
+    check("from_list and zeros", shape_of(a) + " " + shape_of(z) + " " + str(tensor_sum(tensor_add(a, z))), "[2, 3] [2, 3] 21.0")
+    let f: tensor<f32, [2, 3]> = tensor_zeros([2, 3])
+    check("f32 annotation on a builtin result", shape_of(f), "[2, 3]")
+
+fn through_functions()
+    let a = tensor_from_list([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3])
+    let b = tensor_from_list([1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 2.0, 1.0, 0.0, 2.0, 0.0], [3, 4])
+    let c: tensor<f64, [2, 4]> = mm(a, b)
+    check("named dims, written return", shape_of(c) + " " + vals(c), "[2, 4] [6.0, 2.0, 6.0, 5.0, 15.0, 5.0, 12.0, 14.0]")
+    let d: tensor<f64, [2, 4]> = mm_inferred(a, b)
+    check("named dims, inferred return", vals(tensor_sub(d, c)), "[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]")
+    let x = tensor_from_list([1.0, -2.0], [1, 2])
+    let w = tensor_from_list([1.0, 2.0, 3.0, 1.0, 1.0, 1.0], [2, 3])
+    let bias = tensor_from_list([0.5, 0.0, -10.0], [3])
+    let y = dense(x, w, bias)
+    check("dense layer", shape_of(y) + " " + vals(y), "[1, 3] [0.0, 0.0, 0.0]")
+    let x2 = tensor_from_list([3.0, 1.0], [1, 2])
+    check("dense layer 2", vals(dense(x2, w, bias)), "[4.5, 7.0, 0.0]")
+    check("? dimension", str(rows_of(a)) + " " + str(rows_of(tensor_zeros([5, 3]))), "2 5")
+    let p = pick(false, a, tensor_transpose(a))
+    check("different shapes on two paths", shape_of(p) + " " + shape_of(pick(true, a, tensor_transpose(a))), "[3, 2] [2, 3]")
+
+fn shape_ops()
+    let a = tensor_from_list([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [6])
+    let r = tensor_reshape(a, [2, 3])
+    let t = tensor_transpose(r)
+    check("reshape then transpose", shape_of(r) + " " + shape_of(t) + " " + vals(t), "[2, 3] [3, 2] [1.0, 4.0, 2.0, 5.0, 3.0, 6.0]")
+    let back = tensor_reshape(t, [6])
+    check("reshape keeps the count", shape_of(back), "[6]")
+    let s = tensor_scale(tensor_mul(r, r), 0.5)
+    check("elementwise keeps the shape", shape_of(s) + " " + vals(s), "[2, 3] [0.5, 2.0, 4.5, 8.0, 12.5, 18.0]")
+    let sm = tensor_softmax(tensor_from_list([0.0, 0.0, 0.0, 0.0], [2, 2]))
+    check("softmax keeps the shape", shape_of(sm) + " " + str(tensor_sum(sm)), "[2, 2] 2.0")
+
+fn rebinding()
+    let w1 = tensor_from_list([1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [2, 3])
+    let w2 = tensor_from_list([1.0, 1.0, 1.0, 1.0, 1.0, 1.0], [3, 2])
+    let h = tensor_from_list([2.0, 3.0], [1, 2])
+    h = tensor_matmul(h, w1)
+    h = tensor_matmul(h, w2)
+    h = tensor_matmul(h, w1)
+    check("rebound to new shapes", shape_of(h) + " " + vals(h), "[1, 3] [5.0, 5.0, 0.0]")
+    let sq = tensor_from_list([1.0, 1.0, 0.0, 1.0], [2, 2])
+    let acc = tensor_from_list([1.0, 0.0, 0.0, 1.0], [2, 2])
+    let i = 0
+    while i < 3
+        acc = tensor_matmul(acc, sq)
+        i = i + 1
+    check("rebound in a loop", vals(acc), "[1.0, 3.0, 0.0, 1.0]")
+    let v = tensor_from_list([1.0, 2.0, 3.0, 4.0], [4])
+    if tensor_sum(v) > 5.0
+        v = tensor_reshape(v, [2, 2])
+    check("rebound in a branch", shape_of(v) + " " + shape_of(tensor_add(v, tensor_zeros([2, 2]))), "[2, 2] [2, 2]")
+
+fn run_time_shapes()
+    let xs = [1, 2]
+    let n = len(xs)
+    let a = tensor_zeros([n, 3])
+    let b = tensor_from_list([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3])
+    check("run-time dimension that fits", vals(tensor_add(a, b)), "[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]")
+    let m = n + 2
+    let bad = tensor_add(tensor_zeros([m, 3]), b)
+    check("run-time check still stops a mismatch", str(tensor_size(bad)), "0")
+    let mixed = [b, 1, "x"]
+    check("a tensor beside other values", str(len(mixed)) + " " + shape_of(mixed[0]), "3 [2, 3]")
+
+// Calls above the declaration they use: each gets its own [n, k] and [k, m].
+fn forward_calls()
+    let p = mm_late(tensor_zeros([2, 3]), tensor_zeros([3, 4]))
+    let q = mm_late(tensor_zeros([5, 2]), tensor_zeros([2, 1]))
+    check("calls above the declaration", shape_of(p) + " " + shape_of(q), "[2, 4] [5, 1]")
+    // An unannotated helper, called above its declaration with two shapes: its parameter is one
+    // variable both calls share, and two inferred shapes meeting there are no error.
+    check("unannotated helper above its declaration", str(size_late(tensor_relu(tensor_zeros([2])))) + " " + str(size_late(tensor_relu(tensor_zeros([3, 3])))), "2 9")
+
+fn mm_late(a: tensor<f64, [n, k]>, b: tensor<f64, [k, m]>) -> tensor<f64, [n, m]>
+    tensor_matmul(a, b)
+
+fn size_late(t)
+    tensor_size(t)
+
+fn main()
+    constructors()
+    forward_calls()
+    through_functions()
+    shape_ops()
+    rebinding()
+    run_time_shapes()
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

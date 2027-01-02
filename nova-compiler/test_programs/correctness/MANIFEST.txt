@@ -12,7 +12,7 @@ probe_module_global     out  pass   module G = seed() read in a fn gave 0, not 4
 probe_div_zero          err  pass   10 / 0 printed 0; stops with an error since roadmap 3.3
 probe_overflow          err  pass   2^62 * 2 wrapped; checked arithmetic is the default since roadmap 3.4 (NOVA_FAIL_OPEN=1 restores wrapping)
 # The study's generic add(): one float call makes the int calls print a heap address
-generic_add             out  xfail  run(1000) prints 70368744278104 instead of 499500
+generic_add             out  pass   run(1000) printed 70368744278104 instead of 499500; right since monomorphization (2.3, C01 §8.84)
 # study: runtime HOFs called a closure as a bare function pointer and segfaulted. Fixed
 # 2026-12-13 (nova_clo1/nova_clo2): the study's 9 plus 5 more found by the same search.
 hof_partition           out  pass
@@ -74,6 +74,7 @@ field_unknown_typed     err  pass   a typed unknown field is already a compile e
 field_unknown_untyped   err  pass   through an untyped param, an unknown field read slot 0 (the type hash); now E1007 (3.6)
 field_other_type        err  pass   untyped read of a field only another type declares read past the object; now a panic (3.6)
 field_untyped_ok        out  pass   valid untyped field reads (generic, float, variant, null) are unchanged by the owner check (3.6)
+field_read_null         err  pass   a field read through an untyped receiver holding null stops naming the field (null its own value, §8.83)
 field_byname_missing    err  pass   by-name read of an ambiguous field on a type lacking it returned 0; now a panic (3.6)
 defer_loop_break        out  pass   defers ran at break and again at exit; now once per registration (3.7)
 defer_registration      out  pass   untaken-branch defer skipped, loop defers once each, defer kept past a lambda (3.7)
@@ -142,7 +143,7 @@ push_fresh_list_memory  out  xfail  `outer.push([i, j])`: the fresh inner list k
 str_append_loop_memory  out  xfail  `s = s + "x"` 200k: every step copies and the old string is never freed (compiler: emit str_append_owned)
 # Roadmap 4.2, runtime side (hand-off at nova_rt_field_set_owned): same 1 GiB cap.
 field_set_owned_memory  out  pass   field_set_owned releases the overwritten field value once (1M moves of a 1 KB string); held-elsewhere, self-assign, owned-by-old, shared controls
-field_set_loop_memory   out  xfail  `r.s = pad + str(i)` 1M: nova_rt_field_set keeps every overwritten string (compiler: emit field_set_owned, count field reads that outlive their statement)
+field_set_loop_memory   out  pass   `r.s = pad + str(i)` 1M kept every overwritten string; a field write releases the old value (C01 §8.95), NO_FULLRC checks answers only
 # Module variables with real storage (roadmap 1.6, C01 §8.45; golden c01_modvar_storage_golden):
 modvar_before_let       err  pass   a function read a module variable before its top-level `let` ran; must stop naming it
 modvar_import_write     out  pass   an imported module's function writes its computed top-level variable; kept since §8.50 (first-use setup)
@@ -195,6 +196,22 @@ fail32_missing_return   err  pass   a function returning on one path and ending 
 fail32_loop_end         err  pass   a loop that can finish left a value function with no value; E1021
 fail32_const_float      err  pass   a const in a pattern bound a variable that matched everything; a non-int/string const is E1022
 fail32_runtime_miss     err  pass   an unmatched match at run time warned and went on with 0; now a stop naming file:line and the value
+# C01 §8.95 (roadmap 4.4 return slots, 4.2 field writes release the old value):
+struct_return_memory    out  pass   `p = add(p, d)` built each result on the heap and the rebind kept them (20M held 919 MB); the result goes into the caller's stack buffer
+field_rebind_memory     out  pass   a struct field rebound every iteration kept every value it held (3M held 554 MB); with FULLRC the write releases the old value
+# Nightly fuzz (0.8) generated programs, wrong answers seen 2026-12-22..28 on master (reduced by the
+# fuzzer; logged by worker 3). The nightly logs kept (12-23..28) show u10 and u5 only in tags-off builds (C01 §8.97).
+fuzz_20809501144_u17    out  pass   u17 printed a heap address (70368744...) on master; right with tags on and off on this branch since 1.8 (C01 §8.97)
+fuzz_20812000177_u10    out  pass   segfault or runaway with tags off: list_reduce's int sum (~2^47) read as a string by `+`; exact with tags on (1.8), C01 §8.97; 2 GB cap
+fuzz_20815002465_u5     out  pass   wrong integer with tags off: str() of an int in a uniform slot read as a pointer; exact with tags on (1.8), C01 §8.97
+param_struct_dynamic    err  pass   a struct parameter given an int from a dict read it as a struct and segfaulted; the call now stops naming the parameter (C01 §8.97)
+# Roadmap C.1 SIMD vector types (C01 §8.102; golden c01_simd_vec_golden runs the valid uses):
+vec_shape_mismatch      err  pass   vec<f32, 8> + vec<f32, 4> is E1033 naming both shapes
+vec_escape_print        err  pass   a vector where one value belongs (print) is E1034
+vec_load_past_end       err  pass   8 lanes from index 4 of a 10-element f32[] stop, checked once per load
+vec_store_wrong_kind    err  pass   an f32 vector stored into an f64[] stops naming both element types
+vec_lane_index          err  pass   v[9] on 8 lanes, the index known only at run time, stops
+vec_of_list_length      err  pass   vec<i32, 4>.of a 3-element list value stops
 # Roadmap 3.4 (worker 4): int +, -, * and unary - stop on overflow by default, and the wrapping_* opt-out.
 overflow_add_stops      err  pass   an int + that does not fit stops and names function, line, operands
 overflow_mul_stops      err  pass   2^62 * 2 stops (it wrapped to a negative number before 3.4)
@@ -207,11 +224,6 @@ overflow_neg_stops      err  pass   -x of the smallest int stops
 overflow_div_stops      err  pass   the smallest int divided by -1 stops (it wrapped before 3.4)
 div_zero_stops          err  pass   an int / by zero stops and names function, line, dividend
 mod_zero_stops          err  pass   an int % by zero stops and names function, line, dividend
-# Nightly fuzz (0.8) generated programs, wrong answers seen 2026-12-22..28 on master (reduced by the
-# fuzzer; logged by worker 3). All three pass with Account B's batches 13-17 (combined branch, worker 4).
-fuzz_20809501144_u17    out  pass   u17 prints a heap address (70368744...) instead of the integer
-fuzz_20812000177_u10    out  pass   segfault (status -11) or runaway memory; 2 GB cap
-fuzz_20815002465_u5     out  pass   u5 prints a different integer (wrong arithmetic result)
 # Roadmap D.1 gate corpus (worker 3, 2026-12-29): common mistakes, each must be rejected with its
 # error code AND a `= help:` line (the .errre requires both). xfail = accepted silently, or no code/hint.
 mistake_bad_escape      err  pass   
@@ -235,14 +247,26 @@ mistake_unknown_fn      err  pass
 mistake_unknown_name    err  pass   
 mistake_unterminated_str err  pass   
 mistake_wrong_arg_type  err  pass   
-mistake_assign_undeclared err  xfail  `y = 5` with no `let` compiles; must say y is not declared
-mistake_bool_plus_int   err  xfail  `true + 1` compiles; must be a type error
-mistake_list_elem_type  err  xfail  `let xs: list<int> = ["a"]` compiles; must be a type error
-mistake_string_minus    err  xfail  `"ab" - "b"` compiles; must be a type error
-mistake_extern_outside_unsafe err  xfail  rejected under the generic E1000 with no help line; needs its own code and a fix hint
-mistake_missing_indent  err  xfail  rejected, but with no help line
-mistake_test_returns_int err  xfail  rejected, but with no help line
-mistake_unused_var      err  xfail  rejected under the generic E1000 with no help line; needs its own code and a fix hint
+mistake_assign_undeclared err  xfail  `y = 5` with no `let` compiles: `let` is optional by design (TUTORIAL, 66 files); now W1007 with the help line, E1002 is the owner's call (C01 §8.106)
+mistake_bool_plus_int   err  pass   `true + 1` compiled; a bool operand of + - * / % ** is E1001 with a help line (C01 §8.106)
+mistake_list_elem_type  err  pass   `let xs: list<int> = ["a"]` compiled; a list literal's elements are checked against the declared element type (C01 §8.106)
+mistake_string_minus    err  pass   `"ab" - "b"` was E1000 twice with no help; now E1001 once with a help line (C01 §8.106)
+mistake_extern_outside_unsafe err  pass   was the generic E1000; now E1036 with a help line (C01 §8.106)
+mistake_missing_indent  err  pass   the empty-body E0001 has a help line (C01 §8.106)
+mistake_test_returns_int err  pass   E1301 (and E1302) have a help line (C01 §8.106)
+mistake_unused_var      err  pass   was the generic E1000; now E1037 with a help line (C01 §8.106)
+# Roadmap C.3 tensor shapes in the type system (C01 §8.104; golden c01_tensor_shape_golden runs the valid uses):
+tshape_matmul_inner     err  pass   tensor_matmul of [2, 3] and [4, 5] is E1035 naming both shapes
+tshape_add_shapes       err  pass   tensor_add of [2, 3] and its transpose [3, 2] is E1035
+tshape_reshape_count    err  pass   tensor_reshape of 6 elements to [4, 2] (8) is E1035
+tshape_from_list_count  err  pass   tensor_from_list of 5 values into [2, 3] is E1035
+tshape_infer_result     err  pass   a [n, k] x [k, m] function's result is inferred [2, 4]; an annotation [4, 2] is E1035
+tshape_named_dim        err  pass   a [n, n] parameter given [2, 3] is E1035 (n binds to 2, then 3)
+tshape_fn_result        err  pass   a user function's [1, 4] result added to a [4, 1] is E1035
+tshape_add_bias         err  pass   a bias of 2 values for 3 columns is E1035
+tshape_elem_width       err  pass   an f32 tensor added to an f64 tensor is E1035
+tshape_return_ann       err  pass   a body returning [2, 3] from `-> tensor<f64, [3, 2]>` is E1035
+tshape_struct_field     err  pass   a struct field declared tensor<f64, [2, 3]> given a [3, 3] is E1035
 # Roadmap E.3 (worker 4): a program can give up capabilities at start.
 pledge_keeps            out  pass   pledge keeps the listed capabilities working
 pledge_stops            err  pass   after pledge, a builtin of a dropped capability stops and names it

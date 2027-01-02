@@ -1,0 +1,257 @@
+// Golden for null safety stage 3 (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.98): the new edition and the
+// niche layout of `T?`.
+//
+// Run-time half (this file is edition 2026, as every program without `edition` in its nova.toml):
+// an optional of a heap value is the value itself or null (nova_rt_some / nova_rt_none), so after
+// `if r != null` the value `r` IS the struct and `r.y` reads its field (it panicked: `r` was an
+// Option cell). Every reader takes both forms: match, unwrap, unwrap_or, `??`, `?`, map, and_then,
+// or_else, is_some/is_none, iterators. A scalar keeps its Some cell (`Some(3)`).
+//
+// Compile-time half: each program of SUITE is written into a scratch project whose nova.toml says
+// `edition = "2027"` and must be rejected by `check` with error E1031 naming the use; the same text
+// in a directory with no edition (2026) must compile (it only warns, W1005, or says nothing for the
+// rules the edition adds), or, where the program uses a T? as a T, fail only with the type mismatch
+// E1001 that 2026 already reported (2027 accepts a T for a T? and names the null instead). The programs of ACCEPT must give no error under 2027 (narrowing, fallbacks
+// and the `T` to `T?` lift), and an unknown edition is E1032.
+// The compiler is NOVA_REGRESSION_COMPILER (relative to this directory, as the Windows regression sets
+// it), else $NOVA_HOME/compiler/nova (as the POSIX suite builds it).
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any failure or
+// on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 136
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+// ── the run-time half ──
+type Pt
+    x: int
+    y: int
+
+fn find_pt(ps: list, want: int) -> Pt?
+    for p in ps
+        if p.x == want
+            return some(p)
+    none
+
+fn first_word(s: string) -> string?
+    if len(s) == 0
+        return none
+    some(split(s, " ")[0])
+
+fn twice(o: int?) -> int?
+    let v = o?
+    some(v * 2)
+
+fn word_len(o: string?) -> int?
+    let s = o?
+    some(len(s))
+
+fn y_or_minus(r: Pt?) -> int
+    if r != null
+        return r.y
+    -1
+
+fn run_time()
+    let ps = [Pt(1, 2), Pt(3, 4)]
+    let r = find_pt(ps, 3)
+    check("found struct prints as itself", str(r), "Pt \{ x: 3, y: 4 \}")
+    check("checked T? is the value", str(y_or_minus(r)), "4")
+    check("missing T? is null", str(y_or_minus(find_pt(ps, 9))), "-1")
+    let q = find_pt(ps, 9)
+    check("none prints null", str(q), "null")
+    check("none == null", str(q == null), "true")
+    check("is_none(none)", str(is_none(q)), "true")
+    check("is_some(found)", str(is_some(r)), "true")
+    let mv = "?"
+    match r
+        Some(v) => mv = str(v.x)
+        None => mv = "none"
+    check("match Some on a bare struct", mv, "3")
+    match q
+        Some(v) => mv = str(v.x)
+        None => mv = "none"
+    check("match None on null", mv, "none")
+    check("unwrap a bare string", unwrap(first_word("zz yy")), "zz")
+    check("unwrap_or on null", unwrap_or(first_word(""), "dflt"), "dflt")
+    check("?? on a bare string", first_word("pq") ?? "x", "pq")
+    check("?? on null", first_word("") ?? "x", "x")
+    check("? on Some(int)", str(twice(some(4))), "Some(8)")
+    check("? on none", str(twice(none)), "null")
+    check("? on a bare string", str(word_len(some("abc"))), "Some(3)")
+    check("? on a null string", str(word_len(none)), "null")
+    check("scalar keeps its cell", str(some(3)), "Some(3)")
+    check("nested scalar", str(some(some(4))), "Some(Some(4))")
+    check("Some(null) stays a cell", str(some(none)), "Some(null)")
+    check("some list is the list", str(some([1, 2])), "[1, 2]")
+    check("map on a bare string", str(result_map(some("ab"), fn(t) t + "!")), "ab!")
+    check("and_then on a bare string", str(and_then(some("ab"), fn(t) some(len(t)))), "Some(2)")
+    check("or_else on null", str(or_else(none, fn() some("alt"))), "alt")
+    check("equal to a new Some", str(r == some(Pt(3, 4))), "true")
+    let it = iter([Pt(5, 6), Pt(7, 8)])
+    check("iterator next", str(iter_next(it)), "Pt \{ x: 5, y: 6 \}")
+    let seen = ""
+    for o in [some("a"), none, some("c")]
+        match o
+            Some(t) => seen = seen + t
+            None => seen = seen + "-"
+    check("list of optionals", seen, "a-c")
+    check("json of an optional", json_encode(first_word("k l")), "\"k\"")
+
+// ── the compile-time half ──
+fn compiler_cmd() -> string
+    let rc = env("NOVA_REGRESSION_COMPILER")
+    if rc != ""
+        return rc
+    env("NOVA_HOME") + "/compiler/nova"
+
+let PT = "type Pt\n    x: int\n    y: int\n\n"
+let FIND = "fn find(w: int) -> Pt?\n    if w > 0\n        return some(Pt(w, w))\n    none\n\n"
+let AGE = "fn age(s: string) -> int?\n    if len(s) > 0\n        return some(len(s))\n    none\n\n"
+
+// [name, program, what the error must name(, the only error 2026 gives)]
+fn suite() -> list
+    let s = []
+    push(s, ["null_field", PT + "fn main()\n    let p = null\n    print(p.x)\n", "'p' may be null at a field read (.x); it comes from the null literal"])
+    push(s, ["none_field", PT + "fn main()\n    let p = none\n    print(p.x)\n", "'p' may be null at a field read (.x); it comes from none"])
+    push(s, ["null_index", "fn main()\n    let xs = null\n    print(xs[0])\n", "'xs' may be null at an index"])
+    push(s, ["null_method", "fn main()\n    let s = null\n    print(s.upper())\n", "'s' may be null at a method call (.upper())"])
+    push(s, ["null_arith", "fn main()\n    let n = null\n    print(n + 1)\n", "'n' may be null at arithmetic (+)"])
+    push(s, ["null_neg", "fn main()\n    let n = null\n    print(-n)\n", "'n' may be null at arithmetic (-)"])
+    push(s, ["null_compound", "fn main()\n    let n = null\n    n += 1\n    print(n)\n", "'n' may be null at arithmetic (+=)"])
+    push(s, ["null_concat", "fn main()\n    let s = null\n    print(s + \"x\")\n", "'s' may be null at arithmetic (+)"])
+    push(s, ["null_arg", "fn f(s: string) -> int\n    len(s)\n\nfn main()\n    print(f(null))\n", "at argument 1 of 'f' (declared non-null)"])
+    push(s, ["null_field_write", PT + "fn main()\n    let p = null\n    p.x = 1\n", "'p' may be null at a field write (.x)"])
+    push(s, ["null_index_write", "fn main()\n    let xs = null\n    xs[0] = 1\n", "'xs' may be null at an index write"])
+    push(s, ["dict_arith", "fn g(d: dict<string, int>) -> int\n    d[\"a\"] + 1\n\nfn main()\n    print(g(\{\"a\": 1\}))\n", "may be null at arithmetic (+); it comes from a read of 'd[...]'"])
+    push(s, ["dict_compound", "fn g(d: dict<string, int>)\n    d[\"a\"] += 1\n\nfn main()\n    g(\{\"a\": 1\})\n", "may be null at arithmetic (+=); it comes from a read of 'd[...]'"])
+    push(s, ["dict_arg", "fn f(n: int) -> int\n    n * 2\n\nfn g(d: dict<string, int>) -> int\n    f(d[\"a\"])\n\nfn main()\n    print(g(\{\"a\": 1\}))\n", "at argument 1 of 'f' (declared non-null); it comes from a read of 'd[...]'"])
+    push(s, ["dict_index", "fn g(d: dict<string, any>)\n    print(d[\"a\"][\"b\"])\n\nfn main()\n    g(\{\"a\": 1\})\n", "may be null at an index; it comes from a read of 'd[...]'"])
+    push(s, ["dict_method", "fn g(d: dict<string, string>)\n    print(d[\"a\"].upper())\n\nfn main()\n    g(\{\"a\": \"x\"\})\n", "may be null at a method call (.upper()); it comes from a read of 'd[...]'"])
+    push(s, ["dict_local", "fn g(d: dict<string, int>) -> int\n    let v = d[\"a\"]\n    v * 3\n\nfn main()\n    print(g(\{\"a\": 1\}))\n", "'v' may be null at arithmetic (*); it comes from a read of 'd[...]'"])
+    push(s, ["opt_field", PT + FIND + "fn main()\n    let r = find(1)\n    print(r.x)\n", "'r' may be null at a field read (.x); it comes from 'find' on line"])
+    push(s, ["opt_direct", PT + FIND + "fn main()\n    print(find(1).y)\n", "this value may be null at a field read (.y); it comes from 'find'"])
+    push(s, ["opt_arith", AGE + "fn main()\n    let a = age(\"x\")\n    print(a + 1)\n", "'a' may be null at arithmetic (+); it comes from 'age' on line", "E1001"])
+    push(s, ["opt_arith_direct", AGE + "fn main()\n    print(age(\"x\") * 2)\n", "may be null at arithmetic (*); it comes from 'age'", "E1001"])
+    push(s, ["opt_arg", PT + FIND + "fn show(p: Pt) -> int\n    p.x\n\nfn main()\n    print(show(find(1)))\n", "at argument 1 of 'show' (declared non-null); it comes from 'find'", "E1001"])
+    push(s, ["opt_param_field", PT + "fn f(p: Pt?) -> int\n    p.x\n\nfn main()\n    print(f(none))\n", "'p' may be null at a field read (.x); it comes from the parameter 'p' declared Pt?"])
+    push(s, ["opt_param_arith", "fn f(n: int?) -> int\n    n + 1\n\nfn main()\n    print(f(none))\n", "'n' may be null at arithmetic (+); it comes from the parameter 'n' declared int?", "E1001"])
+    push(s, ["opt_param_method", "fn f(s: string?) -> string\n    s.upper()\n\nfn main()\n    print(f(none))\n", "'s' may be null at a method call (.upper())", "E1001"])
+    push(s, ["opt_param_index", "fn f(xs: list<int>?) -> int\n    xs[0]\n\nfn main()\n    print(f(none))\n", "'xs' may be null at an index"])
+    push(s, ["opt_param_arg", "fn need(s: string) -> int\n    len(s)\n\nfn f(s: string?) -> int\n    need(s)\n\nfn main()\n    print(f(none))\n", "at argument 1 of 'need' (declared non-null); it comes from the parameter 's' declared string?", "E1001"])
+    push(s, ["ret_null_tail", PT + "fn f() -> Pt\n    null\n\nfn main()\n    print(f())\n", "may be null at the return value of 'f' (declared -> Pt); it comes from the null literal"])
+    push(s, ["ret_null_explicit", "fn f(b: bool) -> string\n    if b\n        return null\n    \"x\"\n\nfn main()\n    print(f(true))\n", "at the return value of 'f' (declared -> string)"])
+    push(s, ["ret_none", "fn f() -> int\n    return none\n\nfn main()\n    print(f())\n", "at the return value of 'f' (declared -> int); it comes from none", "E1001"])
+    push(s, ["ret_dict", "fn f(d: dict<string, string>) -> string\n    d[\"k\"]\n\nfn main()\n    print(f(\{\"k\": \"v\"\}))\n", "at the return value of 'f' (declared -> string); it comes from a read of 'd[...]'"])
+    push(s, ["ret_opt", AGE + "fn f(s: string) -> int\n    age(s)\n\nfn main()\n    print(f(\"a\"))\n", "at the return value of 'f' (declared -> int); it comes from 'age'", "E1001"])
+    push(s, ["ret_opt_param", "fn f(s: string?) -> string\n    s\n\nfn main()\n    print(f(none))\n", "'s' may be null at the return value of 'f' (declared -> string)", "E1001"])
+    push(s, ["ret_local", PT + "fn f(c: bool) -> Pt\n    let p = Pt(1, 2)\n    if c\n        p = null\n    p\n\nfn main()\n    print(f(true))\n", "'p' may be null at the return value of 'f' (declared -> Pt)"])
+    push(s, ["let_null", PT + "fn main()\n    let p: Pt = null\n    print(p)\n", "may be null at a variable declared 'p: Pt'; it comes from the null literal"])
+    push(s, ["let_none", "fn main()\n    let n: int = none\n    print(n)\n", "at a variable declared 'n: int'; it comes from none", "E1001"])
+    push(s, ["let_dict", "fn g(d: dict<string, string>)\n    let v: string = d[\"k\"]\n    print(v)\n\nfn main()\n    g(\{\"k\": \"v\"\})\n", "at a variable declared 'v: string'; it comes from a read of 'd[...]'"])
+    push(s, ["let_opt", PT + FIND + "fn main()\n    let r: Pt = find(1)\n    print(r)\n", "at a variable declared 'r: Pt'; it comes from 'find'", "E1001"])
+    push(s, ["ctor_null", PT + "fn main()\n    print(Pt(null, 1))\n", "at argument 1 of 'Pt' (declared non-null); it comes from the null literal"])
+    push(s, ["ctor_dict", "type Box\n    v: string\n\nfn g(d: dict<string, string>)\n    print(Box(d[\"k\"]))\n\nfn main()\n    g(\{\"k\": \"v\"\})\n", "at argument 1 of 'Box' (declared non-null); it comes from a read of 'd[...]'"])
+    push(s, ["ctor_opt", PT + FIND + "type Holder\n    p: Pt\n\nfn main()\n    print(Holder(find(1)))\n", "at argument 1 of 'Holder' (declared non-null); it comes from 'find'", "E1001"])
+    push(s, ["reassigned", PT + "fn main()\n    let p = Pt(1, 2)\n    p = null\n    print(p.x)\n", "'p' may be null at a field read (.x)"])
+    push(s, ["one_branch", PT + "fn f(c: bool) -> int\n    let p = Pt(1, 2)\n    if c\n        p = null\n    p.x\n\nfn main()\n    print(f(true))\n", "'p' may be null at a field read (.x)"])
+    push(s, ["late_in_loop", PT + "fn main()\n    let p = Pt(1, 2)\n    let i = 0\n    while i < 3\n        print(p.x)\n        p = null\n        i = i + 1\n", "'p' may be null at a field read (.x)"])
+    push(s, ["wrong_check", PT + FIND + "fn main()\n    let r = find(1)\n    if r == null\n        print(r.x)\n", "'r' may be null at a field read (.x)"])
+    push(s, ["else_branch", PT + FIND + "fn main()\n    let r = find(1)\n    if r != null\n        print(r.x)\n    else\n        print(r.y)\n", "'r' may be null at a field read (.y)"])
+    push(s, ["null_ptr_read", "fn main()\n    let h = null_ptr()\n    print(unsafe ptr_read(h))\n", "'h' may be null at a raw pointer access (ptr_read); it comes from null_ptr()"])
+    s
+
+// Programs that must give no error under edition 2027.
+fn accept() -> list
+    let a = []
+    push(a, ["narrowed", PT + FIND + "fn main()\n    let r = find(1)\n    if r != null\n        print(r.x)\n"])
+    push(a, ["early_return", PT + FIND + "fn f() -> int\n    let r = find(1)\n    if r == null\n        return 0\n    r.x\n\nfn main()\n    print(f())\n"])
+    push(a, ["match_some", PT + FIND + "fn main()\n    match find(1)\n        Some(p) => print(p.x)\n        None => print(0)\n"])
+    push(a, ["fallback", PT + FIND + "fn main()\n    let p = find(1) ?? Pt(0, 0)\n    print(p.x)\n"])
+    push(a, ["key_checked", "fn g(d: dict<string, int>, k: string) -> int\n    if k in d\n        return d[k] + 1\n    0\n\nfn main()\n    print(g(\{\"a\": 1\}, \"a\"))\n"])
+    push(a, ["get_default", "fn g(d: dict<string, int>) -> int\n    d.get(\"a\", 0) + 1\n\nfn main()\n    print(g(\{\"a\": 1\}))\n"])
+    push(a, ["lift_return", PT + "fn find2(ps: list<Pt>, w: int) -> Pt?\n    for p in ps\n        if p.x == w\n            return p\n    null\n\nfn main()\n    let r = find2([Pt(1, 2)], 1)\n    if r != null\n        print(r.y)\n"])
+    push(a, ["lift_param", PT + "fn show(p: Pt?) -> string\n    if p == null\n        return \"-\"\n    str(p.x)\n\nfn main()\n    print(show(Pt(1, 2)))\n    print(show(null))\n"])
+    push(a, ["lift_option_param", PT + "fn show(p: Option<Pt>) -> string\n    match p\n        Some(q) => str(q.x)\n        None => \"-\"\n\nfn main()\n    print(show(Pt(1, 2)))\n"])
+    push(a, ["optional_let", PT + "fn main()\n    let r: Pt? = null\n    print(r == null)\n"])
+    push(a, ["optional_return", "fn f(b: bool) -> string?\n    if b\n        return null\n    \"x\"\n\nfn main()\n    print(f(true))\n"])
+    a
+
+fn errors_in(out: string, code: string) -> int
+    let n = 0
+    for w in split(out, "\n")
+        if starts_with(w, "error[" + code + "]")
+            n = n + 1
+    n
+
+fn run_check(dir: string, name: string, src: string) -> string
+    let path = dir + "/" + name + ".nova"
+    write_file(path, src)
+    let out = shell(compiler_cmd() + " check " + path + " 2>&1")
+    remove_file(path)
+    out
+
+fn compile_time()
+    // per process, so two runs of this golden at once (two memory modes of one suite) do not share them
+    let new_dir = "_c01_null_ed_2027_" + str(getpid())
+    let old_dir = "_c01_null_ed_2026_" + str(getpid())
+    make_dir(new_dir)
+    make_dir(old_dir)
+    write_file(new_dir + "/nova.toml", "[package]\nname = \"null-edition-golden\"\nedition = \"2027\"\n")
+    let rejected = 0
+    for t in suite()
+        let out = run_check(new_dir, t[0], t[1])
+        let ok = errors_in(out, "E1031") >= 1 and find(out, t[2]) >= 0
+        if ok
+            rejected = rejected + 1
+        else
+            print("  2027 output of " + t[0] + ":\n" + out)
+        check("2027 rejects " + t[0], str(ok), "true")
+        // edition 2026 compiles the program (W1005 at most), or, where a T? is used as a T, already
+        // rejects it with the type mismatch E1001, which does not name the null
+        let old = run_check(old_dir, t[0], t[1])
+        let old_errs = 0
+        for w in split(old, "\n")
+            if starts_with(w, "error")
+                old_errs = old_errs + 1
+        if len(t) > 3
+            check("2026 says only " + t[3] + " for " + t[0], str(old_errs >= 1 and old_errs == errors_in(old, t[3])), "true")
+        else
+            if old_errs > 0
+                print("  2026 output of " + t[0] + ":\n" + old)
+            check("2026 compiles " + t[0], str(old_errs), "0")
+    check("suite size", str(rejected) + " of " + str(len(suite())), "47 of 47")
+    for t in accept()
+        let out = run_check(new_dir, t[0], t[1])
+        let errs = 0
+        for w in split(out, "\n")
+            if starts_with(w, "error")
+                errs = errs + 1
+        if errs > 0
+            print("  2027 output of " + t[0] + ":\n" + out)
+        check("2027 accepts " + t[0], str(errs), "0")
+    // the T to T? lift is the edition's: edition 2026 still says E1001 for it
+    let lifted = run_check(old_dir, "lift_param", accept()[7][1])
+    check("2026 keeps E1001 for the lift", str(errors_in(lifted, "E1001") >= 1), "true")
+    write_file(new_dir + "/nova.toml", "[package]\nname = \"null-edition-golden\"\nedition = \"2030\"\n")
+    let unknown = run_check(new_dir, "plain", "fn main()\n    print(1)\n")
+    check("unknown edition is E1032", str(errors_in(unknown, "E1032")), "1")
+    remove_file(new_dir + "/nova.toml")
+    remove_dir(new_dir)
+    remove_dir(old_dir)
+
+fn main()
+    run_time()
+    compile_time()
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

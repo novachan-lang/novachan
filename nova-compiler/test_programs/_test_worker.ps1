@@ -110,6 +110,17 @@ $testScript = {
         if ($tail.Length -gt 180) { $tail = $tail.Substring(0, 180) }
         $r.Status = "FAIL"; $r.Detail = "RUN exit=$($rr.X)" + $(if ($tail) { " | $tail" } else { "" })
     }
+    elseif ($testName -match '^c01_.+_golden$') {
+        # A C-01 golden (C01 §8.96) passes only when its last count line is `attempted=N expected=N`
+        # with equal numbers: one that exits 0 having run fewer checks than it lists is not a pass.
+        # Same rule as golden_count_ok in .github/scripts/posix_full_suite.sh. A golden is judged by
+        # its own verdict, not by assert text on stderr: c01_eq_repr_golden's subject is assert_eq,
+        # and its negative controls print "FAIL assert_eq" by design.
+        $cl = @(([string]$rr.O) -split "`r?`n" | Where-Object { $_ -match '^attempted=(\d+) expected=(\d+)$' } | Select-Object -Last 1)
+        if ($cl.Count -eq 0 -or -not ($cl[0] -match '^attempted=(\d+) expected=(\d+)$') -or $Matches[1] -ne $Matches[2]) {
+            $r.Status = "FAIL"; $r.Detail = "COUNT $(if ($cl.Count) { $cl[0] } else { 'no attempted= line' })"
+        }
+    }
     elseif ($rr.E -match 'FAIL assert') { $r.Status = "FAIL"; $r.Detail = "ASSERT FAIL" }
 
     # STDOUT failure reports: a test that prints its own "FAIL ..." and returns 0 currently PASSES,

@@ -1,0 +1,158 @@
+// Golden for the wrong answers batch 19 found (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.93), one group
+// per cause, each fixed at its root:
+//   1. `x ?? D` (and `x?.f`) on a present plain value, not an Option cell: the Some arm read the
+//      payload slot of the value itself (a segfault for `{"a": 1}["a"] ?? 9`, both modes); a typed
+//      int dict's read was rejected by the checker.
+//   2. A function whose returns are all dynamic kept the checker's int return kind, so
+//      `fn inc2(x) x + 1` given 1.5 (through a function value, or a list element) handed back the
+//      bits of a float box.
+//   3. A bool in a field declared as a type parameter went in as the int 1 (`Box(true)` printed 1).
+//   4. The checker typed `n * 0.5` (n an int) as int: arithmetic took its left side's type.
+//   5. `if is_err(r)` / `return r` in a `-> Result` function bound the function's Ok payload to r's.
+// Groups 4 and 5 are compile-time: the region between the SCRATCH markers (each line after its `//| `)
+// is written to a file and the compiler's `check` must report exactly the one error it holds, which
+// names a float.
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any
+// failure or on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 32
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+// ── 1. `??` and `?.` on present plain values ──
+type Pt
+    x: int
+
+fn coalesce_checks()
+    let d = {"a": 1, "z": 0, "f": 2.5, "s": "hi", "t": true, "l": [1, 2, 3]}
+    check("?? int present", str(d["a"] ?? 9), "1")
+    check("?? int zero present", str(d["z"] ?? 9), "0")
+    check("?? missing", str(d["b"] ?? 9), "9")
+    check("?? float present", str(d["f"] ?? 0.5), "2.5")
+    check("?? string present", d["s"] ?? "no", "hi")
+    check("?? string missing", d["q"] ?? "no", "no")
+    check("?? bool present", str(d["t"] ?? false), "true")
+    check("?? list present", str(len(d["l"] ?? [])), "3")
+    check("?? literal dict", str({"a": 1}["a"] ?? 9), "1")
+    let k = "a"
+    check("?? dynamic key", str(d[k] ?? 9) + str(d[k + "x"] ?? 8), "18")
+    check("?? chained", str(d["b"] ?? d["c"] ?? d["a"] ?? 7), "1")
+    let ti: dict<string, int> = {"a": 4, "z": 0}
+    check("?? typed int dict", str(ti["a"] ?? 9) + str(ti["z"] ?? 9) + str(ti["m"] ?? 9), "409")
+    let x = 5
+    check("?? typed int local", str(x ?? 9), "5")
+    let xs = [7, 8]
+    check("?? int list element", str(xs[0] ?? 9), "7")
+    let fl = 1.25
+    check("?? typed float local", str(fl ?? 0.5), "1.25")
+    check("?? some / none", str(some(3) ?? 4) + str(none() ?? 4), "34")
+    let ps = [Pt { x: 6 }]
+    check("?. on a plain struct", str(ps[0]?.x ?? 0), "6")
+    check("is_some / is_none on plain", str(is_some(d["a"])) + str(is_none(d["b"])) + str(is_some(d["s"])), "truetruetrue")
+
+// ── 2. all-dynamic returns are uniform ──
+fn inc2(x)
+    x + 1
+
+fn dbl(x)
+    x * 2
+
+fn dynamic_return_checks()
+    let h = inc2
+    check("fn value int", str(h(2)), "3")
+    check("fn value float", str(h(1.5)), "2.5")
+    let fs = [inc2]
+    check("fn list float", str(fs[0](0.25)), "1.25")
+    let xs = [1.5, 2]
+    check("list element float", str(inc2(xs[0])), "2.5")
+    let d = {"a": 2.5}
+    check("dict value float", str(inc2(d["a"])), "3.5")
+    let ys = ["ab", 2]
+    check("list element string", str(dbl(ys[0])), "abab")
+
+// ── 3. a bool in a type-parameter field ──
+type Box<T>
+    value: T
+
+fn bool_field_checks()
+    let b = Box { value: true }
+    check("bool literal field", str(b.value), "true")
+    check("bool positional", str(Box(false).value), "false")
+    check("bool struct str", str(b), "Box \{ value: true }")
+    b.value = false
+    check("bool field write", str(b.value), "false")
+    let bs = "no"
+    if Box(true).value
+        bs = "yes"
+    check("bool field truth", bs + str(not Box(true).value), "yesfalse")
+
+// ── 4 and 5: compile time ──
+// BEGIN-SCRATCH
+//| fn acq(n: int) -> Result<int>
+//|     if n < 0
+//|         return err("neg")
+//|     ok(n)
+//|
+//| fn rows(n: int) -> Result
+//|     let a = acq(n)
+//|     if is_err(a)
+//|         return a
+//|     ok([[n, 2]])
+//|
+//| fn first(n: int) -> Result
+//|     let r = rows(n)
+//|     if is_err(r)
+//|         return r
+//|     let rs = unwrap(r)
+//|     ok(rs[0])
+//|
+//| type Named
+//|     s: string
+//|
+//| fn mk(n: int) -> Named
+//|     Named { s: n * 0.5 }
+// END-SCRATCH
+
+fn compiler_cmd() -> string
+    let rc = env("NOVA_REGRESSION_COMPILER")
+    if rc != ""
+        return rc
+    env("NOVA_HOME") + "/compiler/nova"
+
+fn checker_checks()
+    let src = split(read_file("c01_bugs20_golden.nova"), "\n")
+    let body = []
+    let inside = false
+    for line in src
+        if line == "// END-SCRATCH"
+            inside = false
+        if inside
+            push(body, slice(line, min(4, len(line)), len(line)))
+        if line == "// BEGIN-SCRATCH"
+            inside = true
+    let tmp = "_c01_bugs20_tmp.nova"
+    write_file(tmp, join(body, "\n") + "\n")
+    let out = shell(compiler_cmd() + " check " + tmp)
+    remove_file(tmp)
+    check("one error", str(find(out, "type-check failed (1 error(s))") >= 0), "true")
+    check("Err passed on", str(find(out, "List<any>") < 0 and find(out, "in function 'rows'") < 0), "true")
+    check("int times float is float", str(find(out, "expected string, found float (in function 'mk')") >= 0), "true")
+
+fn main()
+    coalesce_checks()
+    dynamic_return_checks()
+    bool_field_checks()
+    checker_checks()
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)

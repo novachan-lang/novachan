@@ -524,7 +524,12 @@ if (Test-Path $orphan_manifest) {
     $orphan_coverage_tests = @(Get-Content $orphan_manifest | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" -and -not $_.StartsWith("#") })
 }
 
-$all_tests = @($core_tests + $track7_tests + $new_tests + $domain_tests + $concurrency_tests + $orphan_coverage_tests | Select-Object -Unique)
+# C-01 goldens (C01 §8.96): every c01_*_golden.nova, found by name (posix_full_suite.sh reads the same
+# rule), so a new golden is gated the day it lands. Each prints `attempted=N expected=N`, which
+# _test_worker.ps1 checks. c01_hot_call_golden loads the committed _hot_plugin.dll / _hot_args.dll.
+$c01_golden_tests = @(Get-ChildItem -Path $PSScriptRoot -Filter 'c01_*_golden.nova' | ForEach-Object { $_.BaseName } | Sort-Object)
+
+$all_tests = @($core_tests + $track7_tests + $new_tests + $domain_tests + $concurrency_tests + $orphan_coverage_tests + $c01_golden_tests | Select-Object -Unique)
 
 # Server-binding tests run their OWN in-process green TCP server + client (real I/O). Running
 # many concurrently starves the green server's scheduling under CPU load -> intermittent

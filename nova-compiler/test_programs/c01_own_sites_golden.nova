@@ -1,0 +1,274 @@
+// Golden for roadmap A.1's second slice (NOVA_DESIGN/C01_GAP2_UNTAG_PASS.md §8.105). The first slice
+// (§8.101, c01_own_golden.nova) let a borrowed parameter take no count only when every caller passed
+// a value it kept alive; one call site passing an element or field read, a user call's result or a
+// module variable kept the parameter counted on every call. Now:
+//   1. such a call site keeps its argument alive itself: PROVEN when the argument is an element or
+//      field read of a stable owner and the callee (with all it calls) writes no link of that chain,
+//      else GUARDED (one count around the call);
+//   2. a local borrowed from its source takes no count when no release in its live range writes the
+//      source chain;
+//   3. methods get the same treatment (their callers are direct calls).
+// A program with a destructor proves nothing (freeing any object may run it).
+//
+// Two halves. Compile time: this file is compiled with NOVA_EXPLAIN_OWN=1 and the decisions printed
+// for chosen parameters, call sites and locals must be the expected ones. Run time: every case where
+// a wrong decision frees live memory reads the right text (strings are built at run time and held
+// only by the container or field the callee replaces, so a wrong free is a use-after-free: wrong text
+// here, an ASan report under ASan, in both memory modes).
+// The compiler is NOVA_REGRESSION_COMPILER (relative to this directory, as the Windows regression sets
+// it), else $NOVA_HOME/compiler/nova (as the POSIX suite builds it).
+//
+// Prints PASS/FAIL per check and an attempted=N expected=N line, and exits non-zero on any failure or
+// on a count mismatch (a bare pass count cannot tell "all passed" from "none ran").
+
+let g_fail = [0]
+let g_total = [0]
+// Hardcoded on purpose: update it deliberately when a check is added or removed.
+let EXPECTED_CHECKS = 33
+
+let G_WORDS: list<string> = ["", ""]
+
+fn check(label: string, got: string, want: string)
+    g_total[0] = g_total[0] + 1
+    if got == want
+        print("PASS " + label)
+    else
+        print("FAIL " + label + ": got=" + got + " want=" + want)
+        g_fail[0] = g_fail[0] + 1
+
+type Item
+    name: string
+    tags: list<string>
+
+type Outer
+    inner: Item
+    label: string
+
+// Strings the same length as the ones a callee frees, so a freed block is reused at once.
+fn churn(n: int) -> list<string>
+    let out: list<string> = []
+    let i = 0
+    while i < n
+        out.push("ZZZZZZZZ" + str(i % 10))
+        i = i + 1
+    out
+
+// ── part 1: call sites ──
+
+// Writes only list elements (effect E): a caller's field read is PROVEN alive.
+fn elem_writer(s: string, scratch: list<string>) -> string
+    scratch[0] = "w" + str(len(s))
+    let junk = churn(4)
+    s + "|" + scratch[0] + str(len(junk))
+
+// Writes field `name` of the item it is handed: a caller's `it.name` must be GUARDED.
+fn name_writer(s: string, it: Item) -> string
+    it.name = "renamed-" + str(len(s))
+    let junk = churn(4)
+    s + "|" + it.name + str(len(junk))
+
+// Replaces an element: a caller's element read must be GUARDED.
+fn slot_writer(s: string, xs: list<string>) -> string
+    xs[0] = "gone-" + str(len(xs))
+    let junk = churn(4)
+    s + "|" + xs[0] + str(len(junk))
+
+// Rebinds the module variable it was handed an element of: GUARDED.
+fn global_writer(s: string) -> string
+    G_WORDS = ["fresh-" + str(len(s)), ""]
+    let junk = churn(4)
+    s + "!" + str(len(junk))
+
+// Calls a closure (effects unknown): GUARDED even for a field read.
+fn dyn_reader(s: string, scratch: list<string>) -> string
+    let f = fn(k) k + len(scratch)
+    scratch[1] = "d" + str(f(1))
+    s + "|" + scratch[1]
+
+// Replaces the inner item of an Outer: `o.inner.name` must be GUARDED (link F:inner).
+fn inner_writer(s: string, o: Outer) -> string
+    o.inner = Item { name: "new-" + str(len(s)), tags: [] }
+    let junk = churn(4)
+    s + "|" + o.inner.name + str(len(junk))
+
+// The caller passes an element of the list it then replaces, and the callee returns an element of
+// its (borrowed) argument: the guard's count must be KEPT after the call (a leak), not released (the
+// returned string would be freed with the list).
+fn first_of(xs: list<string>, holder: list<list<string>>) -> string
+    holder[0] = ["other-" + str(len(xs))]
+    let junk = churn(4)
+    xs[len(junk) - 4]
+
+// A fresh two-element list (a container then holds its only count).
+fn pair(s: string) -> list<string>
+    let out: list<string> = []
+    out.push(s)
+    out.push("x")
+    out
+
+// A field read of the caller's own parameter: proven (the root is the caller's parameter).
+fn via_param(it: Item, scratch: list<string>) -> string
+    elem_writer(it.name, scratch)
+
+// ── part 2: locals ──
+
+// `nm` borrows it.name; the element write and the call only write elements: no count.
+fn local_spared(it: Item, scratch: list<string>) -> string
+    let nm = it.name
+    scratch[0] = "s" + str(len(nm))
+    let w = elem_writer("k" + str(1), scratch)
+    nm + ":" + scratch[0] + ":" + str(len(w))
+
+// `t` borrows it.name and a call writes that field while t is live: counted.
+fn local_field_counted(it: Item) -> string
+    let t = it.name
+    let r = name_writer("q" + str(2), it)
+    t + "/" + it.name + "/" + str(len(r))
+
+// `first` borrows xs[0] and the next line replaces it: counted.
+fn local_elem_counted(xs: list<string>) -> string
+    let first = xs[0]
+    xs[0] = "new" + str(len(xs))
+    let junk = churn(4)
+    first + "/" + xs[0] + str(len(junk))
+
+// `nm` borrows o.inner.name; a field write of o.label writes neither link: no count.
+fn local_nested_spared(o: Outer) -> string
+    let nm = o.inner.name
+    o.label = "L" + str(len(nm))
+    let junk = churn(4)
+    nm + "/" + o.label + str(len(junk))
+
+// ── part 3: a method ──
+
+fn Item.describe(self, prefix: string, scratch: list<string>) -> string
+    scratch[0] = "m" + str(len(prefix))
+    let junk = churn(4)
+    prefix + self.name + scratch[0] + str(len(junk))
+
+// ── the compile-time half ──
+fn compiler_cmd() -> string
+    let rc = env("NOVA_REGRESSION_COMPILER")
+    if rc != ""
+        return rc
+    env("NOVA_HOME") + "/compiler/nova"
+
+fn explain(src: string) -> list<string>
+    let tmp = "_c01_own_sites_tmp.ll"
+    set_env("NOVA_EXPLAIN_OWN", "1")
+    set_env("NOVA_NO_CACHE", "1")
+    // the counted slots (and so the [own-local] lines) exist only with FULLRC, the default
+    let nofrc = env("NOVA_NO_FULLRC")
+    set_env("NOVA_NO_FULLRC", "")
+    // the explanation goes to stderr (write_raw)
+    let out = split(shell(compiler_cmd() + " " + src + " " + tmp + " 2>&1"), "\n")
+    set_env("NOVA_NO_FULLRC", nofrc)
+    set_env("NOVA_EXPLAIN_OWN", "")
+    remove_file(tmp)
+    remove_file(tmp + ".key")
+    out
+
+fn own_line(out: list<string>, head: string) -> string
+    for line in out
+        if starts_with(line, head)
+            return slice(line, len(head), len(line))
+    "(no line)"
+
+fn has_line(out: list<string>, head: string) -> string
+    for line in out
+        if starts_with(line, head)
+            return "yes"
+    "no"
+
+fn site(out: list<string>, caller: string, callee: string, ai: int) -> string
+    own_line(out, "[own-site] " + caller + " -> " + callee + " argument " + str(ai) + ": ")
+
+fn check_modes()
+    let out = explain("c01_own_sites_golden.nova")
+    let elided = "borrowed -- only read; count elided"
+    let guard = "counted around the call"
+    check("elem_writer elided", own_line(out, "[own] elem_writer(s): "), elided)
+    check("name_writer elided", own_line(out, "[own] name_writer(s): "), elided)
+    check("proven field read", site(out, "nova_user_main", "elem_writer", 0), "proven: elem_writer writes no link of the argument's owner chain")
+    check("guarded field read", site(out, "nova_user_main", "name_writer", 0), guard)
+    check("guarded element read", site(out, "nova_user_main", "slot_writer", 0), guard)
+    check("guarded module variable", site(out, "nova_user_main", "global_writer", 0), guard)
+    check("guarded closure call", site(out, "nova_user_main", "dyn_reader", 0), guard)
+    check("guarded nested field", site(out, "nova_user_main", "inner_writer", 0), guard)
+    check("guarded kept result", site(out, "nova_user_main", "first_of", 0), guard)
+    check("proven from a parameter", site(out, "via_param", "elem_writer", 0), "proven: elem_writer writes no link of the argument's owner chain")
+    check("local spared", has_line(out, "[own-local] local_spared(nm): "), "yes")
+    check("local field counted", has_line(out, "[own-local] local_field_counted(t): "), "no")
+    check("local element counted", has_line(out, "[own-local] local_elem_counted(first): "), "no")
+    check("local nested spared", has_line(out, "[own-local] local_nested_spared(nm): "), "yes")
+    check("method elided", own_line(out, "[own] Item__describe(prefix): "), elided)
+    check("method site proven", site(out, "nova_user_main", "Item__describe", 1), "proven: Item__describe writes no link of the argument's owner chain")
+    // a destructor may run on any free, and it may write anything: nothing is proven
+    let dsrc = "_c01_own_sites_drop.nova"
+    write_file(dsrc, "type Res\n    id: int\n\nfn Res.drop(self)\n    print(\"bye\")\n\ntype Item\n    name: string\n\nfn ew(s: string, xs: list<string>) -> string\n    xs[0] = \"w\" + str(len(s))\n    s + xs[0]\n\nfn main()\n    let it = Item \{ name: \"n\" + str(1) \}\n    let xs: list<string> = [\"a\", \"b\"]\n    print(ew(it.name, xs))\n    let r = Res \{ id: 1 \}\n    print(str(r.id))\n")
+    let dout = explain(dsrc)
+    remove_file(dsrc)
+    check("destructor: nothing proven", site(dout, "nova_user_main", "ew", 0), guard)
+
+fn main()
+    check_modes()
+    let sc: list<string> = ["", "", ""]
+    // part 1
+    let it = Item { name: "", tags: [] }
+    it.name = "alpha-" + str(1)
+    check("proven field read", elem_writer(it.name, sc), "alpha-1|w74")
+    let it2 = Item { name: "", tags: [] }
+    it2.name = "beta-" + str(2)
+    check("guarded field read", name_writer(it2.name, it2), "beta-2|renamed-64")
+    let xs: list<string> = ["", ""]
+    xs[0] = "gamma-" + str(3)
+    check("guarded element read", slot_writer(xs[0], xs), "gamma-3|gone-24")
+    G_WORDS[0] = "delta-" + str(4)
+    check("guarded module variable", global_writer(G_WORDS[0]), "delta-4!4")
+    check("module variable rebound", G_WORDS[0], "fresh-7")
+    let it3 = Item { name: "", tags: [] }
+    it3.name = "eps-" + str(5)
+    check("guarded closure call", dyn_reader(it3.name, sc), "eps-5|d4")
+    let o = Outer { inner: Item { name: "", tags: [] }, label: "" }
+    o.inner.name = "zeta-" + str(6)
+    check("guarded nested field", inner_writer(o.inner.name, o), "zeta-6|new-64")
+    let holder: list<list<string>> = [[], []]
+    holder[0] = pair("eta-val-" + str(7))
+    let kept = first_of(holder[0], holder)
+    let kjunk = churn(4)
+    check("guarded kept result", kept + str(len(kjunk)), "eta-val-74")
+    check("holder replaced", holder[0][0], "other-2")
+    let it4 = Item { name: "", tags: [] }
+    it4.name = "theta-" + str(8)
+    check("proven from a parameter", via_param(it4, sc), "theta-8|w74")
+    // part 2
+    let it5 = Item { name: "", tags: [] }
+    it5.name = "iota-" + str(9)
+    check("local spared", local_spared(it5, sc), "iota-9:w2:6")
+    let it6 = Item { name: "", tags: [] }
+    it6.name = "kappa-" + str(10)
+    check("local field counted", local_field_counted(it6), "kappa-10/renamed-2/13")
+    let ys: list<string> = ["", ""]
+    ys[0] = "lambda-" + str(11)
+    check("local element counted", local_elem_counted(ys), "lambda-11/new24")
+    let o2 = Outer { inner: Item { name: "", tags: [] }, label: "" }
+    o2.inner.name = "mu-" + str(12)
+    check("local nested spared", local_nested_spared(o2), "mu-12/L54")
+    // part 3
+    let it7 = Item { name: "", tags: [] }
+    it7.name = "nu-" + str(13)
+    let it8 = Item { name: "", tags: [] }
+    it8.name = "xi-" + str(14)
+    check("method", it7.describe(it8.name, sc), "xi-14nu-13m54")
+    // a chain of guarded calls in a loop: each call replaces the element the next one is handed
+    let ring: list<string> = ["", ""]
+    ring[0] = "omicron-" + str(15)
+    let acc = 0
+    let i = 0
+    while i < 20
+        acc = acc + len(slot_writer(ring[0], ring))
+        i = i + 1
+    check("guarded in a loop", str(acc), "284")
+    print("attempted=" + str(g_total[0]) + " expected=" + str(EXPECTED_CHECKS))
+    if g_fail[0] > 0 or g_total[0] != EXPECTED_CHECKS
+        exit(1)
