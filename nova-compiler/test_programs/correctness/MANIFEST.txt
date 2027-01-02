@@ -303,30 +303,35 @@ spawn_burst_trim        out  pass   after 100k parked tasks finish, idle carrier
 # Roadmap A.6, data-race freedom at compile time (Account C, 2027-01-01; design in
 # NOVA_DESIGN/A6_RACE_FREEDOM_DESIGN.md). The a6_ err rows are races the compiler must reject with
 # E1401 (a module variable changed by task code), E1402 (a parallel closure changes what it
-# shares) or E1403 (the caller changes what an unfinished async task reads); each .errre names the
+# shares), E1403 (the caller changes what an unfinished async task reads) or E1406 (a value that
+# cannot be copied into a task is captured by one); each .errre names the
 # code, the value and the line. Today they compile and crash, lose updates or pass by luck, so they
 # are xfail until the compiler half lands. The a6_ok_ rows are race-free programs that must keep
 # compiling with the same output (two under ThreadSanitizer on 4 carriers).
-a6_modvar_counter_spawn   err  xfail  8 tasks do `counter = counter + 1` on a module int: ~88k-250k of the total on 4 carriers (exact on 1); must be E1401
+a6_modvar_counter_spawn   err  xfail  8 tasks do `counter = counter + 1` on a module int: 51,669-87,796 of 160,000 on 4 carriers (exact on 1); must be E1401
 a6_modvar_list_spawn      err  xfail  8 tasks push onto one module list: aborts in realloc or with a double free; must be E1401
 a6_modvar_handler_value   err  xfail  a handler passed as a function value to a spawn-per-connection loop changes a module dict (the Forge shape); must be E1401
 a6_modvar_alias_task      err  xfail  tasks push onto a module list through `let c = log`: aborts in realloc; must be E1401 at the push
 a6_modvar_spawn_block     err  xfail  an inline spawn block does `total = total + 1` on a module int: lost updates; must be E1401
 a6_par_closure_push       err  xfail  a pfor closure pushes onto a captured list: segfault or realloc abort; must be E1402
 a6_par_closure_helper     err  xfail  a pmap closure changes a captured dict inside a helper fn: malloc abort; must be E1402 (needs callee effects, A.1)
-a6_par_index_disjoint     err  xfail  pfor workers write disjoint indexes through an untyped helper: every worker runs nova_list_deopt at once (TSan), ~1 run in 20-30 loses writes; must be E1402
+a6_par_index_disjoint     err  xfail  pfor workers write disjoint indexes through an untyped helper: every worker runs nova_list_deopt at once (TSan), 1 run in 10-30 loses writes; must be E1402
 a6_par_modvar_pfilter     err  xfail  a pfilter closure's helper bumps a module int: lost updates; must be E1401
 a6_async_closure_write    err  xfail  an async closure and its caller push onto the same list: realloc abort; must be E1402
 a6_async_caller_write     err  xfail  an async closure reads a list the caller pushes onto before await; must be E1403 at the caller's push
 a6_ok_spawn_copy          out  pass   a spawned task changes its captured list; spawn copies captures, so main's list is unchanged
 a6_ok_send_then_mutate    out  pass   send a list, then change it; the receiver has its own copy
-a6_ok_modvar_readonly_tsan out pass   module list and dict never changed after `let`, read by 8 tasks on 4 carriers; ThreadSanitizer must report nothing in the cells or user code
+a6_ok_modvar_readonly_tsan out pass   module list and dict never changed after `let`, read by 8 tasks on 4 carriers; any ThreadSanitizer report fails
 a6_ok_modvar_config_first out  pass   main sets a module setting before the tasks start; tasks only read it (Forge's set_max_body shape)
 a6_ok_atomic_counter      out  pass   the E1401 fix for a counter: atomic_new/atomic_add give the exact total from 8 tasks
 a6_ok_process_state       out  pass   one task owns a dict and every change arrives as a message (the Erlang shape); exact on any carrier count
 a6_ok_pmap_result         out  pass   the E1402 fix: pmap returns the results instead of writing a captured list
-a6_ok_async_awaited_read_tsan out pass an async closure reads a captured list; the caller changes it only after await; ThreadSanitizer must report nothing in user code
+a6_ok_async_awaited_read_tsan out pass an async closure reads a captured list; the caller changes it only after await; any ThreadSanitizer report fails
 a6_ok_main_only_modvar    out  pass   a program with tasks keeps a module list that only main's own functions change
 a6_ok_send_fresh_once     out  pass   a fresh local sent once and never used again (the 5.5 move-send case); the receiver's changes are its own
-a6_spawn_handle_shared    out  xfail  4 tasks capture one deque: spawn's copy shares collection handles (deque, lru, pq, smap, ringbuf, counter), so they push onto one deque and abort with a double free; must print 0 (each task its own copy); runtime deep copy
+a6_spawn_handle_shared    out  xfail  4 tasks capture one deque: spawn's copy shares collection handles (deque, lru, pq, smap, ringbuf), so they push onto one deque and abort with a double free; must print 0 (each task its own copy); runtime deep copy
+a6_spawn_copy_kinds       out  xfail  spawn's copy shares a tensor and a string buffer: the task's writes show in main (7.0 and 4); must print 0.0 and 0; runtime deep copy
+a6_par_read_only_list     out  xfail  a pmap closure only READS a captured list (list_count_val), yet every worker converts its storage at once (nova_list_deopt): a wrong sum every run; a read must never change storage (design rule R); runtime
+a6_sched_spawn_write      err  xfail  sched_spawn runs a closure as a task without copying its captures (Forge's request loop uses it); tasks push onto main's list; must be E1402
+a6_spawn_gen_capture      err  xfail  spawn passes a generator through uncopied; the task resumes main's generator, whose body writes main's list; capturing a generator, iterator or weak ref in a task must be E1406
 modvar_compound_only      out  xfail  found writing A.6's rows: a module int changed only with `+=` in a function is treated as a constant and the `+=` is dropped (prints 0, must print 2); roadmap 1.6 follow-up, compiler

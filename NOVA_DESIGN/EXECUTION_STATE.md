@@ -831,6 +831,17 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     cross-language-bench CI run 49476000924 (master f7e9bed6, 2026-12-15: fib 1.50x, list<float>
     1.16x, dict 1.17x, untyped list 293x, strcat 1288x, structs 35.5x, chan 4.66x, spawn 8.21x of
     the fastest of C, Rust, Go) or were reworded without a number. Effect on the compiler: none.
+  - [~] Workstream A.6 data-race freedom at compile time (2027-01-01/02, Account C, branch
+    `claude/project-thread-mcx27s`, design and tests only, no compiler change):
+    `NOVA_DESIGN/A6_RACE_FREEDOM_DESIGN.md` (rules I, R, M, P, A, S, the `locked`/`with_lock` type,
+    E1401-E1406, before/after code, work split; revised after an independent review rejected the first
+    draft). 27 correctness rows: 13 races that must be rejected (err, xfail), 10 race-free programs
+    that must stay accepted (out, pass; two under ThreadSanitizer, each shown to fail on its negative
+    control), 3 runtime isolation bugs (out, xfail: spawn shares collection handles, tensors and string
+    buffers; a read-only pmap corrupts a raw-int list through nova_list_deopt) and 1 single-task
+    miscompile (`modvar_compound_only`: a module int changed only with `+=` is dropped). Open: the
+    compiler half (slice 1 AST checks, slice 2 on A.1, waits on Account B's answer in COORDINATION) and
+    the runtime half (worker 2's area).
 - Workstreams beside the phases: A memory safety without lifetimes, B ecosystem (C headers,
   CPython 3.12+, Rust crates), C AI and performance (SIMD, GPU via LLVM backends, tensors, autodiff;
   waits on Phase 2), D developer experience, E supply-chain safety.
