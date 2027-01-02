@@ -814,18 +814,21 @@ PRISM KATs; 8 a golden that fails on the old build and passes on the new; 9 inde
     `nova publish` message (no registry exists yet) added; all checked by platform_smoke.sh.
   - [~] Workstream E.1 signed packages (2027-01-02, Account C, branch `claude/c-e1-signing`; design
     [`E1_SIGNED_PACKAGES.md`](E1_SIGNED_PACKAGES.md)): `nova install` verifies each package's
-    Sigstore bundle (`<pkg>.nova.sigstore.json` beside the source) offline before writing it, pins
-    the signer in nova.lock (or takes it from nova.toml `[signers]`), and refuses another signer, a
-    dropped signature, a bundle for other content, and content nova.lock does not pin (the lock
-    hash is now checked on install, not only at build); `[trust] require_signatures = true` refuses
-    unsigned packages; `nova build` also checks the bundle's hash. The verifier is NOVA:
-    std/crypto/ecdsa (P-256/P-384), sha512, sigstore, sigstore_root (public-good trusted root),
-    run as a program `nova install` builds once per project. Checked: std_ecdsa_kat (430
-    Wycheproof vectors; all 1,460 pass), std_sha512_kat, std_sigstore_kat (35 real and synthetic
-    bundles; each of its 17 checks disabled alone fails a case), platform_smoke.sh 15 E.1 checks
-    (all fail on the previous compiler), both memory modes and tags off; fixpoint and CI in the
-    handoff entry. Open: Rekor v2 bundles (RFC 3161 time) are refused, no native `nova sign`,
-    CT SCTs not checked, trusted root pinned (no TUF refresh).
+    Sigstore bundle (`<pkg>.nova.sigstore.json` beside the source) offline before writing it and
+    pins who signed it in nova.lock: identity, OIDC issuer, the repository that ran the workflow
+    (immutable id, so a shared workflow called by another repository is refused) and tag vs branch.
+    nova.toml `[signers]` names the signer up front. Refused: another signer, repository, issuer or
+    ref kind, a dropped signature, a bundle for other content, content nova.lock does not pin (the
+    lock hash is now checked on install, not only at build); `[trust] require_signatures = true`
+    refuses unsigned packages; `nova build` also checks the bundle's hash and `[signers]`. The
+    verifier is NOVA: std/crypto/ecdsa (P-256/P-384), sha512, sigstore, sigstore_root (public-good
+    trusted root), run as a program `nova install` builds once per project. Checked:
+    std_ecdsa_kat (430 Wycheproof vectors; all 1,460 pass), std_sha512_kat, std_sigstore_kat (38
+    real and synthetic bundles; each of 20 checks disabled alone fails a case), platform_smoke.sh
+    22 E.1 checks (CI green on Linux x86_64, arm64 and macOS for the first 15), both memory modes
+    and tags off, bootstrap.sh --check reconverged, quick sweep vs master PASS; an independent
+    adversarial review found no forgery and 8 policy findings, all fixed. Open: Rekor v2 bundles
+    (RFC 3161 time) are refused, no native `nova sign`, CT SCTs not checked, trusted root pinned.
   - [x] 7.3 release pipeline (2026-12-21, worker 3): `nova-compiler/scripts/package_release.sh`,
     `site/install.sh`, `site/install.ps1`; release.yml dry run 50753088317 green on Linux, macOS and
     Windows (each bundle runs hello with no NOVA_* set). Master 52777d06 CI green: cross-platform

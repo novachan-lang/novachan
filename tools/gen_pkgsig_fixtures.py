@@ -10,6 +10,14 @@ no Python crypto library and no network.
   reg3/greet/...                 greet 1.1, signed by another repository (must be refused)
   reg4/greet/greet.nova          greet 1.1, no signature (refused once a signer is pinned)
   reg5/greet/...                 greet 1.1 with greet 1.0's bundle (must be refused)
+  reg6/greet/...                 greet 1.1, same workflow identity but run by another repository,
+                                 as a shared (reusable) workflow gives (must be refused)
+  reg7/greet/...                 greet 1.1, same repository, signed from a branch, not a tag
+                                 (must be refused once a tag signature is pinned)
+  reg8/greet/...                 greet 1.0, right identity, but vouched for by another OIDC issuer
+  reg9/greet/...                 greet 1.0 re-signed: same bytes and signer, a new bundle
+Every certificate carries Fulcio's Source Repository URI, Identifier and Ref extensions, as
+GitHub Actions certificates do.
 
 usage: gen_pkgsig_fixtures.py
 """
@@ -24,9 +32,13 @@ ID = "https://github.com/nova-test/greet/.github/workflows/release.yml@refs/tags
 EVIL = "https://github.com/nova-evil/greet/.github/workflows/release.yml@refs/tags/v1.1.0"
 
 
-def signed(pki, art, ident):
+REPO = ("https://github.com/nova-test/greet", "1001")
+
+
+def signed(pki, art, ident, repo=REPO, ref=None, issuer=k.ISSUER):
     key = k.ec.generate_private_key(k.ec.SECP256R1())
-    cert = k.leaf_cert(key, pki.int_name, pki.int_key, k.T - 60, k.T + 540, ident=ident)
+    ref = ref or ident.split("@", 1)[1]
+    cert = k.leaf_cert(key, pki.int_name, pki.int_key, k.T - 60, k.T + 540, ident=ident, src=(repo[0], repo[1], ref), issuer=issuer)
     return json.dumps(pki.bundle(leaf_key=key, cert=cert, artifact=art), indent=1)
 
 
@@ -45,7 +57,11 @@ open(os.path.join(out, "trusted_root.json"), "w").write(json.dumps(pki.trusted_r
 b1 = signed(pki, V1, ID % "1.0.0")
 put("reg1", V1, b1)
 put("reg2", V2, signed(pki, V2, ID % "1.1.0"))
-put("reg3", V2, signed(pki, V2, EVIL))
+put("reg3", V2, signed(pki, V2, EVIL, repo=("https://github.com/nova-evil/greet", "666")))
 put("reg4", V2, None)
 put("reg5", V2, b1)
+put("reg6", V2, signed(pki, V2, ID % "1.1.0", repo=("https://github.com/nova-evil/greet", "666")))
+put("reg8", V1, signed(pki, V1, ID % "1.0.0", issuer="https://evil.example/oidc"))
+put("reg9", V1, signed(pki, V1, ID % "1.0.0"))
+put("reg7", V2, signed(pki, V2, "https://github.com/nova-test/greet/.github/workflows/release.yml@refs/heads/main"))
 print("wrote", out)

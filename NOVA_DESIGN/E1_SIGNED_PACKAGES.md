@@ -55,6 +55,9 @@ version = "1.0.0"
 hash = "sha256:caa616..."
 signer = "https://github.com/acme/greet/.github/workflows/release.yml"
 signer_issuer = "https://token.actions.githubusercontent.com"
+signer_repo = "https://github.com/acme/greet"
+signer_repo_id = "768213997"
+signer_ref_kind = "tags"
 bundle = "sha256:039874..."
 ```
 
@@ -110,11 +113,29 @@ compiler (`nova_packages/.nova-verify/`, keyed by the compiler and the std sourc
 per bundle. Project-local, not `/tmp`, so no other user can plant the checker. It fails closed:
 a checker that cannot be built, crashes or prints anything but `OK` refuses the package.
 
-**Identity pinning.** A GitHub Actions identity ends in `@<git ref>`, which changes every release,
-so the part before `@` (repository and workflow file) is pinned and compared
-(`nova_sig_stable_id`); an email identity is compared whole. nova.toml `[signers]` overrides the
-lock; with neither, the first install pins (trust on first use, like SSH `known_hosts`; npm's and
-PyPI's provenance checks have no pin at all).
+**Identity pinning.** What is pinned, per signed package (`SigPin` in the compiler):
+
+- `signer`: the certificate identity. A GitHub Actions identity ends in `@<git ref>`, which
+  changes every release, so the part before `@` is pinned (`nova_sig_stable_id`); owner and
+  repository names cannot contain `@`, so no one else can get the same prefix. An email identity
+  is compared whole.
+- `signer_issuer`: the OIDC provider. A `[signers]` rule without an issuer takes the lock's, or
+  GitHub Actions' own for a `https://github.com/` identity, so leaving it out never turns the
+  issuer check off (cosign requires identity and issuer together for the same reason).
+- `signer_repo`, `signer_repo_id`: Fulcio's Source Repository URI and immutable numeric id. For a
+  shared (reusable) workflow, the identity is the called workflow, which every repository that
+  calls it shares; the repository that ran it is what tells them apart. The numeric id also
+  survives a rename and cannot be taken over by re-creating a deleted repository's name.
+- `signer_ref_kind`: `tags`, `heads` or `other`, from the Source Repository Ref. A package first
+  signed from a tag must stay tag-signed, so a push to any branch that runs the release workflow
+  cannot sign a release.
+
+nova.toml `[signers]` names the identity up front and must agree with a pin already in the lock
+(a disagreement is an error with the fix, at install and at build); with neither, the first
+install pins and says so (trust on first use, like SSH `known_hosts`; npm's and PyPI's
+provenance checks have no pin at all). Certificate strings with a control character, quote or
+backslash are refused: a NUL would cut the string short when it becomes a NOVA string, and a
+quote would break the lockfile line.
 
 **Offline and reproducible.** Nothing in verification touches the network: the bundle carries the
 certificate, SET and inclusion proof, and the trusted root ships with NOVA
@@ -148,14 +169,27 @@ which was written only after the bundle verified.
    leaks one block, a comprehension three). The modules use push loops to cut this 3x; the KATs are
    listed in `tools/leak_expected.txt`. The `nova install` checker is a short-lived process.
 
+## Independent review (2027-01-02)
+
+An adversarial reviewer (a separate agent, verdict REJECT by default) found no way to make a
+forged bundle pass: it re-ran all 1,460 Wycheproof vectors, checked the Merkle proof code against
+an RFC 9162 reference for every index of trees of 1 to 33 leaves, and threw hostile JSON at the
+parser (200k-deep nesting, integers past 2^64, wrong types): all clean refusals. It rejected the
+first version on the signer policy, with 8 findings, all fixed in the version described above:
+the shared-workflow identity (now the repository is pinned), any branch able to sign (now the ref
+kind), `[signers]` ignored for a package already installed and an issuer-less rule dropping the
+issuer pin (both fixed, with smoke checks), a re-signed bundle refused at build (the lock now takes
+it), a silent first pin (now printed), NUL and quote characters in identities (refused, KAT
+cases), and package names used before the name check (now checked first).
+
 ## Tests
 
 | What | Where | Result |
 |---|---|---|
 | ECDSA against Wycheproof | `std_ecdsa_kat` (430 vectors; `tools/gen_ecdsa_kat.py --all` runs 1,460) | 1,460/1,460 |
 | SHA-384/512, FIPS 180-4 + padding boundaries | `std_sha512_kat` | 40/40 |
-| Sigstore bundles: real production and staging bundles (sigstore-python assets), the bundles sigstore-python rejects, one synthetic bundle per check | `std_sigstore_kat` (`tools/gen_sigstore_kat.py`) | 35/35; disabling each of the 17 checks alone fails a case |
-| `nova install`/`build` end to end: verify, pin, refuse other signer, dropped signature, wrong bundle, unpinned content, changed bundle; `[signers]`; `require_signatures`; public-good root refuses test signatures | `tools/platform_smoke.sh` (fixtures `tools/gen_pkgsig_fixtures.py`) | 15/15; all 15 fail on the previous compiler |
+| Sigstore bundles: real production and staging bundles (sigstore-python assets), the bundles sigstore-python rejects, one synthetic bundle per check | `std_sigstore_kat` (`tools/gen_sigstore_kat.py`) | 38/38; disabling each of the 20 checks alone fails a case |
+| `nova install`/`build` end to end: verify, pin, refuse another signer, another repository running the same workflow, a branch-signed release, another OIDC issuer, a dropped signature, a bundle for other content, unpinned content, a changed bundle; accept a re-signed bundle; `[signers]` before and after install; `require_signatures`; bad package names; public-good root refuses test signatures | `tools/platform_smoke.sh` (fixtures `tools/gen_pkgsig_fixtures.py`) | 22/22 (the first 15 also on CI: Linux x86_64 and arm64, macOS); the first 15 all fail on the previous compiler |
 
 ## Competitive position
 

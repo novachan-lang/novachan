@@ -106,7 +106,8 @@ printf '[package]\nname = "app"\n\n[dependencies]\ngreet = "*"\n' > nova.toml
 printf 'import greet\n\nfn main()\n    print(greet("nova"))\n' > main.nova
 out="$(NOVA_REGISTRY="$pk/reg1" "$NOVA" install 2>&1)"; rc=$?
 if [ $rc -eq 0 ] && echo "$out" | grep -q "Verified greet" && grep -q 'signer = "https://github.com/nova-test/greet/.github/workflows/release.yml"' nova.lock \
-    && grep -q '^bundle = "sha256:' nova.lock && [ -f nova_packages/greet/greet.nova.sigstore.json ] && "$NOVA" run main.nova 2>&1 | grep -q "hello, nova"; then
+    && grep -q '^bundle = "sha256:' nova.lock && grep -q '^signer_repo_id = "1001"' nova.lock && grep -q '^signer_ref_kind = "tags"' nova.lock \
+    && [ -f nova_packages/greet/greet.nova.sigstore.json ] && "$NOVA" run main.nova 2>&1 | grep -q "hello, nova"; then
     ok "signed package verified, signer pinned"
 else bad "signed install" "rc=$rc $(echo "$out" | tail -3)"; fi
 echo " " >> nova_packages/greet/greet.nova.sigstore.json
@@ -115,7 +116,7 @@ if [ $rc -ne 0 ] && echo "$out" | grep -q "signature of greet on disk does not m
 out="$(NOVA_REGISTRY="$pk/reg2" "$NOVA" install 2>&1)"; rc=$?
 if [ $rc -ne 0 ] && echo "$out" | grep -q "signature of greet on disk is missing or does not match"; then ok "changed bundle refused at install"; else bad "changed bundle at install" "rc=$rc"; fi
 # a pinned signer, then registries serving greet 1.1 four ways
-pin() { printf '[greet]\nversion = "*"\nsigner = "https://github.com/nova-test/greet/.github/workflows/release.yml"\nsigner_issuer = "https://token.actions.githubusercontent.com"\n' > nova.lock; rm -rf nova_packages/greet; }
+pin() { printf '[greet]\nversion = "*"\nsigner = "https://github.com/nova-test/greet/.github/workflows/release.yml"\nsigner_issuer = "https://token.actions.githubusercontent.com"\nsigner_repo = "https://github.com/nova-test/greet"\nsigner_repo_id = "1001"\nsigner_ref_kind = "tags"\n' > nova.lock; rm -rf nova_packages/greet; }
 sigcase() {  # name registry expected-rc message
     pin; out="$(NOVA_REGISTRY="$pk/$2" "$NOVA" install 2>&1)"; rc=$?
     if [ $rc -eq "$3" ] && echo "$out" | grep -q "$4"; then ok "$1"; else bad "$1" "rc=$rc $(echo "$out" | tail -2)"; fi
@@ -124,6 +125,8 @@ sigcase "same workflow, new tag, accepted" reg2 0 "Verified greet"
 sigcase "other signer refused" reg3 1 "says its signer is"
 sigcase "dropped signature refused" reg4 1 "is not signed, but nova.lock says"
 sigcase "bundle for other content refused" reg5 1 "made for different content"
+sigcase "same workflow run by another repository refused" reg6 1 "but nova.lock pinned https://github.com/nova-test/greet (id 1001)"
+sigcase "release signed from a branch refused" reg7 1 "signed from a git ref of kind 'heads'"
 if [ ! -e nova_packages/greet/greet.nova ]; then ok "refused package not installed"; else bad "refused package" "left in nova_packages"; fi
 # the hash in nova.lock is checked on install too
 printf '[greet]\nversion = "*"\nhash = "sha256:%s"\n' "0000000000000000000000000000000000000000000000000000000000000000" > nova.lock; rm -rf nova_packages/greet
@@ -142,6 +145,39 @@ printf '[package]\nname = "app"\n\n[dependencies]\ngreet = "*"\n\n[signers]\ngre
 rm -f nova.lock; rm -rf nova_packages/greet
 out="$(NOVA_REGISTRY="$pk/reg1" "$NOVA" install 2>&1)"; rc=$?
 if [ $rc -ne 0 ] && echo "$out" | grep -q "nova.toml \[signers\] says its signer is"; then ok "nova.toml [signers] enforced"; else bad "[signers]" "rc=$rc"; fi
+# a [signers] rule added after a signed install must agree with it, at install and at build
+rm -f nova.lock; rm -rf nova_packages/greet
+printf '[package]\nname = "app"\n\n[dependencies]\ngreet = "*"\n' > nova.toml
+NOVA_REGISTRY="$pk/reg1" "$NOVA" install > /dev/null 2>&1
+printf '\n[signers]\ngreet = "https://github.com/someone-else/x/.github/workflows/r.yml"\n' >> nova.toml
+out="$(NOVA_REGISTRY="$pk/reg1" "$NOVA" install 2>&1)"; rc=$?
+out2="$("$NOVA" build main.nova -o sigapp 2>&1)"; rc2=$?
+if [ $rc -ne 0 ] && echo "$out" | grep -q "but nova.lock pinned" && [ $rc2 -ne 0 ] && echo "$out2" | grep -q "but the installed copy is signed by"; then ok "[signers] added after install enforced"; else bad "[signers] after install" "rc=$rc rc2=$rc2"; fi
+# a one-word [signers] rule for a GitHub workflow still pins GitHub Actions as the issuer
+rm -f nova.lock; rm -rf nova_packages/greet
+printf '[package]\nname = "app"\n\n[dependencies]\ngreet = "*"\n\n[signers]\ngreet = "https://github.com/nova-test/greet/.github/workflows/release.yml"\n' > nova.toml
+out="$(NOVA_REGISTRY="$pk/reg8" "$NOVA" install 2>&1)"; rc=$?
+if [ $rc -ne 0 ] && echo "$out" | grep -q "vouched for by https://evil.example/oidc"; then ok "other OIDC issuer refused"; else bad "issuer default" "rc=$rc"; fi
+# the same bytes re-signed (a new bundle): install accepts it and updates nova.lock, build agrees
+printf '[package]\nname = "app"\n\n[dependencies]\ngreet = "*"\n' > nova.toml
+rm -f nova.lock; rm -rf nova_packages/greet
+NOVA_REGISTRY="$pk/reg1" "$NOVA" install > /dev/null 2>&1; rm -rf nova_packages/greet
+out="$(NOVA_REGISTRY="$pk/reg9" "$NOVA" install 2>&1)"; rc=$?
+out2="$("$NOVA" build main.nova -o sigapp 2>&1)"; rc2=$?
+if [ $rc -eq 0 ] && echo "$out" | grep -q "Updated nova.lock" && [ $rc2 -eq 0 ]; then ok "re-signed bundle accepted and recorded"; else bad "re-signed bundle" "rc=$rc rc2=$rc2 $(echo "$out2" | tail -1)"; fi
+# an unsigned copy already installed is not accepted once nova.toml names a signer
+rm -f nova.lock; rm -rf nova_packages/greet
+printf '[package]\nname = "app"\n\n[dependencies]\ngreet = "*"\n' > nova.toml
+NOVA_REGISTRY="$pk/reg4" "$NOVA" install > /dev/null 2>&1
+printf '\n[signers]\ngreet = "https://github.com/nova-test/greet/.github/workflows/release.yml"\n' >> nova.toml
+out="$(NOVA_REGISTRY="$pk/reg1" "$NOVA" install 2>&1)"; rc=$?
+if [ $rc -ne 0 ] && echo "$out" | grep -q "installed copy of greet is unsigned"; then ok "unsigned installed copy refused"; else bad "unsigned installed copy" "rc=$rc"; fi
+# a package name that would leave nova_packages/ is refused
+rm -f nova.lock; rm -rf nova_packages
+printf '[package]\nname = "app"\n\n[dependencies]\n"../evil" = "*"\n' > nova.toml
+printf '[../../evil]\nversion = "*"\n' > nova.lock
+out="$(NOVA_REGISTRY="$pk/reg1" "$NOVA" install 2>&1)"; rc=$?
+if [ $rc -ne 0 ] && echo "$out" | grep -q "not a valid package name" && [ ! -e ../evil ]; then ok "package name outside nova_packages refused"; else bad "package name check" "rc=$rc"; fi
 unset NOVA_SIGSTORE_TRUSTED_ROOT
 rm -f nova.lock; rm -rf nova_packages/greet
 printf '[package]\nname = "app"\n\n[dependencies]\ngreet = "*"\n' > nova.toml

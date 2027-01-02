@@ -43,7 +43,13 @@
 // API.
 //   sigstore_verify(artifact: list<int>, bundle_json: string, trusted_root_json: string,
 //                   identity: string, issuer: string) -> SigstoreResult
-//   SigstoreResult { ok, error, identity, issuer, log_index, integrated_time }
+//   SigstoreResult { ok, error, identity, issuer, log_index, integrated_time,
+//                    source_repo, source_repo_id, source_ref }
+//       source_*: Fulcio's Source Repository URI, Identifier and Ref extensions ("" when the
+//       certificate has none, e.g. an email identity). For a GitHub workflow the SAN names the
+//       workflow file, which for a shared (reusable) workflow is the same for every repository
+//       that calls it; source_repo_id names the repository that ran it, so a caller that pins
+//       identities should pin it too (the package manager does).
 //   sigstore_bytes(s: string) -> list<int>       the bytes of a string (UTF-8), for `artifact`
 // Bundle JSON, trusted root JSON, certificates and log bodies are data from outside, so every
 // field is checked for presence and type; a missing or malformed field is an error result,
@@ -60,9 +66,12 @@ type SigstoreResult
     issuer: string
     log_index: int
     integrated_time: int
+    source_repo: string
+    source_repo_id: string
+    source_ref: string
 
 fn _sg_fail(msg: string) -> SigstoreResult
-    SigstoreResult(false, msg, "", "", 0, 0)
+    SigstoreResult(false, msg, "", "", 0, 0, "", "", "")
 
 // ---- bytes, hex, base64, hashes ---------------------------------------------------------------
 
@@ -267,9 +276,32 @@ type SgCert
     has_key_usage: bool
     code_signing: bool
     unknown_critical: string
+    source_repo: string
+    source_repo_id: string
+    source_ref: string
 
 fn _sg_bad_cert(why: string) -> SgCert
-    SgCert(false, why, [], [], "", [], [], [], 0, 0, "", [], "", "", false, false, false, false, "")
+    SgCert(false, why, [], [], "", [], [], [], 0, 0, "", [], "", "", false, false, false, false, "", "", "", "")
+
+// An identity string from a certificate, or "" when it holds a control character, a quote or a
+// backslash: an embedded NUL would otherwise cut the string short when it becomes a NOVA string
+// (so "victim\0junk" compared equal to "victim"), and a quote or newline would break a lockfile
+// line it is written into. Fulcio never issues such values.
+fn _sg_ident(b: list<int>, s: int, e: int) -> string
+    if e <= s
+        return ""
+    for i in s..e
+        let c = b[i]
+        if c < 32 or c == 127 or c == 34 or c == 92
+            return ""
+    _sg_str_of(_sg_slice(b, s, e))
+
+// A Fulcio v2 extension value: a DER UTF8String inside the OCTET STRING
+fn _sg_utf8_ext(b: list<int>, s: int, e: int) -> string
+    let u = _sg_tlv(b, s, e)
+    if u[0] == 1 and u[1] == 12 and u[3] == e
+        return _sg_ident(b, u[2], u[3])
+    ""
 
 // UTCTime YYMMDDHHMMSSZ (50..99 = 19xx) or GeneralizedTime YYYYMMDDHHMMSSZ -> Unix seconds, -1 bad
 fn _sg_asn1_time(b: list<int>, tag: int, s: int, e: int) -> int
@@ -426,6 +458,10 @@ fn _sg_parse_cert(der: list<int>) -> SgCert
     let has_ku = false
     let code_signing = false
     let unknown_crit = ""
+    let src_repo = ""
+    let src_repo_id = ""
+    let src_ref = ""
+    let san_count = 0
     let q = spki[3]
     while q < tbs_end
         let f = _sg_tlv(der, q, tbs_end)
@@ -460,18 +496,31 @@ fn _sg_parse_cert(der: list<int>) -> SgCert
                             let gn = _sg_tlv(der, g, gs[3])
                             if gn[0] != 1
                                 return _sg_bad_cert("certificate subject alternative name is malformed")
-                            if (gn[1] == 129 or gn[1] == 134) and len(san) == 0
-                                san = _sg_str_of(_sg_slice(der, gn[2], gn[3]))
+                            if gn[1] == 129 or gn[1] == 134
+                                san_count = san_count + 1
+                                san = _sg_ident(der, gn[2], gn[3])
+                                if len(san) == 0
+                                    return _sg_bad_cert("certificate identity holds a control character, quote or backslash")
                             g = gn[3]
                 else if eoid == "2b0601040183bf300108"
                     // Fulcio OIDC issuer (v2): DER UTF8String
-                    let u = _sg_tlv(der, oct[2], oct[3])
-                    if u[0] == 1 and u[1] == 12
-                        oidc = _sg_str_of(_sg_slice(der, u[2], u[3]))
-                else if eoid == "2b0601040183bf300101"
-                    // Fulcio OIDC issuer (v1, deprecated): the raw string bytes
+                    oidc = _sg_utf8_ext(der, oct[2], oct[3])
                     if len(oidc) == 0
-                        oidc = _sg_str_of(_sg_slice(der, oct[2], oct[3]))
+                        return _sg_bad_cert("certificate OIDC issuer is not a plain UTF8String")
+                else if eoid == "2b0601040183bf300101"
+                    // Fulcio OIDC issuer (v1, deprecated): the raw string bytes; v2 wins when both exist
+                    if len(oidc) == 0
+                        oidc = _sg_ident(der, oct[2], oct[3])
+                else if eoid == "2b0601040183bf30010c"
+                    // Source Repository URI: for a GitHub workflow, the repository that RAN it,
+                    // which differs from the SAN when the SAN is a shared (reusable) workflow
+                    src_repo = _sg_utf8_ext(der, oct[2], oct[3])
+                else if eoid == "2b0601040183bf30010f"
+                    // Source Repository Identifier: the repository's immutable numeric id
+                    src_repo_id = _sg_utf8_ext(der, oct[2], oct[3])
+                else if eoid == "2b0601040183bf30010e"
+                    // Source Repository Ref, e.g. refs/tags/v1.2.0
+                    src_ref = _sg_utf8_ext(der, oct[2], oct[3])
                 else if eoid == "551d13"
                     let bc = _sg_tlv(der, oct[2], oct[3])
                     if bc[0] == 1 and bc[1] == 48 and bc[3] > bc[2]
@@ -501,7 +550,9 @@ fn _sg_parse_cert(der: list<int>) -> SgCert
     let tbs_bytes = _sg_slice(der, c[2], tbs_end)
     let issuer_bytes = _sg_slice(der, salg[3], iss[3])
     let subject_bytes = _sg_slice(der, val[3], subj[3])
-    SgCert(true, "", der, tbs_bytes, sig_alg, sig, issuer_bytes, subject_bytes, nb, na, curve_oid, point, san, oidc, is_ca, ku_sign, has_ku, code_signing, unknown_crit)
+    if san_count > 1
+        return _sg_bad_cert("certificate names more than one identity")
+    SgCert(true, "", der, tbs_bytes, sig_alg, sig, issuer_bytes, subject_bytes, nb, na, curve_oid, point, san, oidc, is_ca, ku_sign, has_ku, code_signing, unknown_crit, src_repo, src_repo_id, src_ref)
 
 // ---- trust material -----------------------------------------------------------------------------
 
@@ -810,4 +861,4 @@ fn sigstore_verify(artifact: list<int>, bundle_json: string, trusted_root_json: 
             return _sg_fail("the inclusion proof's checkpoint is missing, names another tree, or is not signed by the log")
     else if not v01
         return _sg_fail("the bundle has no inclusion proof (required from bundle version 0.2)")
-    SigstoreResult(true, "", leaf.san, leaf.oidc_issuer, log_index, t)
+    SigstoreResult(true, "", leaf.san, leaf.oidc_issuer, log_index, t, leaf.source_repo, leaf.source_repo_id, leaf.source_ref)

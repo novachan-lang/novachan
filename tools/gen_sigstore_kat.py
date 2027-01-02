@@ -43,6 +43,15 @@ def rfc3339(t):
     return ts(t).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
 
+def der_tlv(tag, body):
+    assert len(body) < 65536
+    if len(body) < 128:
+        return bytes([tag, len(body)]) + body
+    if len(body) < 256:
+        return bytes([tag, 0x81, len(body)]) + body
+    return bytes([tag, 0x82, len(body) >> 8, len(body) & 255]) + body
+
+
 def der_utf8(s):
     b = s.encode()
     assert len(b) < 128
@@ -64,14 +73,18 @@ def ca_cert(name, key, issuer_name, issuer_key, start, end):
 
 
 def leaf_cert(key, issuer_name, issuer_key, start, end, code_signing=True, is_ca=False,
-              extra_critical=False, ident=IDENT, sign_usage=True):
+              extra_critical=False, ident=IDENT, sign_usage=True, san_der=None, src=None, issuer=ISSUER):
     b = (x509.CertificateBuilder().subject_name(x509.Name([])).issuer_name(issuer_name)
          .public_key(key.public_key()).serial_number(x509.random_serial_number())
          .not_valid_before(ts(start)).not_valid_after(ts(end))
          .add_extension(x509.KeyUsage(sign_usage, False, not sign_usage, False, False, False, False, False, False), critical=True)
-         .add_extension(x509.SubjectAlternativeName([x509.UniformResourceIdentifier(ident)]), critical=True)
-         .add_extension(x509.UnrecognizedExtension(OID_ISS_V1, ISSUER.encode()), critical=False)
-         .add_extension(x509.UnrecognizedExtension(OID_ISS_V2, der_utf8(ISSUER)), critical=False))
+         .add_extension(x509.UnrecognizedExtension(x509.oid.ExtensionOID.SUBJECT_ALTERNATIVE_NAME, san_der)
+                        if san_der else x509.SubjectAlternativeName([x509.UniformResourceIdentifier(ident)]), critical=True)
+         .add_extension(x509.UnrecognizedExtension(OID_ISS_V1, issuer.encode()), critical=False)
+         .add_extension(x509.UnrecognizedExtension(OID_ISS_V2, der_utf8(issuer)), critical=False))
+    if src:
+        for arc, val in zip((12, 15, 14), src):
+            b = b.add_extension(x509.UnrecognizedExtension(ObjectIdentifier("1.3.6.1.4.1.57264.1.%d" % arc), der_utf8(val)), critical=False)
     if code_signing:
         b = b.add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CODE_SIGNING]), critical=False)
     else:
@@ -222,7 +235,7 @@ def main():
 
     real("prod_github_whl", "bundle_v3_github.whl", "bundle_v3_github.whl.sigstore", "prod_root",
          "https://github.com/trailofbits/rfc8785.py/.github/workflows/release.yml@refs/tags/v0.1.2",
-         "https://token.actions.githubusercontent.com", "OK")
+         "https://token.actions.githubusercontent.com", "OK:https://github.com/trailofbits/rfc8785.py 768213997 refs/tags/v0.1.2")
     real("prod_github_whl_other_repo", "bundle_v3_github.whl", "bundle_v3_github.whl.sigstore", "prod_root",
          "https://github.com/evil/rfc8785.py/.github/workflows/release.yml@refs/tags/v0.1.2", "", "signed by")
     real("prod_github_whl_other_issuer", "bundle_v3_github.whl", "bundle_v3_github.whl.sigstore", "prod_root",
@@ -252,6 +265,19 @@ def main():
 
     syn("syn_valid", pki.bundle(), "OK")
     syn("syn_valid_any_identity", pki.bundle(), "OK", ident="", iss="")
+    k = ec.generate_private_key(ec.SECP256R1())
+    syn("syn_source_repository", pki.bundle(leaf_key=k, cert=leaf_cert(k, pki.int_name, pki.int_key, T - 60, T + 540,
+        src=("https://github.com/nova-test/greet", "4242", "refs/tags/v1.0.0"))),
+        "OK:https://github.com/nova-test/greet 4242 refs/tags/v1.0.0")
+    # an identity with a NUL: as a NOVA string it would read as the bytes before the NUL
+    k = ec.generate_private_key(ec.SECP256R1())
+    nul = der_tlv(0x30, der_tlv(0x86, IDENT.encode() + b"\x00junk"))
+    syn("syn_identity_with_nul", pki.bundle(leaf_key=k, cert=leaf_cert(k, pki.int_name, pki.int_key, T - 60, T + 540, san_der=nul)),
+        "signing certificate: certificate identity holds a control character")
+    k = ec.generate_private_key(ec.SECP256R1())
+    two = der_tlv(0x30, der_tlv(0x86, IDENT.encode()) + der_tlv(0x81, b"someone@example.com"))
+    syn("syn_two_identities", pki.bundle(leaf_key=k, cert=leaf_cert(k, pki.int_name, pki.int_key, T - 60, T + 540, san_der=two)),
+        "signing certificate: certificate names more than one identity")
     syn("syn_valid_p384_leaf", pki.bundle(curve=ec.SECP384R1()), "OK")
     syn("syn_valid_v01_set_only", pki.bundle(version="0.1", proof=False), "OK")
     syn("syn_v02_without_proof", pki.bundle(version="0.2", proof=False), "the bundle has no inclusion proof")
@@ -334,9 +360,12 @@ def main():
     L += ["    \"\"", "",
           "fn check(name: string, art: string, bun: string, root: string, ident: string, iss: string, want: string) -> int",
           "    let r = sigstore_verify(fxb(art), fx(bun), fx(root), ident, iss)",
-          "    if want == \"OK\"",
+          "    if starts_with(want, \"OK\")",
           "        if not r.ok",
           "            print(\"FAIL \" + name + \": expected OK, got: \" + r.error)",
+          "            return 1",
+          "        if starts_with(want, \"OK:\") and r.source_repo + \" \" + r.source_repo_id + \" \" + r.source_ref != slice(want, 3, len(want))",
+          "            print(\"FAIL \" + name + \": source repository \" + r.source_repo + \" \" + r.source_repo_id + \" \" + r.source_ref + \", expected \" + slice(want, 3, len(want)))",
           "            return 1",
           "        return 0",
           "    if r.ok",
@@ -351,7 +380,7 @@ def main():
         L.append("    wrong = wrong + check(\"%s\", \"%s\", \"%s\", \"%s\", \"%s\", \"%s\", \"%s\")" %
                  (name, art, bun, root, ident, iss, want.replace('"', '\\"')))
         L.append("    tried = tried + 1")
-        if want == "OK":
+        if want.startswith("OK"):
             L.append("    accepted = accepted + 1")
     L.append("    print(\"sigstore: \" + str(tried) + \" bundles (\" + str(accepted) + \" should verify), \" + str(wrong) + \" wrong\")")
     open(out, "w").write("\n".join(L) + "\n")
